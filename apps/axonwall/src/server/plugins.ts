@@ -3,6 +3,7 @@
 import { getSession } from './auth';
 import { assertActionPermitted } from './auth-guard';
 import { callAgentApi } from './agent-client';
+import { invalidateDesiredStateCache } from './agent';
 
 export interface ExtensionPluginLiveStatus {
   id: string;
@@ -11,13 +12,18 @@ export interface ExtensionPluginLiveStatus {
   category: string;
   description: string;
   author: string;
+  enabled: boolean;
+  defaultEnabled?: boolean;
+  coreRole?: boolean;
   installed: boolean;
   bundled: boolean;
+  dependencies?: string[];
   requiredBinaries: string[];
   missingBinaries: string[];
   packages: string[];
   installedAt?: string;
   systemdUnits?: string[];
+  systemdServices?: { unit: string; active: boolean; state: string }[];
 }
 
 export interface PluginsApiResponse {
@@ -36,18 +42,19 @@ export async function getExtensionPlugins(): Promise<PluginsApiResponse> {
   assertActionPermitted(session);
 
   const res = await callAgentApi<PluginsApiResponse>('/v1/system/plugins', 'GET', undefined, 5000);
+  // C25: a daemon outage used to collapse to "no extensions" plus a
+  // possibly wrong default OS family. Throw a distinct
+  // daemon-unavailable error so the page shows an unknown state and
+  // keeps its previous list instead of an empty one.
   if (!res || !res.plugins) {
-    return {
-      plugins: [],
-      osFamily: 'debian',
-    };
+    throw new Error('Daemon unavailable: could not load extension plugins from axonwalld');
   }
   return res;
 }
 
 export async function executePluginAction(
   pluginId: string,
-  action: 'install' | 'uninstall' | 'reconfigure'
+  action: 'install' | 'uninstall' | 'reconfigure' | 'enable' | 'disable'
 ): Promise<PluginActionResult> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
@@ -63,15 +70,16 @@ export async function executePluginAction(
     '/v1/system/plugins/action',
     'POST',
     { pluginId, action },
-    90000 // Allow up to 90 seconds for apt/apk package manager downloads
+    300000 // Allow up to 5 minutes for apt/apk package manager downloads and configuration hooks
   );
 
   if (!res) {
     return {
       success: false,
-      message: 'Failed to communicate with axonwalld agent daemon.',
+      message: 'Failed to communicate with axonwalld agent daemon or operation timed out.',
     };
   }
 
+  await invalidateDesiredStateCache();
   return res;
 }

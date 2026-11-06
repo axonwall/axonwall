@@ -46,19 +46,26 @@ case "$1" in
         fi
 
         # 2. Ensure directories exist with strict permissions
-        mkdir -p /var/lib/axonwall /var/log/axonwall /run/axonwall /etc/axonwall/certs /opt/axonwall
-        mkdir -p /var/lib/axonwall/headscale /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /run/headscale
+        mkdir -p /var/lib/axonwall /var/log/axonwall /var/cache/axonwall-ui /run/axonwall /etc/axonwall/certs /opt/axonwall
+        mkdir -p /var/lib/axonwall/headscale /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups /run/headscale
         mkdir -p /var/lib/axonwall/home /var/lib/axonwall/ldap/config /var/lib/axonwall/ldap/data /var/lib/axonwall/ldap/accesslog /var/lib/axonwall/ldap/backups
         mkdir -p /var/lib/axonwall/secrets/ldap /var/lib/axonwall/secrets/ha-pki
 
-        chown root:axonwall-api /var/lib/axonwall
-        chown -R axonwall:axonwall-api /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /opt/axonwall
-        for f in /var/lib/axonwall/state.json /var/lib/axonwall/slot_versions.json /var/lib/axonwall/session-epoch /var/lib/axonwall/revoked-jtis /var/lib/axonwall/.password_changed; do
+        chown root:axonwall-api /var/lib/axonwall /etc/axonwall
+        chown -R root:root /opt/axonwall
+        chmod -R go-w /opt/axonwall 2>/dev/null || true
+        chown -R axonwall:axonwall /var/cache/axonwall-ui
+        chmod 0750 /var/cache/axonwall-ui
+        chown -R axonwall:axonwall-api /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups
+        chmod 3775 /var/lib/axonwall /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups 2>/dev/null || true
+        chmod 1770 /etc/axonwall 2>/dev/null || true
+        for f in /var/lib/axonwall/state.json /var/lib/axonwall/slot_versions.json /var/lib/axonwall/session-epoch /var/lib/axonwall/revoked-jtis /var/lib/axonwall/.password_changed /var/lib/axonwall/mcp-keys.json /var/lib/axonwall/mcp-settings.json /var/lib/axonwall/mcp-audit.jsonl; do
             if [ -e "$f" ]; then
                 chown axonwall:axonwall-api "$f" 2>/dev/null || true
+                chmod 0660 "$f" 2>/dev/null || true
             fi
         done
-        chown -R axonwall:axonwall /var/log/axonwall
+        chown root:axonwall-api /var/log/axonwall
         chown -R axonwall-headscale:axonwall-headscale /var/lib/axonwall/headscale
         chown axonwall-headscale:axonwall-api /run/headscale
         # Headscale's config can carry the OIDC client secret: group
@@ -70,9 +77,10 @@ case "$1" in
             chmod 0640 /etc/headscale/config.yaml 2>/dev/null || true
         fi
         chown root:root /var/lib/axonwall/home
-        chmod 0775 /var/lib/axonwall
+        chmod 3775 /var/lib/axonwall
         chmod 0755 /var/lib/axonwall/home
-        chmod 750 /var/log/axonwall /opt/axonwall
+        chmod 1770 /var/log/axonwall
+        chmod 0755 /opt/axonwall
         chmod 770 /var/lib/axonwall/headscale /run/headscale
         chmod 0700 /var/lib/axonwall/secrets /var/lib/axonwall/secrets/ldap /var/lib/axonwall/secrets/ha-pki
         chown -R root:root /var/lib/axonwall/secrets
@@ -93,23 +101,25 @@ case "$1" in
             chmod 0440 /etc/sudoers.d/axonwall 2>/dev/null || true
         fi
 
-        # Migrate existing /home/* into /var/lib/axonwall/home and bind-mount /home if not already mounted
-        if [ -d /var/lib/axonwall/home ] && ! mountpoint -q /home 2>/dev/null; then
-            if [ -d /home ] && [ "$(ls -A /home 2>/dev/null)" ]; then
-                cp -a /home/. /var/lib/axonwall/home/ 2>/dev/null || true
+        # Migrate existing /home/* into /var/lib/axonwall/home and bind-mount /home only when /var/lib/axonwall is a separate partition (A/B mode)
+        if mountpoint -q /var/lib/axonwall 2>/dev/null || [ -e /dev/disk/by-label/axon_root_b ]; then
+            if [ -d /var/lib/axonwall/home ] && ! mountpoint -q /home 2>/dev/null; then
+                if [ -d /home ] && [ "$(ls -A /home 2>/dev/null)" ]; then
+                    cp -a /home/. /var/lib/axonwall/home/ 2>/dev/null || true
+                fi
+                chown root:root /var/lib/axonwall/home 2>/dev/null || true
+                chmod 0755 /var/lib/axonwall/home 2>/dev/null || true
+                mount --bind /var/lib/axonwall/home /home 2>/dev/null || true
             fi
-            chown root:root /var/lib/axonwall/home 2>/dev/null || true
-            chmod 0755 /var/lib/axonwall/home 2>/dev/null || true
-            mount --bind /var/lib/axonwall/home /home 2>/dev/null || true
+            if [ -f /etc/fstab ] && ! grep -q '/var/lib/axonwall/home' /etc/fstab; then
+                echo '/var/lib/axonwall/home  /home  none  bind  0  0' >> /etc/fstab
+            fi
         fi
         chown root:root /var/lib/axonwall/home /home 2>/dev/null || true
         chmod 0755 /var/lib/axonwall/home /home 2>/dev/null || true
-        if [ -f /etc/fstab ] && ! grep -q '/var/lib/axonwall/home' /etc/fstab; then
-            echo '/var/lib/axonwall/home  /home  none  bind  0  0' >> /etc/fstab
-        fi
 
         chown root:axonwall-api /etc/axonwall /etc/axonwall/certs
-        chmod 0770 /etc/axonwall
+        chmod 1770 /etc/axonwall
         chmod 0750 /etc/axonwall/certs
         if [ -f /etc/axonwall/admin.env ]; then
             chown axonwall /etc/axonwall/admin.env 2>/dev/null || true
@@ -119,12 +129,27 @@ case "$1" in
         # 3. Provision the hub TLS PKI if needed (audit B-14): an on-box
         # appliance CA plus a CA-issued hub leaf, via the shared tool.
         # --ensure is idempotent, migrates legacy self-signed installs to
-        # the CA model, and leaves operator-CA installs untouched. The
-        # inline fallback (the previous self-signed generation) covers
-        # the tool being unavailable.
-        if command -v axonwall-rotate-hub-cert >/dev/null 2>&1; then
+        # the CA model, and leaves operator-CA installs untouched.
+        mkdir -p /etc/axonwall/certs
+        if [ -x /usr/local/bin/axonwall-rotate-hub-cert ]; then
+            /usr/local/bin/axonwall-rotate-hub-cert --ensure || true
+        elif command -v axonwall-rotate-hub-cert >/dev/null 2>&1; then
             axonwall-rotate-hub-cert --ensure || true
-        elif [ ! -s /etc/axonwall/certs/hub.crt ] || [ ! -s /etc/axonwall/certs/hub.key ]; then
+        fi
+        # D-M4: the old elif fallback only ran when the tool was
+        # missing, so a rotate failure left the box with no hub pair
+        # at all. Generate the fallback whenever the pair is missing,
+        # regardless of why rotate produced nothing -- EXCEPT when an
+        # appliance CA exists, where minting a non-chaining
+        # self-signed cert would defeat the operator-CA refusal (the
+        # D-H3/B-H3 pattern). Fail the configure step loudly there
+        # so the operator fixes the PKI and re-runs dpkg --configure
+        # instead of silently degrading.
+        if [ ! -s /etc/axonwall/certs/hub.crt ] || [ ! -s /etc/axonwall/certs/hub.key ]; then
+            if [ -s /etc/axonwall/certs/ca.crt ]; then
+                echo "Error: hub certificate pair missing but an appliance CA exists; refusing to mint a non-chaining certificate. Fix the PKI and re-run dpkg --configure." >&2
+                exit 1
+            fi
             if command -v openssl >/dev/null 2>&1; then
                 SAN="DNS:$(hostname 2>/dev/null || echo axonwall),DNS:axonwall.local,DNS:localhost,IP:127.0.0.1"
                 openssl req -x509 -newkey rsa:2048 -nodes \
@@ -145,9 +170,13 @@ case "$1" in
 
         # 4. Generate default environment secrets if absent
         if [ ! -s /etc/axonwall/axonwall.env ]; then
-            JWT_SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' 2>/dev/null || echo "axonwall-secret-token")
-            ZTP_TOKEN=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' 2>/dev/null || echo "axonwall-ztp")
+            JWT_SECRET="$(openssl rand -hex 32 2>/dev/null || od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+            ZTP_TOKEN="$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
             ADMIN_PASS="$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+            if [ "${#JWT_SECRET}" -lt 64 ] || [ "${#ZTP_TOKEN}" -lt 32 ] || [ "${#ADMIN_PASS}" -lt 16 ]; then
+                echo "Error: CSPRNG failed to generate required entropy for Axonwall secrets" >&2
+                exit 1
+            fi
 
             cat << ENV_EOF > /etc/axonwall/axonwall.env
 JWT_SECRET=${JWT_SECRET}
@@ -203,6 +232,18 @@ ENV_EOF
         fi
 
         # 5b. Configure VIM as standard editor & vi via update-alternatives, and ZSH as default interactive shell
+        mkdir -p /usr/local/bin 2>/dev/null || true
+        if [ -x /usr/bin/batcat ] && [ ! -e /usr/local/bin/bat ] && [ ! -e /usr/bin/bat ]; then
+            ln -sf /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true
+        fi
+        if [ -x /usr/bin/fdfind ] && [ ! -e /usr/local/bin/fd ] && [ ! -e /usr/bin/fd ]; then
+            ln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true
+        fi
+        if [ -x /usr/local/bin/axonwall-zbm-theme ]; then
+            [ -e /usr/local/bin/generate-zbm ] || ln -sf /usr/local/bin/axonwall-zbm-theme /usr/local/bin/generate-zbm 2>/dev/null || true
+            [ -e /usr/local/bin/zbm-kcl ] || ln -sf /usr/local/bin/axonwall-zbm-theme /usr/local/bin/zbm-kcl 2>/dev/null || true
+        fi
+
         for vim_bin in /usr/bin/vim.basic /usr/bin/vim.nox /usr/bin/vim.tiny /usr/bin/vim; do
             if [ -x "$vim_bin" ] && command -v update-alternatives >/dev/null 2>&1; then
                 update-alternatives --set editor "$vim_bin" >/dev/null 2>&1 || true
@@ -219,6 +260,10 @@ ENV_EOF
             if [ -f /etc/zsh/zshrc ] && ! grep -q '/etc/zsh/axonwall.zsh' /etc/zsh/zshrc; then
                 printf '\n# Load Axonwall ZSH environment\n[ -f /etc/zsh/axonwall.zsh ] && source /etc/zsh/axonwall.zsh\n' >> /etc/zsh/zshrc
             fi
+            mkdir -p /etc/zsh
+            if [ ! -f /etc/zsh/zshenv ] || ! grep -q '/usr/share/axonwall/zshenv' /etc/zsh/zshenv; then
+                printf '\n# Load Axonwall ZSH env defaults\n[ -f /usr/share/axonwall/zshenv ] && source /usr/share/axonwall/zshenv\n' >> /etc/zsh/zshenv
+            fi
             mkdir -p /etc/skel
             if [ ! -f /etc/skel/.zshrc ]; then
                 printf '# Axonwall Default User ZSH Profile\n[ -f /etc/zsh/axonwall.zsh ] && source /etc/zsh/axonwall.zsh\n' > /etc/skel/.zshrc
@@ -226,15 +271,23 @@ ENV_EOF
             if [ ! -f /root/.zshrc ]; then
                 printf '# Axonwall Root ZSH Profile\n[ -f /etc/zsh/axonwall.zsh ] && source /etc/zsh/axonwall.zsh\n' > /root/.zshrc
             fi
+            if [ -d /usr/share/oh-my-zsh ] && [ ! -e /root/.oh-my-zsh ]; then
+                ln -s /usr/share/oh-my-zsh /root/.oh-my-zsh 2>/dev/null || true
+            fi
             chsh -s /usr/bin/zsh root 2>/dev/null || usermod -s /usr/bin/zsh root 2>/dev/null || true
 
             # Set /usr/bin/zsh as default shell for any existing local interactive shell users (UID 1000..59999)
             if [ -f /etc/passwd ]; then
-                awk -F: '($3 >= 1000 && $3 < 60000 && ($7 == "/bin/bash" || $7 == "/bin/sh")) {print $1 ":" $3 ":" $4 ":" $6}' /etc/passwd | while IFS=: read -r uname uid gid homedir; do
+                awk -F: '($3 >= 1000 && $3 < 60000 && ($7 == "/bin/bash" || $7 == "/bin/sh" || $7 == "/usr/bin/zsh")) {print $1 ":" $3 ":" $4 ":" $6}' /etc/passwd | while IFS=: read -r uname uid gid homedir; do
                     usermod -s /usr/bin/zsh "$uname" 2>/dev/null || true
-                    if [ -n "$homedir" ] && [ -d "$homedir" ] && [ ! -f "${homedir}/.zshrc" ]; then
-                        cp /etc/skel/.zshrc "${homedir}/.zshrc" 2>/dev/null || true
-                        chown "${uid}:${gid}" "${homedir}/.zshrc" 2>/dev/null || true
+                    if [ -n "$homedir" ] && [ -d "$homedir" ]; then
+                        if [ ! -f "${homedir}/.zshrc" ]; then
+                            cp /etc/skel/.zshrc "${homedir}/.zshrc" 2>/dev/null || true
+                            chown "${uid}:${gid}" "${homedir}/.zshrc" 2>/dev/null || true
+                        fi
+                        if [ -d /usr/share/oh-my-zsh ] && [ ! -e "${homedir}/.oh-my-zsh" ]; then
+                            ln -s /usr/share/oh-my-zsh "${homedir}/.oh-my-zsh" 2>/dev/null || true
+                        fi
                     fi
                 done
             fi

@@ -12,31 +12,229 @@ fi
 
 echo "[Axonwall Firstboot] Initializing network appliance..."
 
+# Suppress kernel printk and systemd console status broadcasts so background
+# provisioning on Live media or firstboot never corrupts the TUI on /dev/tty1.
+dmesg -n 1 2>/dev/null || true
+printf '1\t4\t1\t7\n' > /proc/sys/kernel/printk 2>/dev/null || true
+kill -55 1 2>/dev/null || true
+
 # 1. Apply kernel performance tuning
+mkdir -p /usr/local/bin 2>/dev/null || true
+if [[ -x /usr/bin/batcat && ! -e /usr/local/bin/bat && ! -e /usr/bin/bat ]]; then
+  ln -sf /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true
+fi
+if [[ -x /usr/bin/fdfind && ! -e /usr/local/bin/fd && ! -e /usr/bin/fd ]]; then
+  ln -sf /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true
+fi
+if [[ -x /usr/local/bin/axonwall-zbm-theme ]]; then
+  [[ -e /usr/local/bin/generate-zbm ]] || ln -sf /usr/local/bin/axonwall-zbm-theme /usr/local/bin/generate-zbm 2>/dev/null || true
+  [[ -e /usr/local/bin/zbm-kcl ]] || ln -sf /usr/local/bin/axonwall-zbm-theme /usr/local/bin/zbm-kcl 2>/dev/null || true
+fi
 # sysctl --system exits non-zero on unknown keys (e.g. nf_conntrack_* before the
 # module is loaded); under `set -e` that previously aborted the whole script.
 modprobe nf_conntrack 2>/dev/null || true
 modprobe tcp_bbr 2>/dev/null || true
 sysctl --system || true
 
-# 1.1 Process Cloud-Init configuration (#cloud-config) if present
+# 1.1 Populate the standby root slot (cloud images ship slot B empty).
+# The qcow2 image cannot carry a pre-populated slot B: storing the rootfs
+# twice doubled the image to 2.34 GB, past the GitHub 2 GiB release asset
+# limit. The image builder therefore leaves B as an empty formatted
+# filesystem and writes /etc/axonwall/.ab-clone-pending; this step clones
+# the booted slot to the standby slot once, then consumes the marker.
+# Installer (d-i) images replicate A to B at install time and carry no
+# marker, so they skip this step entirely. The clone runs before any
+# provisioning below mutates the rootfs, so the standby copy is the
+# pristine image state and provisions itself on its first boot, exactly
+# like the d-i replica. It is best-effort by design: a failure is logged
+# loudly but NEVER aborts firstboot (a later update populates B), and the
+# pending marker is left in place so the next firstboot run retries.
+# Guards, in order: the marker must exist; the booted slot must be A
+# (refuse to clone B onto itself, and refuse when the booted slot cannot
+# be determined); the standby slot must be empty (never clobber a slot
+# that already holds an OS); rsync must be present.
+if [[ -f /etc/axonwall/.ab-clone-pending ]]; then
+  (
+    set +e
+    echo "[Axonwall Firstboot] Standby slot population pending -- cloning booted slot to standby..."
+    _ab_ok=0
+    _ab_root_dev=""
+    if command -v findmnt >/dev/null 2>&1; then
+      _ab_root_dev="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+    fi
+    _ab_boot_label=""
+    if [[ -n "$_ab_root_dev" && -b "$_ab_root_dev" ]] && command -v blkid >/dev/null 2>&1; then
+      _ab_boot_label="$(blkid -s LABEL -o value "$_ab_root_dev" 2>/dev/null || true)"
+    fi
+    if [[ -z "$_ab_boot_label" ]]; then
+      # Fallback: the watchdog uses the same kernel-command-line markers.
+      if grep -qE '(^|[[:space:]])root=[^[:space:]]*axon_root_b|(^|[[:space:]])rootfsB=1|(^|[[:space:]])slot=B' /proc/cmdline 2>/dev/null; then
+        _ab_boot_label="axon_root_b"
+      elif grep -qE '(^|[[:space:]])root=[^[:space:]]*axon_root_a|(^|[[:space:]])rootfsB=0|(^|[[:space:]])slot=A' /proc/cmdline 2>/dev/null; then
+        _ab_boot_label="axon_root_a"
+      fi
+    fi
+    if [[ "$_ab_boot_label" == "axon_root_b" ]]; then
+      echo "[Axonwall Firstboot] WARNING: booted from standby slot B; refusing to clone B onto itself. Standby slot A will be populated by the next update." >&2
+    elif [[ "$_ab_boot_label" != "axon_root_a" ]]; then
+      echo "[Axonwall Firstboot] WARNING: could not determine the booted root slot (label='${_ab_boot_label:-<none>}'); skipping standby population rather than risk cloning the wrong direction." >&2
+    else
+      _ab_dev="$(blkid -L axon_root_b 2>/dev/null || true)"
+      if [[ -z "$_ab_dev" || ! -b "$_ab_dev" ]]; then
+        echo "[Axonwall Firstboot] WARNING: standby slot (label axon_root_b) not found; skipping standby population." >&2
+      elif ! command -v rsync >/dev/null 2>&1; then
+        echo "[Axonwall Firstboot] WARNING: rsync not found; cannot populate standby slot." >&2
+      else
+        _ab_mnt="/run/axonwall-ab-clone"
+        mkdir -p "$_ab_mnt"
+        if mount "$_ab_dev" "$_ab_mnt" 2>/dev/null; then
+          # Safety: never clobber a standby slot that already holds an OS.
+          if [[ -e "$_ab_mnt/bin/bash" || -e "$_ab_mnt/usr/bin/bash" ]]; then
+            echo "[Axonwall Firstboot] Standby slot already populated; skipping clone and consuming the pending marker."
+            _ab_ok=1
+          elif rsync -aHAX --delete \
+              --exclude='/boot/efi/*' \
+              --exclude='/var/lib/axonwall/*' \
+              --exclude='/var/lib/cloud/*' \
+              --exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' \
+              --exclude='/run/*' --exclude='/tmp/*' \
+              --exclude='/mnt/*' --exclude='/media/*' \
+              --exclude='/etc/axonwall/.ab-clone-pending' \
+              / "$_ab_mnt/"; then
+            # Slot B must mount itself as root: point its / entry at its
+            # own label (as d-i does), or systemd would remount slot A
+            # over the booted slot B.
+            if [[ -f "$_ab_mnt/etc/fstab" ]]; then
+              sed -i -E 's|^[^#[:space:]]+([[:space:]]+/[[:space:]]+)|LABEL=axon_root_b\1|' "$_ab_mnt/etc/fstab" 2>/dev/null || true
+            fi
+            # Sanitize identity on the standby copy so it generates its
+            # own machine-id, SSH host keys and cloud-init state on its
+            # first boot (the builder sanitizes the same way before any
+            # clone, and the booted slot may already have generated
+            # these by the time firstboot runs).
+            : > "$_ab_mnt/etc/machine-id" 2>/dev/null || true
+            rm -f "$_ab_mnt/var/lib/dbus/machine-id" "$_ab_mnt/etc/ssh/ssh_host_"* 2>/dev/null || true
+            rm -rf "$_ab_mnt/var/lib/cloud/data" "$_ab_mnt/var/lib/cloud/instance" "$_ab_mnt/var/lib/cloud/instances" 2>/dev/null || true
+            rm -rf "$_ab_mnt/tmp/"* "$_ab_mnt/var/tmp/"* 2>/dev/null || true
+            # Record the standby population the way d-i does, so the slot
+            # display stays consistent when B is booted.
+            _ab_ver="$(head -n1 /etc/axonwall/version 2>/dev/null | tr -d '\r\n ' || echo "")"
+            [[ -z "$_ab_ver" ]] && _ab_ver="0.0.0"
+            _ab_ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
+            mkdir -p "$_ab_mnt/etc/axonwall" 2>/dev/null || true
+            printf '{\n  "slotA": "%s",\n  "slotB": "%s (Factory Standby)",\n  "updatedAt": "%s"\n}\n' "$_ab_ver" "$_ab_ver" "$_ab_ts" > "$_ab_mnt/etc/axonwall/slot_versions.json" 2>/dev/null || true
+            echo "[Axonwall Firstboot] Standby slot B populated from booted slot A."
+            _ab_ok=1
+          else
+            echo "[Axonwall Firstboot] WARNING: standby slot clone (rsync) failed; slot B stays empty until the next update populates it." >&2
+          fi
+          umount "$_ab_mnt" 2>/dev/null || umount -l "$_ab_mnt" 2>/dev/null || true
+        else
+          echo "[Axonwall Firstboot] WARNING: could not mount standby slot ${_ab_dev}; skipping standby population." >&2
+        fi
+        rmdir "$_ab_mnt" 2>/dev/null || true
+      fi
+    fi
+    if [[ "$_ab_ok" == "1" ]]; then
+      rm -f /etc/axonwall/.ab-clone-pending
+    fi
+  ) || echo "[Axonwall Firstboot] WARNING: standby slot population step failed unexpectedly; slot B stays empty until the next update populates it." >&2
+fi
+
+# 1.2 Process Cloud-Init configuration (#cloud-config) if present
 mkdir -p /etc/axonwall
+if [[ ! -s /var/lib/cloud/seed/nocloud-net/user-data && ! -s /var/lib/cloud/instance/user-data.txt && ! -s /etc/axonwall/cloud-config.yaml ]]; then
+  modprobe isofs vfat sr_mod sd_mod virtio_blk virtio_scsi 2>/dev/null || true
+  _ci_devs=""
+  for _lbl in cidata CIDATA AXONCFG axoncfg cloud-init CLOUD-INIT config-2 CONFIG-2; do
+    _d="$(blkid -L "$_lbl" 2>/dev/null || true)"
+    [[ -n "$_d" && -b "$_d" ]] && _ci_devs="$_ci_devs $_d"
+  done
+  for _sr in /dev/sr0 /dev/sr1; do
+    [[ -b "$_sr" ]] && _ci_devs="$_ci_devs $_sr"
+  done
+  for _cdev in $_ci_devs; do
+    mkdir -p /run/axonwall-ci-mnt
+    if mount -o ro "$_cdev" /run/axonwall-ci-mnt 2>/dev/null || mount -t iso9660 -o ro "$_cdev" /run/axonwall-ci-mnt 2>/dev/null || mount -t vfat -o ro "$_cdev" /run/axonwall-ci-mnt 2>/dev/null; then
+      for _ud in user-data USER-DATA user_data user_dat. USER_DAT. "user_dat.;1" "USER_DAT.;1" cloud-config.yaml openstack/latest/user_data; do
+        if [[ -s "/run/axonwall-ci-mnt/$_ud" ]]; then
+          mkdir -p /var/lib/cloud/seed/nocloud-net
+          cp "/run/axonwall-ci-mnt/$_ud" /var/lib/cloud/seed/nocloud-net/user-data
+          chmod 0600 /var/lib/cloud/seed/nocloud-net/user-data
+          for _md in meta-data META-DATA meta_data meta_dat. META_DAT. "meta_dat.;1" "META_DAT.;1"; do
+            [[ -s "/run/axonwall-ci-mnt/$_md" ]] && cp "/run/axonwall-ci-mnt/$_md" /var/lib/cloud/seed/nocloud-net/meta-data && break
+          done
+          for _nc in network-config NETWORK-CONFIG network_config net_cfg. NET_CFG. "net_cfg.;1" "NET_CFG.;1"; do
+            [[ -s "/run/axonwall-ci-mnt/$_nc" ]] && cp "/run/axonwall-ci-mnt/$_nc" /var/lib/cloud/seed/nocloud-net/network-config && break
+          done
+          umount /run/axonwall-ci-mnt 2>/dev/null || true
+          break 2
+        fi
+      done
+      umount /run/axonwall-ci-mnt 2>/dev/null || true
+    fi
+  done
+  rmdir /run/axonwall-ci-mnt 2>/dev/null || true
+fi
 if [[ -x /usr/local/bin/axonwall-cloud-init ]]; then
   echo "[Axonwall Firstboot] Checking for cloud-init provisioning metadata..."
   /usr/local/bin/axonwall-cloud-init --no-apply 2>&1 || true
 fi
 
-# 2. Identify Primary LAN & WAN NICs, plus optional OPT1 & OPT2 NICs
-INTERFACES=($(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -vx 'lo' | head -n 4 || true))
-WAN_IF="${INTERFACES[0]:-eth0}"
-LAN_IF="${INTERFACES[1]:-}"
-OPT1_IF="${INTERFACES[2]:-}"
-OPT2_IF="${INTERFACES[3]:-}"
+# Detect Host Mode (core-firewall disabled via cloud-init or system.yaml)
+HOST_MODE=0
+for _cfg_file in /etc/axonwall/conf.d/99-cloudinit.yaml /etc/axonwall/system.yaml /var/lib/cloud/seed/nocloud-net/user-data /var/lib/cloud/seed/nocloud/user-data /etc/axonwall/cloud-config.yaml; do
+  if [[ -f "$_cfg_file" ]] && grep -qE 'firewallEnabled:[[:space:]]*false' "$_cfg_file" 2>/dev/null; then
+    HOST_MODE=1
+    break
+  fi
+done
+if [[ "$HOST_MODE" == "1" ]]; then
+  echo "[Axonwall Firstboot] Host Mode detected (core-firewall disabled) — skipping router LAN gateway & WAN lockdown defaults..."
+  LAN_DEFAULT_MODE="dhcp"
+  LAN_DEFAULT_IPV4=""
+  LAN_DEFAULT_DHCP="false"
+else
+  LAN_DEFAULT_MODE="static"
+  LAN_DEFAULT_IPV4="192.168.1.1/24"
+  LAN_DEFAULT_DHCP="true"
+fi
 
-echo "[Axonwall Firstboot] Detected WAN: ${WAN_IF}, LAN: ${LAN_IF:-<none>}, OPT1: ${OPT1_IF:-<none>}, OPT2: ${OPT2_IF:-<none>}"
+# 2. Identify physical NICs (excluding loopback and virtual/tunnel netdevs)
+INTERFACES=($(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -vE '^(lo|wg.*|tailscale.*|tun.*|tap.*|sit.*|ip6tnl.*|gre.*|gretap.*|erspan.*|ip_vti.*|ip6_vti.*|ip6gre.*|docker.*|veth.*|br-.*|virbr.*|dummy.*|bond.*|pimreg)$' || true))
 
-mkdir -p /etc/axonwall
-cat << CONF_EOF > /etc/axonwall/interfaces.conf
+PRECONFIGURED_IFACES=0
+if [[ -f /var/lib/axonwall/etc-axonwall/.interfaces_configured && -s /var/lib/axonwall/etc-axonwall/interfaces.conf ]]; then
+  mkdir -p /etc/axonwall
+  cp -a /var/lib/axonwall/etc-axonwall/interfaces.conf /etc/axonwall/interfaces.conf 2>/dev/null || true
+  cp -a /var/lib/axonwall/etc-axonwall/.interfaces_configured /etc/axonwall/.interfaces_configured 2>/dev/null || true
+fi
+if [[ ( -f /etc/axonwall/.interfaces_configured || -f /var/lib/axonwall/etc-axonwall/.interfaces_configured ) && -s /etc/axonwall/interfaces.conf ]]; then
+  echo "[Axonwall Firstboot] Preserving pre-configured network interfaces from /etc/axonwall/interfaces.conf..."
+  PRECONFIGURED_IFACES=1
+  WAN_IF="$(grep '^WAN_INTERFACE=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
+  WAN_MODE="$(grep '^WAN_MODE=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || echo "dhcp")"
+  WAN_IPV4_ADDRESS="$(grep '^WAN_IPV4_ADDRESS=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
+  WAN_IPV4_GATEWAY="$(grep '^WAN_IPV4_GATEWAY=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
+  LAN_IF="$(grep '^LAN_INTERFACE=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
+  LAN_MODE="$(grep '^LAN_MODE=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || echo "static")"
+  LAN_IPV4_ADDRESS="$(grep '^LAN_IPV4_ADDRESS=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
+  OPT1_IF="$(grep '^OPT1_INTERFACE=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
+  OPT1_MODE="$(grep '^OPT1_MODE=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || echo "dhcp")"
+  OPT1_IPV4_ADDRESS="$(grep '^OPT1_IPV4_ADDRESS=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
+  OPT2_IF="$(grep '^OPT2_INTERFACE=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
+  OPT2_MODE="$(grep '^OPT2_MODE=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || echo "dhcp")"
+  OPT2_IPV4_ADDRESS="$(grep '^OPT2_IPV4_ADDRESS=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
+else
+  WAN_IF="${INTERFACES[0]:-eth0}"
+  LAN_IF="${INTERFACES[1]:-}"
+  OPT1_IF="${INTERFACES[2]:-}"
+  OPT2_IF="${INTERFACES[3]:-}"
+
+  echo "[Axonwall Firstboot] Detected WAN: ${WAN_IF}, LAN: ${LAN_IF:-<none>}, OPT1: ${OPT1_IF:-<none>}, OPT2: ${OPT2_IF:-<none>}"
+
+  mkdir -p /etc/axonwall
+  cat << CONF_EOF > /etc/axonwall/interfaces.conf
 WAN_INTERFACE=${WAN_IF}
 WAN_MODE=dhcp
 WAN_IPV4_ADDRESS=
@@ -44,20 +242,60 @@ WAN_IPV4_GATEWAY=
 WAN_DNS1=1.1.1.1
 WAN_DNS2=8.8.8.8
 LAN_INTERFACE=${LAN_IF}
-LAN_MODE=static
-LAN_IPV4_ADDRESS=192.168.1.1/24
-LAN_DHCP_ENABLED=true
+LAN_MODE=${LAN_DEFAULT_MODE}
+LAN_IPV4_ADDRESS=${LAN_DEFAULT_IPV4}
+LAN_DHCP_ENABLED=${LAN_DEFAULT_DHCP}
 OPT1_INTERFACE=${OPT1_IF}
 OPT1_MODE=dhcp
 OPT1_IPV4_ADDRESS=
 OPT2_INTERFACE=${OPT2_IF}
 OPT2_MODE=dhcp
 OPT2_IPV4_ADDRESS=
+IFACE_WAN_NAME=wan
+IFACE_WAN_DEVICE=${WAN_IF}
+IFACE_WAN_ROLE=wan
+IFACE_WAN_MODE=dhcp
+IFACE_WAN_IPV4_ADDRESS=
+IFACE_WAN_IPV4_GATEWAY=
+IFACE_WAN_DHCP_SERVER=false
 CONF_EOF
 
-# Ensure /etc/network/interfaces is populated persistently
-mkdir -p /etc/network /etc/network/interfaces.d
-cat << IFACES_EOF > /etc/network/interfaces
+  ALL_IFACE_NAMES="wan"
+  if [[ -n "$LAN_IF" ]]; then
+    ALL_IFACE_NAMES="${ALL_IFACE_NAMES},lan"
+    cat << CONF_LAN_EOF >> /etc/axonwall/interfaces.conf
+IFACE_LAN_NAME=lan
+IFACE_LAN_DEVICE=${LAN_IF}
+IFACE_LAN_ROLE=lan
+IFACE_LAN_MODE=${LAN_DEFAULT_MODE}
+IFACE_LAN_IPV4_ADDRESS=${LAN_DEFAULT_IPV4}
+IFACE_LAN_IPV4_GATEWAY=
+IFACE_LAN_DHCP_SERVER=${LAN_DEFAULT_DHCP}
+CONF_LAN_EOF
+  fi
+
+  for (( idx=2; idx<${#INTERFACES[@]}; idx++ )); do
+    _opt_num=$(( idx - 1 ))
+    _opt_name="opt${_opt_num}"
+    _opt_key="OPT${_opt_num}"
+    _opt_dev="${INTERFACES[$idx]}"
+    [[ -z "$_opt_dev" ]] && continue
+    ALL_IFACE_NAMES="${ALL_IFACE_NAMES},${_opt_name}"
+    cat << CONF_OPT_EOF >> /etc/axonwall/interfaces.conf
+IFACE_${_opt_key}_NAME=${_opt_name}
+IFACE_${_opt_key}_DEVICE=${_opt_dev}
+IFACE_${_opt_key}_ROLE=lan
+IFACE_${_opt_key}_MODE=dhcp
+IFACE_${_opt_key}_IPV4_ADDRESS=
+IFACE_${_opt_key}_IPV4_GATEWAY=
+IFACE_${_opt_key}_DHCP_SERVER=false
+CONF_OPT_EOF
+  done
+  echo "AXONWALL_INTERFACES=${ALL_IFACE_NAMES}" >> /etc/axonwall/interfaces.conf
+
+  # Ensure /etc/network/interfaces is populated persistently
+  mkdir -p /etc/network /etc/network/interfaces.d
+  cat << IFACES_EOF > /etc/network/interfaces
 # /etc/network/interfaces -- Generated by Axonwall
 auto lo
 iface lo inet loopback
@@ -68,7 +306,15 @@ iface ${WAN_IF} inet dhcp
 
 IFACES_EOF
 
-if [[ -n "$LAN_IF" ]]; then
+  if [[ -n "$LAN_IF" ]]; then
+    if [[ "$HOST_MODE" == "1" ]]; then
+cat << IFACES_LAN_EOF >> /etc/network/interfaces
+# LAN Interface (Host Mode — DHCP Client)
+auto ${LAN_IF}
+iface ${LAN_IF} inet dhcp
+
+IFACES_LAN_EOF
+    else
 cat << IFACES_LAN_EOF >> /etc/network/interfaces
 # LAN Interface
 auto ${LAN_IF}
@@ -77,61 +323,136 @@ iface ${LAN_IF} inet static
     netmask 255.255.255.0
 
 IFACES_LAN_EOF
-fi
-
-if [[ -n "$OPT1_IF" ]]; then
-cat << IFACES_OPT1_EOF >> /etc/network/interfaces
-# OPT1 Interface
-auto ${OPT1_IF}
-iface ${OPT1_IF} inet dhcp
-
-IFACES_OPT1_EOF
-fi
-
-if [[ -n "$OPT2_IF" ]]; then
-cat << IFACES_OPT2_EOF >> /etc/network/interfaces
-# OPT2 Interface
-auto ${OPT2_IF}
-iface ${OPT2_IF} inet dhcp
-
-IFACES_OPT2_EOF
-fi
-
-cp /etc/network/interfaces /etc/network/interfaces.d/axonwall 2>/dev/null || true
-
-# 3. Configure default LAN static IP (192.168.1.1/24) only on a real second NIC
-if [[ -n "$LAN_IF" ]] && ip link show "$LAN_IF" &>/dev/null; then
-  ip addr add 192.168.1.1/24 dev "$LAN_IF" || true
-  ip link set up dev "$LAN_IF" || true
-fi
-
-# Configure OPT1 and OPT2 as non-authoritative interfaces (link up, NO Kea DHCP server)
-if [[ -n "$OPT1_IF" ]] && ip link show "$OPT1_IF" &>/dev/null; then
-  ip link set up dev "$OPT1_IF" || true
-  if command -v dhclient &>/dev/null; then
-    dhclient -1 -v "$OPT1_IF" &>/dev/null || true
+    fi
   fi
-  echo "[Axonwall Firstboot] OPT1 interface ($OPT1_IF) brought UP (Non-authoritative / attached network)"
+
+  for (( idx=2; idx<${#INTERFACES[@]}; idx++ )); do
+    _opt_num=$(( idx - 1 ))
+    _opt_dev="${INTERFACES[$idx]}"
+    [[ -z "$_opt_dev" ]] && continue
+    cat << IFACES_OPT_EOF >> /etc/network/interfaces
+# OPT${_opt_num} Interface
+auto ${_opt_dev}
+iface ${_opt_dev} inet dhcp
+
+IFACES_OPT_EOF
+  done
+
+  rm -f /etc/network/interfaces.d/axonwall 2>/dev/null || true
 fi
 
-if [[ -n "$OPT2_IF" ]] && ip link show "$OPT2_IF" &>/dev/null; then
-  ip link set up dev "$OPT2_IF" || true
-  if command -v dhclient &>/dev/null; then
-    dhclient -1 -v "$OPT2_IF" &>/dev/null || true
+start_dhcp_if_missing() {
+  local _if="$1"
+  local _role="${2:-wan}"
+  [[ -z "$_if" ]] && return 0
+  ip link show "$_if" &>/dev/null || return 0
+  ip link set up dev "$_if" 2>/dev/null || true
+  if ip -4 addr show dev "$_if" 2>/dev/null | grep -q 'inet '; then
+    return 0
   fi
-  echo "[Axonwall Firstboot] OPT2 interface ($OPT2_IF) brought UP (Non-authoritative / attached network)"
+  if command -v dhcpcd &>/dev/null; then
+    if [[ "$_role" != "wan" ]]; then
+      dhcpcd -4 -G -C resolv.conf "$_if" &>/dev/null || true
+    else
+      dhcpcd -4 "$_if" &>/dev/null || true
+    fi
+  elif command -v dhclient &>/dev/null; then
+    dhclient -1 -v "$_if" &>/dev/null || true
+  fi
+}
+
+# Ensure fast DNS resolver failover and fallback nameservers in /etc/resolv.conf.{head,tail}
+printf 'options timeout:1 attempts:2\n' > /etc/resolv.conf.head 2>/dev/null || true
+printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf.tail 2>/dev/null || true
+
+if [[ "$PRECONFIGURED_IFACES" == "1" ]]; then
+  if [[ -n "$WAN_IF" ]] && ip link show "$WAN_IF" &>/dev/null; then
+    if [[ "$WAN_MODE" == "static" && -n "$WAN_IPV4_ADDRESS" ]]; then
+      ip addr add "$WAN_IPV4_ADDRESS" dev "$WAN_IF" 2>/dev/null || true
+      ip link set up dev "$WAN_IF" 2>/dev/null || true
+      [[ -n "$WAN_IPV4_GATEWAY" ]] && ip route replace default via "$WAN_IPV4_GATEWAY" dev "$WAN_IF" 2>/dev/null || true
+    else
+      start_dhcp_if_missing "$WAN_IF" "wan"
+    fi
+  fi
+  if [[ -n "$LAN_IF" ]] && ip link show "$LAN_IF" &>/dev/null; then
+    if [[ "$LAN_MODE" == "dhcp" ]]; then
+      start_dhcp_if_missing "$LAN_IF" "lan"
+    else
+      ip addr add "${LAN_IPV4_ADDRESS:-192.168.1.1/24}" dev "$LAN_IF" 2>/dev/null || true
+      ip link set up dev "$LAN_IF" 2>/dev/null || true
+    fi
+  fi
+  if [[ -n "$OPT1_IF" ]] && ip link show "$OPT1_IF" &>/dev/null; then
+    if [[ "$OPT1_MODE" == "static" && -n "$OPT1_IPV4_ADDRESS" ]]; then
+      ip addr add "$OPT1_IPV4_ADDRESS" dev "$OPT1_IF" 2>/dev/null || true
+      ip link set up dev "$OPT1_IF" 2>/dev/null || true
+    else
+      start_dhcp_if_missing "$OPT1_IF" "lan"
+    fi
+  fi
+  if [[ -n "$OPT2_IF" ]] && ip link show "$OPT2_IF" &>/dev/null; then
+    if [[ "$OPT2_MODE" == "static" && -n "$OPT2_IPV4_ADDRESS" ]]; then
+      ip addr add "$OPT2_IPV4_ADDRESS" dev "$OPT2_IF" 2>/dev/null || true
+      ip link set up dev "$OPT2_IF" 2>/dev/null || true
+    else
+      start_dhcp_if_missing "$OPT2_IF" "lan"
+    fi
+  fi
+else
+  # Bring up WAN interface and acquire DHCP lease if not already configured
+  start_dhcp_if_missing "$WAN_IF" "wan"
+
+  # 3. Configure default LAN IP on a real second NIC (static 192.168.1.1/24 in NGFW mode, DHCP in Host Mode)
+  if [[ -n "$LAN_IF" ]] && ip link show "$LAN_IF" &>/dev/null; then
+    if [[ "$HOST_MODE" == "1" ]]; then
+      start_dhcp_if_missing "$LAN_IF" "lan"
+    else
+      ip addr add 192.168.1.1/24 dev "$LAN_IF" 2>/dev/null || true
+      ip link set up dev "$LAN_IF" || true
+    fi
+  fi
+
+  # Configure OPT1, OPT2, and any additional physical NICs as non-authoritative interfaces (link up, DHCP client)
+  for (( idx=2; idx<${#INTERFACES[@]}; idx++ )); do
+    _opt_num=$(( idx - 1 ))
+    _opt_dev="${INTERFACES[$idx]}"
+    if [[ -n "$_opt_dev" ]] && ip link show "$_opt_dev" &>/dev/null; then
+      if [[ -f /etc/dhcpcd.conf ]] && ! grep -q "^interface ${_opt_dev}\$" /etc/dhcpcd.conf 2>/dev/null; then
+        printf '\ninterface %s\n  nogateway\n  nohook resolv.conf\n' "$_opt_dev" >> /etc/dhcpcd.conf 2>/dev/null || true
+      fi
+      start_dhcp_if_missing "$_opt_dev" "lan"
+      echo "[Axonwall Firstboot] OPT${_opt_num} interface ($_opt_dev) brought UP (Non-authoritative / attached network)"
+    fi
+  done
 fi
 
 # 4. Bootstrap baseline lockdown nftables ruleset
 if [[ -f /usr/share/axonwall/lockdown.nft ]]; then
   INTERNAL_HAS_LINK=0
-  for _int_if in "$LAN_IF" "$OPT1_IF" "$OPT2_IF"; do
-    if [[ -n "$_int_if" ]] && [[ "$(cat "/sys/class/net/${_int_if}/carrier" 2>/dev/null || echo 0)" == "1" ]]; then
-      INTERNAL_HAS_LINK=1
-      break
-    fi
-  done
-  if [[ "$INTERNAL_HAS_LINK" == "1" && -n "$WAN_IF" && "$WAN_IF" != "wan0" ]]; then
+  if [[ "$HOST_MODE" != "1" ]]; then
+    for _attempt in 1 2 3; do
+      if [[ "$PRECONFIGURED_IFACES" == "1" ]]; then
+        for _int_if in "$LAN_IF" "$OPT1_IF" "$OPT2_IF"; do
+          if [[ -n "$_int_if" ]] && [[ "$(cat "/sys/class/net/${_int_if}/carrier" 2>/dev/null || echo 0)" == "1" ]]; then
+            INTERNAL_HAS_LINK=1
+            break 2
+          fi
+        done
+      else
+        for (( idx=1; idx<${#INTERFACES[@]}; idx++ )); do
+          _int_if="${INTERFACES[$idx]}"
+          if [[ -n "$_int_if" ]] && [[ "$(cat "/sys/class/net/${_int_if}/carrier" 2>/dev/null || echo 0)" == "1" ]]; then
+            INTERNAL_HAS_LINK=1
+            break 2
+          fi
+        done
+      fi
+      [[ ${#INTERFACES[@]} -le 1 ]] && break
+      sleep 1
+    done
+  fi
+  if [[ "$HOST_MODE" != "1" && "$INTERNAL_HAS_LINK" == "1" && -n "$WAN_IF" && "$WAN_IF" != "wan0" ]]; then
     if ! grep -q "\"${WAN_IF}\"" /usr/share/axonwall/lockdown.nft; then
       sed -i "s/elements = { [^}]* }/elements = { \"wan0\", \"${WAN_IF}\" }/" /usr/share/axonwall/lockdown.nft || true
     fi
@@ -156,6 +477,9 @@ if ! id -u axonwall-controller &>/dev/null; then
 fi
 usermod -a -G axonwall-api axonwall 2>/dev/null || true
 usermod -a -G axonwall-api axonwall-controller 2>/dev/null || true
+for _sudo_user in $(getent group sudo wheel 2>/dev/null | awk -F: '{print $4}' | tr ',' ' '); do
+  [[ -n "$_sudo_user" ]] && usermod -a -G axonwall-api "$_sudo_user" 2>/dev/null || true
+done
 
 # Headscale identity split (B-12 follow-up): headscale runs as its own user
 groupadd -r axonwall-headscale 2>/dev/null || true
@@ -165,13 +489,26 @@ fi
 
 # Provision the hub TLS PKI (audit B-14): an on-box appliance CA plus a
 # CA-issued hub leaf, via the shared provisioning tool. --ensure is
-# idempotent and never disturbs an operator CA. The inline fallback is
-# the previous self-signed generation, used only if the tool is missing.
+# idempotent and never disturbs an operator CA.
 mkdir -p /etc/axonwall/certs
 if command -v axonwall-rotate-hub-cert >/dev/null 2>&1; then
   echo "[Axonwall Firstboot] Provisioning appliance TLS PKI (CA + hub leaf)..."
   axonwall-rotate-hub-cert --ensure || true
-elif [[ ! -s /etc/axonwall/certs/hub.crt || ! -s /etc/axonwall/certs/hub.key ]]; then
+fi
+# D-M4: the old elif fallback only ran when the tool was missing, so
+# a rotate failure left the box with no hub pair at all. Generate
+# the fallback whenever the pair is missing, regardless of why
+# rotate produced nothing -- EXCEPT when an appliance CA exists:
+# then the pair's absence means an operator-CA install (or a broken
+# one), and minting a non-chaining self-signed cert would defeat
+# the operator-CA refusal (the D-H3/B-H3 pattern). Fail loudly
+# instead; the marker is removed at the end of this script (Batch 3
+# D-M3), so the next boot retries rather than silently degrading.
+if [[ ! -s /etc/axonwall/certs/hub.crt || ! -s /etc/axonwall/certs/hub.key ]]; then
+  if [[ -s /etc/axonwall/certs/ca.crt ]]; then
+    echo "[Axonwall Firstboot] ERROR: hub certificate pair missing but an appliance CA exists; refusing to mint a non-chaining certificate. Fix the PKI and re-run firstboot." >&2
+    exit 1
+  fi
   echo "[Axonwall Firstboot] Generating appliance TLS certificate..."
   SAN="DNS:$(hostname),DNS:axonwall.local,DNS:localhost,IP:127.0.0.1"
   for ip in $(hostname -I 2>/dev/null || true); do SAN="${SAN},IP:${ip}"; done
@@ -185,24 +522,29 @@ fi
 # Always fix ownership: the controller (its own user since B-12) reads the key
 chown root:axonwall-api /etc/axonwall /etc/axonwall/certs 2>/dev/null || true
 chown axonwall-controller:axonwall-controller /etc/axonwall/certs/hub.key /etc/axonwall/certs/hub.crt 2>/dev/null || true
-chmod 0770 /etc/axonwall 2>/dev/null || true
+chmod 1770 /etc/axonwall 2>/dev/null || true
 chmod 750 /etc/axonwall/certs 2>/dev/null || true
 chmod 0600 /etc/axonwall/certs/hub.key 2>/dev/null || true
 chmod 0644 /etc/axonwall/certs/hub.crt 2>/dev/null || true
 
 # Initialize persistent directories on /var/lib/axonwall (Headscale, OpenLDAP, HA PKI, shared /home)
-mkdir -p /var/lib/axonwall/headscale /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /run/headscale
+mkdir -p /var/lib/axonwall/headscale /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups /var/log/axonwall /var/cache/axonwall-ui /run/headscale
 mkdir -p /var/lib/axonwall/home /var/lib/axonwall/ldap/config /var/lib/axonwall/ldap/data /var/lib/axonwall/ldap/accesslog /var/lib/axonwall/ldap/backups
 mkdir -p /var/lib/axonwall/secrets/ldap /var/lib/axonwall/secrets/ha-pki
-chown root:axonwall-api /var/lib/axonwall 2>/dev/null || true
-chown -R axonwall:axonwall-api /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops 2>/dev/null || true
-for f in /var/lib/axonwall/state.json /var/lib/axonwall/slot_versions.json /var/lib/axonwall/session-epoch /var/lib/axonwall/revoked-jtis /var/lib/axonwall/.password_changed; do
+chown root:axonwall-api /var/lib/axonwall /var/log/axonwall 2>/dev/null || true
+chmod 1770 /var/log/axonwall 2>/dev/null || true
+chown -R axonwall:axonwall /var/cache/axonwall-ui 2>/dev/null || true
+chmod 0750 /var/cache/axonwall-ui 2>/dev/null || true
+chown -R axonwall:axonwall-api /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups 2>/dev/null || true
+chmod 3775 /var/lib/axonwall /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups 2>/dev/null || true
+for f in /var/lib/axonwall/state.json /var/lib/axonwall/slot_versions.json /var/lib/axonwall/session-epoch /var/lib/axonwall/revoked-jtis /var/lib/axonwall/.password_changed /var/lib/axonwall/mcp-keys.json /var/lib/axonwall/mcp-settings.json /var/lib/axonwall/mcp-audit.jsonl; do
   if [[ -e "$f" ]]; then
     chown axonwall:axonwall-api "$f" 2>/dev/null || true
+    chmod 0660 "$f" 2>/dev/null || true
   fi
 done
 chown -R axonwall-headscale:axonwall-headscale /var/lib/axonwall/headscale 2>/dev/null || true
-chmod 0775 /var/lib/axonwall 2>/dev/null || true
+chmod 1775 /var/lib/axonwall 2>/dev/null || true
 chmod 0755 /var/lib/axonwall/home 2>/dev/null || true
 chown root:root /var/lib/axonwall/home 2>/dev/null || true
 chown -R root:root /var/lib/axonwall/secrets 2>/dev/null || true
@@ -225,32 +567,115 @@ if [[ -f /etc/sudoers.d/axonwall ]]; then
   chmod 0440 /etc/sudoers.d/axonwall 2>/dev/null || true
 fi
 
-# Migrate any existing /home/* into /var/lib/axonwall/home and bind-mount /home
-if ! mountpoint -q /home 2>/dev/null; then
-  if [[ -d /home ]] && [[ -n "$(ls -A /home 2>/dev/null || true)" ]]; then
-    cp -a /home/. /var/lib/axonwall/home/ 2>/dev/null || true
+# Migrate any existing /home/* into /var/lib/axonwall/home and bind-mount /home (only when /var/lib/axonwall is a separate partition in A/B mode)
+if mountpoint -q /var/lib/axonwall 2>/dev/null || [[ -e /dev/disk/by-label/axon_root_b ]]; then
+  if ! mountpoint -q /home 2>/dev/null; then
+    if [[ -d /home ]] && [[ -n "$(ls -A /home 2>/dev/null || true)" ]]; then
+      cp -a /home/. /var/lib/axonwall/home/ 2>/dev/null || true
+    fi
+    chown root:root /var/lib/axonwall/home 2>/dev/null || true
+    chmod 0755 /var/lib/axonwall/home 2>/dev/null || true
+    mount --bind /var/lib/axonwall/home /home 2>/dev/null || true
   fi
-  chown root:root /var/lib/axonwall/home 2>/dev/null || true
-  chmod 0755 /var/lib/axonwall/home 2>/dev/null || true
-  mount --bind /var/lib/axonwall/home /home 2>/dev/null || true
+  if [[ -f /etc/fstab ]] && ! grep -q '/var/lib/axonwall/home' /etc/fstab; then
+    echo '/var/lib/axonwall/home  /home  none  bind  0  0' >> /etc/fstab
+  fi
 fi
 chown root:root /var/lib/axonwall/home /home 2>/dev/null || true
 chmod 0755 /var/lib/axonwall/home /home 2>/dev/null || true
-if [[ -f /etc/fstab ]] && ! grep -q '/var/lib/axonwall/home' /etc/fstab; then
-  echo '/var/lib/axonwall/home  /home  none  bind  0  0' >> /etc/fstab
+
+# Bootstrap OpenZFS pool ('zroot' for ZFSBootMenu or 'tank' for NAS/OpenEBS) if recorded by installer
+if [[ -s /var/lib/axonwall/install-zfs.json ]] && command -v zpool &>/dev/null; then
+  modprobe zfs 2>/dev/null || true
+  _zfs_pool="$(jq -r '.poolName // "tank"' /var/lib/axonwall/install-zfs.json 2>/dev/null || echo "tank")"
+  _zfs_topo="$(jq -r '.topology // "stripe"' /var/lib/axonwall/install-zfs.json 2>/dev/null || echo "stripe")"
+  _zfs_vdevs="$(jq -r '(.vdevs // []) | join(" ")' /var/lib/axonwall/install-zfs.json 2>/dev/null || true)"
+  _zroot_vdevs="$(jq -r '(.zrootVdevs // []) | join(" ")' /var/lib/axonwall/install-zfs.json 2>/dev/null || true)"
+  _zroot_topo="$(jq -r '.zrootTopology // "stripe"' /var/lib/axonwall/install-zfs.json 2>/dev/null || echo "stripe")"
+  _slog_vdevs="$(jq -r '(.slogVdevs // []) | join(" ")' /var/lib/axonwall/install-zfs.json 2>/dev/null || true)"
+  _l2arc_vdevs="$(jq -r '(.l2arcVdevs // []) | join(" ")' /var/lib/axonwall/install-zfs.json 2>/dev/null || true)"
+  _spare_vdevs="$(jq -r '(.spareVdevs // []) | join(" ")' /var/lib/axonwall/install-zfs.json 2>/dev/null || true)"
+
+  _accel_args=""
+  if [[ -n "$_slog_vdevs" ]]; then
+    _slog_cnt=$(echo "$_slog_vdevs" | wc -w | tr -d ' ')
+    if [[ "$_slog_cnt" -ge 2 ]]; then
+      _accel_args="${_accel_args} log mirror ${_slog_vdevs}"
+    else
+      _accel_args="${_accel_args} log ${_slog_vdevs}"
+    fi
+  fi
+  [[ -n "$_l2arc_vdevs" ]] && _accel_args="${_accel_args} cache ${_l2arc_vdevs}"
+  [[ -n "$_spare_vdevs" ]] && _accel_args="${_accel_args} spare ${_spare_vdevs}"
+
+  if [[ -n "$_zroot_vdevs" ]]; then
+    if ! zpool list -H zroot &>/dev/null; then
+      zpool import -f zroot 2>/dev/null || true
+    fi
+    if ! zpool list -H zroot &>/dev/null; then
+      _ztopo_arg=""
+      [[ "$_zroot_topo" != "stripe" && "$_zroot_topo" != "auto" && -n "$_zroot_topo" ]] && _ztopo_arg="$_zroot_topo"
+      # shellcheck disable=SC2086
+      zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O acltype=posixacl -O xattr=sa -O normalization=formD -O canmount=off -O mountpoint=none zroot $_ztopo_arg $_zroot_vdevs 2>/dev/null || true
+    fi
+  fi
+
+  if [[ -n "$_zfs_pool" && -n "$_zfs_vdevs" ]]; then
+    if ! zpool list -H "$_zfs_pool" &>/dev/null; then
+      zpool import -f "$_zfs_pool" 2>/dev/null || true
+    fi
+    if ! zpool list -H "$_zfs_pool" &>/dev/null; then
+      _topo_arg=""
+      [[ "$_zfs_topo" != "stripe" && "$_zfs_topo" != "auto" && -n "$_zfs_topo" ]] && _topo_arg="$_zfs_topo"
+      if [[ "$_zfs_pool" == "zroot" ]]; then
+        echo "[Axonwall Firstboot] Creating ZFSBootMenu Root-on-ZFS pool 'zroot' (${_zfs_topo}: ${_zfs_vdevs})..."
+        # shellcheck disable=SC2086
+        zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O acltype=posixacl -O xattr=sa -O normalization=formD -O canmount=off -O mountpoint=none zroot $_topo_arg $_zfs_vdevs $_accel_args 2>/dev/null || true
+      else
+        echo "[Axonwall Firstboot] Creating OpenZFS storage pool '${_zfs_pool}' (${_zfs_topo}: ${_zfs_vdevs}, accel: ${_accel_args})..."
+        # shellcheck disable=SC2086
+        zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O acltype=posixacl -O xattr=sa -O normalization=formD -O mountpoint=/mnt/tank "$_zfs_pool" $_topo_arg $_zfs_vdevs $_accel_args 2>/dev/null || true
+      fi
+    fi
+    if zpool list -H zroot &>/dev/null && ! zfs list -H zroot/ROOT &>/dev/null; then
+      echo "[Axonwall Firstboot] Initializing ZFSBootMenu boot environment datasets on 'zroot'..."
+      _app_ver="$(head -n1 /etc/axonwall/version 2>/dev/null | tr -d '\r\n ' || echo "0.11.41")"
+      [[ -z "$_app_ver" ]] && _app_ver="0.11.41"
+      _init_be="zroot/ROOT/axonwall-${_app_ver}"
+      zfs set canmount=off zroot 2>/dev/null || true
+      zfs set mountpoint=none zroot 2>/dev/null || true
+      zfs create -o canmount=off -o mountpoint=none zroot/ROOT 2>/dev/null || true
+      zfs create -o canmount=noauto -o mountpoint=/ "$_init_be" 2>/dev/null || true
+      if ! zpool list -H tank &>/dev/null; then
+        zfs create -o mountpoint=/mnt/tank zroot/tank 2>/dev/null || true
+      fi
+      zpool set "bootfs=${_init_be}" zroot 2>/dev/null || true
+      zfs set "org.axonwall:active_be=${_init_be}" zroot/ROOT 2>/dev/null || true
+      zfs set "org.axonwall:fallback_be=${_init_be}" zroot/ROOT 2>/dev/null || true
+      zfs set "org.axonwall:bootcount=0" zroot/ROOT 2>/dev/null || true
+      zfs set "org.axonwall:bootlimit=3" zroot/ROOT 2>/dev/null || true
+      zfs set "org.axonwall:topology=${_zfs_topo:-stripe}" zroot/ROOT 2>/dev/null || true
+      zfs snapshot "${_init_be}@factory-initial" 2>/dev/null || true
+    fi
+  fi
 fi
 
 # Generate secure random appliance secrets if absent
 if [[ ! -s /etc/axonwall/axonwall.env ]]; then
   echo "[Axonwall Firstboot] Generating unique appliance security tokens and credentials..."
   JWT_SECRET=$(openssl rand -hex 32)
-  ZTP_TOKEN=$(openssl rand -hex 16)
   
   INSTALL_PASS=""
   if [[ -f /etc/axonwall/admin.env ]]; then
     INSTALL_PASS=$(grep '^LOCAL_ADMIN_PASSWORD=' /etc/axonwall/admin.env | cut -d= -f2- || true)
   fi
-  ADMIN_PASS="${INSTALL_PASS:-${LOCAL_ADMIN_PASSWORD:-$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')}}"
+  if [[ -z "$INSTALL_PASS" && -f /etc/axonwall/initial-admin-password ]]; then
+    INSTALL_PASS=$(head -n1 /etc/axonwall/initial-admin-password 2>/dev/null | tr -d '\r\n' || true)
+  fi
+  if [[ -z "$INSTALL_PASS" ]]; then
+    INSTALL_PASS="axonwall"
+  fi
+  ADMIN_PASS="${INSTALL_PASS:-${LOCAL_ADMIN_PASSWORD:-axonwall}}"
 
   cat << ENV_EOF > /etc/axonwall/axonwall.env
 JWT_SECRET=${JWT_SECRET}
@@ -260,11 +685,7 @@ AGENT_SOCKET_PATH=/run/axonwall/agent.sock
 AGENT_API_SOCKET=/run/axonwall/agent-api.sock
 ENV_EOF
 
-  cat << ENV_EOF > /etc/axonwall/controller.env
-AXONWALL_ZTP_TOKEN=${ZTP_TOKEN}
-ENV_EOF
-
-  if [[ ! -f /etc/axonwall/.password_changed ]]; then
+  if [[ ! -f /etc/axonwall/.password_changed && "$ADMIN_PASS" != scrypt\$* ]]; then
     echo "$ADMIN_PASS" > /etc/axonwall/initial-admin-password
     chmod 0600 /etc/axonwall/initial-admin-password
     chown root:root /etc/axonwall/initial-admin-password
@@ -273,9 +694,20 @@ ENV_EOF
   fi
 fi
 
+if [[ ! -s /etc/axonwall/controller.env ]]; then
+  ZTP_TOKEN=$(openssl rand -hex 16)
+  cat << ENV_EOF > /etc/axonwall/controller.env
+AXONWALL_ZTP_TOKEN=${ZTP_TOKEN}
+ENV_EOF
+fi
+
 if [[ -f /etc/axonwall/admin.env ]]; then
-  chown axonwall /etc/axonwall/admin.env 2>/dev/null || true
-  chmod 0600 /etc/axonwall/admin.env 2>/dev/null || true
+  chown axonwall:axonwall-api /etc/axonwall/admin.env 2>/dev/null || true
+  chmod 0660 /etc/axonwall/admin.env 2>/dev/null || true
+fi
+if [[ -f /var/lib/axonwall/etc-axonwall/admin.env ]]; then
+  chown axonwall:axonwall-api /var/lib/axonwall/etc-axonwall/admin.env 2>/dev/null || true
+  chmod 0660 /var/lib/axonwall/etc-axonwall/admin.env 2>/dev/null || true
 fi
 chmod 0600 /etc/axonwall/axonwall.env 2>/dev/null || true
 chown axonwall /etc/axonwall/axonwall.env 2>/dev/null || true
@@ -284,8 +716,9 @@ if [[ -f /etc/axonwall/controller.env ]]; then
   chmod 0640 /etc/axonwall/controller.env 2>/dev/null || true
 fi
 
-# Ensure proper ownership of Axonwall application directory (Next.js writes .next/cache)
-chown -R axonwall:axonwall-api /opt/axonwall 2>/dev/null || true
+# Ensure immutable root ownership of Axonwall application code directory
+chown -R root:root /opt/axonwall 2>/dev/null || true
+chmod -R go-w /opt/axonwall 2>/dev/null || true
 
 # Initialize etckeeper if installed
 if command -v etckeeper &>/dev/null; then
@@ -359,26 +792,51 @@ if [[ -f /etc/default/sysstat ]]; then
   sed -i 's/^ENABLED="false"/ENABLED="true"/' /etc/default/sysstat 2>/dev/null || true
 fi
 
-# 6. Remove marker and trigger services
-# Marker is removed first so ConditionPathExists doesn't loop or block
-rm -f "$MARKER"
+# 6. Trigger services (the marker is removed last, at the end of the
+# script, so a failure or power cut anywhere in the tail steps leaves
+# it in place and firstboot retries on the next boot; the service is
+# already oneshot/RemainAfterExit with ConditionPathExists, so early
+# removal bought no loop protection)
+systemctl daemon-reload || true
 
-systemctl daemon-reload
+# Ensure DNSSEC root trust anchor exists and is owned by unbound before unbound starts
+if id unbound >/dev/null 2>&1; then
+  mkdir -p /var/lib/unbound /usr/share/dns
+  if [[ ! -s /usr/share/dns/root.key ]] || ! grep -q "AwEAAa96jeuknZlaeSrvyAJj6ZHv28hhOKkx3rLGXVaC6rXTsDc449" /usr/share/dns/root.key 2>/dev/null; then
+    cat << 'ROOTKEY_EOF' > /usr/share/dns/root.key
+.	172800	IN	DNSKEY	257 3 8 AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3+/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kvArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+eoZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfdRUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwNR1AkUTV74bU= ;{id = 20326 (ksk), size = 2048b} ;;state=2 [  VALID  ]
+.	172800	IN	DNSKEY	257 3 8 AwEAAa96jeuknZlaeSrvyAJj6ZHv28hhOKkx3rLGXVaC6rXTsDc449/cidltpkyGwCJNnOAlFNKF2jBosZBU5eeHspaQWOmOElZsjICMQMC3aeHbGiShvZsx4wMYSjH8e7Vrhbu6irwCzVBApESjbUdpWWmEnhathWu1jo+siFUiRAAxm9qyJNg/wOZqqzL/dL/q8PkcRU5oUKEpUge71M3ej2/7CPqpdVwuMoTvoB+ZOT4YeGyxMvHmbrxlFzGOHOijtzN+u1TQNatX2XBuzZNQ1K+s2CXkPIZo7s6JgZyvaBevYtxPvYLw4z9mR7K2vaF18UYH9Z9GNUUeayffKC73PYc= ;{id = 38696 (ksk), size = 2048b} ;;state=2 [  VALID  ]
+ROOTKEY_EOF
+  fi
+  if [[ ! -s /var/lib/unbound/root.key ]] || ! grep -q "AwEAAa96jeuknZlaeSrvyAJj6ZHv28hhOKkx3rLGXVaC6rXTsDc449" /var/lib/unbound/root.key 2>/dev/null; then
+    cp -f /usr/share/dns/root.key /var/lib/unbound/root.key 2>/dev/null || true
+  fi
+  chown -R unbound:unbound /var/lib/unbound 2>/dev/null || true
+  chmod 0644 /var/lib/unbound/root.key 2>/dev/null || true
+  rm -f /etc/unbound/unbound.conf.d/root-auto-trust-anchor-file.conf 2>/dev/null || true
+fi
+
 systemctl enable axonwalld axonwall-controller axonwall-ui headscale ssh chrony sysstat || true
-# Use non-blocking restarts so firstboot does not deadlock with services ordered After=axonwall-firstboot.service
-systemctl try-restart --no-block axonwalld || true
+# Start/restart axonwalld synchronously before axonwallctl apply so the agent socket stays live during apply
+systemctl try-restart axonwalld || true
 systemctl restart --no-block axonwall-ui axonwall-controller headscale ssh chrony || true
 
-if command -v axonwallctl &>/dev/null; then
+if [[ -x /usr/local/bin/axonwallctl ]]; then
+  echo "[Axonwall Firstboot] Compiling declarative YAML configuration..."
+  /usr/local/bin/axonwallctl apply 2>&1 || true
+elif command -v axonwallctl &>/dev/null; then
   echo "[Axonwall Firstboot] Compiling declarative YAML configuration..."
   axonwallctl apply 2>&1 || true
 fi
 
-LAN_IP=""
-if [[ -n "$LAN_IF" ]]; then
-  LAN_IP=$(ip -4 addr show dev "$LAN_IF" 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -n 1)
-fi
-PRIMARY_IP="${LAN_IP:-192.168.1.1}"
+PRIMARY_IP=""
+for _cand_if in "$LAN_IF" "$OPT1_IF" "$OPT2_IF" "$WAN_IF"; do
+  if [[ -n "$_cand_if" ]]; then
+    PRIMARY_IP=$(ip -4 addr show dev "$_cand_if" 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -n 1 || true)
+    [[ -n "$PRIMARY_IP" ]] && break
+  fi
+done
+PRIMARY_IP="${PRIMARY_IP:-192.168.1.1}"
 
 cat << ISSUE_EOF > /etc/issue
 ================================================================================
@@ -398,3 +856,9 @@ echo "  WAN Inbound Access          : BLOCKED by default"
 echo "  Default Administrator       : admin"
 echo "  Appliance Console           : Login authentication enabled"
 echo "================================================================================"
+
+# Marker removed only now, after every tail step (daemon-reload, service
+# enabling, daemon restart, axonwallctl apply) has run: removing it
+# earlier meant a failure or power cut in that window left a
+# half-provisioned box that never retried.
+rm -f "$MARKER"

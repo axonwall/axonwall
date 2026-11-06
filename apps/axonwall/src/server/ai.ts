@@ -33,13 +33,33 @@ function validateAiEndpoint(endpoint: string, isLocalExpected: boolean): string 
     throw new Error('Endpoint must use http: or https:');
   }
 
-  const hostname = url.hostname.toLowerCase();
-  if (hostname === '169.254.169.254' || hostname.startsWith('169.254.')) {
-    throw new Error('Access to cloud metadata endpoints is prohibited');
+  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    hostname === '169.254.169.254' ||
+    hostname.startsWith('169.254.') ||
+    hostname.startsWith('fe80:') ||
+    hostname === 'metadata.google.internal' ||
+    hostname === '0.0.0.0'
+  ) {
+    throw new Error('Access to cloud metadata or link-local endpoints is prohibited');
   }
 
-  if (!isLocalExpected && url.protocol === 'http:' && hostname !== 'localhost' && hostname !== '127.0.0.1') {
-    throw new Error('Remote AI provider endpoints must use HTTPS');
+  if (!isLocalExpected) {
+    if (
+      hostname === 'localhost' ||
+      hostname === '::1' ||
+      hostname.startsWith('127.') ||
+      hostname.startsWith('10.') ||
+      hostname.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname) ||
+      hostname.startsWith('fc00:') ||
+      hostname.startsWith('fd00:')
+    ) {
+      throw new Error('Remote AI provider endpoints cannot target loopback or private RFC1918 networks');
+    }
+    if (url.protocol === 'http:') {
+      throw new Error('Remote AI provider endpoints must use HTTPS');
+    }
   }
 
   return clean;
@@ -52,10 +72,20 @@ function resolveAiApiKey(
   defaultEndpoint: string,
   isClientConfig: boolean
 ): string {
+  const cleanConfigured =
+    configuredKey && configuredKey !== '********' ? configuredKey.trim() : '';
   if (isClientConfig && endpoint !== defaultEndpoint) {
-    return (configuredKey || '').trim();
+    return cleanConfigured;
   }
-  return (configuredKey || envKey || '').trim();
+  return (cleanConfigured || envKey || '').trim();
+}
+
+function formatUpstreamHttpError(providerLabel: string, res: Response): string {
+  const safeStatusText = (res.statusText || 'Request Failed')
+    .replace(/[^\w\s.-]/g, '')
+    .trim()
+    .slice(0, 64);
+  return `${providerLabel} returned HTTP ${res.status}${safeStatusText ? ` (${safeStatusText})` : ''}`;
 }
 
 export async function testAiProviderProbe(
@@ -63,7 +93,7 @@ export async function testAiProviderProbe(
   currentConfig?: AiConfig
 ): Promise<AiProbeResult> {
   const session = await getSession();
-  assertActionPermitted(session, currentConfig ? 'admin' : undefined);
+  assertActionPermitted(session, currentConfig ? 'admin' : 'operator');
 
   const state = await getCurrentDesiredState();
   const aiCfg = currentConfig || state.ai;
@@ -96,12 +126,11 @@ export async function testAiProviderProbe(
         });
         const latencyMs = Date.now() - start;
         if (!res.ok) {
-          const text = await res.text().catch(() => '');
           return {
             ok: false,
             status: `HTTP ${res.status} (${res.statusText || 'Auth Failed'})`,
             latencyMs,
-            error: text.slice(0, 200) || `Endpoint returned HTTP ${res.status}`,
+            error: formatUpstreamHttpError('Gemini endpoint', res),
           };
         }
         const data = (await res.json().catch(() => ({}))) as any;
@@ -173,12 +202,11 @@ export async function testAiProviderProbe(
         });
         const latencyMs = Date.now() - start;
         if (!res.ok) {
-          const text = await res.text().catch(() => '');
           return {
             ok: false,
             status: `HTTP ${res.status} (${res.statusText || 'Auth Failed'})`,
             latencyMs,
-            error: text.slice(0, 200) || `Anthropic endpoint returned HTTP ${res.status}`,
+            error: formatUpstreamHttpError('Anthropic endpoint', res),
           };
         }
         const data = (await res.json().catch(() => ({}))) as any;
@@ -220,12 +248,11 @@ export async function testAiProviderProbe(
         });
         const latencyMs = Date.now() - start;
         if (!res.ok) {
-          const text = await res.text().catch(() => '');
           return {
             ok: false,
             status: `HTTP ${res.status} (${res.statusText || 'Auth Failed'})`,
             latencyMs,
-            error: text.slice(0, 200) || `OpenAI endpoint returned HTTP ${res.status}`,
+            error: formatUpstreamHttpError('OpenAI endpoint', res),
           };
         }
         const data = (await res.json().catch(() => ({}))) as any;
@@ -300,7 +327,7 @@ export async function generateAiCompletion(
   currentConfig?: AiConfig
 ): Promise<string> {
   const session = await getSession();
-  assertActionPermitted(session, (currentConfig || mode === 'audit') ? 'admin' : undefined);
+  assertActionPermitted(session, (currentConfig || mode === 'audit') ? 'admin' : 'operator');
 
   const state = await getCurrentDesiredState();
   const aiCfg = currentConfig || state.ai;
@@ -363,8 +390,7 @@ export async function generateAiCompletion(
       );
 
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`Gemini API HTTP ${res.status}: ${errBody.slice(0, 300) || res.statusText}`);
+        throw new Error(formatUpstreamHttpError('Gemini API', res));
       }
 
       const data = (await res.json()) as any;
@@ -398,8 +424,7 @@ export async function generateAiCompletion(
       });
 
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`Ollama HTTP ${res.status}: ${errBody.slice(0, 300) || res.statusText}`);
+        throw new Error(formatUpstreamHttpError('Ollama', res));
       }
 
       const data = (await res.json()) as any;
@@ -443,8 +468,7 @@ export async function generateAiCompletion(
       });
 
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`Anthropic API HTTP ${res.status}: ${errBody.slice(0, 300) || res.statusText}`);
+        throw new Error(formatUpstreamHttpError('Anthropic API', res));
       }
 
       const data = (await res.json()) as any;
@@ -491,8 +515,7 @@ export async function generateAiCompletion(
       });
 
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`OpenAI API HTTP ${res.status}: ${errBody.slice(0, 300) || res.statusText}`);
+        throw new Error(formatUpstreamHttpError('OpenAI API', res));
       }
 
       const data = (await res.json()) as any;
@@ -535,8 +558,7 @@ export async function generateAiCompletion(
       });
 
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`vLLM HTTP ${res.status}: ${errBody.slice(0, 300) || res.statusText}`);
+        throw new Error(formatUpstreamHttpError('vLLM', res));
       }
 
       const data = (await res.json()) as any;

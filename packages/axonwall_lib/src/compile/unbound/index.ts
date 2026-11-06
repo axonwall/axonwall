@@ -26,6 +26,7 @@ export function compileUnbound(dns: DnsConfig, headscale?: HeadscaleConfig): Unb
   lines.push('  hide-version: yes');
   lines.push('  harden-glue: yes');
   lines.push('  harden-dnssec-stripped: yes');
+  lines.push('  tls-cert-bundle: "/etc/ssl/certs/ca-certificates.crt"');
   if (dns.dnssec) {
     lines.push('  auto-trust-anchor-file: "/var/lib/unbound/root.key"');
   }
@@ -101,6 +102,7 @@ export function compileUnbound(dns: DnsConfig, headscale?: HeadscaleConfig): Unb
       lines.push('');
       lines.push('# Headscale MagicDNS Forwarding');
       lines.push('server:');
+      lines.push('  do-not-query-localhost: no');
       lines.push(`  local-zone: "${safeMagicDomain}." transparent`);
       lines.push('forward-zone:');
       lines.push(`  name: "${safeMagicDomain}."`);
@@ -109,6 +111,6 @@ export function compileUnbound(dns: DnsConfig, headscale?: HeadscaleConfig): Unb
   }
 
   return {
-    unboundConfig: lines.join('\n'),
+    unboundConfig: lines.join('\n') + '\n',
   };
 }

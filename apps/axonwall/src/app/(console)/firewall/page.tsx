@@ -15,107 +15,7 @@ import {
   Sliders,
 } from 'lucide-react';
 import { getCurrentDesiredState, applyDesiredState } from '../../../server/agent';
-import type { DesiredState, FirewallRule } from '@axonwall/lib/schemas';
-
-const INITIAL_STATE: DesiredState = {
-  version: 1,
-  system: {
-    hostname: 'axonwall',
-    domain: 'axonwall.local',
-    dnsServers: ['1.1.1.1'],
-    timezone: 'UTC',
-    flowtableOffload: true,
-    antiLockout: {
-      enabled: true,
-      interface: 'lan',
-      ports: [22, 80, 443, 2966, 3000],
-    },
-  },
-  interfaces: [
-    { name: 'wan', device: 'eth0', type: 'dhcp', enabled: true, description: 'WAN', mtu: 1500 },
-    { name: 'lan', device: 'eth1', type: 'static', enabled: true, description: 'LAN', ipv4Address: '192.168.1.1/24', mtu: 1500 },
-    { name: 'opt1', device: 'eth2', type: 'dhcp', enabled: false, description: 'OPT1 (Attached)', mtu: 1500 },
-    { name: 'opt2', device: 'eth3', type: 'dhcp', enabled: false, description: 'OPT2 (Attached)', mtu: 1500 },
-  ],
-  aliases: [
-    { name: 'web_servers', type: 'host', entries: ['192.168.1.10', '192.168.1.20'], description: 'Internal Web Servers', enabled: true },
-  ],
-  rules: [
-    {
-      id: '00000000-0000-4000-8000-000000000001',
-      action: 'pass',
-      direction: 'in',
-      interface: 'lan',
-      quick: true,
-      protocol: 'tcp',
-      source: 'any',
-      sourcePort: '',
-      destination: 'any',
-      destinationPort: '22, 80, 443, 2966, 3000',
-      log: false,
-      enabled: true,
-      description: 'Anti-Lockout Rule: Web GUI & SSH',
-      sortOrder: 10,
-    },
-    {
-      id: '00000000-0000-4000-8000-000000000002',
-      action: 'pass',
-      direction: 'in',
-      interface: 'lan',
-      quick: true,
-      protocol: 'tcp',
-      source: 'any',
-      sourcePort: '',
-      destination: '$web_servers',
-      destinationPort: '80, 443',
-      log: true,
-      enabled: true,
-      description: 'Allow LAN to Internal Web Servers',
-      sortOrder: 20,
-    },
-    {
-      id: '00000000-0000-4000-8000-000000000003',
-      action: 'pass',
-      direction: 'in',
-      interface: 'lan',
-      quick: true,
-      protocol: 'any',
-      source: 'any',
-      sourcePort: '',
-      destination: 'any',
-      destinationPort: '',
-      log: false,
-      enabled: true,
-      description: 'Default Allow LAN to Internet',
-      sortOrder: 100,
-    },
-  ],
-  nat: [
-    {
-      type: 'masquerade',
-      interface: 'wan',
-      protocol: 'any',
-      source: 'any',
-      sourcePort: '',
-      destination: 'any',
-      destinationPort: '',
-      enabled: true,
-      description: 'Default Outbound NAT',
-      sortOrder: 100,
-      log: false,
-    },
-  ],
-  gateways: [],
-  gatewayGroups: [],
-  vlans: [],
-  bridges: [],
-  bonds: [],
-  virtualIps: [],
-  vrfs: [],
-  dhcp: { enabled: true, subnets: [] },
-  dns: { enabled: true, listenPort: 53, dnssec: true, dotEnabled: true, dotUpstreams: [], hostOverrides: [] },
-  routes: [],
-};
+import { inferInterfaceRole, type DesiredState, type FirewallRule } from '@axonwall/lib/schemas';
 
 const DEFAULT_RULE: FirewallRule = {
   action: 'pass',
@@ -134,7 +34,12 @@ const DEFAULT_RULE: FirewallRule = {
 };
 
 export default function FirewallPage() {
-  const [state, setState] = useState<DesiredState>(INITIAL_STATE);
+  // C1: never render a placeholder ruleset. State starts null and the page
+  // shows a loading/error screen until the real config loads, so Apply can
+  // never persist demo rules over the live configuration.
+  const [state, setState] = useState<DesiredState | null>(null);
+  const [isLoadingState, setIsLoadingState] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedInterface, setSelectedInterface] = useState<string>('lan');
   const [compiledScript, setCompiledScript] = useState<string | null>(null);
   const [applyResult, setApplyResult] = useState<{ message: string; warnings: string[] } | null>(null);
@@ -145,25 +50,48 @@ export default function FirewallPage() {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [ruleForm, setRuleForm] = useState<FirewallRule>(DEFAULT_RULE);
+  // C19: toggle/delete/edit of an id-less rule used to silently no-op
+  // (and edit-then-save duplicated the rule). Such rules now surface
+  // an error instead of pretending to work.
+  const [ruleActionError, setRuleActionError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadState = () => {
+    setIsLoadingState(true);
+    setLoadError(null);
     getCurrentDesiredState()
       .then((s) => {
-        if (s) setState(s);
+        if (s) {
+          setState({
+            ...s,
+            rules: (s.rules || []).map((r, idx) => (r.id ? r : { ...r, id: `rule-${idx + 1}` })),
+          });
+        } else {
+          setLoadError('No firewall configuration was returned by the server.');
+        }
       })
-      .catch(() => {});
+      .catch((err: any) => {
+        setLoadError(err?.message || 'Failed to load the current firewall configuration.');
+      })
+      .finally(() => {
+        setIsLoadingState(false);
+      });
+  };
+
+  useEffect(() => {
+    loadState();
   }, []);
 
   const availableInterfaces = [
-    ...state.interfaces.map((i) => i.name),
+    ...(state?.interfaces ?? []).map((i) => i.name),
     'any',
   ];
 
-  const filteredRules = state.rules.filter(
+  const filteredRules = (state?.rules ?? []).filter(
     (r) => selectedInterface === 'all' || r.interface === selectedInterface
   );
 
   const handleOpenAddModal = () => {
+    if (!state) return;
     setEditingRuleId(null);
     setRuleForm({
       ...DEFAULT_RULE,
@@ -174,7 +102,17 @@ export default function FirewallPage() {
   };
 
   const handleOpenEditModal = (rule: FirewallRule) => {
-    setEditingRuleId(rule.id || null);
+    // C19: editing an id-less rule used to fall into the create branch
+    // on save, appending a duplicate while the original remained.
+    // Refuse with an error instead of opening a modal that duplicates.
+    if (!rule.id) {
+      setRuleActionError(
+        'This rule has no id (it was staged before ids were assigned at staging) and cannot be edited from here. Delete is also unavailable for id-less rules; remove it by editing the stored ruleset directly.'
+      );
+      return;
+    }
+    setRuleActionError(null);
+    setEditingRuleId(rule.id);
     setRuleForm({ ...rule });
     setIsModalOpen(true);
   };
@@ -182,47 +120,64 @@ export default function FirewallPage() {
   const handleSaveRule = (e: React.FormEvent) => {
     e.preventDefault();
     if (editingRuleId) {
-      // Edit existing rule
-      setState((prev) => ({
-        ...prev,
-        rules: prev.rules.map((r) => (r.id === editingRuleId ? { ...ruleForm, id: editingRuleId } : r)),
-      }));
+      // Edit existing rule; if the id matches nothing (stale edit),
+      // say so instead of silently closing the modal as if saved.
+      if (!state?.rules.some((r) => r.id === editingRuleId)) {
+        setRuleActionError(`No rule with id ${editingRuleId} exists anymore; nothing was saved.`);
+        setIsModalOpen(false);
+        return;
+      }
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              rules: prev.rules.map((r) => (r.id === editingRuleId ? { ...ruleForm, id: editingRuleId } : r)),
+            }
+          : prev
+      );
     } else {
       // Create new rule
       const newRule: FirewallRule = {
         ...ruleForm,
         id: crypto.randomUUID(),
       };
-      setState((prev) => ({
-        ...prev,
-        rules: [...prev.rules, newRule],
-      }));
+      setState((prev) => (prev ? { ...prev, rules: [...prev.rules, newRule] } : prev));
     }
     setHasUnappliedChanges(true);
     setIsModalOpen(false);
   };
 
   const handleDeleteRule = (id?: string) => {
-    if (!id) return;
+    // C19: was a silent no-op for id-less rules.
+    if (!id) {
+      setRuleActionError('This rule has no id and cannot be deleted from here. Rules staged before ids were assigned at staging must be removed by editing the stored ruleset directly.');
+      return;
+    }
     if (confirm('Are you sure you want to delete this firewall rule?')) {
-      setState((prev) => ({
-        ...prev,
-        rules: prev.rules.filter((r) => r.id !== id),
-      }));
+      setState((prev) => (prev ? { ...prev, rules: prev.rules.filter((r) => r.id !== id) } : prev));
       setHasUnappliedChanges(true);
     }
   };
 
   const handleToggleRule = (id?: string) => {
-    if (!id) return;
-    setState((prev) => ({
-      ...prev,
-      rules: prev.rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)),
-    }));
+    // C19: was a silent no-op for id-less rules.
+    if (!id) {
+      setRuleActionError('This rule has no id and cannot be toggled from here.');
+      return;
+    }
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            rules: prev.rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)),
+          }
+        : prev
+    );
     setHasUnappliedChanges(true);
   };
 
   async function handleApply() {
+    if (!state) return;
     setIsApplying(true);
     try {
       const res = await applyDesiredState(state, 120);
@@ -240,6 +195,41 @@ export default function FirewallPage() {
     } finally {
       setIsApplying(false);
     }
+  }
+
+  // C1: nothing editable renders until the real configuration has loaded.
+  // A load failure shows an error (never the demo ruleset) with a retry.
+  if (isLoadingState) {
+    return (
+      <div className="space-y-6 max-w-7xl mx-auto">
+        <div className="p-6 bg-slate-900 border border-slate-800 rounded-xl text-sm text-slate-300">
+          Loading firewall configuration…
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError || !state) {
+    return (
+      <div className="space-y-6 max-w-7xl mx-auto">
+        <div className="p-6 bg-red-500/10 border border-red-500/30 rounded-xl space-y-3">
+          <div className="flex items-center gap-2 text-red-400 font-medium text-sm">
+            <XCircle className="w-4 h-4" />
+            <span>{loadError || 'Firewall configuration could not be loaded.'}</span>
+          </div>
+          <p className="text-xs text-slate-400">
+            The current ruleset is unknown, so editing and applying are disabled until it loads successfully.
+          </p>
+          <button
+            type="button"
+            onClick={loadState}
+            className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-3.5 py-2 rounded-lg font-medium text-sm cursor-pointer"
+          >
+            Retry loading configuration
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -290,6 +280,22 @@ export default function FirewallPage() {
         </div>
       )}
 
+      {ruleActionError && (
+        <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-xl flex items-center justify-between text-sm text-red-300">
+          <div className="flex items-center gap-2">
+            <XCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{ruleActionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRuleActionError(null)}
+            className="text-slate-400 hover:text-white text-xs cursor-pointer shrink-0 ml-4"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {applyResult && (
         <div className="p-4 bg-emerald-500/10 border border-emerald-500/30 rounded-xl space-y-2">
           <div className="flex items-center gap-2 text-emerald-400 font-medium text-sm">
@@ -313,8 +319,16 @@ export default function FirewallPage() {
       )}
 
       {/* Interface Tabs */}
-      <div className="flex border-b border-slate-800">
-        {(['lan', 'wan', 'opt1', 'opt2', 'all'] as const).map((iface) => (
+      <div className="flex flex-wrap border-b border-slate-800">
+        {Array.from(
+          new Set([
+            ...state.interfaces
+              .filter((i) => i.enabled || i.name === 'lan' || i.name === 'wan')
+              .map((i) => i.name),
+            ...state.rules.map((r) => r.interface).filter((n) => n && n !== 'any'),
+            'all',
+          ])
+        ).map((iface) => (
           <button
             key={iface}
             type="button"
@@ -331,33 +345,47 @@ export default function FirewallPage() {
       </div>
 
       {/* Interface Security Context Callouts */}
-      {selectedInterface === 'wan' && (
-        <div className="p-4 bg-sky-950/40 border border-sky-500/30 rounded-xl flex items-start gap-3">
-          <Shield className="w-5 h-5 text-sky-400 shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <h4 className="text-sm font-semibold text-sky-300">
-              Default Deny WAN Policy & Management Isolation
-            </h4>
-            <p className="text-xs text-sky-200/80 leading-relaxed">
-              By default, all unsolicited inbound connections from the WAN to the Axonwall host and Web Management Console (ports 2966, 3000, 80, 443) and SSH (port 22) are strictly blocked. Inbound management is restricted to LAN and internal networks to protect the appliance from internet scanning and unauthorized access.
-            </p>
-          </div>
-        </div>
-      )}
-
-      {selectedInterface === 'lan' && (
-        <div className="p-3 bg-emerald-950/30 border border-emerald-500/20 rounded-xl flex items-center justify-between text-xs">
-          <div className="flex items-center gap-2 text-emerald-300">
-            <Shield className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span>
-              <strong>System Anti-Lockout Protected:</strong> Web Console (ports 2966, 443, 80) and SSH (port 22) are permitted from LAN to prevent administrator lockout.
-            </span>
-          </div>
-          <span className="px-2 py-0.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 rounded font-mono text-[10px] uppercase font-semibold">
-            LAN Anti-Lockout Active
-          </span>
-        </div>
-      )}
+      {(() => {
+        const selectedObj = state.interfaces.find((i) => i.name === selectedInterface);
+        const role = selectedObj
+          ? inferInterfaceRole(selectedObj)
+          : selectedInterface.startsWith('wan')
+            ? 'wan'
+            : selectedInterface === 'all'
+              ? null
+              : 'lan';
+        if (role === 'wan') {
+          return (
+            <div className="p-4 bg-sky-950/40 border border-sky-500/30 rounded-xl flex items-start gap-3">
+              <Shield className="w-5 h-5 text-sky-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h4 className="text-sm font-semibold text-sky-300">
+                  Default Deny WAN Policy &amp; Management Isolation ({selectedInterface.toUpperCase()})
+                </h4>
+                <p className="text-xs text-sky-200/80 leading-relaxed">
+                  By default, all unsolicited inbound connections from WAN uplinks to the Axonwall host and Web Management Console (ports 2966, 3000, 80, 443) and SSH (port 22) are strictly blocked. Inbound management is restricted to LAN and internal networks to protect the appliance from internet scanning and unauthorized access.
+                </p>
+              </div>
+            </div>
+          );
+        }
+        if (role === 'lan') {
+          return (
+            <div className="p-3 bg-emerald-950/30 border border-emerald-500/20 rounded-xl flex items-center justify-between text-xs">
+              <div className="flex items-center gap-2 text-emerald-300">
+                <Shield className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>
+                  <strong>System Anti-Lockout Protected ({selectedInterface.toUpperCase()}):</strong> Web Console (ports 2966, 443, 80) and SSH (port 22) are permitted on LAN interfaces to prevent administrator lockout.
+                </span>
+              </div>
+              <span className="px-2 py-0.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 rounded font-mono text-[10px] uppercase font-semibold">
+                LAN Anti-Lockout Active
+              </span>
+            </div>
+          );
+        }
+        return null;
+      })()}
 
       {/* Rules Table */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">

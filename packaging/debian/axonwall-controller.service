@@ -3,6 +3,9 @@ Description=Axonwall Changeset & Policy Compiler Controller
 Documentation=https://github.com/axonwall/axonwall
 After=network.target axonwalld.service axonwall-firstboot.service
 Wants=axonwalld.service
+ConditionKernelCommandLine=!axonwall_install=1
+ConditionKernelCommandLine=!axonwall.install=1
+ConditionKernelCommandLine=!axonwall.unattended=1
 
 [Service]
 Type=simple
@@ -22,7 +25,8 @@ RestartSec=5s
 ProtectSystem=strict
 ProtectHome=false
 PrivateTmp=true
-ReadWritePaths=/opt/axonwall /var/lib/axonwall /etc/axonwall -/run/headscale -/run/axonwall
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/axonwall /etc/axonwall -/run/headscale -/run/axonwall
 
 [Install]
 WantedBy=multi-user.target

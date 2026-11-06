@@ -12,9 +12,20 @@ import {
   validateYamlConfigFiles,
 } from '@axonwall/lib/yaml';
 import { compileNftables } from '@axonwall/lib/compile/nft';
-import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
+import { synthesizeDefaultDhcpSubnet } from '@axonwall/lib/compile/kea';
+import { DesiredStateSchema, VigilanteConfigSchema, inferInterfaceRole, type DesiredState } from '@axonwall/lib/schemas';
+import {
+  BUILTIN_PLUGINS,
+  resolveCapabilities,
+  isPluginEnabled,
+  enablePluginWithDependencies,
+  disablePluginWithDependents,
+} from '@axonwall/lib/plugins';
+import { getMcpServerStatus, resolveMcpSettingsPath } from '@axonwall/lib/mcp';
+import { isValidDevice } from '@axonwall/lib/util';
 import {
   parseCloudInitYaml,
+  parseCloudInitNetworkConfig,
   serializeYaml,
   parseStorageFromLsblk,
   buildCloudInitFromSystem,
@@ -25,7 +36,7 @@ import {
   type CloudInitExportOptions,
 } from '@axonwall/lib/cloudinit';
 
-const ETC_DIR = process.env.AXONWALL_ETC_DIR || '/etc/axonwall';
+const ETC_DIR = process.env.AXONWALL_ETC_DIR || process.env.AXONWALL_CONFIG_DIR || '/etc/axonwall';
 const PERSIST_YAML_DIR = process.env.AXONWALL_PERSIST_YAML_DIR || '/var/lib/axonwall/etc-axonwall';
 const STATE_JSON_PATH = process.env.AXONWALL_STATE_FILE || '/var/lib/axonwall/state.json';
 const GITOPS_DIR = process.env.AXONWALL_GITOPS_DIR || '/var/lib/axonwall/gitops';
@@ -88,24 +99,148 @@ function loadFallbackState(): DesiredState {
   let lanDev = 'eth1';
   let opt1Dev = '';
   let opt2Dev = '';
+  let wanMode: 'dhcp' | 'static' = 'dhcp';
+  let wanAddr: string | undefined;
+  let wanGw: string | undefined;
+  let lanMode: 'dhcp' | 'static' = 'static';
+  let lanAddr = '192.168.1.1/24';
+  let opt1Mode: 'dhcp' | 'static' = 'dhcp';
+  let opt1Addr: string | undefined;
+  let opt2Mode: 'dhcp' | 'static' = 'dhcp';
+  let opt2Addr: string | undefined;
+  const extraIfaces: Array<{
+    name: string;
+    role: 'wan' | 'lan';
+    device: string;
+    type: 'dhcp' | 'static';
+    ipv4Address?: string;
+    ipv4Gateway?: string;
+    dhcpServer: boolean;
+    enabled: boolean;
+    mtu: number;
+    description: string;
+  }> = [];
+
   try {
     const confPath = path.join(ETC_DIR, 'interfaces.conf');
     if (fs.existsSync(confPath)) {
+      wanDev = '';
+      lanDev = '';
+      const rawKv: Record<string, string> = {};
       for (const rawLine of fs.readFileSync(confPath, 'utf-8').split('\n')) {
         const line = rawLine.trim();
         if (!line || line.startsWith('#') || !line.includes('=')) continue;
-        const [k, v] = line.split('=', 2).map((s) => s.trim());
-        if (k === 'WAN_INTERFACE' && v) wanDev = v;
-        else if (k === 'LAN_INTERFACE' && v) lanDev = v;
-        else if (k === 'OPT1_INTERFACE' && v) opt1Dev = v;
-        else if (k === 'OPT2_INTERFACE' && v) opt2Dev = v;
+        const eqIdx = line.indexOf('=');
+        const k = line.slice(0, eqIdx).trim();
+        const v = line.slice(eqIdx + 1).trim();
+        rawKv[k] = v;
+        if (k === 'WAN_INTERFACE') wanDev = isValidDevice(v) ? v : '';
+        else if (k === 'LAN_INTERFACE') lanDev = isValidDevice(v) ? v : '';
+        else if (k === 'OPT1_INTERFACE') opt1Dev = isValidDevice(v) ? v : '';
+        else if (k === 'OPT2_INTERFACE') opt2Dev = isValidDevice(v) ? v : '';
+        else if (k === 'WAN_MODE' && (v === 'static' || v === 'dhcp')) wanMode = v;
+        else if (k === 'WAN_IPV4_ADDRESS' && v) wanAddr = v;
+        else if (k === 'WAN_IPV4_GATEWAY' && v) wanGw = v;
+        else if (k === 'LAN_MODE' && (v === 'static' || v === 'dhcp')) lanMode = v;
+        else if (k === 'LAN_IPV4_ADDRESS' && v) lanAddr = v;
+        else if (k === 'OPT1_MODE' && (v === 'static' || v === 'dhcp')) opt1Mode = v;
+        else if (k === 'OPT1_IPV4_ADDRESS' && v) opt1Addr = v;
+        else if (k === 'OPT2_MODE' && (v === 'static' || v === 'dhcp')) opt2Mode = v;
+        else if (k === 'OPT2_IPV4_ADDRESS' && v) opt2Addr = v;
+      }
+
+      const seenNames = new Set(['wan', 'lan', 'opt1', 'opt2']);
+      for (const [k, v] of Object.entries(rawKv)) {
+        if (k.startsWith('IFACE_') && k.endsWith('_DEVICE') && isValidDevice(v)) {
+          const keyCore = k.slice('IFACE_'.length, -'_DEVICE'.length);
+          const name = (rawKv[`IFACE_${keyCore}_NAME`] || keyCore).trim().toLowerCase();
+          if (!name || seenNames.has(name)) continue;
+          seenNames.add(name);
+          const roleRaw = (rawKv[`IFACE_${keyCore}_ROLE`] || '').toLowerCase();
+          const role: 'wan' | 'lan' = roleRaw === 'wan' || name.startsWith('wan') ? 'wan' : 'lan';
+          const modeRaw = (rawKv[`IFACE_${keyCore}_MODE`] || '').toLowerCase();
+          const type: 'dhcp' | 'static' = modeRaw === 'static' ? 'static' : 'dhcp';
+          const ipv4Address = rawKv[`IFACE_${keyCore}_IPV4_ADDRESS`] || undefined;
+          const ipv4Gateway = rawKv[`IFACE_${keyCore}_IPV4_GATEWAY`] || undefined;
+          const dhcpServer = role === 'lan' && type === 'static' && rawKv[`IFACE_${keyCore}_DHCP_SERVER`] === 'true';
+          extraIfaces.push({
+            name,
+            role,
+            device: v,
+            type,
+            ipv4Address,
+            ipv4Gateway,
+            dhcpServer,
+            enabled: true,
+            mtu: 1500,
+            description: `${name.toUpperCase()} ${role === 'wan' ? 'WAN Uplink' : 'LAN Network'}`,
+          });
+        }
       }
     }
   } catch {}
 
-  const antiLockoutIfaces = ['lan'];
-  if (opt1Dev) antiLockoutIfaces.push('opt1');
-  if (opt2Dev) antiLockoutIfaces.push('opt2');
+  const interfacesList = [
+    {
+      name: 'wan',
+      role: 'wan' as const,
+      device: wanDev || 'none',
+      type: wanMode,
+      ipv4Address: wanMode === 'static' ? wanAddr : undefined,
+      ipv4Gateway: wanMode === 'static' ? wanGw : undefined,
+      dhcpServer: false,
+      enabled: Boolean(wanDev),
+      mtu: 1500,
+      description: 'WAN Uplink',
+    },
+    {
+      name: 'lan',
+      role: 'lan' as const,
+      device: lanDev || 'none',
+      type: lanMode,
+      ipv4Address: lanMode === 'static' ? lanAddr : undefined,
+      dhcpServer: Boolean(lanDev) && lanMode === 'static',
+      enabled: Boolean(lanDev),
+      mtu: 1500,
+      description: 'LAN Network',
+    },
+    ...(opt1Dev
+      ? [
+          {
+            name: 'opt1',
+            role: 'lan' as const,
+            device: opt1Dev,
+            type: opt1Mode,
+            ipv4Address: opt1Mode === 'static' ? opt1Addr : undefined,
+            dhcpServer: false,
+            enabled: true,
+            mtu: 1500,
+            description: 'OPT1 Network',
+          },
+        ]
+      : []),
+    ...(opt2Dev
+      ? [
+          {
+            name: 'opt2',
+            role: 'lan' as const,
+            device: opt2Dev,
+            type: opt2Mode,
+            ipv4Address: opt2Mode === 'static' ? opt2Addr : undefined,
+            dhcpServer: false,
+            enabled: true,
+            mtu: 1500,
+            description: 'OPT2 Network',
+          },
+        ]
+      : []),
+    ...extraIfaces,
+  ];
+
+  const antiLockoutIfaces = interfacesList
+    .filter((i) => inferInterfaceRole(i) === 'lan' && i.enabled)
+    .map((i) => i.name);
+  if (antiLockoutIfaces.length === 0) antiLockoutIfaces.push('lan');
 
   return DesiredStateSchema.parse({
     version: 1,
@@ -116,19 +251,32 @@ function loadFallbackState(): DesiredState {
       dnsServers: ['1.1.1.1', '9.9.9.9'],
       antiLockout: {
         enabled: true,
-        interface: 'lan',
+        interface: antiLockoutIfaces[0] || 'lan',
         interfaces: antiLockoutIfaces,
         ports: [22, 80, 443, 2966, 3000],
       },
     },
-    interfaces: [
-      { name: 'wan', device: wanDev, type: 'dhcp', enabled: true, mtu: 1500, description: 'WAN Uplink' },
-      { name: 'lan', device: lanDev, type: 'static', ipv4Address: '192.168.1.1/24', enabled: true, mtu: 1500, description: 'LAN Network' },
-      ...(opt1Dev ? [{ name: 'opt1', device: opt1Dev, type: 'dhcp' as const, enabled: true, mtu: 1500, description: 'OPT1 Network' }] : []),
-      ...(opt2Dev ? [{ name: 'opt2', device: opt2Dev, type: 'dhcp' as const, enabled: true, mtu: 1500, description: 'OPT2 Network' }] : []),
-    ],
+    interfaces: interfacesList,
     rules: [],
   });
+}
+
+function fixSharedConfigOwnership(): void {
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    try {
+      execFileSync(
+        'chgrp',
+        ['-R', 'axonwall-api', ETC_DIR, PERSIST_YAML_DIR, STATE_JSON_PATH],
+        { stdio: 'ignore' }
+      );
+    } catch {}
+    try {
+      if (fs.existsSync(GITOPS_DIR)) {
+        execFileSync('chown', ['-R', 'axonwall:axonwall-api', GITOPS_DIR], { stdio: 'ignore' });
+        execFileSync('chmod', ['-R', 'g+rwX', GITOPS_DIR], { stdio: 'ignore' });
+      }
+    } catch {}
+  }
 }
 
 function ensureInitializedYamlFiles(): void {
@@ -139,12 +287,15 @@ function ensureInitializedYamlFiles(): void {
   const serialized = serializeDesiredStateToYamlFiles(fallback);
   for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
     try {
-      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true, mode: 0o775 });
       for (const [filename, content] of Object.entries(serialized)) {
-        fs.writeFileSync(path.join(dir, filename), content, { mode: 0o644 });
+        const p = path.join(dir, filename);
+        fs.writeFileSync(p, content, { mode: 0o660 });
+        try { fs.chmodSync(p, 0o660); } catch {}
       }
     } catch {}
   }
+  fixSharedConfigOwnership();
 }
 
 // axonwalld requires a per-install token on every agent API call.
@@ -163,7 +314,7 @@ function getAgentToken(): string | undefined {
   }
 }
 
-function sendAgentSocketRequest<T>(reqPath: string, method: 'GET' | 'POST', body?: unknown): Promise<T> {
+function sendAgentSocketRequest<T>(reqPath: string, method: 'GET' | 'POST', body?: unknown, timeoutMs = 15000): Promise<T> {
   return new Promise((resolve, reject) => {
     if (!fs.existsSync(AGENT_API_SOCK)) {
       reject(new Error(`Socket not found at ${AGENT_API_SOCK}`));
@@ -175,6 +326,7 @@ function sendAgentSocketRequest<T>(reqPath: string, method: 'GET' | 'POST', body
         socketPath: AGENT_API_SOCK,
         path: reqPath,
         method,
+        timeout: timeoutMs,
         headers: {
           ...(payload
             ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
@@ -193,12 +345,23 @@ function sendAgentSocketRequest<T>(reqPath: string, method: 'GET' | 'POST', body
               reject(err);
             }
           } else {
-            reject(new Error(data || `HTTP ${res.statusCode}`));
+            let errMsg = data || `HTTP ${res.statusCode}`;
+            try {
+              const parsed = JSON.parse(data);
+              if (parsed?.error || parsed?.message) {
+                errMsg = String(parsed.error || parsed.message);
+              }
+            } catch {}
+            reject(new Error(errMsg));
           }
         });
       }
     );
     req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error(`Daemon socket request timed out after ${Math.round(timeoutMs / 1000)}s`));
+    });
     if (payload) req.write(payload);
     req.end();
   });
@@ -206,23 +369,26 @@ function sendAgentSocketRequest<T>(reqPath: string, method: 'GET' | 'POST', body
 
 function commitToGitOps(state: DesiredState, message: string): string | null {
   try {
-    fs.mkdirSync(GITOPS_DIR, { recursive: true });
+    fs.mkdirSync(GITOPS_DIR, { recursive: true, mode: 0o775 });
+    const gitBaseArgs = ['-c', `safe.directory=${GITOPS_DIR}`];
     if (!fs.existsSync(path.join(GITOPS_DIR, '.git'))) {
-      execFileSync('git', ['init'], { cwd: GITOPS_DIR, stdio: 'ignore' });
-      execFileSync('git', ['config', 'user.name', 'Axonwall CLI'], { cwd: GITOPS_DIR, stdio: 'ignore' });
-      execFileSync('git', ['config', 'user.email', 'cli@axonwall.local'], { cwd: GITOPS_DIR, stdio: 'ignore' });
+      execFileSync('git', [...gitBaseArgs, 'init'], { cwd: GITOPS_DIR, stdio: 'ignore' });
+      execFileSync('git', [...gitBaseArgs, 'config', 'user.name', 'Axonwall CLI'], { cwd: GITOPS_DIR, stdio: 'ignore' });
+      execFileSync('git', [...gitBaseArgs, 'config', 'user.email', 'cli@axonwall.local'], { cwd: GITOPS_DIR, stdio: 'ignore' });
+      execFileSync('git', [...gitBaseArgs, 'config', 'core.sharedRepository', 'group'], { cwd: GITOPS_DIR, stdio: 'ignore' });
     }
-    fs.writeFileSync(path.join(GITOPS_DIR, 'state.json'), JSON.stringify(state, null, 2), 'utf-8');
+    fs.writeFileSync(path.join(GITOPS_DIR, 'state.json'), JSON.stringify(state, null, 2), { encoding: 'utf-8', mode: 0o660 });
     const yamlFiles = serializeDesiredStateToYamlFiles(state);
     for (const [filename, content] of Object.entries(yamlFiles)) {
-      fs.writeFileSync(path.join(GITOPS_DIR, filename), content, 'utf-8');
+      fs.writeFileSync(path.join(GITOPS_DIR, filename), content, { encoding: 'utf-8', mode: 0o660 });
     }
-    execFileSync('git', ['add', 'state.json', ...AXONWALL_YAML_FILENAMES], { cwd: GITOPS_DIR, stdio: 'ignore' });
-    const status = execFileSync('git', ['status', '--porcelain'], { cwd: GITOPS_DIR }).toString().trim();
+    execFileSync('git', [...gitBaseArgs, 'add', 'state.json', ...AXONWALL_YAML_FILENAMES], { cwd: GITOPS_DIR, stdio: 'ignore' });
+    const status = execFileSync('git', [...gitBaseArgs, 'status', '--porcelain'], { cwd: GITOPS_DIR }).toString().trim();
     if (status.length > 0) {
-      execFileSync('git', ['commit', '-m', message], { cwd: GITOPS_DIR, stdio: 'ignore' });
+      execFileSync('git', [...gitBaseArgs, 'commit', '-m', message], { cwd: GITOPS_DIR, stdio: 'ignore' });
     }
-    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: GITOPS_DIR }).toString().trim();
+    fixSharedConfigOwnership();
+    return execFileSync('git', [...gitBaseArgs, 'rev-parse', '--short', 'HEAD'], { cwd: GITOPS_DIR }).toString().trim();
   } catch {
     return null;
   }
@@ -276,6 +442,97 @@ async function cmdStatus() {
   }
 }
 
+function reconcileInterfacesFromConf(state: DesiredState): void {
+  try {
+    const confPath = fs.existsSync(path.join(PERSIST_YAML_DIR, 'interfaces.conf'))
+      ? path.join(PERSIST_YAML_DIR, 'interfaces.conf')
+      : path.join(ETC_DIR, 'interfaces.conf');
+    if (!fs.existsSync(confPath)) return;
+
+    // If interfaces.yaml was edited more recently than interfaces.conf (e.g. via vim /etc/axonwall/interfaces.yaml),
+    // treat interfaces.yaml as authoritative so deleted interfaces are not resurrected from a stale interfaces.conf.
+    const confMtimeMs = fs.statSync(confPath).mtimeMs;
+    for (const yamlPath of [path.join(ETC_DIR, 'interfaces.yaml'), path.join(PERSIST_YAML_DIR, 'interfaces.yaml')]) {
+      if (fs.existsSync(yamlPath)) {
+        const yamlMtimeMs = fs.statSync(yamlPath).mtimeMs;
+        if (yamlMtimeMs > confMtimeMs + 2000 && state.interfaces.length > 0) {
+          return;
+        }
+      }
+    }
+
+    const rawKv: Record<string, string> = {};
+    for (const rawLine of fs.readFileSync(confPath, 'utf-8').split('\n')) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#') || !line.includes('=')) continue;
+      const eqIdx = line.indexOf('=');
+      rawKv[line.slice(0, eqIdx).trim()] = line.slice(eqIdx + 1).trim();
+    }
+    if (!('AXONWALL_INTERFACES' in rawKv)) return;
+    const activeNames = (rawKv.AXONWALL_INTERFACES || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    for (const name of activeNames) {
+      const keyPrefix = `IFACE_${name.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
+      const dev = (rawKv[`${keyPrefix}_DEVICE`] || '').trim();
+      if (!isValidDevice(dev)) continue;
+      const roleRaw = (rawKv[`${keyPrefix}_ROLE`] || '').toLowerCase();
+      const role: 'wan' | 'lan' = roleRaw === 'wan' || name.startsWith('wan') ? 'wan' : 'lan';
+      const modeRaw = (rawKv[`${keyPrefix}_MODE`] || '').toLowerCase();
+      const type: 'dhcp' | 'static' = modeRaw === 'static' ? 'static' : 'dhcp';
+      const ipv4Address = rawKv[`${keyPrefix}_IPV4_ADDRESS`] || undefined;
+      const ipv4Gateway = rawKv[`${keyPrefix}_IPV4_GATEWAY`] || undefined;
+      const dhcpServer = role === 'lan' && type === 'static' && rawKv[`${keyPrefix}_DHCP_SERVER`] === 'true';
+
+      const existingIdx = state.interfaces.findIndex((i) => i.name.toLowerCase() === name);
+      const devUsedElsewhere = state.interfaces.some(
+        (i, idx) => idx !== existingIdx && i.enabled && i.device === dev
+      );
+      if (devUsedElsewhere) continue;
+
+      if (existingIdx < 0) {
+        state.interfaces.push({
+          name,
+          role,
+          device: dev,
+          type,
+          enabled: true,
+          dhcpServer,
+          ipv4Address: type === 'static' ? ipv4Address : undefined,
+          ipv4Gateway: type === 'static' ? ipv4Gateway : undefined,
+          mtu: 1500,
+          description: `${name.toUpperCase()} ${role === 'wan' ? 'WAN Uplink' : dhcpServer ? 'LAN (Authoritative DHCP)' : 'LAN (Joined Network)'}`,
+        });
+      }
+      if (role === 'lan' && state.system?.antiLockout?.interfaces && !state.system.antiLockout.interfaces.includes(name)) {
+        state.system.antiLockout.interfaces.push(name);
+      }
+    }
+  } catch {}
+
+  // Ensure any enabled static LAN interface with dhcpServer: true has a matching subnet in state.dhcp.subnets
+  try {
+    if (state.dhcp?.enabled !== false) {
+      if (!state.dhcp) {
+        state.dhcp = { enabled: true, subnets: [] };
+      }
+      for (const iface of state.interfaces || []) {
+        if (!iface.enabled || !isValidDevice(iface.device)) continue;
+        if (inferInterfaceRole(iface) === 'wan') continue;
+        if (iface.type !== 'static' || iface.dhcpServer !== true || !iface.ipv4Address) continue;
+        const hasSubnet = (state.dhcp.subnets || []).some((s) => s.interface === iface.name);
+        if (!hasSubnet) {
+          const synth = synthesizeDefaultDhcpSubnet(iface);
+          if (synth) {
+            state.dhcp.subnets.push(synth);
+          }
+        }
+      }
+    }
+  } catch {}
+}
+
 function cmdValidate(silent = false): DesiredState {
   ensureInitializedYamlFiles();
   const files = readYamlConfigFiles();
@@ -288,6 +545,8 @@ function cmdValidate(silent = false): DesiredState {
     }
     process.exit(1);
   }
+
+  reconcileInterfacesFromConf(result.state);
 
   if (!silent) {
     console.log(`${cGreen}${cBold}[✓] All /etc/axonwall/*.yaml files passed schema and syntax validation.${cReset}`);
@@ -305,17 +564,15 @@ function cmdDiff() {
   const { nftScript } = compileNftables(state);
 
   if (fs.existsSync(path.join(GITOPS_DIR, '.git'))) {
+    let tmpDir = '';
     try {
       const yamlFiles = serializeDesiredStateToYamlFiles(state);
-      const tmpDir = fs.mkdtempSync('/tmp/axonwall-diff-');
+      tmpDir = fs.mkdtempSync('/tmp/axonwall-diff-');
       let hasDiff = false;
       for (const [filename, content] of Object.entries(yamlFiles)) {
         const committedPath = path.join(GITOPS_DIR, filename);
-        const diskContent = fs.existsSync(path.join(ETC_DIR, filename))
-          ? fs.readFileSync(path.join(ETC_DIR, filename), 'utf-8')
-          : content;
         const candidatePath = path.join(tmpDir, filename);
-        fs.writeFileSync(candidatePath, diskContent, 'utf-8');
+        fs.writeFileSync(candidatePath, content, 'utf-8');
         if (fs.existsSync(committedPath)) {
           const res = spawnSync(
             'diff',
@@ -328,11 +585,14 @@ function cmdDiff() {
           }
         }
       }
-      fs.rmSync(tmpDir, { recursive: true, force: true });
       if (!hasDiff) {
         console.log(`${cGreen}[✓] No uncommitted differences between /etc/axonwall/*.yaml and active GitOps HEAD.${cReset}`);
       }
-    } catch {}
+    } catch {} finally {
+      if (tmpDir) {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+      }
+    }
   }
 
   console.log(`\n${cCyan}${cBold}--- Compiled nftables Ruleset Preview (first 35 lines) ---${cReset}`);
@@ -348,26 +608,38 @@ async function cmdApply(autoConfirm = true) {
 
   for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
     try {
-      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true, mode: 0o775 });
       for (const [filename, content] of Object.entries(yamlFiles)) {
         const target = path.join(dir, filename);
-        if (!fs.existsSync(target) || dir === PERSIST_YAML_DIR) {
-          fs.writeFileSync(target, content, { mode: 0o644 });
-        }
+        fs.writeFileSync(target, content, { mode: 0o660 });
+        try { fs.chmodSync(target, 0o660); } catch {}
+      }
+      const ciOverride = path.join(dir, 'conf.d', '99-cloudinit.yaml');
+      if (fs.existsSync(ciOverride)) {
+        fs.rmSync(ciOverride, { force: true });
       }
     } catch {}
   }
 
-  for (const jsonTarget of [STATE_JSON_PATH, path.join(ETC_DIR, 'state.json')]) {
+  for (const jsonTarget of [STATE_JSON_PATH, path.join(PERSIST_YAML_DIR, 'state.json'), path.join(ETC_DIR, 'state.json')]) {
     try {
-      fs.mkdirSync(path.dirname(jsonTarget), { recursive: true });
-      fs.writeFileSync(jsonTarget, serializedJson, { mode: 0o600 });
+      fs.mkdirSync(path.dirname(jsonTarget), { recursive: true, mode: 0o775 });
+      fs.writeFileSync(jsonTarget, serializedJson, { mode: 0o660 });
+      try { fs.chmodSync(jsonTarget, 0o660); } catch {}
     } catch {}
   }
+  fixSharedConfigOwnership();
 
   // Compile artifacts via compileNftables(state)
   const { nftScript, files, reloadServices } = compileNftables(state);
-  const bundleHash = crypto.createHash('sha256').update(nftScript).digest('hex');
+  const hashInput = JSON.stringify({
+    nftScript,
+    files: [...files]
+      .sort((a, b) => a.path.localeCompare(b.path))
+      .map((f) => ({ path: f.path, content: f.content, fileMode: f.fileMode })),
+    reloadServices: [...reloadServices].sort(),
+  });
+  const bundleHash = crypto.createHash('sha256').update(hashInput).digest('hex');
   const jobId = `cli-${Date.now()}`;
 
   const filesPayload = [
@@ -375,12 +647,22 @@ async function cmdApply(autoConfirm = true) {
     ...Object.entries(yamlFiles).map(([filename, content]) => ({
       path: `/etc/axonwall/${filename}`,
       content,
-      fileMode: 0o600,
-      file_mode: 0o600,
+      fileMode: 0o660,
+      file_mode: 0o660,
     })),
-    { path: '/etc/axonwall/state.json', content: serializedJson, fileMode: 0o600, file_mode: 0o600 },
+    { path: '/etc/axonwall/state.json', content: serializedJson, fileMode: 0o660, file_mode: 0o660 },
   ];
 
+  // B-M4: apply and confirm used to share one try/catch whose handler
+  // printed "daemon socket offline" for ANY error — including a confirm
+  // failure after a successful apply, when the daemon was online and
+  // the bundle was sitting in its 120s commit-confirm window — and
+  // execution then fell through to a GitOps commit recording the
+  // revision as applied while the daemon was about to roll it back.
+  // The phases are now separated: GitOps is committed only after a
+  // confirmed apply, and a confirm failure is a pending-rollback
+  // warning that exits non-zero, never an "offline" message.
+  let confirmed = false;
   try {
     const resp = await sendAgentSocketRequest<{ success: boolean; message: string }>('/v1/apply', 'POST', {
       jobId,
@@ -395,26 +677,43 @@ async function cmdApply(autoConfirm = true) {
       console.error(`${cRed}[✗] Daemon rejected bundle: ${resp.message}${cReset}`);
       process.exit(1);
     }
-
-    if (autoConfirm) {
-      await sendAgentSocketRequest('/v1/confirm', 'POST', { jobId });
-      console.log(`${cGreen}${cBold}[✓] Applied /etc/axonwall/*.yaml to kernel nftables and system daemons (hash: ${bundleHash.slice(0, 12)}).${cReset}`);
-    } else {
-      console.log(`${cYellow}${cBold}[!] Applied with Commit-Confirm (120s timeout). Run 'axonwallctl confirm' to confirm or 'axonwallctl rollback' to revert.${cReset}`);
-    }
   } catch (err: any) {
+    // Apply itself never reached the daemon: disk-only sync, and the
+    // revision is deliberately NOT recorded in GitOps as applied.
     console.log(
-      `${cYellow}[!] Synchronized /etc/axonwall/*.yaml and state.json on disk (daemon socket offline: ${err?.message || 'standalone'}).${cReset}`
+      `${cYellow}[!] Synchronized /etc/axonwall/*.yaml and state.json on disk only (daemon socket offline: ${err?.message || 'standalone'}). Not recorded in GitOps: nothing was applied.${cReset}`
     );
+    return;
   }
 
-  const commitHash = commitToGitOps(state, `CLI apply via axonwallctl (${bundleHash.slice(0, 8)})`);
-  if (commitHash) {
-    console.log(`${cGreen}[✓] Committed configuration revision ${commitHash} to GitOps repository.${cReset}`);
+  if (autoConfirm) {
+    try {
+      await sendAgentSocketRequest('/v1/confirm', 'POST', { jobId });
+      confirmed = true;
+    } catch (err: any) {
+      console.error(
+        `${cRed}[!] Confirm failed (${err?.message || 'confirm request failed'}) after a successful apply: the bundle is pending auto-rollback on the daemon. NOT recorded in GitOps. Re-apply or confirm before the window expires; do not treat this as a daemon-offline disk sync.${cReset}`
+      );
+      process.exit(1);
+    }
+    console.log(`${cGreen}${cBold}[✓] Applied /etc/axonwall/*.yaml to kernel nftables and system daemons (hash: ${bundleHash.slice(0, 12)}).${cReset}`);
+  } else {
+    console.log(`${cYellow}${cBold}[!] Applied with Commit-Confirm (120s timeout). Run 'axonwallctl confirm' to confirm or 'axonwallctl rollback' to revert. Not recorded in GitOps until confirmed.${cReset}`);
+  }
+
+  if (confirmed) {
+    const commitHash = commitToGitOps(state, `CLI apply via axonwallctl (${bundleHash.slice(0, 8)})`);
+    if (commitHash) {
+      console.log(`${cGreen}[✓] Committed configuration revision ${commitHash} to GitOps repository.${cReset}`);
+    }
   }
 }
 
-async function cmdEdit(domainArg?: string) {
+async function cmdEdit(domainArg?: string, extraArgs: string[] = []) {
+  if (extraArgs.includes('--nvim') || extraArgs.includes('--super') || process.env.AXONWALL_SUPER_EDITOR === '1') {
+    await cmdConfig(domainArg);
+    return;
+  }
   ensureInitializedYamlFiles();
   const domainNames = AXONWALL_YAML_DOMAINS.map((d) => d.filename.replace(/\.ya?ml$/, ''));
   const domain = (domainArg || 'firewall').replace(/\.ya?ml$/i, '').toLowerCase();
@@ -429,9 +728,10 @@ async function cmdEdit(domainArg?: string) {
   if (!fs.existsSync(targetPath)) {
     const state = loadFallbackState();
     const serialized = serializeDesiredStateToYamlFiles(state) as Record<string, string>;
-    fs.mkdirSync(ETC_DIR, { recursive: true });
-    fs.writeFileSync(targetPath, serialized[`${domain}.yaml`] || '', { mode: 0o600 });
-    try { fs.chmodSync(targetPath, 0o600); } catch {}
+    fs.mkdirSync(ETC_DIR, { recursive: true, mode: 0o775 });
+    fs.writeFileSync(targetPath, serialized[`${domain}.yaml`] || '', { mode: 0o660 });
+    try { fs.chmodSync(targetPath, 0o660); } catch {}
+    fixSharedConfigOwnership();
   }
 
   const editor = process.env.EDITOR || process.env.VISUAL || 'vi';
@@ -444,6 +744,148 @@ async function cmdEdit(domainArg?: string) {
   await cmdApply(true);
 }
 
+async function cmdConfig(domainArg?: string) {
+  ensureInitializedYamlFiles();
+  const domain = (domainArg || 'firewall').replace(/\.ya?ml$/i, '').toLowerCase();
+  const initLocations = [
+    process.env.AXONWALL_NVIM_INIT || '',
+    '/etc/axonwall/nvim/init.lua',
+    path.resolve(process.cwd(), 'packaging/iso/config/includes.chroot/etc/axonwall/nvim/init.lua'),
+  ].filter(Boolean);
+
+  const initLua = initLocations.find((p) => fs.existsSync(p));
+  if (!initLua) {
+    console.error(`${cRed}Neovim Super Configurator init.lua not found at /etc/axonwall/nvim/init.lua${cReset}`);
+    process.exit(1);
+  }
+
+  const res = spawnSync('nvim', ['--clean', '-u', initLua], {
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      AXONWALL_NVIM_DOMAIN: domain,
+      AXONWALL_CONFIG_DIR: ETC_DIR,
+    },
+  });
+  if (res.status !== 0) {
+    process.exit(res.status || 1);
+  }
+}
+
+function cmdDumpJson() {
+  ensureInitializedYamlFiles();
+  const state = cmdValidate(true);
+  process.stdout.write(JSON.stringify(state, null, 2) + '\n');
+}
+
+function cmdSaveJson(fileArg?: string) {
+  let raw = '';
+  try {
+    if (fileArg && fileArg !== '-') {
+      raw = fs.readFileSync(fileArg, 'utf-8');
+    } else {
+      raw = fs.readFileSync(0, 'utf-8');
+    }
+  } catch (err: any) {
+    process.stdout.write(JSON.stringify({ ok: false, errors: [`Failed to read JSON input: ${err?.message || err}`] }) + '\n');
+    process.exit(1);
+  }
+
+  let parsedJson: any;
+  try {
+    parsedJson = JSON.parse(raw);
+  } catch (err: any) {
+    process.stdout.write(JSON.stringify({ ok: false, errors: [`Invalid JSON syntax: ${err?.message || err}`] }) + '\n');
+    process.exit(1);
+  }
+
+  // Normalize empty Lua tables (`[]`) back to `{}` for record/object fields
+  if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+    const objectKeys = [
+      'capabilities',
+      'system',
+      'trafficShaper',
+      'frr',
+      'dhcp',
+      'dns',
+      'wireguard',
+      'rosenpass',
+      'ipsec',
+      'openvpn',
+      'headscale',
+      'captivePortal',
+      'suricata',
+      'crowdsec',
+      'geoip',
+      'ha',
+      'nas',
+      'k3s',
+      'virt',
+      'vigilante',
+      'vow',
+      'hostedEdge',
+      'hostDefense',
+      'eluvix',
+      'sso',
+      'fleet',
+      'zeroTrust',
+      'aiCopilot',
+      'observability',
+      'haproxy',
+      'freeradius',
+      'snmp',
+      'ups',
+      'acme',
+    ];
+    for (const k of objectKeys) {
+      if (Array.isArray(parsedJson[k]) && parsedJson[k].length === 0) {
+        parsedJson[k] = {};
+      }
+    }
+  }
+
+  const validation = DesiredStateSchema.safeParse(parsedJson);
+  if (!validation.success) {
+    const errors = validation.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`);
+    process.stdout.write(JSON.stringify({ ok: false, errors }) + '\n');
+    process.exit(1);
+  }
+
+  const state = validation.data;
+  const serialized = serializeDesiredStateToYamlFiles(state);
+  const serializedJson = JSON.stringify(state, null, 2);
+  for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
+    try {
+      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true, mode: 0o775 });
+      for (const [fn, content] of Object.entries(serialized)) {
+        const fp = path.join(dir, fn);
+        fs.writeFileSync(fp, content, { encoding: 'utf-8', mode: 0o660 });
+        try { fs.chmodSync(fp, 0o660); } catch {}
+      }
+      const ciOverride = path.join(dir, 'conf.d', '99-cloudinit.yaml');
+      if (fs.existsSync(ciOverride)) {
+        fs.rmSync(ciOverride, { force: true });
+      }
+    } catch {}
+  }
+  for (const jsonTarget of [STATE_JSON_PATH, path.join(PERSIST_YAML_DIR, 'state.json'), path.join(ETC_DIR, 'state.json')]) {
+    try {
+      fs.mkdirSync(path.dirname(jsonTarget), { recursive: true, mode: 0o775 });
+      fs.writeFileSync(jsonTarget, serializedJson, { encoding: 'utf-8', mode: 0o660 });
+      try { fs.chmodSync(jsonTarget, 0o660); } catch {}
+    } catch {}
+  }
+  fixSharedConfigOwnership();
+
+  process.stdout.write(
+    JSON.stringify({
+      ok: true,
+      rulesCount: state.rules.length,
+      interfacesCount: state.interfaces.length,
+    }) + '\n'
+  );
+}
+
 function cmdExport() {
   const state = cmdValidate();
   process.stdout.write(serializeDesiredStateToSingleYaml(state));
@@ -452,11 +894,39 @@ function cmdExport() {
 async function cmdConfirm() {
   console.log(`${cCyan}Confirming pending ruleset and configuration commit...${cReset}`);
   try {
-    const resp = await sendAgentSocketRequest<{ success: boolean; message: string }>('/v1/confirm', 'POST', {});
+    // C10/C11-downstream: never send the literal 'confirm' as a job
+    // id. The daemon now requires an exact job-id match, so a
+    // placeholder would be rejected — and before that fix it
+    // wildcard-confirmed whatever bundle happened to be pending.
+    // If no pending job id can be determined, fail here instead of
+    // calling the daemon with a guess.
+    let pendingJobId: string | null = null;
+    try {
+      const status = await sendAgentSocketRequest<any>('/v1/status', 'GET');
+      if (status?.pending_job_id || status?.pendingJobId) {
+        pendingJobId = String(status.pending_job_id || status.pendingJobId);
+      }
+    } catch {}
+    if (!pendingJobId) {
+      console.error(`${cRed}[✗] No pending ruleset job id could be determined; refusing to confirm without one.${cReset}`);
+      process.exit(1);
+    }
+    const resp = await sendAgentSocketRequest<{ success: boolean; message: string }>('/v1/confirm', 'POST', {
+      jobId: pendingJobId,
+      job_id: pendingJobId,
+    });
     if (resp.success) {
       console.log(`${cGreen}${cBold}[✓] Active ruleset and configuration successfully confirmed. Auto-rollback disarmed.${cReset}`);
+      try {
+        const state = cmdValidate(true);
+        const commitHash = commitToGitOps(state, `CLI confirm via axonwallctl (${pendingJobId})`);
+        if (commitHash) {
+          console.log(`${cGreen}[✓] Committed configuration revision ${commitHash} to GitOps repository.${cReset}`);
+        }
+      } catch {}
     } else {
       console.warn(`${cYellow}[!] Daemon response: ${resp.message}${cReset}`);
+      process.exit(1);
     }
   } catch (err: any) {
     console.error(`${cRed}[✗] Failed to confirm ruleset: ${err?.message || err}${cReset}`);
@@ -666,8 +1136,8 @@ async function cmdCloudInitExport(userArgs: string[]) {
         } else if (/^[a-z_][a-z0-9_-]{0,31}$/.test(dirName)) {
           osUsersMap.set(dirName, {
             name: dirName,
-            gecos: `${dirName} Administrator`,
-            sudo: 'ALL=(ALL) NOPASSWD:ALL',
+            gecos: `${dirName} User`,
+            sudo: dirName === 'admin' ? 'ALL=(ALL) NOPASSWD:ALL' : undefined,
             shell: '/usr/bin/zsh',
             sshAuthorizedKeys: keys,
           });
@@ -795,11 +1265,19 @@ async function cmdCloudInit(userArgs: string[]) {
     }
   }
 
-  // 3. Reconcile SSH keys from privileged users (root, admin, or sudoers)
-  if (cloudConfig.users && cloudConfig.users.length > 0) {
-    const allKeys: string[] = [];
-    const openSshRegex = /^(ssh-(rsa|ed25519)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+(\s+[^\r\n]*)?$/;
+  // 3. Reconcile SSH keys from top-level ssh_authorized_keys and privileged users (root, admin, or sudoers)
+  const allKeys: string[] = [];
+  const openSshRegex = /^(ssh-(rsa|ed25519)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+(\s+[^\r\n]*)?$/;
 
+  if (Array.isArray(cloudConfig.ssh_authorized_keys)) {
+    for (const k of cloudConfig.ssh_authorized_keys) {
+      const trimmed = k.trim();
+      if (trimmed && openSshRegex.test(trimmed)) {
+        allKeys.push(trimmed);
+      }
+    }
+  }
+  if (cloudConfig.users && cloudConfig.users.length > 0) {
     for (const u of cloudConfig.users) {
       const isPrivileged = u.name === 'root' || u.name === 'admin' || (u.sudo && u.sudo.includes('ALL'));
       if (isPrivileged && u.ssh_authorized_keys && u.ssh_authorized_keys.length > 0) {
@@ -811,87 +1289,190 @@ async function cmdCloudInit(userArgs: string[]) {
         }
       }
     }
-    if (allKeys.length > 0) {
-      console.log(`[+] Found ${allKeys.length} validated administrative SSH public key(s) in cloud-config.`);
-      if (!isDryRun && isRoot) {
-        try {
-          const sshDir = '/root/.ssh';
-          const authKeysPath = path.join(sshDir, 'authorized_keys');
-          fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
-          try { fs.chmodSync(sshDir, 0o700); } catch {}
-          let existingKeys = '';
-          if (fs.existsSync(authKeysPath)) {
-            existingKeys = fs.readFileSync(authKeysPath, 'utf-8');
-          }
-          const newKeys = allKeys.filter((k) => !existingKeys.includes(k));
-          if (newKeys.length > 0) {
-            fs.appendFileSync(authKeysPath, '\n' + newKeys.join('\n') + '\n', { mode: 0o600 });
-            console.log(`[+] Injected ${newKeys.length} SSH public key(s) into /root/.ssh/authorized_keys.`);
-          }
-          try { fs.chmodSync(authKeysPath, 0o600); } catch {}
-        } catch (err: any) {
-          console.warn(`[!] Unable to write SSH keys: ${err.message}`);
+  }
+  if (allKeys.length > 0) {
+    console.log(`[+] Found ${allKeys.length} validated administrative SSH public key(s) in cloud-config.`);
+    if (!isDryRun && isRoot) {
+      try {
+        const sshDir = '/root/.ssh';
+        const authKeysPath = path.join(sshDir, 'authorized_keys');
+        fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+        try { fs.chmodSync(sshDir, 0o700); } catch {}
+        let existingKeys = '';
+        if (fs.existsSync(authKeysPath)) {
+          existingKeys = fs.readFileSync(authKeysPath, 'utf-8');
         }
+        const newKeys = allKeys.filter((k) => !existingKeys.includes(k));
+        if (newKeys.length > 0) {
+          fs.appendFileSync(authKeysPath, '\n' + newKeys.join('\n') + '\n', { mode: 0o600 });
+          console.log(`[+] Injected ${newKeys.length} SSH public key(s) into /root/.ssh/authorized_keys.`);
+        }
+        try { fs.chmodSync(authKeysPath, 0o600); } catch {}
+      } catch (err: any) {
+        console.warn(`[!] Unable to write SSH keys: ${err.message}`);
       }
     }
   }
 
-  // 4. Reconcile Axonwall specific configuration
+  // 4. Reconcile Axonwall specific configuration and standard Cloud-Init credentials / network-config
   const axon = cloudConfig.axonwall;
-  if (axon) {
-    // 4a. Auth
-    if (axon.auth) {
-      if (axon.auth.admin_password) {
-        console.log(`[+] Administrator credentials configured for user '${axon.auth.admin_username || 'admin'}'.`);
-        if (!isDryRun) {
-          try {
-            fs.mkdirSync(ETC_DIR, { recursive: true, mode: 0o770 });
-            const adminEnvPath = path.join(ETC_DIR, 'admin.env');
-            const envContent = `LOCAL_ADMIN_USER=${axon.auth.admin_username || 'admin'}\nLOCAL_ADMIN_PASSWORD=${axon.auth.admin_password}\n`;
-            fs.writeFileSync(adminEnvPath, envContent, { mode: 0o600 });
-            try { fs.chmodSync(adminEnvPath, 0o600); } catch {}
+  const rawAdminUser = axon?.auth?.admin_username || cloudConfig.user || 'admin';
+  let rawAdminPass = axon?.auth?.admin_password;
+  if (!rawAdminPass || rawAdminPass === 'CHANGE_ME_ON_DEPLOY') {
+    rawAdminPass = cloudConfig.password;
+  }
+  if (!rawAdminPass || rawAdminPass === 'CHANGE_ME_ON_DEPLOY') {
+    rawAdminPass = cloudConfig.users?.find((u) => u.plain_text_passwd)?.plain_text_passwd;
+  }
+  if (rawAdminPass === 'CHANGE_ME_ON_DEPLOY') {
+    rawAdminPass = undefined;
+  }
 
-            // Mirror to persistent /var/lib/axonwall/etc-axonwall/admin.env for A/B slot survival
-            try {
-              const persistDir = '/var/lib/axonwall/etc-axonwall';
-              fs.mkdirSync(persistDir, { recursive: true, mode: 0o755 });
-              fs.writeFileSync(path.join(persistDir, 'admin.env'), envContent, { mode: 0o600 });
-              fs.chmodSync(path.join(persistDir, 'admin.env'), 0o600);
-            } catch {}
-          } catch (err: any) {
-            console.warn(`[!] Unable to write admin.env: ${err.message}`);
-          }
+  if (rawAdminPass) {
+    console.log(`[+] Administrator credentials configured for user '${rawAdminUser}'.`);
+    if (!isDryRun) {
+      try {
+        let finalAdminPass = rawAdminPass;
+        if (!rawAdminPass.startsWith('scrypt$') && !/^\$(1|5|6|y|2a|2b|2y)\$/.test(rawAdminPass)) {
+          const salt = crypto.randomBytes(16).toString('hex');
+          const hash = crypto.scryptSync(rawAdminPass, salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
+          finalAdminPass = `scrypt$${salt}$${hash}`;
         }
-      }
-      if (axon.auth.ztp?.enabled) {
-        console.log(`[+] Zero-Touch Provisioning (ZTP) enabled via ${axon.auth.ztp.controller_url || '<default-controller>'}.`);
-        if (!isDryRun) {
-          try {
-            fs.mkdirSync(ETC_DIR, { recursive: true, mode: 0o770 });
-            const ctrlEnvPath = path.join(ETC_DIR, 'controller.env');
-            const content = `AXONWALL_ZTP_TOKEN=${axon.auth.ztp.enrollment_token || ''}\nAXONWALL_CONTROLLER_URL=${axon.auth.ztp.controller_url || ''}\n`;
-            fs.writeFileSync(ctrlEnvPath, content, { mode: 0o600 });
-            try { fs.chmodSync(ctrlEnvPath, 0o600); } catch {}
-          } catch (err: any) {
-            console.warn(`[!] Unable to write controller.env: ${err.message}`);
-          }
+        if (!/^[a-z_][a-z0-9_-]{0,31}$/i.test(rawAdminUser)) {
+          throw new Error(`Invalid administrator username: ${rawAdminUser}`);
         }
+        const cleanAdminPass = finalAdminPass.replace(/[\r\n]/g, '');
+        fs.mkdirSync(ETC_DIR, { recursive: true, mode: 0o775 });
+        const adminEnvPath = path.join(ETC_DIR, 'admin.env');
+        const envContent = `LOCAL_ADMIN_USER=${rawAdminUser}\nLOCAL_ADMIN_PASSWORD=${cleanAdminPass}\n`;
+        fs.writeFileSync(adminEnvPath, envContent, { mode: 0o660 });
+        try { fs.chmodSync(adminEnvPath, 0o660); } catch {}
+
+        const nowIso = new Date().toISOString();
+        try {
+          fs.writeFileSync(path.join(ETC_DIR, '.password_changed'), `${nowIso}\n`, { mode: 0o644 });
+        } catch {}
+
+        // Mirror to persistent /var/lib/axonwall/etc-axonwall/admin.env for A/B slot survival
+        try {
+          const persistDir = '/var/lib/axonwall/etc-axonwall';
+          fs.mkdirSync(persistDir, { recursive: true, mode: 0o775 });
+          fs.writeFileSync(path.join(persistDir, 'admin.env'), envContent, { mode: 0o660 });
+          fs.chmodSync(path.join(persistDir, 'admin.env'), 0o660);
+          fs.writeFileSync('/var/lib/axonwall/.password_changed', `${nowIso}\n`, { mode: 0o644 });
+        } catch {}
+        fixSharedConfigOwnership();
+      } catch (err: any) {
+        console.warn(`[!] Unable to write admin.env: ${err.message}`);
       }
     }
+  }
 
-    // 4b. Desired State
-    if (axon.desired_state && Object.keys(axon.desired_state).length > 0) {
-      console.log(`[+] Staging declarative desired_state from cloud-config into /etc/axonwall/conf.d/99-cloudinit.yaml...`);
-      if (!isDryRun) {
+  if (axon?.auth?.ztp?.enabled) {
+    console.log(`[+] Zero-Touch Provisioning (ZTP) enabled via ${axon.auth.ztp.controller_url || '<default-controller>'}.`);
+    if (!isDryRun) {
+      try {
+        fs.mkdirSync(ETC_DIR, { recursive: true, mode: 0o775 });
+        const ctrlEnvPath = path.join(ETC_DIR, 'controller.env');
+        const tokenVal = (
+          axon.auth.ztp.enrollment_token && axon.auth.ztp.enrollment_token !== 'CHANGE_ME_ON_DEPLOY'
+            ? axon.auth.ztp.enrollment_token
+            : ''
+        ).replace(/[\r\n]/g, '');
+        const cleanControllerUrl = (axon.auth.ztp.controller_url || '').replace(/[\r\n]/g, '');
+        const content = `AXONWALL_ZTP_TOKEN=${tokenVal}\nAXONWALL_CONTROLLER_URL=${cleanControllerUrl}\n`;
+        fs.writeFileSync(ctrlEnvPath, content, { mode: 0o640 });
+        try { fs.chmodSync(ctrlEnvPath, 0o640); } catch {}
         try {
-          const confD = path.join(ETC_DIR, 'conf.d');
-          fs.mkdirSync(confD, { recursive: true, mode: 0o755 });
-          const cloudInitYamlPath = path.join(confD, '99-cloudinit.yaml');
-          fs.writeFileSync(cloudInitYamlPath, serializeYaml(axon.desired_state), { mode: 0o600 });
-          try { fs.chmodSync(cloudInitYamlPath, 0o600); } catch {}
-        } catch (err: any) {
-          console.warn(`[!] Unable to write 99-cloudinit.yaml: ${err.message}`);
+          const persistDir = '/var/lib/axonwall/etc-axonwall';
+          fs.mkdirSync(persistDir, { recursive: true, mode: 0o775 });
+          fs.writeFileSync(path.join(persistDir, 'controller.env'), content, { mode: 0o640 });
+          fs.chmodSync(path.join(persistDir, 'controller.env'), 0o640);
+        } catch {}
+        fixSharedConfigOwnership();
+      } catch (err: any) {
+        console.warn(`[!] Unable to write controller.env: ${err.message}`);
+      }
+    }
+  }
+
+  // 4b. Desired State & Cloud-Init network-config reconciliation
+  const mergedDesiredState: Record<string, any> = axon?.desired_state
+    ? structuredClone(axon.desired_state)
+    : {};
+
+  if (cloudConfig.hostname || cloudConfig.timezone) {
+    mergedDesiredState.system = { ...(mergedDesiredState.system || {}) };
+    if (cloudConfig.hostname && !mergedDesiredState.system.hostname) {
+      mergedDesiredState.system.hostname = cloudConfig.hostname;
+    }
+    if (cloudConfig.timezone && !mergedDesiredState.system.timezone) {
+      mergedDesiredState.system.timezone = cloudConfig.timezone;
+    }
+  }
+
+  // Check for companion network-config file (e.g. from Proxmox VE Cloud-Init or NoCloud seed)
+  const netConfigCandidates = [
+    path.join(path.dirname(resolvedPath), 'network-config'),
+    '/var/lib/cloud/seed/nocloud-net/network-config',
+    '/var/lib/cloud/seed/nocloud/network-config',
+    '/var/lib/partman/network-config',
+  ];
+  for (const ncPath of netConfigCandidates) {
+    if (fs.existsSync(ncPath)) {
+      try {
+        const netRaw = fs.readFileSync(ncPath, 'utf-8');
+        let physicalNics: string[] = [];
+        try {
+          if (fs.existsSync('/sys/class/net')) {
+            physicalNics = fs
+              .readdirSync('/sys/class/net')
+              .filter(
+                (n) =>
+                  !/^(lo|wg.*|tailscale.*|tun.*|tap.*|sit.*|ip6tnl.*|gre.*|gretap.*|erspan.*|ip_vti.*|ip6_vti.*|ip6gre.*|docker.*|veth.*|br-.*|virbr.*|dummy.*|bond.*|pimreg)$/.test(
+                    n
+                  )
+              );
+          }
+        } catch {}
+        const parsedNet = parseCloudInitNetworkConfig(netRaw, physicalNics);
+        if (parsedNet) {
+          console.log(`[+] Found Cloud-Init network-config at ${ncPath} (${parsedNet.interfaces.length} interface(s)).`);
+          if (!Array.isArray(mergedDesiredState.interfaces) || mergedDesiredState.interfaces.length === 0) {
+            if (parsedNet.interfaces.length > 0) {
+              mergedDesiredState.interfaces = parsedNet.interfaces;
+            }
+          }
+          if (parsedNet.dnsServers.length > 0 || parsedNet.searchDomain) {
+            mergedDesiredState.system = { ...(mergedDesiredState.system || {}) };
+            if (parsedNet.dnsServers.length > 0 && !mergedDesiredState.system.dnsServers) {
+              mergedDesiredState.system.dnsServers = parsedNet.dnsServers;
+            }
+            if (parsedNet.searchDomain && !mergedDesiredState.system.domain) {
+              mergedDesiredState.system.domain = parsedNet.searchDomain;
+            }
+          }
         }
+      } catch {}
+      break;
+    }
+  }
+
+  if (Object.keys(mergedDesiredState).length > 0) {
+    console.log(`[+] Staging declarative desired_state from cloud-config into /etc/axonwall/conf.d/99-cloudinit.yaml...`);
+    if (!isDryRun) {
+      try {
+        const yamlPayload = serializeYaml(mergedDesiredState);
+        for (const baseDir of [ETC_DIR, PERSIST_YAML_DIR]) {
+          const confD = path.join(baseDir, 'conf.d');
+          fs.mkdirSync(confD, { recursive: true, mode: 0o775 });
+          const cloudInitYamlPath = path.join(confD, '99-cloudinit.yaml');
+          fs.writeFileSync(cloudInitYamlPath, yamlPayload, { mode: 0o660 });
+          try { fs.chmodSync(cloudInitYamlPath, 0o660); } catch {}
+        }
+        fixSharedConfigOwnership();
+      } catch (err: any) {
+        console.warn(`[!] Unable to write 99-cloudinit.yaml: ${err.message}`);
       }
     }
   }
@@ -948,6 +1529,219 @@ async function cmdCloudInit(userArgs: string[]) {
   }
 }
 
+const CORE_ROLE_PLUGIN_IDS = new Set(['core-firewall', 'core-nas', 'core-k3s', 'core-virt', 'core-vigilante']);
+
+async function setCoreRolePlugin(pluginId: string, enable: boolean) {
+  const state = cmdValidate(true);
+  const currentCaps = resolveCapabilities(state);
+  const nextCaps = {
+    firewallEnabled: pluginId === 'core-firewall' ? enable : currentCaps.firewallEnabled,
+    nasEnabled: pluginId === 'core-nas' ? enable : currentCaps.nasEnabled,
+    k3sEnabled: pluginId === 'core-k3s' ? enable : currentCaps.k3sEnabled,
+    virtEnabled: pluginId === 'core-virt' ? enable : currentCaps.virtEnabled,
+    vigilanteEnabled: pluginId === 'core-vigilante' ? enable : currentCaps.vigilanteEnabled,
+  };
+  state.capabilities = nextCaps;
+
+  if (pluginId === 'core-nas') {
+    state.nas = state.nas || {
+      enabled: enable,
+      workgroup: 'WORKGROUP',
+      serverString: 'Axonwall Enterprise ZFS NAS',
+      pools: [],
+      datasets: [],
+      snapshotPolicies: [],
+      smbShares: [],
+      nfsExports: [],
+      iscsiTargets: [],
+    };
+    state.nas.enabled = enable;
+  } else if (pluginId === 'core-k3s') {
+    state.k3s = state.k3s || {
+      enabled: enable,
+      clusterCidr: '10.42.0.0/16',
+      serviceCidr: '10.43.0.0/16',
+      nodeIpInterface: 'lan',
+      flannelBackend: 'wireguard-native',
+      disableTraefik: false,
+      autoJoinHaPeer: true,
+      openEbs: {
+        enabled: true,
+        zfsLocalPvEnabled: true,
+        zfsLocalPvPool: 'tank',
+        replicatedStorageEnabled: true,
+        defaultReplicaCount: 2,
+        replicatedBackingPool: 'tank/openebs-replicated',
+      },
+      workloads: [],
+    };
+    state.k3s.enabled = enable;
+    if (!enable) {
+      const depRes = disablePluginWithDependents('core-k3s', state);
+      Object.assign(state, depRes.state);
+      if (depRes.autoDisabledDependents.length > 0) {
+        console.log(
+          `${cYellow}[!] Auto-disabled dependent plugins requiring core-k3s: ${depRes.autoDisabledDependents.join(', ')}${cReset}`
+        );
+      }
+    }
+  } else if (pluginId === 'core-virt') {
+    state.virt = state.virt || {
+      enabled: enable,
+      defaultPool: 'tank',
+      isoPool: 'tank',
+      vms: [],
+      containers: [],
+      isos: [],
+      pciDevices: [],
+      backupJobs: [],
+      vxlanZones: [],
+    };
+    state.virt.enabled = enable;
+  } else if (pluginId === 'core-vigilante') {
+    if (enable) {
+      const depRes = enablePluginWithDependencies('core-vigilante', state);
+      Object.assign(state, depRes.state);
+      if (depRes.autoEnabledDependencies.length > 0) {
+        console.log(
+          `${cCyan}[+] Auto-enabled required dependency plugins for core-vigilante: ${depRes.autoEnabledDependencies.join(', ')}${cReset}`
+        );
+      }
+    } else {
+      const depRes = disablePluginWithDependents('core-vigilante', state);
+      Object.assign(state, depRes.state);
+    }
+  }
+
+  const yamlFiles = serializeDesiredStateToYamlFiles(state);
+  for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
+    try {
+      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true });
+      for (const [filename, content] of Object.entries(yamlFiles)) {
+        fs.writeFileSync(path.join(dir, filename), content, { mode: 0o660 });
+      }
+      // Remove stale conf.d/99-cloudinit.yaml override now that state is persisted to canonical domain files
+      const ciOverride = path.join(dir, 'conf.d', '99-cloudinit.yaml');
+      if (fs.existsSync(ciOverride)) {
+        fs.rmSync(ciOverride, { force: true });
+      }
+    } catch {}
+  }
+
+  console.log(
+    `[+] ${enable ? 'Enabling' : 'Disabling'} core role '${pluginId}' (capabilities: firewall=${nextCaps.firewallEnabled}, nas=${nextCaps.nasEnabled}, k3s=${nextCaps.k3sEnabled}, virt=${nextCaps.virtEnabled}, vigilante=${nextCaps.vigilanteEnabled})...`
+  );
+  await cmdApply(true);
+}
+
+async function setExtensionPlugin(pluginId: string, enable: boolean) {
+  const manifest = BUILTIN_PLUGINS.find((p) => p.id === pluginId && p.category !== 'core_role');
+  if (!manifest) {
+    console.error(
+      `${cRed}Unknown plugin '${pluginId}'. Valid plugins: ${BUILTIN_PLUGINS.map((p) => p.id).join(', ')}${cReset}`
+    );
+    process.exit(1);
+  }
+
+  const state = cmdValidate(true);
+
+  const nextPlugins = (state.plugins || []).filter((p: any) => p.id !== pluginId);
+  nextPlugins.push({ id: pluginId, enabled: enable, config: {} });
+  state.plugins = nextPlugins;
+
+  if (pluginId === 'rosenpass') {
+    state.rosenpass = {
+      ...(state.rosenpass || {
+        listenPort: 9999,
+        listenAddresses: ['0.0.0.0:9999', '[::]:9999'],
+        wgDevice: 'wg0',
+        verbosity: 'Quiet',
+        rekeyIntervalSeconds: 120,
+        failClosedBootGuard: true,
+        memfdSecret: true,
+        publicKeyPath: '/etc/rosenpass/pq.pk',
+        secretKeyPath: '/etc/rosenpass/pq.sk',
+        peers: [],
+      }),
+      enabled: enable,
+    };
+  } else if (pluginId === 'haproxy') {
+    state.haproxy = {
+      ...(state.haproxy || { mode: 'http', frontends: [], backends: [] }),
+      enabled: enable,
+    };
+  } else if (pluginId === 'freeradius') {
+    state.freeradius = {
+      ...(state.freeradius || { authPort: 1812, acctPort: 1813, clients: [], ldapSync: true }),
+      enabled: enable,
+    };
+  } else if (pluginId === 'snmp') {
+    state.snmp = {
+      ...(state.snmp || {
+        community: 'public',
+        sysLocation: 'Server Room',
+        sysContact: 'admin@axonwall.local',
+        listenPort: 161,
+      }),
+      enabled: enable,
+    };
+  } else if (pluginId === 'nut-ups') {
+    state.ups = {
+      ...(state.ups || {
+        name: 'ups',
+        driver: 'usbhid-ups',
+        port: 'auto',
+        shutdownBatteryPct: 20,
+        lowBatteryRuntimeSec: 300,
+      }),
+      enabled: enable,
+    };
+  } else if (pluginId === 'headscale') {
+    state.headscale = {
+      ...(state.headscale || {
+        magicDnsDomain: 'mesh.axonwall.local',
+      }),
+      enabled: enable,
+    };
+  } else if (pluginId === 'vigilant-octo-waffle' || pluginId === 'host-malware-rootkit' || pluginId === 'eluvix') {
+    if (enable) {
+      const depRes = enablePluginWithDependencies(pluginId, state);
+      Object.assign(state, depRes.state);
+      if (depRes.autoEnabledDependencies.length > 0) {
+        console.log(
+          `${cCyan}[+] Auto-enabled required plugin dependency: ${depRes.autoEnabledDependencies.join(', ')}${cReset}`
+        );
+      }
+    } else {
+      const depRes = disablePluginWithDependents(pluginId, state);
+      Object.assign(state, depRes.state);
+    }
+  }
+
+  const yamlFiles = serializeDesiredStateToYamlFiles(state);
+  for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
+    try {
+      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true });
+      for (const [filename, content] of Object.entries(yamlFiles)) {
+        fs.writeFileSync(path.join(dir, filename), content, { mode: 0o660 });
+      }
+    } catch {}
+  }
+
+  console.log(`[+] ${enable ? 'Enabling' : 'Disabling'} extension plugin '${pluginId}' (${manifest.name})...`);
+
+  try {
+    await sendAgentSocketRequest('/v1/system/plugins/action', 'POST', {
+      pluginId,
+      action: enable ? 'enable' : 'disable',
+    });
+  } catch {
+    // Daemon may be offline in test/chroot environments
+  }
+
+  await cmdApply(true);
+}
+
 async function cmdPlugin(args: string[]) {
   const subcmd = (args[0] || 'list').toLowerCase();
   const pluginId = args[1];
@@ -955,29 +1749,88 @@ async function cmdPlugin(args: string[]) {
   switch (subcmd) {
     case 'list':
     case 'ls': {
+      const state = cmdValidate(true);
+      const caps = resolveCapabilities(state);
+      const coreRoles = BUILTIN_PLUGINS.filter((p) => p.category === 'core_role');
+
+      console.log(`\n${cCyan}${cBold}=== Axonwall Core Appliance Roles (/etc/axonwall/system.yaml) ===${cReset}\n`);
+      console.log(
+        `  ${cBold}${'ID'.padEnd(28)} ${'NAME'.padEnd(46)} ${'STATUS'.padEnd(16)} SYSTEMD UNITS${cReset}`
+      );
+      console.log(`  ${'-'.repeat(105)}`);
+      for (const role of coreRoles) {
+        const enabled =
+          role.id === 'core-firewall'
+            ? caps.firewallEnabled
+            : role.id === 'core-nas'
+              ? caps.nasEnabled
+              : role.id === 'core-k3s'
+                ? caps.k3sEnabled
+                : role.id === 'core-virt'
+                  ? caps.virtEnabled
+                  : caps.vigilanteEnabled;
+        const statusStr = enabled ? `${cGreen}ENABLED${cReset}` : `${cDim}DISABLED${cReset}`;
+        const unitsList = (role.systemdUnits || []).join(' ');
+        console.log(
+          `  ${role.id.padEnd(28)} ${role.name.padEnd(46)} ${statusStr.padEnd(25)} ${cDim}${unitsList}${cReset}`
+        );
+      }
+
       try {
         const res = await sendAgentSocketRequest<{ plugins: any[]; osFamily: string }>('/v1/system/plugins', 'GET');
         console.log(`\n${cCyan}${cBold}=== Axonwall Extension Plugins (${res.osFamily.toUpperCase()} Host) ===${cReset}\n`);
         console.log(
-          `  ${cBold}${'ID'.padEnd(28)} ${'NAME'.padEnd(46)} ${'STATUS'.padEnd(16)} PACKAGES${cReset}`
+          `  ${cBold}${'ID'.padEnd(28)} ${'NAME'.padEnd(46)} ${'STATE'.padEnd(14)} ${'INSTALL'.padEnd(14)} PACKAGES${cReset}`
         );
-        console.log(`  ${'-'.repeat(105)}`);
+        console.log(`  ${'-'.repeat(115)}`);
         for (const p of res.plugins) {
-          let statusStr = `${cDim}Available${cReset}`;
+          const enabled = isPluginEnabled(p.id, state);
+          const stateStr = enabled ? `${cGreen}ENABLED${cReset}` : `${cDim}DISABLED${cReset}`;
+          let installStr = `${cDim}Available${cReset}`;
           if (p.bundled) {
-            statusStr = `${cGreen}Bundled (OS)${cReset}`;
+            installStr = `${cGreen}Bundled (OS)${cReset}`;
           } else if (p.installed) {
-            statusStr = `${cCyan}Installed${cReset}`;
+            installStr = `${cCyan}Installed${cReset}`;
           }
           const pkgList = (p.packages || []).join(' ');
           console.log(
-            `  ${p.id.padEnd(28)} ${p.name.padEnd(46)} ${statusStr.padEnd(25)} ${cDim}${pkgList}${cReset}`
+            `  ${p.id.padEnd(28)} ${p.name.padEnd(46)} ${stateStr.padEnd(23)} ${installStr.padEnd(23)} ${cDim}${pkgList}${cReset}`
           );
         }
         console.log('');
       } catch (err: any) {
-        console.error(`${cRed}Failed to fetch plugins from agent daemon:${cReset}`, err?.message || err);
+        const extPlugins = BUILTIN_PLUGINS.filter((p) => p.category !== 'core_role');
+        console.log(`\n${cCyan}${cBold}=== Axonwall Extension Plugins (/etc/axonwall/system.yaml) ===${cReset}\n`);
+        for (const p of extPlugins) {
+          const enabled = isPluginEnabled(p.id, state);
+          const stateStr = enabled ? `${cGreen}ENABLED${cReset}` : `${cDim}DISABLED${cReset}`;
+          console.log(`  ${p.id.padEnd(28)} ${p.name.padEnd(46)} ${stateStr}`);
+        }
+        console.log('');
+      }
+      break;
+    }
+    case 'enable': {
+      if (!pluginId) {
+        console.error(`${cRed}Usage: axonwallctl plugin enable <plugin-id>${cReset}`);
         process.exit(1);
+      }
+      if (CORE_ROLE_PLUGIN_IDS.has(pluginId)) {
+        await setCoreRolePlugin(pluginId, true);
+      } else {
+        await setExtensionPlugin(pluginId, true);
+      }
+      break;
+    }
+    case 'disable': {
+      if (!pluginId) {
+        console.error(`${cRed}Usage: axonwallctl plugin disable <plugin-id>${cReset}`);
+        process.exit(1);
+      }
+      if (CORE_ROLE_PLUGIN_IDS.has(pluginId)) {
+        await setCoreRolePlugin(pluginId, false);
+      } else {
+        await setExtensionPlugin(pluginId, false);
       }
       break;
     }
@@ -987,12 +1840,17 @@ async function cmdPlugin(args: string[]) {
         console.error(`${cRed}Usage: axonwallctl plugin install <plugin-id>${cReset}`);
         process.exit(1);
       }
+      if (CORE_ROLE_PLUGIN_IDS.has(pluginId)) {
+        await setCoreRolePlugin(pluginId, true);
+        break;
+      }
       console.log(`[+] Installing plugin '${pluginId}'...`);
       try {
         const res = await sendAgentSocketRequest<{ success: boolean; message: string; output?: string }>(
           '/v1/system/plugins/action',
           'POST',
-          { pluginId, action: 'install' }
+          { pluginId, action: 'install' },
+          300000
         );
         if (res.success) {
           console.log(`${cGreen}[✓] ${res.message}${cReset}`);
@@ -1014,12 +1872,17 @@ async function cmdPlugin(args: string[]) {
         console.error(`${cRed}Usage: axonwallctl plugin remove <plugin-id>${cReset}`);
         process.exit(1);
       }
+      if (CORE_ROLE_PLUGIN_IDS.has(pluginId)) {
+        await setCoreRolePlugin(pluginId, false);
+        break;
+      }
       console.log(`[+] Removing plugin '${pluginId}'...`);
       try {
         const res = await sendAgentSocketRequest<{ success: boolean; message: string; output?: string }>(
           '/v1/system/plugins/action',
           'POST',
-          { pluginId, action: 'uninstall' }
+          { pluginId, action: 'uninstall' },
+          300000
         );
         if (res.success) {
           console.log(`${cGreen}[✓] ${res.message}${cReset}`);
@@ -1046,7 +1909,8 @@ async function cmdPlugin(args: string[]) {
         const res = await sendAgentSocketRequest<{ success: boolean; message: string }>(
           '/v1/system/plugins/action',
           'POST',
-          { pluginId, action: 'reconfigure' }
+          { pluginId, action: 'reconfigure' },
+          300000
         );
         if (res.success) {
           console.log(`${cGreen}[✓] ${res.message}${cReset}`);
@@ -1062,8 +1926,537 @@ async function cmdPlugin(args: string[]) {
     }
     default:
       console.error(`${cRed}Unknown plugin subcommand: ${subcmd}${cReset}`);
-      console.log(`Usage: axonwallctl plugin <list|install|remove|re-sync> [plugin-id]`);
+      console.log(`Usage: axonwallctl plugin <list|enable|disable|install|remove|re-sync> [plugin-id]`);
       process.exit(1);
+  }
+}
+
+async function cmdZbm(args: string[]) {
+  const subcmd = (args[0] || 'list').toLowerCase();
+
+  switch (subcmd) {
+    case 'list':
+    case 'ls':
+    case 'status': {
+      try {
+        const res = await sendAgentSocketRequest<any>('/v1/system/partitions', 'GET');
+        const mode = res?.installMode || 'zbm';
+        const modeLabel =
+          mode === 'zbm'
+            ? 'ZFSBootMenu Root-on-ZFS'
+            : mode === 'rolling'
+              ? 'Rolling Standard Linux'
+              : 'Dual-Root A/B Partition';
+        console.log(`\n${cCyan}${cBold}=== Axonwall Boot Environment & Partition Status (${modeLabel}) ===${cReset}\n`);
+        console.log(
+          `  ${cBold}Install Mode:${cReset}   ${mode.toUpperCase()}   ${cBold}Active Root:${cReset} ${res?.activeRootDevice || res?.activeDataset || res?.activeSlot || 'root'}`
+        );
+        if (res?.zbmPoolName || res?.zbmPool) {
+          console.log(
+            `  ${cBold}ZFS Root Pool:${cReset}  ${res.zbmPoolName || res.zbmPool} (${res?.zbmPoolHealth || 'ONLINE'})`
+          );
+        }
+        const bes: any[] = Array.isArray(res?.bootEnvironments) ? res.bootEnvironments : [];
+        const snaps: any[] = Array.isArray(res?.zbmSnapshots)
+          ? res.zbmSnapshots
+          : bes.flatMap((be) =>
+              Array.isArray(be.snapshotDetails)
+                ? be.snapshotDetails
+                : Array.isArray(be.snapshots)
+                  ? be.snapshots.map((s: string) => ({
+                      fullName: `${be.dataset}@${s}`,
+                      name: s,
+                      beName: be.name,
+                    }))
+                  : []
+            );
+
+        if (bes.length > 0) {
+          console.log(`\n${cCyan}${cBold}  ZFS Boot Environments (${bes.length}):${cReset}`);
+          console.log(
+            `  ${cBold}${'NAME'.padEnd(28)} ${'DATASET'.padEnd(36)} ${'ACTIVE'.padEnd(10)} ${'NEXT BOOT'.padEnd(12)} ${'USED'.padEnd(10)} CREATED${cReset}`
+          );
+          console.log(`  ${'-'.repeat(112)}`);
+          for (const be of bes) {
+            const isNow = Boolean(be.activeNow ?? be.active);
+            const isNext = Boolean(be.activeNext ?? be.bootfs);
+            const activeStr = isNow ? `${cGreen}ACTIVE${cReset}` : `${cDim}STANDBY${cReset}`;
+            const bootStr = isNext ? `${cCyan}NEXT-BOOT${cReset}` : `${cDim}-${cReset}`;
+            console.log(
+              `  ${String(be.name || '').padEnd(28)} ${String(be.dataset || '').padEnd(36)} ${activeStr.padEnd(19)} ${bootStr.padEnd(21)} ${String(be.usedSize || be.used || '-').padEnd(10)} ${cDim}${be.createdAt || be.creation || '-'}${cReset}`
+            );
+          }
+        }
+
+        if (snaps.length > 0) {
+          console.log(`\n${cCyan}${cBold}  ZFS Root Snapshots (${snaps.length}):${cReset}`);
+          console.log(
+            `  ${cBold}${'SNAPSHOT'.padEnd(54)} ${'BOOT ENV'.padEnd(22)} ${'USED'.padEnd(10)} CREATED${cReset}`
+          );
+          console.log(`  ${'-'.repeat(104)}`);
+          for (const snap of snaps) {
+            console.log(
+              `  ${String(snap.fullName || snap.name || '').padEnd(54)} ${String(snap.beName || '-').padEnd(22)} ${String(snap.usedSize || snap.used || '-').padEnd(10)} ${cDim}${snap.createdAt || snap.creation || '-'}${cReset}`
+            );
+          }
+        }
+        console.log('');
+      } catch (err: any) {
+        console.error(`${cRed}[✗] Failed to query ZFS Boot Environments: ${err?.message || err}${cReset}`);
+        process.exit(1);
+      }
+      break;
+    }
+    case 'snapshot':
+    case 'snap':
+    case 'create-snapshot': {
+      let label = '';
+      let beName: string | undefined;
+      let newBeName: string | undefined;
+      for (let i = 1; i < args.length; i++) {
+        const a = args[i]!;
+        if ((a === '--be' || a === '-b') && args[i + 1]) {
+          beName = args[++i];
+        } else if ((a === '--clone' || a === '-c') && args[i + 1]) {
+          newBeName = args[++i];
+        } else if ((a === '--label' || a === '-l') && args[i + 1]) {
+          label = args[++i]!;
+        } else if (!a.startsWith('-') && !label) {
+          label = a;
+        }
+      }
+      console.log(
+        `[+] Creating ZFS Boot Environment snapshot${label ? ` (${label})` : ''}${newBeName ? ` + cloning '${newBeName}'` : ''}...`
+      );
+      try {
+        const res = await sendAgentSocketRequest<{
+          success: boolean;
+          message: string;
+          snapshot?: string;
+          clonedBe?: string;
+        }>('/v1/system/zbm', 'POST', {
+          action: 'snapshot',
+          beName,
+          label: label || undefined,
+          newBeName,
+        });
+        if (res.success) {
+          console.log(`${cGreen}${cBold}[✓] ${res.message}${cReset}`);
+        } else {
+          console.error(`${cRed}[✗] ${res.message}${cReset}`);
+          process.exit(1);
+        }
+      } catch (err: any) {
+        console.error(`${cRed}[✗] Snapshot creation failed: ${err?.message || err}${cReset}`);
+        process.exit(1);
+      }
+      break;
+    }
+    case 'clone': {
+      const snapshot = args[1];
+      const newBeName = args[2];
+      if (!snapshot || !newBeName) {
+        console.error(`${cRed}Usage: axonwallctl zbm clone <snapshot> <new-be-name>${cReset}`);
+        process.exit(1);
+      }
+      console.log(`[+] Cloning snapshot '${snapshot}' into new Boot Environment '${newBeName}'...`);
+      try {
+        const res = await sendAgentSocketRequest<{ success: boolean; message: string }>('/v1/system/zbm', 'POST', {
+          action: 'clone',
+          snapshot,
+          newBeName,
+        });
+        if (res.success) {
+          console.log(`${cGreen}${cBold}[✓] ${res.message}${cReset}`);
+        } else {
+          console.error(`${cRed}[✗] ${res.message}${cReset}`);
+          process.exit(1);
+        }
+      } catch (err: any) {
+        console.error(`${cRed}[✗] Clone failed: ${err?.message || err}${cReset}`);
+        process.exit(1);
+      }
+      break;
+    }
+    case 'activate':
+    case 'boot': {
+      const beName = args[1];
+      if (!beName) {
+        console.error(`${cRed}Usage: axonwallctl zbm activate <be-name>${cReset}`);
+        process.exit(1);
+      }
+      console.log(`[+] Activating Boot Environment '${beName}' for next boot...`);
+      try {
+        const res = await sendAgentSocketRequest<{ success: boolean; message: string }>('/v1/system/zbm', 'POST', {
+          action: 'activate',
+          beName,
+        });
+        if (res.success) {
+          console.log(`${cGreen}${cBold}[✓] ${res.message}${cReset}`);
+        } else {
+          console.error(`${cRed}[✗] ${res.message}${cReset}`);
+          process.exit(1);
+        }
+      } catch (err: any) {
+        console.error(`${cRed}[✗] Failed to activate Boot Environment: ${err?.message || err}${cReset}`);
+        process.exit(1);
+      }
+      break;
+    }
+    case 'delete':
+    case 'destroy':
+    case 'rm': {
+      const beName = args[1];
+      if (!beName) {
+        console.error(`${cRed}Usage: axonwallctl zbm delete <be-name>${cReset}`);
+        process.exit(1);
+      }
+      console.log(`[+] Deleting Boot Environment '${beName}'...`);
+      try {
+        const res = await sendAgentSocketRequest<{ success: boolean; message: string }>('/v1/system/zbm', 'POST', {
+          action: 'delete',
+          beName,
+        });
+        if (res.success) {
+          console.log(`${cGreen}${cBold}[✓] ${res.message}${cReset}`);
+        } else {
+          console.error(`${cRed}[✗] ${res.message}${cReset}`);
+          process.exit(1);
+        }
+      } catch (err: any) {
+        console.error(`${cRed}[✗] Failed to delete Boot Environment: ${err?.message || err}${cReset}`);
+        process.exit(1);
+      }
+      break;
+    }
+    case 'delete-snapshot':
+    case 'destroy-snapshot':
+    case 'rm-snap': {
+      const snapshot = args[1];
+      if (!snapshot) {
+        console.error(`${cRed}Usage: axonwallctl zbm delete-snapshot <snapshot>${cReset}`);
+        process.exit(1);
+      }
+      console.log(`[+] Deleting ZFS snapshot '${snapshot}'...`);
+      try {
+        const res = await sendAgentSocketRequest<{ success: boolean; message: string }>('/v1/system/zbm', 'POST', {
+          action: 'delete-snapshot',
+          snapshot,
+        });
+        if (res.success) {
+          console.log(`${cGreen}${cBold}[✓] ${res.message}${cReset}`);
+        } else {
+          console.error(`${cRed}[✗] ${res.message}${cReset}`);
+          process.exit(1);
+        }
+      } catch (err: any) {
+        console.error(`${cRed}[✗] Failed to delete snapshot: ${err?.message || err}${cReset}`);
+        process.exit(1);
+      }
+      break;
+    }
+    default:
+      console.error(`${cRed}Unknown zbm subcommand: ${subcmd}${cReset}`);
+      console.log(
+        `Usage: axonwallctl zbm <list|snapshot [label] [--be <be>] [--clone <newBe>]|clone <snap> <newBe>|activate <be>|delete <be>|delete-snapshot <snap>>`
+      );
+      process.exit(1);
+  }
+}
+
+async function cmdUpdate(args: string[]) {
+  let targetVersion = '';
+  let targetSlot: 'A' | 'B' | undefined;
+  let aptUpgrade = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if ((arg === '--version' || arg === '-v') && args[i + 1]) {
+      targetVersion = args[++i]!;
+    } else if (arg.startsWith('--version=')) {
+      targetVersion = arg.slice('--version='.length);
+    } else if ((arg === '--slot' || arg === '-s') && args[i + 1]) {
+      const s = args[++i]!.toUpperCase();
+      if (s === 'A' || s === 'B') targetSlot = s;
+    } else if (arg === '--apt' || arg === '--apt-upgrade') {
+      aptUpgrade = true;
+    }
+  }
+
+  let installMode: 'zbm' | 'ab' | 'rolling' = 'ab';
+  for (const modePath of [path.join(ETC_DIR, 'install-mode'), '/var/lib/axonwall/install-mode']) {
+    try {
+      if (fs.existsSync(modePath)) {
+        const raw = fs.readFileSync(modePath, 'utf8').toLowerCase();
+        if (raw.includes('zbm') || raw.includes('zfs')) {
+          installMode = 'zbm';
+          break;
+        }
+        if (raw.includes('rolling')) {
+          installMode = 'rolling';
+          break;
+        }
+      }
+    } catch {}
+  }
+  if (installMode === 'ab') {
+    try {
+      if (fs.existsSync('/proc/mounts') && fs.readFileSync('/proc/mounts', 'utf8').includes(' / zfs ')) {
+        installMode = 'zbm';
+      }
+    } catch {}
+  }
+
+  if (installMode === 'zbm') {
+    console.log(`${cCyan}${cBold}=== Axonwall ZFSBootMenu Root-on-ZFS System Updater ===${cReset}`);
+  } else if (installMode === 'rolling') {
+    console.log(`${cCyan}${cBold}=== Axonwall Rolling Standard Linux Updater ===${cReset}`);
+  } else {
+    console.log(`${cCyan}${cBold}=== Axonwall Dual-Root A/B Firmware Updater ===${cReset}`);
+  }
+
+  if (aptUpgrade) {
+    console.log(`[+] Running Debian APT package upgrade (apt-get update && apt-get upgrade -y)...`);
+    const updateRes = spawnSync('apt-get', ['update', '-y'], {
+      stdio: 'inherit',
+      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+    });
+    if (updateRes.status === 0) {
+      spawnSync(
+        'apt-get',
+        ['-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', 'upgrade', '-y'],
+        {
+          stdio: 'inherit',
+          env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+        }
+      );
+    }
+  }
+
+  const updaterPaths = ['/usr/local/bin/axonwall-update', '/usr/sbin/axonwall-update'];
+  for (const up of updaterPaths) {
+    if (fs.existsSync(up)) {
+      const cliArgs: string[] = [];
+      if (installMode === 'zbm') {
+        cliArgs.push('--zbm');
+      } else if (installMode === 'rolling') {
+        cliArgs.push('--rolling');
+      } else if (targetSlot) {
+        cliArgs.push('--slot', targetSlot);
+      }
+      if (targetVersion) {
+        cliArgs.push('--version', targetVersion);
+      }
+      const res = spawnSync(up, cliArgs, { stdio: 'inherit' });
+      if (res.status !== 0) {
+        process.exit(res.status || 1);
+      }
+      return;
+    }
+  }
+
+  // Fallback to daemon API
+  try {
+    const resp = await sendAgentSocketRequest<{ success: boolean; message: string }>(
+      '/v1/system/update',
+      'POST',
+      {
+        slot: targetSlot || 'B',
+        version: targetVersion || undefined,
+      },
+      300000
+    );
+    if (resp.success) {
+      console.log(`${cGreen}[✓] ${resp.message}${cReset}`);
+    } else {
+      console.error(`${cRed}[✗] ${resp.message}${cReset}`);
+      process.exit(1);
+    }
+  } catch (err: any) {
+    console.error(`${cRed}[✗] System update failed: ${err?.message || err}${cReset}`);
+    process.exit(1);
+  }
+}
+
+function persistMcpSettings(enabled: boolean, reason?: string): void {
+  const settingsObj = {
+    enabled,
+    ...(enabled
+      ? {}
+      : {
+          disabledReason: reason || 'Disabled via axonwallctl',
+          disabledAt: new Date().toISOString(),
+          disabledBy: 'axonwallctl',
+        }),
+  };
+  const serialized = JSON.stringify(settingsObj, null, 2);
+  const targets = process.env.AXONWALL_MCP_SETTINGS_PATH
+    ? [process.env.AXONWALL_MCP_SETTINGS_PATH]
+    : Array.from(
+        new Set([
+          resolveMcpSettingsPath(),
+          '/var/lib/axonwall/mcp-settings.json',
+          '/var/lib/axonwall/etc-axonwall/mcp-settings.json',
+          '/etc/axonwall/mcp-settings.json',
+        ])
+      );
+  for (const target of targets) {
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o775 });
+      fs.writeFileSync(target, serialized, { mode: 0o660 });
+      try {
+        fs.chmodSync(target, 0o660);
+      } catch {}
+    } catch {}
+  }
+}
+
+async function cmdMcp(args: string[]) {
+  const subcmd = (args[0] || 'status').toLowerCase();
+  switch (subcmd) {
+    case 'status': {
+      try {
+        const localStatus = getMcpServerStatus();
+        let leases: any[] = [];
+        try {
+          const leaseRes = await sendAgentSocketRequest<any>('/v1/mcp/leases', 'GET');
+          if (Array.isArray(leaseRes?.leases)) {
+            leases = leaseRes.leases;
+          }
+        } catch {
+          // Daemon may be offline in standalone mode
+        }
+        console.log(`\n${cCyan}${cBold}=== Axonwall MCP Server Status ===${cReset}\n`);
+        console.log(
+          `  Master Switch : ${localStatus.enabled ? `${cGreen}ENABLED${cReset}` : `${cRed}DISABLED${cReset}`} ${localStatus.disabledReason ? `(${localStatus.disabledReason})` : ''}`
+        );
+        console.log(`  Active Leases : ${leases.length}`);
+        for (const l of leases) {
+          console.log(
+            `    - [${l.id}] ${l.createdByKeyName || l.clientName || l.kind || 'tactical-lease'} (${l.targetSummary || l.transport || 'kernel'}) expires ${l.expiresAt}`
+          );
+        }
+        console.log('');
+      } catch (err: any) {
+        console.error(`${cRed}Failed to fetch MCP status:${cReset}`, err?.message || err);
+        process.exit(1);
+      }
+      break;
+    }
+    case 'enable': {
+      console.log(`[+] Enabling Axonwall MCP Server...`);
+      persistMcpSettings(true);
+      const status = getMcpServerStatus();
+      console.log(
+        `${cGreen}[✓] MCP Master Switch is now ${status.enabled ? 'ENABLED' : 'DISABLED'}.${cReset}`
+      );
+      break;
+    }
+    case 'disable': {
+      console.log(`[+] Disabling Axonwall MCP Server and revoking active leases...`);
+      persistMcpSettings(false, 'Disabled via axonwallctl');
+      try {
+        await sendAgentSocketRequest<any>('/v1/mcp/flush', 'POST', {});
+      } catch (err: any) {
+        console.warn(`${cYellow}[!] Warning: Could not flush active kernel MCP leases on daemon (${err?.message || 'offline'}).${cReset}`);
+      }
+      const status = getMcpServerStatus();
+      console.log(
+        `${cGreen}[✓] MCP Master Switch is now ${status.enabled ? 'ENABLED' : 'DISABLED'}.${cReset}`
+      );
+      break;
+    }
+    case 'flush': {
+      console.log(`[+] Flushing all active MCP session leases...`);
+      try {
+        await sendAgentSocketRequest<any>('/v1/mcp/flush', 'POST', {});
+        console.log(`${cGreen}[✓] All MCP leases revoked.${cReset}`);
+      } catch (err: any) {
+        console.error(`${cRed}[✗] Failed to flush MCP leases: ${err?.message || err}${cReset}`);
+        process.exit(1);
+      }
+      break;
+    }
+    default:
+      console.error(`${cRed}Unknown mcp subcommand: ${subcmd}${cReset}`);
+      console.log(`Usage: axonwallctl mcp <status|enable|disable|flush>`);
+      process.exit(1);
+  }
+}
+
+function cmdCompletion(args: string[]) {
+  const shell = (args[0] || 'zsh').toLowerCase();
+  const pluginIds = BUILTIN_PLUGINS.map((p) => p.id).join(' ');
+  const sections = AXONWALL_YAML_DOMAINS.map((d) => d.filename.replace(/\.ya?ml$/, '')).join(' ');
+
+  if (shell === 'zsh') {
+    const omzPlugin = '/usr/share/oh-my-zsh/plugins/axonwall/axonwall.plugin.zsh';
+    if (fs.existsSync(omzPlugin)) {
+      console.log(fs.readFileSync(omzPlugin, 'utf8'));
+      return;
+    }
+    console.log(`#compdef axonwallctl ctl
+_axonwallctl() {
+  local -a commands
+  commands=(
+    'status:Show status of /etc/axonwall/*.yaml files and daemon connectivity'
+    'validate:Validate all /etc/axonwall/*.yaml files against Zod schemas'
+    'diff:Show uncommitted YAML changes and preview compiled nftables ruleset'
+    'apply:Compile and apply /etc/axonwall/*.yaml'
+    'confirm:Confirm pending configuration commit and disarm auto-rollback'
+    'rollback:Abort pending commit and revert to last-known-good configuration'
+    'reload:Reload all services and Web GUI state from /etc/axonwall/*.yaml'
+    'zbm:Manage ZFSBootMenu Boot Environments and arbitrary ZFS root snapshots'
+    'be:Alias for zbm — manage ZFS Boot Environments'
+    'update:Update Axonwall packages in-place or flash standby A/B slot'
+    'plugin:Manage core appliance roles and extension plugins'
+    'mcp:Manage Axonwall MCP server master switch and leases'
+    'cloudinit:Reconcile or export cloud-init (#cloud-config) user-data'
+    'edit:Open /etc/axonwall/<section>.yaml in \$EDITOR, validate, and apply'
+    'export:Output complete unified configuration as a single YAML document'
+    'completion:Generate shell completion script (zsh, bash)'
+    'help:Display help information'
+  )
+  _describe -t commands 'axonwallctl command' commands
+}
+compdef _axonwallctl axonwallctl ctl`);
+  } else if (shell === 'bash') {
+    console.log(`# bash completion for axonwallctl
+_axonwallctl_completions() {
+  local cur prev words cword
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  case "\${prev}" in
+    axonwallctl|ctl)
+      COMPREPLY=( $(compgen -W "status validate diff apply confirm rollback reload zbm be update plugin mcp cloudinit edit export completion help" -- "\${cur}") )
+      return 0
+      ;;
+    edit)
+      COMPREPLY=( $(compgen -W "${sections}" -- "\${cur}") )
+      return 0
+      ;;
+    zbm|be|bootenv)
+      COMPREPLY=( $(compgen -W "list snapshot clone activate delete delete-snapshot" -- "\${cur}") )
+      return 0
+      ;;
+    plugin|plugins)
+      COMPREPLY=( $(compgen -W "list enable disable install remove re-sync" -- "\${cur}") )
+      return 0
+      ;;
+    enable|disable|install|remove|re-sync)
+      COMPREPLY=( $(compgen -W "${pluginIds}" -- "\${cur}") )
+      return 0
+      ;;
+    mcp)
+      COMPREPLY=( $(compgen -W "status enable disable flush" -- "\${cur}") )
+      return 0
+      ;;
+  esac
+}
+complete -F _axonwallctl_completions axonwallctl ctl`);
+  } else {
+    console.error(`${cRed}Unsupported shell '${shell}'. Supported shells: zsh, bash${cReset}`);
+    process.exit(1);
   }
 }
 
@@ -1081,12 +2474,18 @@ ${cBold}COMMANDS:${cReset}
   confirm             Confirm the currently pending configuration commit and disarm auto-rollback
   rollback            Immediately abort pending commit and revert to last-known-good configuration
   reload              Alias for 'apply' — reload all services and Web GUI state from /etc/axonwall/*.yaml
-  plugin <cmd> [id]   Manage extension plugins (list, install, remove, re-sync)
+  zbm <cmd> [args]    Manage ZFSBootMenu Boot Environments & Snapshots (list, snapshot, clone, activate, delete, delete-snapshot)
+  update [options]    Update Axonwall packages in-place (ZBM / Rolling) or flash standby slot (A/B mode)
+                      Options: [--apt] [--version <ver>] [--slot <A|B>]
+  plugin <cmd> [id]   Manage core roles & extension plugins (list, enable, disable, install, remove, re-sync)
+  mcp <cmd>           Manage MCP server (status, enable, disable, flush) — disabled by default
   cloudinit [path]    Reconcile cloud-init (#cloud-config) user-data into /etc/axonwall config and state
   cloudinit export    Export running appliance into #cloud-config YAML or bootable NoCloud cidata.iso
                       Options: [-o <file.yaml>] [--iso <cidata.iso>] [--template] [--no-redact] [--hostname <name>]
-  edit [section]      Open /etc/axonwall/<section>.yaml in \$EDITOR, then automatically validate and apply
+  config [section]    Launch the Neovim Super Configurator (form-driven Lua TUI with full Vim field motions)
+  edit [section]      Open /etc/axonwall/<section>.yaml in \$EDITOR (or pass --nvim for Super Configurator)
   export              Output the complete unified configuration as a single YAML document to stdout
+  completion [shell]  Output shell completion script for zsh or bash
 
 ${cBold}SECTIONS (/etc/axonwall/<section>.yaml):${cReset}
   ${AXONWALL_YAML_DOMAINS.map((d) => d.filename.replace(/\.ya?ml$/, '')).join(', ')}
@@ -1120,19 +2519,47 @@ async function main() {
     case 'rollback':
       await cmdRollback();
       break;
+    case 'zbm':
+    case 'be':
+    case 'bootenv':
+      await cmdZbm(args.slice(1));
+      break;
+    case 'update':
+    case 'upgrade':
+      await cmdUpdate(args.slice(1));
+      break;
     case 'plugin':
     case 'plugins':
       await cmdPlugin(args.slice(1));
+      break;
+    case 'mcp':
+      await cmdMcp(args.slice(1));
       break;
     case 'cloudinit':
     case 'cloud-init':
       await cmdCloudInit(args.slice(1));
       break;
-    case 'edit':
-      await cmdEdit(args[1]);
+    case 'config':
+    case 'nvim':
+    case 'super':
+      await cmdConfig(args[1]);
       break;
+    case 'dump-json':
+      cmdDumpJson();
+      break;
+    case 'save-json':
+      cmdSaveJson(args[1]);
+      break;
+    case 'edit': {
+      const domainArg = args.slice(1).find((a) => !a.startsWith('-'));
+      await cmdEdit(domainArg, args.slice(1));
+      break;
+    }
     case 'export':
       cmdExport();
+      break;
+    case 'completion':
+      cmdCompletion(args.slice(1));
       break;
     case '-h':
     case '--help':

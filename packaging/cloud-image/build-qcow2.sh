@@ -4,7 +4,8 @@
 # ==============================================================================
 # Builds an optimized, compressed QCOW2 virtual appliance image with:
 # - GPT hybrid BIOS & UEFI boot support (SeaBIOS + OVMF)
-# - Dual-Root A/B unbrickable upgrade layout (Slot A active, Slot B standby)
+# - Dual-Root A/B unbrickable upgrade layout (Slot A active, Slot B standby;
+#   B ships empty and is populated by firstboot -- see the note below)
 # - Dynamic auto-expansion of data partition via cloud-guest-utils (growpart)
 # - Native cloud-init integration (#cloud-config)
 # ==============================================================================
@@ -153,8 +154,22 @@ LABEL=axon_swap        none                swap     sw                          
 /var/lib/axonwall/home /home               none     bind                             0       0
 FSTAB_EOF
 
+# The fstab bind-mounts /var/lib/axonwall/home onto /home, so the source
+# must already exist inside the data partition at first boot: a failed
+# fstab mount (no nofail) fails local-fs.target and drops the box to
+# emergency mode before Debian firstboot (which creates the directory
+# far too late) ever runs.
+mkdir -p "${TARGET}/var/lib/axonwall/home"
+
 # Set firstboot marker
 touch "${TARGET}/etc/axonwall/.firstboot"
+
+# Slot B ships as an empty formatted filesystem (see the note below the
+# sanitize step): storing the rootfs twice pushed the image past GitHub's
+# 2 GiB release asset limit. Firstboot populates B from the booted slot
+# once, then consumes this marker; installer (d-i) images populate B at
+# install time and never carry it.
+touch "${TARGET}/etc/axonwall/.ab-clone-pending"
 
 # Configure cloud-init datasource
 cat << 'CFG_EOF' > "${TARGET}/etc/cloud/cloud.cfg.d/90_axonwall.cfg"
@@ -173,10 +188,13 @@ for svc in cloud-init-local.service cloud-init.service cloud-config.service clou
   ln -sf "/lib/systemd/system/${svc}" "${TARGET}/etc/systemd/system/multi-user.target.wants/${svc}" 2>/dev/null || true
 done
 
-# Ensure axonwall services are enabled
-for svc in axonwalld.service axonwall-firstboot.service axonwall-controller.service axonwall-ui.service headscale.service nftables.service ssh.service; do
-  ln -sf "/etc/systemd/system/${svc}" "${TARGET}/etc/systemd/system/multi-user.target.wants/${svc}" 2>/dev/null || \
-  ln -sf "/lib/systemd/system/${svc}" "${TARGET}/etc/systemd/system/multi-user.target.wants/${svc}" 2>/dev/null || true
+# Ensure axonwall services are enabled (do not enable stock nftables.service which races axonwalld)
+for svc in axonwalld.service axonwall-firstboot.service axonwall-controller.service axonwall-ui.service headscale.service ssh.service; do
+  if [[ -f "${TARGET}/etc/systemd/system/${svc}" ]]; then
+    ln -sf "/etc/systemd/system/${svc}" "${TARGET}/etc/systemd/system/multi-user.target.wants/${svc}" 2>/dev/null || true
+  elif [[ -f "${TARGET}/lib/systemd/system/${svc}" || -f "${TARGET}/usr/lib/systemd/system/${svc}" ]]; then
+    ln -sf "/lib/systemd/system/${svc}" "${TARGET}/etc/systemd/system/multi-user.target.wants/${svc}" 2>/dev/null || true
+  fi
 done
 
 # Install GRUB bootloader for both BIOS and UEFI
@@ -192,6 +210,13 @@ chroot "${TARGET}" grub-install --target=x86_64-efi --efi-directory=/boot/efi --
 # Install GRUB for Legacy BIOS
 chroot "${TARGET}" grub-install --target=i386-pc --recheck "${LOOP_DEV}" 2>/dev/null || true
 
+# Configure GRUB theme & fonts
+mkdir -p "${TARGET}/boot/grub/themes/axonwall"
+if [[ -f "${TARGET}/usr/share/grub/unicode.pf2" ]]; then
+  cp -n "${TARGET}/usr/share/grub/unicode.pf2" "${TARGET}/boot/grub/unicode.pf2" 2>/dev/null || true
+  cp -n "${TARGET}/usr/share/grub/unicode.pf2" "${TARGET}/boot/grub/themes/axonwall/unicode.pf2" 2>/dev/null || true
+fi
+
 # Update GRUB configuration
 chroot "${TARGET}" update-grub 2>/dev/null || true
 
@@ -205,6 +230,19 @@ rm -rf "${TARGET}/tmp/"* "${TARGET}/var/tmp/"*
 
 # Unmount target mounts
 umount "${TARGET}/sys" "${TARGET}/proc" "${TARGET}/dev/pts" "${TARGET}/dev"
+
+# Slot B ships EMPTY: it is formatted above (mkfs.ext4, label axon_root_b)
+# and left unpopulated. The batch-3 fix cloned Slot A to Slot B here so a
+# watchdog fallback would find a bootable standby, but that doubled the
+# image (1.17 GB -> 2.34 GB) and pushed it past GitHub's 2 GiB release
+# asset limit. The clone now happens on the appliance itself: firstboot
+# (axonwall-firstboot, step 1.1) replicates the booted slot to the
+# standby slot once, gated by the .ab-clone-pending marker written above,
+# mirroring the d-i path (10axonwall-ab-setup) which replicates A to B at
+# install time. Until that first-boot clone completes, a watchdog fallback
+# to B finds an empty root -- the same window the d-i path already accepts
+# between install and first boot, and far narrower than shipping B empty
+# with no clone at all.
 umount "${TARGET}/boot/efi" "${TARGET}/var/lib/axonwall" "${TARGET}"
 losetup -d "${LOOP_DEV}"
 LOOP_DEV=""

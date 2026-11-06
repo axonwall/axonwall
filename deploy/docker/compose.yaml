@@ -46,7 +46,7 @@ services:
     container_name: axonwall-ldap
     restart: unless-stopped
     ports:
-      - "389:389"
+      - "127.0.0.1:389:389"
     environment:
       - LDAP_ORGANISATION=Axonwall
       - LDAP_DOMAIN=axonwall.internal
@@ -56,11 +56,11 @@ services:
       - openldap_config:/etc/ldap/slapd.d
 
   supabase-db:
-    image: supabase/postgres:17.11.0.006@sha256:c141fd17ac6a76c4323e90b3aee8ff1a23d2e89e547c2b963cfadc309c079cc2
+    image: supabase/postgres:17.11.0.007@sha256:b0463b9ab930a3535478d529b915d37def49d5a8fb0cb1927929e96af992b519
     container_name: axonwall-supabase
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       - POSTGRES_PASSWORD=postgrespassword
       - POSTGRES_DB=postgres
@@ -68,11 +68,11 @@ services:
       - supabase_data:/var/lib/postgresql/data
 
   victoriametrics:
-    image: victoriametrics/victoria-metrics:v1.154.1@sha256:c7884f32920dd45a9d86542a717227e63af03e060e53bbf8031e6e6fd0e1e05d
+    image: victoriametrics/victoria-metrics:v1.155.0@sha256:f60dc268b54ecf87f6e09d740c2b732838aa9193090cc741417c9f6386a130df
     container_name: axonwall-vm
     restart: unless-stopped
     ports:
-      - "8428:8428"
+      - "127.0.0.1:8428:8428"
     command:
       - "-retentionPeriod=30d"
       - "-storageDataPath=/vm-data"
@@ -84,7 +84,7 @@ services:
     container_name: axonwall-vl
     restart: unless-stopped
     ports:
-      - "9428:9428"
+      - "127.0.0.1:9428:9428"
     command:
       - "-retentionPeriod=14d"
       - "-storageDataPath=/vl-data"

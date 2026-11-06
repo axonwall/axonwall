@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,15 +10,20 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
+
+// VirtSpecsPath is the persistent file storing compiled VM specifications across daemon restarts.
+var VirtSpecsPath = "/var/lib/axonwall/virt-specs.json"
 
 type VMStatus struct {
 	VMID          int    `json:"vmid"`
@@ -73,15 +80,21 @@ type VirtManager struct {
 }
 
 type CompiledVmSpec struct {
-	VMID      int      `json:"vmid"`
-	Name      string   `json:"name"`
-	Binary    string   `json:"binary"`
-	Args      []string `json:"args"`
-	Disks     []VmDisk `json:"disks"`
-	Cores     int      `json:"cores"`
-	MemoryMb  int      `json:"memoryMb"`
-	CloudInit *CloudInitSpec
+	VMID      int               `json:"vmid"`
+	Name      string            `json:"name"`
+	Binary    string            `json:"binary"`
+	Args      []string          `json:"args"`
+	Disks     []VmDisk          `json:"disks"`
+	Cores     int               `json:"cores"`
+	MemoryMb  int               `json:"memoryMb"`
+	CloudInit *CloudInitSpec    `json:"cloudInit,omitempty"`
+	Autostart bool              `json:"autostart,omitempty"`
+	Bridges   map[string]string `json:"bridges,omitempty"`
+	FwCfg     map[string]string `json:"fwCfg,omitempty"`
 }
+
+// VMSpec is an alias for CompiledVmSpec.
+type VMSpec = CompiledVmSpec
 
 type VmDisk struct {
 	Name   string `json:"name"`
@@ -98,6 +111,9 @@ type CloudInitSpec struct {
 	Gateway       string   `json:"gateway"`
 	Nameservers   []string `json:"nameservers"`
 	CustomPayload string   `json:"customPayload"`
+	UserData      string   `json:"userData,omitempty"`
+	MetaData      string   `json:"metaData,omitempty"`
+	NetworkConfig string   `json:"networkConfig,omitempty"`
 }
 
 type CompiledCtSpec struct {
@@ -117,12 +133,13 @@ func NewVirtManager(taskMgr *TaskManager, nasMgr *NasManager) *VirtManager {
 	_ = os.MkdirAll("/run/axonwall/pids", 0755)
 	_ = os.MkdirAll("/run/axonwall/qga", 0755)
 	_ = os.MkdirAll("/run/axonwall/lxc", 0755)
+	_ = os.MkdirAll("/run/axonwall/fwcfg", 0700)
 	_ = os.MkdirAll("/var/lib/axonwall/nvram", 0755)
 	_ = os.MkdirAll("/var/lib/axonwall/cloudinit", 0755)
 	_ = os.MkdirAll("/var/lib/axonwall/isos", 0755)
 	_ = os.MkdirAll("/var/lib/axonwall/backups", 0755)
 
-	return &VirtManager{
+	m := &VirtManager{
 		taskMgr:      taskMgr,
 		nasMgr:       nasMgr,
 		vmSpecs:      make(map[int]CompiledVmSpec),
@@ -130,13 +147,226 @@ func NewVirtManager(taskMgr *TaskManager, nasMgr *NasManager) *VirtManager {
 		vmStartTimes: make(map[int]int64),
 		defaultPool:  "tank",
 	}
+	m.loadPersistedSpecs()
+	return m
 }
 
-// RegisterVMSpec stores or updates the compiled specification for a VM
+func (m *VirtManager) savePersistedSpecsLocked() {
+	if VirtSpecsPath == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(VirtSpecsPath), 0755)
+	data, err := json.MarshalIndent(m.vmSpecs, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(VirtSpecsPath, data, 0600)
+}
+
+func (m *VirtManager) loadPersistedSpecs() {
+	if VirtSpecsPath == "" {
+		return
+	}
+	data, err := os.ReadFile(VirtSpecsPath)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	var loaded map[int]CompiledVmSpec
+	if err := json.Unmarshal(data, &loaded); err == nil && loaded != nil {
+		m.mu.Lock()
+		for id, spec := range loaded {
+			m.vmSpecs[id] = spec
+		}
+		m.mu.Unlock()
+		return
+	}
+	var list []CompiledVmSpec
+	if err := json.Unmarshal(data, &list); err == nil {
+		m.mu.Lock()
+		for _, spec := range list {
+			m.vmSpecs[spec.VMID] = spec
+		}
+		m.mu.Unlock()
+	}
+}
+
+func validateSafeQemuArgs(args []string) error {
+	disallowedFlags := map[string]bool{
+		"-gdb": true, "-s": true, "-plugin": true, "-virtfs": true, "-fsdev": true,
+		"-fw_cfg": true, "-D": true, "-pidfile": true, "-loadvm": true, "-incoming": true,
+		"-chroot": true, "-run-with": true, "-semihosting-config": true,
+	}
+	for _, arg := range args {
+		trimmed := strings.TrimSpace(arg)
+		if disallowedFlags[trimmed] {
+			return fmt.Errorf("disallowed QEMU flag: %s", trimmed)
+		}
+		for _, part := range strings.Split(trimmed, ",") {
+			if strings.HasPrefix(part, "script=") && part != "script=no" {
+				return fmt.Errorf("disallowed QEMU netdev script parameter: %s", part)
+			}
+			if strings.HasPrefix(part, "downscript=") && part != "downscript=no" {
+				return fmt.Errorf("disallowed QEMU netdev downscript parameter: %s", part)
+			}
+		}
+	}
+	return nil
+}
+
+// RegisterVMSpec stores or updates the compiled specification for a VM and persists to disk.
 func (m *VirtManager) RegisterVMSpec(spec CompiledVmSpec) {
+	switch spec.Binary {
+	case "", "qemu-system-x86_64", "/usr/bin/qemu-system-x86_64":
+		spec.Binary = "/usr/bin/qemu-system-x86_64"
+	case "qemu-system-aarch64", "/usr/bin/qemu-system-aarch64":
+		spec.Binary = "/usr/bin/qemu-system-aarch64"
+	default:
+		return
+	}
+	if err := validateSafeQemuArgs(spec.Args); err != nil {
+		return
+	}
+	for _, disk := range spec.Disks {
+		if disk.Pool != "" && !validZfsPoolName(disk.Pool) {
+			return
+		}
+		if disk.Zvol != "" && !validZfsPath(disk.Zvol, true) {
+			return
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.vmSpecs[spec.VMID] = spec
+	m.savePersistedSpecsLocked()
+}
+
+// UnregisterVMSpec removes a VM specification and updates persisted state.
+func (m *VirtManager) UnregisterVMSpec(vmid int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.vmSpecs, vmid)
+	m.savePersistedSpecsLocked()
+}
+
+// AutostartAll starts all registered VMs with Autostart: true, booting any "edge" VM first.
+func (m *VirtManager) AutostartAll() {
+	m.mu.RLock()
+	var specs []CompiledVmSpec
+	for _, s := range m.vmSpecs {
+		if s.Autostart {
+			specs = append(specs, s)
+		}
+	}
+	m.mu.RUnlock()
+
+	isEdge := func(s CompiledVmSpec) bool {
+		nameLower := strings.ToLower(s.Name)
+		return nameLower == "edge" || strings.HasPrefix(nameLower, "edge-") || strings.Contains(nameLower, "edge")
+	}
+
+	sort.Slice(specs, func(i, j int) bool {
+		ei := isEdge(specs[i])
+		ej := isEdge(specs[j])
+		if ei != ej {
+			return ei
+		}
+		return specs[i].VMID < specs[j].VMID
+	})
+
+	for _, s := range specs {
+		_, _ = m.StartVM(s.VMID, "system@autostart")
+	}
+}
+
+func extractTapDevicesFromArgs(args []string) []string {
+	var taps []string
+	seen := make(map[string]bool)
+	for _, arg := range args {
+		for _, part := range strings.Split(arg, ",") {
+			if strings.HasPrefix(part, "ifname=") {
+				tap := strings.TrimSpace(strings.TrimPrefix(part, "ifname="))
+				if tap != "" && ValidNetdevName(tap) && !seen[tap] {
+					seen[tap] = true
+					taps = append(taps, tap)
+				}
+			}
+		}
+	}
+	return taps
+}
+
+func ensureDaemonizeArg(args []string) []string {
+	for _, a := range args {
+		if a == "-daemonize" {
+			return args
+		}
+	}
+	out := make([]string, len(args), len(args)+1)
+	copy(out, args)
+	return append(out, "-daemonize")
+}
+
+func ensurePidFileArg(args []string, pidFile string) []string {
+	for _, a := range args {
+		if a == "-pidfile" {
+			return args
+		}
+	}
+	out := make([]string, len(args), len(args)+2)
+	copy(out, args)
+	return append(out, "-pidfile", pidFile)
+}
+
+func ensureOvmfNvram(vmid int, args []string) {
+	needsNvram := false
+	nvramPath := fmt.Sprintf("/var/lib/axonwall/nvram/vm-%d.fd", vmid)
+	for _, a := range args {
+		if strings.Contains(a, "/var/lib/axonwall/nvram/") || strings.Contains(a, "OVMF") {
+			needsNvram = true
+			for _, part := range strings.Split(a, ",") {
+				if strings.HasPrefix(part, "file=/var/lib/axonwall/nvram/") {
+					p := strings.TrimPrefix(part, "file=")
+					if filepath.Clean(p) == p {
+						nvramPath = p
+					}
+				}
+			}
+		}
+	}
+	if !needsNvram {
+		return
+	}
+	if _, err := os.Stat(nvramPath); err == nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(nvramPath), 0755)
+	for _, src := range []string{"/usr/share/OVMF/OVMF_VARS_4M.fd", "/usr/share/OVMF/OVMF_VARS.fd"} {
+		if data, err := os.ReadFile(src); err == nil && len(data) > 0 {
+			_ = os.WriteFile(nvramPath, data, 0600)
+			return
+		}
+	}
+}
+
+func sanitizeCloudInitScalar(s string) string {
+	cleaned := strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(strings.TrimSpace(s))
+	return strconv.Quote(cleaned)
+}
+
+func writeFwCfgFiles(fwCfg map[string]string) error {
+	for rawPath, content := range fwCfg {
+		cleanPath := filepath.Clean(strings.TrimSpace(rawPath))
+		if !strings.HasPrefix(cleanPath, "/run/axonwall/") && !strings.HasPrefix(cleanPath, "/var/lib/axonwall/cloudinit/") {
+			return fmt.Errorf("fw_cfg file path %q is outside permitted directories (/run/axonwall/, /var/lib/axonwall/cloudinit/)", cleanPath)
+		}
+		if err := os.MkdirAll(filepath.Dir(cleanPath), 0700); err != nil {
+			return fmt.Errorf("failed to create fw_cfg directory for %s: %w", cleanPath, err)
+		}
+		if err := os.WriteFile(cleanPath, []byte(content), 0600); err != nil {
+			return fmt.Errorf("failed to write fw_cfg file %s: %w", cleanPath, err)
+		}
+	}
+	return nil
 }
 
 // RegisterCTSpec stores or updates the compiled specification for an LXC container
@@ -175,18 +405,30 @@ func SendQMPCommand(socketPath string, command string, args map[string]any) (map
 	defer conn.Close()
 
 	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+	reader := bufio.NewReader(conn)
 
-	buf := make([]byte, 4096)
-	// Read initial QMP greeting banner
-	_, _ = conn.Read(buf)
+	// Read initial QMP greeting banner line
+	_, _ = reader.ReadString('\n')
 
 	// Send qmp_capabilities handshake
 	handshake := []byte(`{"execute":"qmp_capabilities"}` + "\n")
 	if _, err := conn.Write(handshake); err != nil {
 		return nil, fmt.Errorf("qmp handshake write failed: %v", err)
 	}
-	// Read handshake response
-	_, _ = conn.Read(buf)
+	// Read handshake response, skipping any asynchronous QMP event lines
+	for i := 0; i < 8; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			break
+		}
+		var msg map[string]any
+		if json.Unmarshal([]byte(line), &msg) == nil {
+			if _, isEvent := msg["event"]; isEvent {
+				continue
+			}
+		}
+		break
+	}
 
 	reqObj := map[string]any{
 		"execute": command,
@@ -201,16 +443,21 @@ func SendQMPCommand(socketPath string, command string, args map[string]any) (map
 		return nil, fmt.Errorf("qmp command write failed: %v", err)
 	}
 
-	n, err := conn.Read(buf)
-	if err != nil {
-		return nil, fmt.Errorf("qmp command read failed: %v", err)
+	for i := 0; i < 16; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil && len(line) == 0 {
+			return nil, fmt.Errorf("qmp command read failed: %v", err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			return map[string]any{"raw": strings.TrimSpace(line)}, nil
+		}
+		if _, isEvent := resp["event"]; isEvent {
+			continue
+		}
+		return resp, nil
 	}
-
-	var resp map[string]any
-	if err := json.Unmarshal(buf[:n], &resp); err != nil {
-		return map[string]any{"raw": string(buf[:n])}, nil
-	}
-	return resp, nil
+	return nil, fmt.Errorf("qmp command read exceeded event limit")
 }
 
 // StartVM provisions required ZVOLs, Cloud-Init ISO, and launches QEMU process
@@ -234,7 +481,6 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 				"-cpu", "host",
 				"-smp", "2",
 				"-m", "2048",
-				"-pidfile", fmt.Sprintf("/run/axonwall/pids/vm-%d.pid", vmid),
 				"-chardev", fmt.Sprintf("socket,id=qmp,path=/run/axonwall/qmp/vm-%d.sock,server=on,wait=off", vmid),
 				"-mon", "chardev=qmp,mode=control",
 				"-chardev", fmt.Sprintf("socket,id=serial0,path=/run/axonwall/serial/vm-%d.sock,server=on,wait=off", vmid),
@@ -260,9 +506,15 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 			if pool == "" {
 				pool = m.defaultPool
 			}
+			if !validZfsPoolName(pool) {
+				return fmt.Errorf("invalid ZFS pool name: %s", pool)
+			}
 			zvolName := disk.Zvol
 			if zvolName == "" {
 				zvolName = fmt.Sprintf("%s/vms/vm-%d-disk-%d", pool, vmid, idx)
+			}
+			if !validZfsPath(zvolName, true) {
+				return fmt.Errorf("invalid ZFS zvol path: %s", zvolName)
 			}
 			devPath := fmt.Sprintf("/dev/zvol/%s", zvolName)
 
@@ -284,31 +536,52 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 
 		// 2. Prepare Cloud-Init ISO if configured
 		if spec.CloudInit != nil {
-			ciDir := fmt.Sprintf("/tmp/axonwall-ci-vm-%d", vmid)
+			_ = os.MkdirAll("/run/axonwall", 0750)
+			ciDir := fmt.Sprintf("/run/axonwall/ci-vm-%d", vmid)
 			_ = os.MkdirAll(ciDir, 0700)
 			defer os.RemoveAll(ciDir)
 
-			metaYaml := fmt.Sprintf("instance-id: vm-%d\nlocal-hostname: %s\n", vmid, spec.Name)
+			metaYaml := spec.CloudInit.MetaData
+			if metaYaml == "" {
+				metaYaml = fmt.Sprintf("instance-id: vm-%d\nlocal-hostname: %s\n", vmid, sanitizeCloudInitScalar(spec.Name))
+			}
 			_ = os.WriteFile(filepath.Join(ciDir, "meta-data"), []byte(metaYaml), 0644)
 
-			userYaml := fmt.Sprintf("#cloud-config\nhostname: %s\nmanage_etc_hosts: true\nusers:\n  - name: %s\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    shell: /bin/bash\n",
-				spec.Name, spec.CloudInit.User)
-			if spec.CloudInit.Password != "" {
-				userYaml += fmt.Sprintf("    plain_text_passwd: %s\n    lock_passwd: false\n", spec.CloudInit.Password)
-			}
-			if len(spec.CloudInit.SshKeys) > 0 {
-				userYaml += "    ssh_authorized_keys:\n"
-				for _, k := range spec.CloudInit.SshKeys {
-					userYaml += fmt.Sprintf("      - %s\n", strings.TrimSpace(k))
+			var userYaml string
+			if spec.CloudInit.UserData != "" {
+				userYaml = spec.CloudInit.UserData
+			} else {
+				ciUser := spec.CloudInit.User
+				if strings.TrimSpace(ciUser) == "" {
+					ciUser = "axonwall"
+				}
+				userYaml = fmt.Sprintf("#cloud-config\nhostname: %s\nmanage_etc_hosts: true\nusers:\n  - name: %s\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    shell: /bin/bash\n",
+					sanitizeCloudInitScalar(spec.Name), sanitizeCloudInitScalar(ciUser))
+				if spec.CloudInit.Password != "" {
+					userYaml += fmt.Sprintf("    plain_text_passwd: %s\n    lock_passwd: false\n", sanitizeCloudInitScalar(spec.CloudInit.Password))
+				}
+				if len(spec.CloudInit.SshKeys) > 0 {
+					userYaml += "    ssh_authorized_keys:\n"
+					for _, k := range spec.CloudInit.SshKeys {
+						if trimmedKey := strings.TrimSpace(k); trimmedKey != "" {
+							userYaml += fmt.Sprintf("      - %s\n", sanitizeCloudInitScalar(trimmedKey))
+						}
+					}
+				}
+				if spec.CloudInit.CustomPayload != "" {
+					userYaml += "\n" + spec.CloudInit.CustomPayload + "\n"
 				}
 			}
 			_ = os.WriteFile(filepath.Join(ciDir, "user-data"), []byte(userYaml), 0644)
 
-			netYaml := "version: 2\nethernets:\n  eth0:\n    dhcp4: true\n"
-			if spec.CloudInit.IpConfig != "dhcp" && spec.CloudInit.IpConfig != "" {
-				netYaml = fmt.Sprintf("version: 2\nethernets:\n  eth0:\n    dhcp4: false\n    addresses: [%s]\n", spec.CloudInit.IpConfig)
-				if spec.CloudInit.Gateway != "" {
-					netYaml += fmt.Sprintf("    gateway4: %s\n", spec.CloudInit.Gateway)
+			netYaml := spec.CloudInit.NetworkConfig
+			if netYaml == "" {
+				netYaml = "version: 2\nethernets:\n  eth0:\n    dhcp4: true\n"
+				if spec.CloudInit.IpConfig != "dhcp" && spec.CloudInit.IpConfig != "" {
+					netYaml = fmt.Sprintf("version: 2\nethernets:\n  eth0:\n    dhcp4: false\n    addresses: [%s]\n", sanitizeCloudInitScalar(spec.CloudInit.IpConfig))
+					if spec.CloudInit.Gateway != "" {
+						netYaml += fmt.Sprintf("    gateway4: %s\n", sanitizeCloudInitScalar(spec.CloudInit.Gateway))
+					}
 				}
 			}
 			_ = os.WriteFile(filepath.Join(ciDir, "network-config"), []byte(netYaml), 0644)
@@ -327,6 +600,17 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 			}
 		}
 
+		// 2b. Write fw_cfg files if present (with 0600 permissions)
+		if len(spec.FwCfg) > 0 {
+			if err := writeFwCfgFiles(spec.FwCfg); err != nil {
+				logger("Failed to write fw_cfg files: %v", err)
+				return err
+			}
+		}
+
+		// 2c. Initialize OVMF NVRAM if needed
+		ensureOvmfNvram(vmid, spec.Args)
+
 		// 3. Clear stale sockets
 		_ = os.Remove(fmt.Sprintf("/run/axonwall/qmp/vm-%d.sock", vmid))
 		_ = os.Remove(fmt.Sprintf("/run/axonwall/vnc/vm-%d.sock", vmid))
@@ -335,15 +619,49 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 
 		// 4. Launch QEMU daemon
 		binary := spec.Binary
-		if binary == "" {
-			binary = "qemu-system-x86_64"
+		switch binary {
+		case "", "qemu-system-x86_64", "/usr/bin/qemu-system-x86_64":
+			binary = "/usr/bin/qemu-system-x86_64"
+		case "qemu-system-aarch64", "/usr/bin/qemu-system-aarch64":
+			binary = "/usr/bin/qemu-system-aarch64"
+		default:
+			return fmt.Errorf("disallowed QEMU binary: %s", binary)
 		}
 
-		logger("Executing %s with %d arguments...", binary, len(spec.Args))
-		cmd := exec.Command(binary, spec.Args...)
+		if err := validateSafeQemuArgs(spec.Args); err != nil {
+			return err
+		}
+		qemuArgs := ensurePidFileArg(ensureDaemonizeArg(spec.Args), pidFile)
+		logger("Executing %s with %d arguments...", binary, len(qemuArgs))
+		cmd := exec.Command(binary, qemuArgs...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			logger("QEMU launch error: %s (%v)", string(out), err)
 			return fmt.Errorf("qemu failed: %s (%v)", string(out), err)
+		}
+
+		// 4b. Attach TAP interfaces to their target host bridges
+		for _, tapDev := range extractTapDevicesFromArgs(qemuArgs) {
+			bridgeName := ""
+			if spec.Bridges != nil {
+				bridgeName = strings.TrimSpace(spec.Bridges[tapDev])
+			}
+			if bridgeName == "" {
+				if strings.Contains(tapDev, "wan") {
+					bridgeName = "br-wan"
+				} else {
+					bridgeName = "br-lan"
+				}
+			}
+			if err := AttachTapToBridge(tapDev, bridgeName, 0); err != nil {
+				// Fallback to br0 if br-lan does not exist yet
+				if bridgeName == "br-lan" {
+					_ = AttachTapToBridge(tapDev, "br0", 0)
+				} else {
+					logger("Warning: failed to attach tap %s to bridge %s: %v", tapDev, bridgeName, err)
+				}
+			} else {
+				logger("Attached tap %s to bridge %s.", tapDev, bridgeName)
+			}
 		}
 
 		// Wait briefly and verify QMP socket
@@ -579,6 +897,9 @@ func (m *VirtManager) ListISOs(pool string) []ISOInfo {
 	if pool == "" {
 		pool = m.defaultPool
 	}
+	if !validZfsPoolName(pool) {
+		return []ISOInfo{}
+	}
 
 	dirs := []string{
 		fmt.Sprintf("/mnt/%s/isos", pool),
@@ -621,11 +942,49 @@ func (m *VirtManager) ListISOs(pool string) []ISOInfo {
 	return result
 }
 
-// DownloadISO streams an ISO from a URL into the storage pool
-func (m *VirtManager) DownloadISO(url, filename, pool, expectedSha256, user string) (string, error) {
+// DeleteISO safely deletes an ISO or disk image from the specified storage pool.
+func (m *VirtManager) DeleteISO(pool, filename string) error {
 	if pool == "" {
 		pool = m.defaultPool
 	}
+	if !validZfsPoolName(pool) {
+		return fmt.Errorf("invalid ZFS pool name: %s", pool)
+	}
+	safeName := filepath.Base(strings.TrimSpace(filename))
+	if safeName == "" || safeName == "." || safeName == ".." || (!strings.HasSuffix(safeName, ".iso") && !strings.HasSuffix(safeName, ".img")) {
+		return fmt.Errorf("invalid ISO filename: %s", filename)
+	}
+	for _, dir := range []string{fmt.Sprintf("/mnt/%s/isos", pool), "/var/lib/axonwall/isos"} {
+		candidate := filepath.Join(dir, safeName)
+		if info, err := os.Lstat(candidate); err == nil && !info.IsDir() {
+			return os.Remove(candidate)
+		}
+	}
+	return fmt.Errorf("ISO %s not found in pool %s", safeName, pool)
+}
+
+// DownloadISO streams an ISO from a URL into the storage pool
+func (m *VirtManager) DownloadISO(rawURL, filename, pool, expectedSha256, user string) (string, error) {
+	if pool == "" {
+		pool = m.defaultPool
+	}
+	if !validZfsPoolName(pool) {
+		return "", fmt.Errorf("invalid ZFS pool name: %s", pool)
+	}
+	parsedURL, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		return "", fmt.Errorf("invalid ISO download URL: must be http or https")
+	}
+	hostOnly := parsedURL.Hostname()
+	if strings.EqualFold(hostOnly, "localhost") {
+		return "", fmt.Errorf("disallowed loopback ISO download host")
+	}
+	if ip := net.ParseIP(hostOnly); ip != nil {
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() || ip.IsMulticast() || ip.IsUnspecified() {
+			return "", fmt.Errorf("disallowed loopback, private, or link-local ISO download IP: %s", hostOnly)
+		}
+	}
+
 	targetDir := fmt.Sprintf("/mnt/%s/isos", pool)
 	_ = os.MkdirAll(targetDir, 0755)
 
@@ -636,9 +995,51 @@ func (m *VirtManager) DownloadISO(url, filename, pool, expectedSha256, user stri
 	destPath := filepath.Join(targetDir, safeName)
 
 	upid := m.taskMgr.StartTask("isodownload", safeName, user, func(logger func(format string, args ...any)) error {
-		logger("Downloading ISO from %s to %s...", url, destPath)
+		logger("Downloading ISO from %s to %s...", rawURL, destPath)
 
-		resp, err := http.Get(url)
+		dialer := &net.Dialer{Timeout: 15 * time.Second}
+		transport := &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				h, p, splitErr := net.SplitHostPort(addr)
+				if splitErr != nil {
+					return nil, splitErr
+				}
+				ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, h)
+				if lookupErr != nil || len(ips) == 0 {
+					return nil, fmt.Errorf("failed to resolve host %s: %v", h, lookupErr)
+				}
+				for _, ipAddr := range ips {
+					ip := ipAddr.IP
+					if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() || ip.IsMulticast() || ip.IsUnspecified() {
+						return nil, fmt.Errorf("disallowed resolved target IP %s for %s", ip.String(), h)
+					}
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), p))
+			},
+		}
+		client := &http.Client{
+			Timeout:   30 * time.Minute,
+			Transport: transport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return fmt.Errorf("too many redirects")
+				}
+				if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+					return fmt.Errorf("disallowed redirect scheme: %s", req.URL.Scheme)
+				}
+				rh := req.URL.Hostname()
+				if strings.EqualFold(rh, "localhost") {
+					return fmt.Errorf("disallowed redirect to localhost")
+				}
+				if rip := net.ParseIP(rh); rip != nil {
+					if rip.IsLoopback() || rip.IsLinkLocalUnicast() || rip.IsLinkLocalMulticast() || rip.IsPrivate() || rip.IsMulticast() || rip.IsUnspecified() {
+						return fmt.Errorf("disallowed redirect target IP: %s", rh)
+					}
+				}
+				return nil
+			},
+		}
+		resp, err := client.Get(rawURL)
 		if err != nil {
 			logger("HTTP request error: %v", err)
 			return err
@@ -650,7 +1051,14 @@ func (m *VirtManager) DownloadISO(url, filename, pool, expectedSha256, user stri
 			return fmt.Errorf("http error: %s", resp.Status)
 		}
 
-		outFile, err := os.Create(destPath + ".tmp")
+		tmpPath := destPath + ".tmp"
+		if fi, lerr := os.Lstat(tmpPath); lerr == nil {
+			if (fi.Mode() & os.ModeSymlink) != 0 {
+				return fmt.Errorf("refusing symlink temporary path: %s", tmpPath)
+			}
+			_ = os.Remove(tmpPath)
+		}
+		outFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0640)
 		if err != nil {
 			logger("File creation error: %v", err)
 			return err
@@ -664,9 +1072,10 @@ func (m *VirtManager) DownloadISO(url, filename, pool, expectedSha256, user stri
 		buf := make([]byte, 65536)
 		var downloaded int64
 		lastLog := time.Now()
+		limitedBody := io.LimitReader(resp.Body, 16*1024*1024*1024)
 
 		for {
-			n, rErr := resp.Body.Read(buf)
+			n, rErr := limitedBody.Read(buf)
 			if n > 0 {
 				_, wErr := writer.Write(buf[:n])
 				if wErr != nil {
@@ -717,6 +1126,12 @@ func (m *VirtManager) RunBackup(targetType string, targetID int, pool string, de
 	if pool == "" {
 		pool = m.defaultPool
 	}
+	if !validZfsPoolName(pool) {
+		return "", fmt.Errorf("invalid ZFS pool name: %s", pool)
+	}
+	if targetType != "vm" && targetType != "lxc" {
+		return "", fmt.Errorf("invalid backup target type '%s': must be 'vm' or 'lxc'", targetType)
+	}
 	ts := time.Now().Format("20060102-150405")
 	snapName := fmt.Sprintf("backup-%s", ts)
 
@@ -740,7 +1155,7 @@ func (m *VirtManager) RunBackup(targetType string, targetID int, pool string, de
 			}
 
 			logger("Streaming snapshot to compressed archive %s...", archivePath)
-			sendCmd := fmt.Sprintf("zfs send %s | zstd -3 > %s", snapFull, archivePath)
+			sendCmd := fmt.Sprintf("set -o pipefail; zfs send %s | zstd -3 > %s", snapFull, archivePath)
 			cmdStream := exec.Command("/bin/bash", "-c", sendCmd)
 			if out, err := cmdStream.CombinedOutput(); err != nil {
 				logger("Stream error: %s (%v)", string(out), err)
@@ -758,7 +1173,7 @@ func (m *VirtManager) RunBackup(targetType string, targetID int, pool string, de
 			}
 
 			logger("Streaming container snapshot to archive %s...", archivePath)
-			sendCmd := fmt.Sprintf("zfs send %s | zstd -3 > %s", snapFull, archivePath)
+			sendCmd := fmt.Sprintf("set -o pipefail; zfs send %s | zstd -3 > %s", snapFull, archivePath)
 			cmdStream := exec.Command("/bin/bash", "-c", sendCmd)
 			if out, err := cmdStream.CombinedOutput(); err != nil {
 				logger("Stream error: %s (%v)", string(out), err)
@@ -777,6 +1192,9 @@ func (m *VirtManager) RunBackup(targetType string, targetID int, pool string, de
 func (m *VirtManager) ListBackups(pool string) []BackupRecord {
 	if pool == "" {
 		pool = m.defaultPool
+	}
+	if !validZfsPoolName(pool) {
+		return []BackupRecord{}
 	}
 	backupDir := fmt.Sprintf("/mnt/%s/backups", pool)
 	entries, err := os.ReadDir(backupDir)

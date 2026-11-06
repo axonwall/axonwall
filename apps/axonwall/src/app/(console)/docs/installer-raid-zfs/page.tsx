@@ -1,13 +1,13 @@
 import React from 'react';
 import Link from 'next/link';
-import { HardDrive, Layers, RefreshCw, CheckCircle2, ShieldAlert, Cpu, Terminal } from 'lucide-react';
+import { HardDrive, Layers, RefreshCw, CheckCircle2, ShieldAlert, Cpu, Terminal, Palette } from 'lucide-react';
 import { Callout } from '../components/Callout';
 import { CodeBlock } from '../components/CodeBlock';
 
 export const metadata = {
   title: 'Multi-Disk RAID & ZFS Partitioning Installer | Axonwall Documentation',
   description:
-    'Documentation for the Axonwall ISO and Alpine installers: mdadm RAID-1 system disk mirroring across Slot A, Slot B, Swap, and Data, plus dedicated ZFS storage partition allocation and RAID-Z topologies.',
+    'Documentation for the Axonwall ISO and Alpine installers: mdadm RAID-1 system disk mirroring across Slot A, Slot B, Swap, and Data, plus dedicated ZFS storage partition allocation, and native ZFSBootMenu Root-on-ZFS boot environments.',
 };
 
 export default function InstallerRaidZfsDocPage() {
@@ -137,11 +137,11 @@ Enter ZFS pool name [default: tank]: tank`}
       {/* Disk Partition Table Layout */}
       <section className="space-y-6 pt-6 border-t border-slate-800/80">
         <h2 className="text-2xl font-bold text-white flex items-center gap-2">
-          <Layers className="w-6 h-6 text-emerald-400" /> GPT Partition Structure (Single vs. Mirrored)
+          <Layers className="w-6 h-6 text-emerald-400" /> GPT Partition Structure (Single vs. Mirrored A/B)
         </h2>
 
         <CodeBlock
-          title="Physical Disk Partition Layout (GPT)"
+          title="Physical Disk Partition Layout (GPT) - A/B Dual-Root Mode"
           language="text"
           code={`Drive /dev/sda (and /dev/sdb if RAID-1):
 +-------------------------------------------------------------------------------+
@@ -155,6 +155,122 @@ Enter ZFS pool name [default: tank]: tank`}
 | p6   | axon_zfs_1    | Rest    | ZFS Member     | OpenZFS Storage Pool (tank) |
 +-------------------------------------------------------------------------------+`}
         />
+      </section>
+
+      {/* ZFSBootMenu (Root-on-ZFS) Mode */}
+      <section className="space-y-6 pt-6 border-t border-slate-800/80">
+        <h2 className="text-2xl font-bold text-white flex items-center gap-2">
+          <RefreshCw className="w-6 h-6 text-emerald-400" /> ZFSBootMenu Root-on-ZFS Mode (v3.1.x)
+        </h2>
+        <p className="text-sm text-slate-300 leading-relaxed">
+          As an alternative to traditional ext4 A/B dual-root slots, Axonwall provides native{' '}
+          <strong className="text-white">ZFSBootMenu (ZBM)</strong> support (<code className="text-emerald-400 font-mono">installMode: "zbm"</code>). 
+          Under ZBM, the entire operating system boots directly from an OpenZFS root pool (<code className="text-slate-200 font-mono">zroot</code>) with native support for any zpool topology (<code className="text-slate-200">stripe</code>, <code className="text-slate-200">mirror</code>, <code className="text-slate-200">raidz1/2/3</code>, <code className="text-slate-200">draid1/2/3</code>).
+        </p>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
+            <div className="flex items-center gap-2 font-bold text-white text-base">
+              <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+              <span>Native Boot Environments (BEs)</span>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              System root datasets reside in <code className="text-slate-200 font-mono">zroot/ROOT/&lt;be_name&gt;</code>. OTA firmware updates snapshot the active BE (e.g. <code className="text-slate-200 font-mono">zroot/ROOT/axonwall-1.2.0@pre-update-v1.3.0</code>) and clone it instantaneously with zero wasted disk space into a new target BE (<code className="text-slate-200 font-mono">zroot/ROOT/axonwall-1.3.0</code>).
+            </p>
+            <ul className="text-xs text-slate-300 list-disc list-inside space-y-1">
+              <li>Instantaneous atomic updates and rollbacks</li>
+              <li>Multiple historical versions retained simultaneously</li>
+              <li>Non-root data isolated in <code className="text-slate-200 font-mono">zroot/data</code></li>
+            </ul>
+          </div>
+
+          <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
+            <div className="flex items-center gap-2 font-bold text-white text-base">
+              <ShieldAlert className="w-5 h-5 text-emerald-400" />
+              <span>Autonomous Pre-Boot Watchdog</span>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              ZFSBootMenu hooks execute before the Linux kernel is loaded. Hook <code className="text-slate-200 font-mono">20-axonwall-watchdog.sh</code> inspects <code className="text-slate-200 font-mono">org.axonwall:bootcount</code> and <code className="text-slate-200 font-mono">org.axonwall:bootlimit=3</code>.
+            </p>
+            <ul className="text-xs text-slate-300 list-disc list-inside space-y-1">
+              <li>Reverts <code className="text-slate-200 font-mono">bootfs</code> to <code className="text-slate-200 font-mono">org.axonwall:fallback_be</code> on 3 failures</li>
+              <li>Autonomous promotion (<code className="text-slate-200 font-mono">zfs promote</code>) upon verified daemon quorum</li>
+              <li>Full Web Console UI under <strong>System &gt; Updates</strong> for snapshot, clone, and activation</li>
+            </ul>
+          </div>
+        </div>
+
+        <CodeBlock
+          title="Physical Disk Partition Layout (GPT) - ZFSBootMenu Mode"
+          language="text"
+          code={`Physical Disks (Single, Mirror, RAID-Z, or dRAID pool):
++-------------------------------------------------------------------------------+
+| Part | Label         | Size    | Filesystem     | Purpose                     |
++-------------------------------------------------------------------------------+
+| p1   | EFI System    | 1024 MB | FAT32 (vfat)   | UEFI ESP: EFI/ZBM/VMLINUZ.EFI|
+| p2   | axon_swap     | 4 GB    | swap           | Linux Kernel Swap (Optional)|
+| p3   | axon_zbm_root | Rest    | OpenZFS VDEV   | zroot (Root Pool VDEV member)|
++-------------------------------------------------------------------------------+
+
+Dataset Hierarchy:
+zroot
+├── ROOT
+│   ├── axonwall-1.2.0          (mountpoint=/, org.zfsbootmenu:commandline="...")
+│   │   └── @pre-update-v1.3.0  (Point-in-time snapshot)
+│   └── axonwall-1.3.0          (mountpoint=/, clone/promoted next-boot BE)
+└── data
+    └── axonwall                (mountpoint=/var/lib/axonwall, persistent config & logs)`}
+        />
+
+        {/* ZFSBootMenu Visual Theming & Styling */}
+        <div className="space-y-4 pt-6 border-t border-slate-800/60">
+          <h3 className="text-xl font-bold text-white flex items-center gap-2">
+            <Palette className="w-5 h-5 text-emerald-400" /> ZFSBootMenu Visual Theming &amp; Console Styling
+          </h3>
+          <p className="text-sm text-slate-300 leading-relaxed">
+            Axonwall provides full visual theming for ZFSBootMenu across the UEFI GOP graphics splash screen, console typography, and terminal color palettes.
+          </p>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
+              <span className="text-xs font-semibold text-emerald-400 uppercase tracking-wider">1. Boot Splash Screen</span>
+              <p className="text-xs text-slate-400">
+                A 24-bit uncompressed Windows BMP (<code className="text-slate-200">640x480</code>) is embedded directly into the Unified Kernel Image (UKI) <code className="text-slate-200">.splash</code> section via <code className="text-slate-200">systemd-stub</code>, rendering seamlessly before kernel initialization.
+              </p>
+            </div>
+            <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
+              <span className="text-xs font-semibold text-cyan-400 uppercase tracking-wider">2. High-DPI Fonts</span>
+              <p className="text-xs text-slate-400">
+                On 4K and Retina consoles, small text is enlarged using <code className="text-slate-200">rd.vconsole.font=ter-132b</code> (32px bold Terminus) with automatic fallback (<code className="text-slate-200">zbm.autosize=1</code>).
+              </p>
+            </div>
+            <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
+              <span className="text-xs font-semibold text-sky-400 uppercase tracking-wider">3. 16-Color ANSI Palettes</span>
+              <p className="text-xs text-slate-400">
+                Early pre-boot hooks (<code className="text-slate-200">15-axonwall-theme.sh</code>) program the hardware console registers to Axonwall Cyber-Slate &amp; Emerald (<code className="text-slate-200">#090e1a / #34d399</code>) or Nord / Dracula.
+              </p>
+            </div>
+          </div>
+
+          <CodeBlock
+            title="Managing ZFSBootMenu Theme with axonwall-zbm-theme"
+            language="bash"
+            code={`# Check current theme, embedded UKI splash section, and active font
+axonwall-zbm-theme status
+
+# Set font for 4K / High-DPI displays (ter-132b, ter-v32b, ter-v28b, ter-v24b, or default)
+sudo axonwall-zbm-theme set-font ter-132b
+
+# Switch 16-color ANSI console palette (axonwall, cyber-cyan, dracula, nord, monokai)
+sudo axonwall-zbm-theme set-palette cyber-cyan
+
+# Install custom splash graphic (automatically converts PNG/JPG to uncompressed BMP)
+sudo axonwall-zbm-theme set-splash /root/custom-brand.png
+
+# Re-embed UKI .splash section and sync hooks with EFI partition
+sudo axonwall-zbm-theme apply`}
+          />
+        </div>
       </section>
     </div>
   );

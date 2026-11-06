@@ -1,6 +1,6 @@
 {
   "name": "@axonwall/lib",
-  "version": "0.11.15",
+  "version": "0.11.59",
   "private": true,
   "license": "GPL-2.0-or-later",
   "type": "module",
@@ -30,6 +30,10 @@
     "./compile/wireguard": {
       "types": "./dist/compile/wireguard/index.d.ts",
       "default": "./dist/compile/wireguard/index.js"
+    },
+    "./compile/rosenpass": {
+      "types": "./dist/compile/rosenpass/index.d.ts",
+      "default": "./dist/compile/rosenpass/index.js"
     },
     "./compile/tc": {
       "types": "./dist/compile/tc/index.d.ts",
@@ -171,9 +175,21 @@
       "types": "./dist/compile/k3s/index.d.ts",
       "default": "./dist/compile/k3s/index.js"
     },
+    "./compile/vow": {
+      "types": "./dist/compile/vow/index.d.ts",
+      "default": "./dist/compile/vow/index.js"
+    },
     "./compile/vigilante": {
       "types": "./dist/compile/vigilante/index.d.ts",
       "default": "./dist/compile/vigilante/index.js"
+    },
+    "./compile/rootkit": {
+      "types": "./dist/compile/rootkit/index.d.ts",
+      "default": "./dist/compile/rootkit/index.js"
+    },
+    "./compile/eluvix": {
+      "types": "./dist/compile/eluvix/index.d.ts",
+      "default": "./dist/compile/eluvix/index.js"
     },
     "./cloudinit": {
       "types": "./dist/cloudinit/index.d.ts",
@@ -199,7 +215,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
-    "typescript": "^5.8.2",
+    "typescript": "^7.0.2",
     "vitest": "^5.0.4"
   }
 }

@@ -1,5 +1,13 @@
-import { PluginManifestSchema, type PluginManifest, type DesiredState, type CoreCapabilities } from '../schemas/index.js';
+import { PluginManifestSchema, VowConfigSchema, VigilanteConfigSchema, HostMalwareDefenseConfigSchema, EluvixConfigSchema, type PluginManifest, type DesiredState, type CoreCapabilities } from '../schemas/index.js';
 export type { PluginManifest };
+
+export const CORE_ROLE_PLUGIN_IDS = new Set([
+  'core-firewall',
+  'core-nas',
+  'core-k3s',
+  'core-virt',
+  'core-vigilante',
+]);
 
 export const BUILTIN_PLUGINS: PluginManifest[] = [
   {
@@ -23,7 +31,7 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
   },
   {
     id: 'core-nas',
-    name: 'Axonwall TrueNAS-Grade OpenZFS Storage & Shares',
+    name: 'Axonwall Enterprise Grade OpenZFS Storage & Shares',
     version: '0.3.1',
     category: 'core_role',
     description: 'Full OpenZFS pool/vdev manager (Stripe, Mirror, RAID-Z1/2/3, dRAID), datasets, zvols, automated snapshots, real-time HA ZFS replication, and SMB/NFSv4/iSCSI/S3 sharing.',
@@ -82,8 +90,35 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     category: 'core_role',
     description: 'Autonomous Cyber Defense Operations, real-time SOAR active containment, honeynet deception mesh, embedded security data lake, PCAP forensics, eBPF lineage, and 12 modular security packages.',
     author: 'DeployCoop / Axonwall Core',
+    dependencies: ['core-k3s'],
     systemdUnits: ['axonwall-vigilante.service', 'k3s.service'],
     privileges: ['security.vigilante', 'security.soar', 'security.forensics', 'k3s.cluster', 'firewall.rules'],
+    ldapIntegration: {
+      enabledByDefault: true,
+      serviceAccountCn: 'svc-vigilante',
+      inheritApplianceRoleGroups: true,
+      envPrefix: 'VIGILANTE_LDAP_',
+      groups: [
+        {
+          cn: 'vigilante-admin',
+          gidNumber: 10230,
+          description: 'Vigilante SOC & SOAR Administrators',
+          role: 'admin',
+        },
+        {
+          cn: 'vigilante-operator',
+          gidNumber: 10231,
+          description: 'Vigilante SOC Analysts, Threat Hunters & Incident Responders',
+          role: 'operator',
+        },
+        {
+          cn: 'vigilante-readonly',
+          gidNumber: 10232,
+          description: 'Vigilante SOC Read-Only Auditors & Observers',
+          role: 'readonly',
+        },
+      ],
+    },
     nftHooks: [
       { table: 'inet axonwall', chain: 'input', priority: -10 },
       { table: 'inet axonwall', chain: 'forward', priority: -10 },
@@ -103,6 +138,11 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     author: 'HAProxy Technologies / Axonwall Core',
     systemdUnits: ['haproxy.service'],
     privileges: ['services.haproxy', 'system.certificates'],
+    packages: {
+      debian: ['haproxy'],
+      alpine: ['haproxy'],
+    },
+    cliBinaries: ['haproxy'],
     nftHooks: [
       { table: 'inet axonwall', chain: 'input', priority: 0 },
     ],
@@ -121,6 +161,25 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     author: 'Network RADIUS / Axonwall Core',
     systemdUnits: ['freeradius.service'],
     privileges: ['services.freeradius', 'system.users'],
+    packages: {
+      debian: ['freeradius', 'freeradius-ldap', 'freeradius-utils'],
+      alpine: ['freeradius', 'freeradius-ldap'],
+    },
+    cliBinaries: ['freeradius', 'radtest'],
+    ldapIntegration: {
+      enabledByDefault: true,
+      serviceAccountCn: 'svc-freeradius',
+      inheritApplianceRoleGroups: true,
+      envPrefix: 'FREERADIUS_LDAP_',
+      groups: [
+        {
+          cn: 'radius-users',
+          gidNumber: 10210,
+          description: 'FreeRADIUS 802.1X and VPN Authenticated Users',
+          role: 'operator',
+        },
+      ],
+    },
     menuEntry: {
       title: 'FreeRADIUS Server',
       path: '/services/freeradius',
@@ -136,6 +195,11 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     author: 'Net-SNMP Team / Axonwall Core',
     systemdUnits: ['snmpd.service'],
     privileges: ['system.monitoring'],
+    packages: {
+      debian: ['snmpd', 'snmp'],
+      alpine: ['net-snmp', 'net-snmp-tools'],
+    },
+    cliBinaries: ['snmpd', 'snmpwalk'],
     menuEntry: {
       title: 'SNMP Monitoring',
       path: '/services/snmp',
@@ -151,6 +215,11 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     author: 'NUT Project / Axonwall Core',
     systemdUnits: ['nut-server.service', 'nut-client.service'],
     privileges: ['system.hardware', 'system.power'],
+    packages: {
+      debian: ['nut', 'nut-server', 'nut-client'],
+      alpine: ['nut'],
+    },
+    cliBinaries: ['upsc', 'upsd', 'upsmon'],
     menuEntry: {
       title: 'UPS Battery (NUT)',
       path: '/system/ups',
@@ -166,6 +235,11 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     author: 'Juan Font / Axonwall Core',
     systemdUnits: ['headscale.service'],
     privileges: ['vpn.admin', 'network.interfaces'],
+    packages: {
+      debian: ['wireguard-tools', 'sqlite3'],
+      alpine: ['wireguard-tools', 'sqlite'],
+    },
+    cliBinaries: ['headscale', 'wg'],
     menuEntry: {
       title: 'Mesh VPN (Headscale)',
       path: '/vpn/mesh',
@@ -181,6 +255,11 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     author: 'Tailscale Inc. / Axonwall Community',
     systemdUnits: ['tailscaled.service'],
     privileges: ['vpn.tailscale', 'network.interfaces'],
+    packages: {
+      debian: ['wireguard-tools', 'ca-certificates', 'curl'],
+      alpine: ['tailscale', 'wireguard-tools'],
+    },
+    cliBinaries: ['tailscale', 'tailscaled'],
     menuEntry: {
       title: 'Tailscale Mesh',
       path: '/vpn/tailscale',
@@ -196,6 +275,11 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     author: 'ntop / Axonwall Community',
     systemdUnits: ['ntopng.service'],
     privileges: ['reporting.flows', 'system.monitoring'],
+    packages: {
+      debian: ['tcpdump', 'ethtool'],
+      alpine: ['tcpdump', 'ethtool'],
+    },
+    cliBinaries: ['ntopng', 'tcpdump'],
     menuEntry: {
       title: 'ntopng Flow Analyzer',
       path: '/reporting/ntopng',
@@ -204,18 +288,48 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
   },
   {
     id: 'cli-workstation',
-    name: 'Modern Operator Shell & Editor (ZSH, Starship & VIM)',
-    version: '1.0.0',
+    name: 'Modern Operator Shell & Editor (ZSH, Oh My Zsh, Starship, VIM & Neovim Super Configurator)',
+    version: '1.2.0',
     category: 'extension',
-    description: 'Pre-configured productivity environment with ZSH, Starship cyber-emerald prompt, live Commit-Confirm rollback indicator, VIM syntax defaults, and Tmux terminal multiplexer.',
+    defaultEnabled: true,
+    description:
+      'Enabled by default: first-class shell environment with ZSH, Oh My Zsh (https://ohmyz.sh), Starship cyber-emerald prompt, Neovim Super Configurator (axonwall-config / nui — zero-chrome Lua form TUI with full Vim motions), VIM syntax defaults, Tmux multiplexer, and deep stack autocompletions (kubectl, helm, k3s, zfs/zpool, nftables, wireguard, rosenpass, virsh, lxc, axonwallctl, axonwall-tui, axonwall-config). Can be disabled to minimize attack surface.',
     author: 'Axonwall Core',
     systemdUnits: [],
     privileges: ['system.users', 'system.hardware'],
     packages: {
-      debian: ['zsh', 'vim', 'tmux'],
-      alpine: ['zsh', 'vim', 'starship', 'tmux'],
+      debian: [
+        'zsh',
+        'vim',
+        'neovim',
+        'tmux',
+        'zsh-autosuggestions',
+        'zsh-syntax-highlighting',
+        'fzf',
+        'zoxide',
+        'bat',
+        'ripgrep',
+        'fd-find',
+        'git',
+        'kubectl',
+      ],
+      alpine: [
+        'zsh',
+        'vim',
+        'neovim',
+        'starship',
+        'tmux',
+        'zsh-vcs',
+        'fzf',
+        'zoxide',
+        'bat',
+        'ripgrep',
+        'fd',
+        'git',
+        'kubectl',
+      ],
     },
-    cliBinaries: ['zsh', 'vim', 'starship', 'tmux'],
+    cliBinaries: ['zsh', 'vim', 'nvim', 'starship', 'tmux', 'kubectl', 'helm'],
   },
   {
     id: 'cli-diagnostics-nastymap',
@@ -236,6 +350,189 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
       path: '/diagnostics',
       icon: 'Terminal',
     },
+  },
+  {
+    id: 'rosenpass',
+    name: 'Rosenpass Post-Quantum WireGuard (McEliece + ML-KEM)',
+    version: '0.2.2',
+    category: 'extension',
+    description:
+      'Hybrid Dual-KEM post-quantum key exchange daemon (Classic McEliece 460896 static authentication + ephemeral ML-KEM-512 forward secrecy) that rotates kernel WireGuard pre-shared keys every 120s with fail-closed boot protection.',
+    author: 'Rosenpass Project / Axonwall Core',
+    systemdUnits: ['rosenpass.service'],
+    privileges: ['vpn.admin', 'network.interfaces'],
+    nftHooks: [{ table: 'inet axonwall', chain: 'input', priority: 0 }],
+    packages: {
+      debian: ['wireguard-tools'],
+      alpine: ['rosenpass', 'wireguard-tools'],
+    },
+    cliBinaries: ['rosenpass', 'wg'],
+    menuEntry: {
+      title: 'Post-Quantum (Rosenpass)',
+      path: '/vpn/rosenpass',
+      icon: 'ShieldCheck',
+    },
+  },
+  {
+    id: 'vigilant-octo-waffle',
+    name: 'Vigilant Octo Waffle (K8s GitOps & App Platform)',
+    version: '1.0.0',
+    category: 'extension',
+    defaultEnabled: false,
+    dependencies: ['core-k3s'],
+    description:
+      'Cloud-native Kubernetes GitOps & App Platform for K3s with dual ArgoCD + FluxCD runners (automatic Argo-to-Flux synthesis), 45+ curated apps (Harbor, Rancher, Keycloak, OpenBao, Supabase, Kubeflow, Ollama, vLLM, Nextcloud), Waffle Blueprints, local mkcert TLS + Unbound DNS auto-zones, and 33-permission CASL authorization.',
+    author: 'DeployCoop / Axonwall Core',
+    systemdUnits: ['k3s.service'],
+    privileges: ['k3s.cluster', 'services.vow', 'security.certificates', 'services.dns'],
+    menuEntry: {
+      title: 'Vigilant Octo Waffle',
+      path: '/k3s/vow',
+      icon: 'Layers',
+    },
+    packages: {
+      debian: ['kubectl', 'mkcert', 'libnss3-tools', 'gettext-base', 'git', 'curl', 'jq'],
+      alpine: ['mkcert', 'nss-tools', 'gettext', 'git', 'curl', 'jq'],
+    },
+    cliBinaries: ['vow', 'kubectl', 'helm', 'mkcert'],
+    ldapIntegration: {
+      enabledByDefault: true,
+      serviceAccountCn: 'svc-vow',
+      inheritApplianceRoleGroups: true,
+      envPrefix: 'VOW_LDAP_',
+      groups: [
+        {
+          cn: 'vow-admin',
+          gidNumber: 10220,
+          description: 'Vigilant Octo Waffle Platform Administrators',
+          role: 'admin',
+        },
+        {
+          cn: 'vow-operator',
+          gidNumber: 10221,
+          description: 'Vigilant Octo Waffle GitOps & Workload Operators',
+          role: 'operator',
+        },
+        {
+          cn: 'vow-readonly',
+          gidNumber: 10222,
+          description: 'Vigilant Octo Waffle Read-Only Viewers',
+          role: 'readonly',
+        },
+      ],
+    },
+  },
+  {
+    id: 'host-malware-rootkit',
+    name: 'Host Malware, Rootkit & Ghost-in-the-Ring Kernel Hunter',
+    version: '1.0.0',
+    category: 'extension',
+    defaultEnabled: true,
+    description:
+      'Defense-in-depth host malware, rootkit, and Ring-0 implant suite combining classic scanners (rkhunter, chkrootkit, ClamAV, AIDE, Lynis, YARA, unhide, debsums) with Ghost-in-the-Ring telemetry: io_uring SQPOLL/FIXED_FILE implant hunting (Curing/RingReaper), drgn /proc/kcore prog_idr XArray vs sys_bpf diffing for self-hiding eBPF rootkits (TripleCross/Boopkit/Symbiote), Silicon PMU LBR/BRS branch tracing, and preventive BPF_LSM + sysctl kernel lockdown.',
+    author: 'Tekromancy / Axonwall Core',
+    systemdUnits: ['clamav-freshclam.service'],
+    privileges: ['security.forensics', 'system.hardware', 'system.monitoring'],
+    menuEntry: {
+      title: 'Rootkit & Kernel Hunter',
+      path: '/security/rootkit-hunter',
+      icon: 'ShieldAlert',
+    },
+    packages: {
+      debian: [
+        'rkhunter',
+        'chkrootkit',
+        'clamav',
+        'clamav-freshclam',
+        'lynis',
+        'aide',
+        'yara',
+        'unhide',
+        'debsums',
+        'bpftool',
+        'bpftrace',
+        'python3-drgn',
+        'linux-perf',
+      ],
+      alpine: [
+        'rkhunter',
+        'chkrootkit',
+        'clamav',
+        'lynis',
+        'aide',
+        'yara',
+        'bpftool',
+        'bpftrace',
+        'perf',
+      ],
+    },
+    cliBinaries: [
+      'rkhunter',
+      'chkrootkit',
+      'clamscan',
+      'lynis',
+      'aide',
+      'yara',
+      'unhide',
+      'debsums',
+      'bpftool',
+      'bpftrace',
+      'drgn',
+      'perf',
+      'axonwall-hunt-rootkits',
+      'hunt-io-uring-implants.sh',
+      'hunt-ebpf-rootkits.sh',
+      'audit_hidden_bpf_prog_idr.py',
+    ],
+  },
+  {
+    id: 'eluvix',
+    name: 'Eluvix Sovereign AI Router, Enterprise Tokenomics & Prompt/PII Guard',
+    version: '1.0.0',
+    category: 'extension',
+    defaultEnabled: false,
+    description:
+      'Enterprise-wide LLM routing gateway (git@github.com:Eluvixrouter/eluvix.git) delivering up to 85% tokenomics savings via Switchyard cost-complexity routing, sub-2ms Semantic Caching, and DeepSeek MLA FP8 / RDMA KV-cache disaggregation (vLLM NIXL & SGLang Mooncake), paired with inline PromptGuard injection defense, PrivacyGuard PII/secret DLP redaction, confidential TEE attestation, and an 8-harness agent mesh (OpenCode, ACP, TrueForge, OpenHands, Mastra, Letta, A2A, Hermes).',
+    author: 'Eluvix Router / Axonwall Core',
+    systemdUnits: ['eluvix.service'],
+    privileges: ['system.ai', 'security.forensics', 'services.dns'],
+    ldapIntegration: {
+      enabledByDefault: true,
+      serviceAccountCn: 'svc-eluvix',
+      inheritApplianceRoleGroups: true,
+      envPrefix: 'ELUVIX_LDAP_',
+      groups: [
+        {
+          cn: 'eluvix-admin',
+          gidNumber: 10200,
+          description: 'Eluvix AI Router Full Administrators',
+          role: 'admin',
+        },
+        {
+          cn: 'eluvix-operator',
+          gidNumber: 10201,
+          description: 'Eluvix AI Router Operators (Chat & Playground)',
+          role: 'operator',
+        },
+        {
+          cn: 'eluvix-readonly',
+          gidNumber: 10202,
+          description: 'Eluvix AI Router Read-Only Auditors',
+          role: 'readonly',
+        },
+      ],
+    },
+    nftHooks: [{ table: 'inet axonwall', chain: 'input', priority: 0 }],
+    menuEntry: {
+      title: 'Eluvix AI Router & DLP',
+      path: '/ai/eluvix',
+      icon: 'Sparkles',
+    },
+    packages: {
+      debian: ['nodejs', 'git', 'curl', 'jq', 'sqlite3'],
+      alpine: ['nodejs', 'git', 'curl', 'jq', 'sqlite'],
+    },
+    cliBinaries: ['eluvix', 'opencode', 'agy'],
   },
 ];
 
@@ -299,15 +596,73 @@ export function findPluginById(id: string): PluginManifest | undefined {
   return BUILTIN_PLUGINS.find((p) => p.id === id);
 }
 
+const PLUGIN_PRIVILEGE_ALIASES: Record<string, string[]> = {
+  'network.routing': ['routing.read', 'routing.write'],
+  'network.interfaces': ['interfaces.read', 'interfaces.write'],
+  'vpn.admin': ['vpn.wireguard.read', 'vpn.wireguard.write'],
+  'vpn.tailscale': ['vpn.wireguard.read', 'vpn.wireguard.write'],
+  'system.monitoring': ['system.status.read'],
+  'system.power': ['system.reboot'],
+  'system.hardware': ['system.status.read', 'system.config.write'],
+  'system.certificates': ['system.config.read', 'system.config.write'],
+  'reporting.flows': ['diagnostics.read', 'system.status.read'],
+  'services.haproxy': ['system.config.read', 'system.config.write'],
+  'services.freeradius': ['system.config.read', 'system.config.write'],
+};
+
 export function isPluginAllowed(manifest: PluginManifest, grantedPrivileges: string[]): boolean {
   if (grantedPrivileges.includes('system.superuser') || grantedPrivileges.includes('*')) {
     return true;
   }
-  return manifest.privileges.every((priv) => grantedPrivileges.includes(priv));
+  return manifest.privileges.every((priv) => {
+    if (grantedPrivileges.includes(priv)) return true;
+    if (grantedPrivileges.some((g) => g.startsWith(`${priv}.`))) return true;
+    const mapped = PLUGIN_PRIVILEGE_ALIASES[priv];
+    if (mapped && mapped.some((m) => grantedPrivileges.includes(m))) return true;
+    return false;
+  });
+}
+
+export function getPluginDependencies(pluginId: string): string[] {
+  const manifest = findPluginById(pluginId);
+  return manifest?.dependencies ?? [];
+}
+
+export function getDependentPlugins(pluginId: string): PluginManifest[] {
+  return BUILTIN_PLUGINS.filter((p) => (p.dependencies ?? []).includes(pluginId));
+}
+
+export function arePluginDependenciesMet(
+  pluginId: string,
+  state?: Partial<DesiredState> | null
+): { met: boolean; missing: string[] } {
+  const deps = getPluginDependencies(pluginId);
+  if (deps.length === 0) {
+    return { met: true, missing: [] };
+  }
+  const missing = deps.filter((depId) => !isPluginEnabled(depId, state));
+  return {
+    met: missing.length === 0,
+    missing,
+  };
 }
 
 export function isPluginEnabled(pluginId: string, state?: Partial<DesiredState> | null): boolean {
-  if (!state) return false;
+  if (!state) {
+    return (
+      pluginId === 'core-firewall' ||
+      pluginId === 'cli-workstation' ||
+      pluginId === 'host-malware-rootkit'
+    );
+  }
+
+  // Enforce plugin dependencies first (e.g., vigilant-octo-waffle requires core-k3s)
+  const deps = getPluginDependencies(pluginId);
+  for (const depId of deps) {
+    if (depId !== pluginId && !isPluginEnabled(depId, state)) {
+      return false;
+    }
+  }
 
   // Check core roles
   if (pluginId === 'core-firewall') {
@@ -326,12 +681,36 @@ export function isPluginEnabled(pluginId: string, state?: Partial<DesiredState> 
     return Boolean(state.capabilities?.vigilanteEnabled ?? state.vigilante?.enabled);
   }
 
+  // Modern Operator Shell & Editor (ZSH, Oh My Zsh, Starship, VIM) is enabled by default
+  if (pluginId === 'cli-workstation') {
+    const entry = state.plugins?.find((p) => p.id === 'cli-workstation');
+    return entry ? entry.enabled !== false : true;
+  }
+
+  // Host Malware, Rootkit & Ghost-in-the-Ring Kernel Hunter is enabled by default
+  if (pluginId === 'host-malware-rootkit') {
+    if (state.hostDefense?.enabled !== undefined) {
+      return state.hostDefense.enabled;
+    }
+    const entry = state.plugins?.find((p) => p.id === 'host-malware-rootkit');
+    return entry ? entry.enabled !== false : true;
+  }
+
   // Check specific service/extension plugins
+  if (pluginId === 'vigilant-octo-waffle') {
+    return Boolean(state.vow?.enabled) || Boolean(state.plugins?.some((p) => p.id === 'vigilant-octo-waffle' && p.enabled));
+  }
+  if (pluginId === 'eluvix') {
+    return Boolean(state.eluvix?.enabled) || Boolean(state.plugins?.some((p) => p.id === 'eluvix' && p.enabled));
+  }
   if (pluginId === 'nut-ups') {
     return Boolean(state.ups?.enabled) || Boolean(state.plugins?.some((p) => p.id === 'nut-ups' && p.enabled));
   }
   if (pluginId === 'headscale') {
     return Boolean(state.headscale?.enabled) || Boolean(state.plugins?.some((p) => p.id === 'headscale' && p.enabled));
+  }
+  if (pluginId === 'rosenpass') {
+    return Boolean(state.rosenpass?.enabled) || Boolean(state.plugins?.some((p) => p.id === 'rosenpass' && p.enabled));
   }
   if (pluginId === 'haproxy') {
     return Boolean(state.haproxy?.enabled) || Boolean(state.plugins?.some((p) => p.id === 'haproxy' && p.enabled));
@@ -345,5 +724,160 @@ export function isPluginEnabled(pluginId: string, state?: Partial<DesiredState> 
 
   // Generic extension plugin check
   return Boolean(state.plugins?.some((p) => p.id === pluginId && p.enabled));
+}
+
+/**
+ * Enables a plugin in DesiredState and automatically enables any required plugin dependencies
+ * (such as enabling `core-k3s` when `vigilant-octo-waffle` is enabled).
+ */
+export function enablePluginWithDependencies(
+  pluginId: string,
+  inputState: DesiredState
+): { state: DesiredState; autoEnabledDependencies: string[] } {
+  const next = structuredClone(inputState);
+  const autoEnabledDependencies: string[] = [];
+
+  const enableSingle = (id: string, isAutoDep = false) => {
+    // Recursively enable dependencies first
+    for (const depId of getPluginDependencies(id)) {
+      if (!isPluginEnabled(depId, next)) {
+        enableSingle(depId, true);
+      }
+    }
+
+    if (isAutoDep && !autoEnabledDependencies.includes(id)) {
+      autoEnabledDependencies.push(id);
+    }
+
+    if (id === 'core-k3s') {
+      next.capabilities = {
+        firewallEnabled: next.capabilities?.firewallEnabled !== false,
+        nasEnabled: Boolean(next.capabilities?.nasEnabled ?? next.nas?.enabled),
+        k3sEnabled: true,
+        virtEnabled: Boolean(next.capabilities?.virtEnabled ?? next.virt?.enabled),
+        vigilanteEnabled: Boolean(next.capabilities?.vigilanteEnabled ?? next.vigilante?.enabled),
+      };
+      next.k3s = next.k3s || {
+        enabled: true,
+        clusterCidr: '10.42.0.0/16',
+        serviceCidr: '10.43.0.0/16',
+        nodeIpInterface: 'lan',
+        flannelBackend: 'wireguard-native',
+        disableTraefik: false,
+        autoJoinHaPeer: true,
+        openEbs: {
+          enabled: true,
+          zfsLocalPvEnabled: true,
+          zfsLocalPvPool: 'tank',
+          replicatedStorageEnabled: true,
+          defaultReplicaCount: 2,
+          replicatedBackingPool: 'tank/openebs-replicated',
+        },
+        workloads: [],
+      };
+      next.k3s.enabled = true;
+    } else if (id === 'core-vigilante') {
+      next.capabilities = {
+        firewallEnabled: next.capabilities?.firewallEnabled !== false,
+        nasEnabled: Boolean(next.capabilities?.nasEnabled ?? next.nas?.enabled),
+        k3sEnabled: Boolean(next.capabilities?.k3sEnabled ?? next.k3s?.enabled ?? true),
+        virtEnabled: Boolean(next.capabilities?.virtEnabled ?? next.virt?.enabled),
+        vigilanteEnabled: true,
+      };
+      next.vigilante = next.vigilante
+        ? { ...next.vigilante, enabled: true }
+        : VigilanteConfigSchema.parse({ enabled: true });
+    } else if (id === 'vigilant-octo-waffle') {
+      next.vow = next.vow ? { ...next.vow, enabled: true } : VowConfigSchema.parse({ enabled: true });
+    } else if (id === 'host-malware-rootkit') {
+      next.hostDefense = next.hostDefense
+        ? { ...next.hostDefense, enabled: true }
+        : HostMalwareDefenseConfigSchema.parse({ enabled: true });
+    } else if (id === 'eluvix') {
+      next.eluvix = next.eluvix
+        ? { ...next.eluvix, enabled: true }
+        : EluvixConfigSchema.parse({ enabled: true });
+    }
+
+    const plugins = next.plugins || [];
+    const idx = plugins.findIndex((p) => p.id === id);
+    if (idx >= 0) {
+      plugins[idx].enabled = true;
+    } else {
+      plugins.push({ id, enabled: true, installedAt: new Date().toISOString() });
+    }
+    next.plugins = plugins;
+  };
+
+  enableSingle(pluginId, false);
+  return { state: next, autoEnabledDependencies };
+}
+
+/**
+ * Disables a plugin in DesiredState and automatically disables any plugins that depend on it
+ * (such as disabling `vigilant-octo-waffle` and `core-vigilante` when `core-k3s` is disabled).
+ */
+export function disablePluginWithDependents(
+  pluginId: string,
+  inputState: DesiredState
+): { state: DesiredState; autoDisabledDependents: string[] } {
+  const next = structuredClone(inputState);
+  const autoDisabledDependents: string[] = [];
+
+  const disableSingle = (id: string, isAutoDependent = false) => {
+    for (const depPlugin of getDependentPlugins(id)) {
+      if (
+        isPluginEnabled(depPlugin.id, next) ||
+        (depPlugin.id === 'vigilant-octo-waffle' && next.vow?.enabled) ||
+        (depPlugin.id === 'core-vigilante' && (next.capabilities?.vigilanteEnabled || next.vigilante?.enabled))
+      ) {
+        disableSingle(depPlugin.id, true);
+      }
+    }
+
+    if (isAutoDependent && !autoDisabledDependents.includes(id)) {
+      autoDisabledDependents.push(id);
+    }
+
+    if (id === 'core-k3s') {
+      if (next.capabilities) {
+        next.capabilities.k3sEnabled = false;
+      }
+      if (next.k3s) {
+        next.k3s.enabled = false;
+      }
+    } else if (id === 'core-vigilante') {
+      if (next.capabilities) {
+        next.capabilities.vigilanteEnabled = false;
+      }
+      if (next.vigilante) {
+        next.vigilante.enabled = false;
+      }
+    } else if (id === 'vigilant-octo-waffle') {
+      if (next.vow) {
+        next.vow.enabled = false;
+      }
+    } else if (id === 'host-malware-rootkit') {
+      if (next.hostDefense) {
+        next.hostDefense.enabled = false;
+      }
+    } else if (id === 'eluvix') {
+      if (next.eluvix) {
+        next.eluvix.enabled = false;
+      }
+    }
+
+    const plugins = next.plugins || [];
+    const idx = plugins.findIndex((p) => p.id === id);
+    if (idx >= 0) {
+      plugins[idx].enabled = false;
+    } else {
+      plugins.push({ id, enabled: false });
+    }
+    next.plugins = plugins;
+  };
+
+  disableSingle(pluginId, false);
+  return { state: next, autoDisabledDependents };
 }
 

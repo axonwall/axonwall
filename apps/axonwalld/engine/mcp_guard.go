@@ -166,9 +166,23 @@ func ParseTargetIPOrCIDR(target string) (net.IP, *net.IPNet, bool, int, string, 
 			return nil, nil, false, 0, "", fmt.Errorf("invalid CIDR '%s': %w", trimmed, err)
 		}
 		ones, bits := ipNet.Mask.Size()
-		isV6 := bits == 128 && ip.To4() == nil
-		// If single host CIDR (/32 or /128), canonicalize to plain IP for nftables compatibility where appropriate
-		if ( !isV6 && ones == 32 ) || ( isV6 && ones == 128 ) {
+		if ip4 := ip.To4(); ip4 != nil {
+			if bits == 128 {
+				if ones < 96 {
+					return nil, nil, false, 0, "", fmt.Errorf("invalid IPv4-mapped IPv6 CIDR prefix /%d in '%s'", ones, trimmed)
+				}
+				ones -= 96
+			}
+			mask := net.CIDRMask(ones, 32)
+			maskedIP := ip4.Mask(mask)
+			ipNet = &net.IPNet{IP: maskedIP, Mask: mask}
+			if ones == 32 {
+				return maskedIP, ipNet, false, 32, maskedIP.String(), nil
+			}
+			return maskedIP, ipNet, false, ones, ipNet.String(), nil
+		}
+		isV6 := true
+		if ones == 128 {
 			return ip, ipNet, isV6, ones, ip.String(), nil
 		}
 		return ip, ipNet, isV6, ones, ipNet.String(), nil
@@ -284,6 +298,25 @@ func ValidateRedirectDestination(dest string) (hostIP string, port int, isV6 boo
 		return "", 0, false, "", fmt.Errorf("empty redirect destination")
 	}
 
+	isProhibitedRedirectIP := func(ip net.IP) bool {
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return true
+		}
+		posture := DiscoverProtectedPosture()
+		ipStr := ip.String()
+		for _, selfIP := range posture.ApplianceIPs {
+			if selfIP == ipStr {
+				return true
+			}
+		}
+		for _, gwIP := range posture.GatewayAndHaIPs {
+			if gwIP == ipStr {
+				return true
+			}
+		}
+		return false
+	}
+
 	// Check if host:port
 	if h, pStr, splitErr := net.SplitHostPort(trimmed); splitErr == nil {
 		var p int
@@ -291,7 +324,7 @@ func ValidateRedirectDestination(dest string) (hostIP string, port int, isV6 boo
 			return "", 0, false, "", fmt.Errorf("invalid redirect port '%s'", pStr)
 		}
 		parsedIP := net.ParseIP(h)
-		if parsedIP == nil || parsedIP.IsLoopback() || parsedIP.IsUnspecified() || parsedIP.IsMulticast() {
+		if isProhibitedRedirectIP(parsedIP) {
 			return "", 0, false, "", fmt.Errorf("invalid or prohibited redirect target IP '%s'", h)
 		}
 		v6 := parsedIP.To4() == nil
@@ -302,7 +335,7 @@ func ValidateRedirectDestination(dest string) (hostIP string, port int, isV6 boo
 	}
 
 	parsedIP := net.ParseIP(trimmed)
-	if parsedIP == nil || parsedIP.IsLoopback() || parsedIP.IsUnspecified() || parsedIP.IsMulticast() {
+	if isProhibitedRedirectIP(parsedIP) {
 		return "", 0, false, "", fmt.Errorf("invalid or prohibited redirect target IP '%s'", trimmed)
 	}
 	v6 := parsedIP.To4() == nil
@@ -312,11 +345,15 @@ func ValidateRedirectDestination(dest string) (hostIP string, port int, isV6 boo
 // IsMcpSubsystemEnabled checks if the MCP control plane is enabled on this system.
 // It checks AXONWALL_DISABLE_MCP / AXONWALL_MCP_ENABLED environment variables
 // and the persistent /var/lib/axonwall/mcp-settings.json configuration file.
+// The MCP server is disabled by default and must be explicitly enabled.
 func IsMcpSubsystemEnabled() (bool, string) {
 	if dis := os.Getenv("AXONWALL_DISABLE_MCP"); dis == "1" || strings.EqualFold(dis, "true") {
 		return false, "MCP server is disabled via AXONWALL_DISABLE_MCP environment variable"
 	}
 	if en := os.Getenv("AXONWALL_MCP_ENABLED"); en != "" {
+		if strings.EqualFold(en, "true") || en == "1" {
+			return true, ""
+		}
 		if strings.EqualFold(en, "false") || en == "0" {
 			return false, "MCP server is disabled via AXONWALL_MCP_ENABLED=false environment variable"
 		}
@@ -340,9 +377,10 @@ func IsMcpSubsystemEnabled() (bool, string) {
 				}
 				return false, reason
 			}
+			return true, ""
 		}
 	}
 
-	return true, ""
+	return false, "MCP server is disabled by default; must be explicitly enabled via Web Console or AXONWALL_MCP_ENABLED=true"
 }
 

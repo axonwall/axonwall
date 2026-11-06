@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { importFirewallConfig, detectFirewallType, type FirewallVendor } from '@axonwall/lib/import';
 import { compileNftables } from '@axonwall/lib/compile/nft';
 import { applyDesiredState } from '../../../../server/agent';
+import { parseConfirmTimeoutSeconds } from '../../../../server/confirm-timeout';
 import { getSession } from '../../../../server/auth';
 
 export async function POST(req: Request) {
@@ -12,6 +13,9 @@ export async function POST(req: Request) {
     }
     if (session.passwordChangeRequired) {
       return NextResponse.json({ error: 'Forbidden: Password change required' }, { status: 403 });
+    }
+    if (!session.roles?.includes('admin') && !session.roles?.includes('operator')) {
+      return NextResponse.json({ error: 'Forbidden: Operator or Admin role required' }, { status: 403 });
     }
 
     // Limit incoming request size to 10MB to prevent memory exhaustion
@@ -45,7 +49,9 @@ export async function POST(req: Request) {
       shouldApply = formData.get('apply') === 'true' || formData.get('apply') === '1';
       const timeoutParam = formData.get('confirmTimeoutSeconds') as string | null;
       if (timeoutParam) {
-        confirmTimeoutSeconds = Number.parseInt(timeoutParam, 10) || 120;
+        // C26: same validation as the apply route; invalid values are
+        // a 400 via the catch below, not a coerced window.
+        confirmTimeoutSeconds = parseConfirmTimeoutSeconds(timeoutParam);
       }
     } else {
       const body = await req.json();
@@ -54,9 +60,16 @@ export async function POST(req: Request) {
         vendor = body.vendor;
       }
       shouldApply = Boolean(body.apply);
-      if (body.confirmTimeoutSeconds) {
-        confirmTimeoutSeconds = Number(body.confirmTimeoutSeconds) || 120;
+      if (body.confirmTimeoutSeconds !== undefined && body.confirmTimeoutSeconds !== null) {
+        confirmTimeoutSeconds = parseConfirmTimeoutSeconds(body.confirmTimeoutSeconds);
       }
+    }
+
+    if (shouldApply && !session.roles?.includes('admin')) {
+      return NextResponse.json(
+        { status: 'error', error: 'Forbidden: Admin role required to apply configuration' },
+        { status: 403 }
+      );
     }
 
     if (!configText || configText.trim() === '') {

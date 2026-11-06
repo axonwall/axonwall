@@ -27,8 +27,8 @@ export const AXONWALL_YAML_DOMAINS: DomainYamlDefinition[] = [
     filename: 'system.yaml',
     title: 'Axonwall System & Appliance Configuration',
     description:
-      'Controls appliance hostname, DNS, management ports, hardware capabilities, plugins, AI copilot, observability, SNMP, NUT UPS, and ACME certificates.',
-    keys: ['version', 'capabilities', 'system', 'plugins', 'ai', 'observability', 'snmp', 'ups', 'acme'],
+      'Controls appliance hostname, DNS, management ports, hardware capabilities, plugins, AI copilot, Eluvix Sovereign AI Router, observability, SNMP, NUT UPS, and ACME certificates.',
+    keys: ['version', 'capabilities', 'system', 'plugins', 'ai', 'eluvix', 'observability', 'snmp', 'ups', 'acme'],
   },
   {
     filename: 'interfaces.yaml',
@@ -60,17 +60,17 @@ export const AXONWALL_YAML_DOMAINS: DomainYamlDefinition[] = [
   },
   {
     filename: 'vpn.yaml',
-    title: 'Axonwall Virtual Private Networks (WireGuard, IPsec, OpenVPN, Mesh)',
+    title: 'Axonwall Virtual Private Networks (WireGuard, Rosenpass PQ-KEM, IPsec, OpenVPN, Mesh)',
     description:
-      'Controls WireGuard kernel tunnels & peers, route/policy-based IPsec (strongSwan IKEv2), OpenVPN DCO servers, and Headscale Zero-Config Mesh VPN.',
-    keys: ['wireguard', 'ipsec', 'openvpn', 'headscale'],
+      'Controls WireGuard kernel tunnels & peers, Rosenpass Hybrid Post-Quantum Dual-KEM (Classic McEliece + ML-KEM), route/policy-based IPsec (strongSwan IKEv2), OpenVPN DCO servers, and Headscale Zero-Config Mesh VPN.',
+    keys: ['wireguard', 'rosenpass', 'ipsec', 'openvpn', 'headscale'],
   },
   {
     filename: 'security.yaml',
     title: 'Axonwall Threat Defense & Zero-Trust Security',
     description:
-      'Controls Suricata IDS/IPS, CrowdSec Threat Intelligence, GeoIP filtering, Zero-Trust Identity-Aware Proxy (IAP), Enterprise SSO (OIDC/SAML/LDAP), and TLS Decryption.',
-    keys: ['suricata', 'crowdsec', 'geoip', 'zeroTrust', 'sso', 'tlsDecryption'],
+      'Controls Suricata IDS/IPS, CrowdSec Threat Intelligence, GeoIP filtering, Zero-Trust Identity-Aware Proxy (IAP), Enterprise SSO (OIDC/SAML/LDAP), TLS Decryption, and Host Malware / Rootkit / Ghost-in-the-Ring Kernel Defense.',
+    keys: ['suricata', 'crowdsec', 'geoip', 'zeroTrust', 'sso', 'tlsDecryption', 'hostDefense'],
   },
   {
     filename: 'ha.yaml',
@@ -88,17 +88,17 @@ export const AXONWALL_YAML_DOMAINS: DomainYamlDefinition[] = [
   },
   {
     filename: 'k3s.yaml',
-    title: 'Axonwall Embedded K3s Kubernetes & OpenEBS CSI Storage',
+    title: 'Axonwall Embedded K3s Kubernetes, OpenEBS CSI & Vigilant Octo Waffle GitOps',
     description:
-      'Controls the embedded K3s Kubernetes cluster, WireGuard flannel CNI, OpenEBS ZFS-LocalPV & Replicated StorageClasses, and container workloads.',
-    keys: ['k3s'],
+      'Controls the embedded K3s Kubernetes cluster, WireGuard flannel CNI, OpenEBS ZFS-LocalPV & Replicated StorageClasses, container workloads, and Vigilant Octo Waffle (VOW) GitOps platform.',
+    keys: ['k3s', 'vow'],
   },
   {
     filename: 'virt.yaml',
     title: 'Axonwall Hypervisor, Virtual Machines (KVM/QEMU) & LXC Containers',
     description:
-      'Controls KVM virtual machines, Cloud-Init, LXC system containers, ISO images, PCIe VFIO / SR-IOV passthrough, VXLAN SDN zones, and deduplicated backup schedules.',
-    keys: ['virt'],
+      'Controls KVM virtual machines, Hosted Edge NGFW UKI, Cloud-Init, LXC system containers, ISO images, PCIe VFIO / SR-IOV passthrough, VXLAN SDN zones, and deduplicated backup schedules.',
+    keys: ['virt', 'hostedEdge'],
   },
   {
     filename: 'vigilante.yaml',

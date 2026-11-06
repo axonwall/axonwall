@@ -2043,8 +2043,8 @@ var require_pushgateway = __commonJS({
       const gatewayUrlParsed = url2.parse(this.gatewayUrl);
       const gatewayUrlPath = gatewayUrlParsed.pathname && gatewayUrlParsed.pathname !== "/" ? gatewayUrlParsed.pathname : "";
       const jobPath = job ? `/job/${encodeURIComponent(job)}${generateGroupings(groupings)}` : "";
-      const path5 = `${gatewayUrlPath}/metrics${jobPath}`;
-      const target = url2.resolve(this.gatewayUrl, path5);
+      const path6 = `${gatewayUrlPath}/metrics${jobPath}`;
+      const target = url2.resolve(this.gatewayUrl, path6);
       const requestParams = url2.parse(target);
       const httpModule = isHttps(requestParams.href) ? https2 : http3;
       const options = Object.assign(requestParams, this.requestOptions, {
@@ -3794,7 +3794,7 @@ var require_osMemoryHeapLinux = __commonJS({
   "../../node_modules/.pnpm/prom-client@15.1.3/node_modules/prom-client/lib/metrics/osMemoryHeapLinux.js"(exports, module) {
     "use strict";
     var Gauge = require_gauge();
-    var fs7 = __require("fs");
+    var fs8 = __require("fs");
     var values = ["VmSize", "VmRSS", "VmData"];
     var PROCESS_RESIDENT_MEMORY = "process_resident_memory_bytes";
     var PROCESS_VIRTUAL_MEMORY = "process_virtual_memory_bytes";
@@ -3825,7 +3825,7 @@ var require_osMemoryHeapLinux = __commonJS({
         // Use this one metric's `collect` to set all metrics' values.
         collect() {
           try {
-            const stat = fs7.readFileSync("/proc/self/status", "utf8");
+            const stat = fs8.readFileSync("/proc/self/status", "utf8");
             const structuredOutput = structureOutput(stat);
             residentMemGauge.set(labels, structuredOutput.VmRSS);
             virtualMemGauge.set(labels, structuredOutput.VmSize);
@@ -3905,7 +3905,7 @@ var require_processOpenFileDescriptors = __commonJS({
   "../../node_modules/.pnpm/prom-client@15.1.3/node_modules/prom-client/lib/metrics/processOpenFileDescriptors.js"(exports, module) {
     "use strict";
     var Gauge = require_gauge();
-    var fs7 = __require("fs");
+    var fs8 = __require("fs");
     var process2 = __require("process");
     var PROCESS_OPEN_FDS = "process_open_fds";
     module.exports = (registry2, config2 = {}) => {
@@ -3922,7 +3922,7 @@ var require_processOpenFileDescriptors = __commonJS({
         labelNames,
         collect() {
           try {
-            const fds = fs7.readdirSync("/proc/self/fd");
+            const fds = fs8.readdirSync("/proc/self/fd");
             this.set(labels, fds.length - 1);
           } catch {
           }
@@ -3938,13 +3938,13 @@ var require_processMaxFileDescriptors = __commonJS({
   "../../node_modules/.pnpm/prom-client@15.1.3/node_modules/prom-client/lib/metrics/processMaxFileDescriptors.js"(exports, module) {
     "use strict";
     var Gauge = require_gauge();
-    var fs7 = __require("fs");
+    var fs8 = __require("fs");
     var PROCESS_MAX_FDS = "process_max_fds";
     var maxFds;
     module.exports = (registry2, config2 = {}) => {
       if (maxFds === void 0) {
         try {
-          const limits = fs7.readFileSync("/proc/self/limits", "utf8");
+          const limits = fs8.readFileSync("/proc/self/limits", "utf8");
           const lines = limits.split("\n");
           for (const line of lines) {
             if (line.startsWith("Max open files")) {
@@ -4788,3689 +4788,6 @@ var require_prom_client = __commonJS({
   }
 });
 
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/constants.js
-var require_constants = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/constants.js"(exports, module) {
-    "use strict";
-    var BINARY_TYPES = ["nodebuffer", "arraybuffer", "fragments"];
-    var hasBlob = typeof Blob !== "undefined";
-    if (hasBlob) BINARY_TYPES.push("blob");
-    module.exports = {
-      BINARY_TYPES,
-      CLOSE_TIMEOUT: 3e4,
-      EMPTY_BUFFER: Buffer.alloc(0),
-      GUID: "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
-      hasBlob,
-      kForOnEventAttribute: /* @__PURE__ */ Symbol("kIsForOnEventAttribute"),
-      kListener: /* @__PURE__ */ Symbol("kListener"),
-      kStatusCode: /* @__PURE__ */ Symbol("status-code"),
-      kWebSocket: /* @__PURE__ */ Symbol("websocket"),
-      NOOP: () => {
-      }
-    };
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/buffer-util.js
-var require_buffer_util = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/buffer-util.js"(exports, module) {
-    "use strict";
-    var { EMPTY_BUFFER } = require_constants();
-    var FastBuffer = Buffer[Symbol.species];
-    function concat(list, totalLength) {
-      if (list.length === 0) return EMPTY_BUFFER;
-      if (list.length === 1) return list[0];
-      const target = Buffer.allocUnsafe(totalLength);
-      let offset = 0;
-      for (let i = 0; i < list.length; i++) {
-        const buf = list[i];
-        target.set(buf, offset);
-        offset += buf.length;
-      }
-      if (offset < totalLength) {
-        return new FastBuffer(target.buffer, target.byteOffset, offset);
-      }
-      return target;
-    }
-    function _mask(source, mask, output2, offset, length) {
-      for (let i = 0; i < length; i++) {
-        output2[offset + i] = source[i] ^ mask[i & 3];
-      }
-    }
-    function _unmask(buffer, mask) {
-      for (let i = 0; i < buffer.length; i++) {
-        buffer[i] ^= mask[i & 3];
-      }
-    }
-    function toArrayBuffer(buf) {
-      if (buf.length === buf.buffer.byteLength) {
-        return buf.buffer;
-      }
-      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length);
-    }
-    function toBuffer(data) {
-      toBuffer.readOnly = true;
-      if (Buffer.isBuffer(data)) return data;
-      let buf;
-      if (data instanceof ArrayBuffer) {
-        buf = new FastBuffer(data);
-      } else if (ArrayBuffer.isView(data)) {
-        buf = new FastBuffer(data.buffer, data.byteOffset, data.byteLength);
-      } else {
-        buf = Buffer.from(data);
-        toBuffer.readOnly = false;
-      }
-      return buf;
-    }
-    module.exports = {
-      concat,
-      mask: _mask,
-      toArrayBuffer,
-      toBuffer,
-      unmask: _unmask
-    };
-    if (!process.env.WS_NO_BUFFER_UTIL) {
-      try {
-        const bufferUtil = __require("bufferutil");
-        module.exports.mask = function(source, mask, output2, offset, length) {
-          if (length < 48) _mask(source, mask, output2, offset, length);
-          else bufferUtil.mask(source, mask, output2, offset, length);
-        };
-        module.exports.unmask = function(buffer, mask) {
-          if (buffer.length < 32) _unmask(buffer, mask);
-          else bufferUtil.unmask(buffer, mask);
-        };
-      } catch (e) {
-      }
-    }
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/limiter.js
-var require_limiter = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/limiter.js"(exports, module) {
-    "use strict";
-    var kDone = /* @__PURE__ */ Symbol("kDone");
-    var kRun = /* @__PURE__ */ Symbol("kRun");
-    var Limiter = class {
-      /**
-       * Creates a new `Limiter`.
-       *
-       * @param {Number} [concurrency=Infinity] The maximum number of jobs allowed
-       *     to run concurrently
-       */
-      constructor(concurrency) {
-        this[kDone] = () => {
-          this.pending--;
-          this[kRun]();
-        };
-        this.concurrency = concurrency || Infinity;
-        this.jobs = [];
-        this.pending = 0;
-      }
-      /**
-       * Adds a job to the queue.
-       *
-       * @param {Function} job The job to run
-       * @public
-       */
-      add(job) {
-        this.jobs.push(job);
-        this[kRun]();
-      }
-      /**
-       * Removes a job from the queue and runs it if possible.
-       *
-       * @private
-       */
-      [kRun]() {
-        if (this.pending === this.concurrency) return;
-        if (this.jobs.length) {
-          const job = this.jobs.shift();
-          this.pending++;
-          job(this[kDone]);
-        }
-      }
-    };
-    module.exports = Limiter;
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/permessage-deflate.js
-var require_permessage_deflate = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/permessage-deflate.js"(exports, module) {
-    "use strict";
-    var zlib = __require("zlib");
-    var bufferUtil = require_buffer_util();
-    var Limiter = require_limiter();
-    var { kStatusCode } = require_constants();
-    var FastBuffer = Buffer[Symbol.species];
-    var TRAILER = Buffer.from([0, 0, 255, 255]);
-    var kPerMessageDeflate = /* @__PURE__ */ Symbol("permessage-deflate");
-    var kTotalLength = /* @__PURE__ */ Symbol("total-length");
-    var kCallback = /* @__PURE__ */ Symbol("callback");
-    var kBuffers = /* @__PURE__ */ Symbol("buffers");
-    var kError = /* @__PURE__ */ Symbol("error");
-    var zlibLimiter;
-    var PerMessageDeflate2 = class {
-      /**
-       * Creates a PerMessageDeflate instance.
-       *
-       * @param {Object} [options] Configuration options
-       * @param {(Boolean|Number)} [options.clientMaxWindowBits] Advertise support
-       *     for, or request, a custom client window size
-       * @param {Boolean} [options.clientNoContextTakeover=false] Advertise/
-       *     acknowledge disabling of client context takeover
-       * @param {Number} [options.concurrencyLimit=10] The number of concurrent
-       *     calls to zlib
-       * @param {Boolean} [options.isServer=false] Create the instance in either
-       *     server or client mode
-       * @param {Number} [options.maxPayload=0] The maximum allowed message length
-       * @param {(Boolean|Number)} [options.serverMaxWindowBits] Request/confirm the
-       *     use of a custom server window size
-       * @param {Boolean} [options.serverNoContextTakeover=false] Request/accept
-       *     disabling of server context takeover
-       * @param {Number} [options.threshold=1024] Size (in bytes) below which
-       *     messages should not be compressed if context takeover is disabled
-       * @param {Object} [options.zlibDeflateOptions] Options to pass to zlib on
-       *     deflate
-       * @param {Object} [options.zlibInflateOptions] Options to pass to zlib on
-       *     inflate
-       */
-      constructor(options) {
-        this._options = options || {};
-        this._threshold = this._options.threshold !== void 0 ? this._options.threshold : 1024;
-        this._maxPayload = this._options.maxPayload | 0;
-        this._isServer = !!this._options.isServer;
-        this._deflate = null;
-        this._inflate = null;
-        this.params = null;
-        if (!zlibLimiter) {
-          const concurrency = this._options.concurrencyLimit !== void 0 ? this._options.concurrencyLimit : 10;
-          zlibLimiter = new Limiter(concurrency);
-        }
-      }
-      /**
-       * @type {String}
-       */
-      static get extensionName() {
-        return "permessage-deflate";
-      }
-      /**
-       * Create an extension negotiation offer.
-       *
-       * @return {Object} Extension parameters
-       * @public
-       */
-      offer() {
-        const params = {};
-        if (this._options.serverNoContextTakeover) {
-          params.server_no_context_takeover = true;
-        }
-        if (this._options.clientNoContextTakeover) {
-          params.client_no_context_takeover = true;
-        }
-        if (this._options.serverMaxWindowBits) {
-          params.server_max_window_bits = this._options.serverMaxWindowBits;
-        }
-        if (this._options.clientMaxWindowBits) {
-          params.client_max_window_bits = this._options.clientMaxWindowBits;
-        } else if (this._options.clientMaxWindowBits == null) {
-          params.client_max_window_bits = true;
-        }
-        return params;
-      }
-      /**
-       * Accept an extension negotiation offer/response.
-       *
-       * @param {Array} configurations The extension negotiation offers/reponse
-       * @return {Object} Accepted configuration
-       * @public
-       */
-      accept(configurations) {
-        configurations = this.normalizeParams(configurations);
-        this.params = this._isServer ? this.acceptAsServer(configurations) : this.acceptAsClient(configurations);
-        return this.params;
-      }
-      /**
-       * Releases all resources used by the extension.
-       *
-       * @public
-       */
-      cleanup() {
-        if (this._inflate) {
-          this._inflate.close();
-          this._inflate = null;
-        }
-        if (this._deflate) {
-          const callback = this._deflate[kCallback];
-          this._deflate.close();
-          this._deflate = null;
-          if (callback) {
-            callback(
-              new Error(
-                "The deflate stream was closed while data was being processed"
-              )
-            );
-          }
-        }
-      }
-      /**
-       *  Accept an extension negotiation offer.
-       *
-       * @param {Array} offers The extension negotiation offers
-       * @return {Object} Accepted configuration
-       * @private
-       */
-      acceptAsServer(offers) {
-        const opts = this._options;
-        const accepted = offers.find((params) => {
-          if (opts.serverNoContextTakeover === false && params.server_no_context_takeover || params.server_max_window_bits && (opts.serverMaxWindowBits === false || typeof opts.serverMaxWindowBits === "number" && opts.serverMaxWindowBits > params.server_max_window_bits) || typeof opts.clientMaxWindowBits === "number" && (typeof params.client_max_window_bits === "number" ? opts.clientMaxWindowBits > params.client_max_window_bits : !params.client_max_window_bits)) {
-            return false;
-          }
-          return true;
-        });
-        if (!accepted) {
-          throw new Error("None of the extension offers can be accepted");
-        }
-        if (opts.serverNoContextTakeover) {
-          accepted.server_no_context_takeover = true;
-        }
-        if (opts.clientNoContextTakeover) {
-          accepted.client_no_context_takeover = true;
-        }
-        if (typeof opts.serverMaxWindowBits === "number") {
-          accepted.server_max_window_bits = opts.serverMaxWindowBits;
-        }
-        if (typeof opts.clientMaxWindowBits === "number") {
-          accepted.client_max_window_bits = opts.clientMaxWindowBits;
-        } else if (accepted.client_max_window_bits === true || opts.clientMaxWindowBits === false) {
-          delete accepted.client_max_window_bits;
-        }
-        return accepted;
-      }
-      /**
-       * Accept the extension negotiation response.
-       *
-       * @param {Array} response The extension negotiation response
-       * @return {Object} Accepted configuration
-       * @private
-       */
-      acceptAsClient(response) {
-        const params = response[0];
-        if (this._options.clientNoContextTakeover === false && params.client_no_context_takeover) {
-          throw new Error('Unexpected parameter "client_no_context_takeover"');
-        }
-        if (!params.client_max_window_bits) {
-          if (typeof this._options.clientMaxWindowBits === "number") {
-            params.client_max_window_bits = this._options.clientMaxWindowBits;
-          }
-        } else if (this._options.clientMaxWindowBits === false || typeof this._options.clientMaxWindowBits === "number" && params.client_max_window_bits > this._options.clientMaxWindowBits) {
-          throw new Error(
-            'Unexpected or invalid parameter "client_max_window_bits"'
-          );
-        }
-        return params;
-      }
-      /**
-       * Normalize parameters.
-       *
-       * @param {Array} configurations The extension negotiation offers/reponse
-       * @return {Array} The offers/response with normalized parameters
-       * @private
-       */
-      normalizeParams(configurations) {
-        configurations.forEach((params) => {
-          Object.keys(params).forEach((key) => {
-            let value = params[key];
-            if (value.length > 1) {
-              throw new Error(`Parameter "${key}" must have only a single value`);
-            }
-            value = value[0];
-            if (key === "client_max_window_bits") {
-              if (value !== true) {
-                const num = +value;
-                if (!Number.isInteger(num) || num < 8 || num > 15) {
-                  throw new TypeError(
-                    `Invalid value for parameter "${key}": ${value}`
-                  );
-                }
-                value = num;
-              } else if (!this._isServer) {
-                throw new TypeError(
-                  `Invalid value for parameter "${key}": ${value}`
-                );
-              }
-            } else if (key === "server_max_window_bits") {
-              const num = +value;
-              if (!Number.isInteger(num) || num < 8 || num > 15) {
-                throw new TypeError(
-                  `Invalid value for parameter "${key}": ${value}`
-                );
-              }
-              value = num;
-            } else if (key === "client_no_context_takeover" || key === "server_no_context_takeover") {
-              if (value !== true) {
-                throw new TypeError(
-                  `Invalid value for parameter "${key}": ${value}`
-                );
-              }
-            } else {
-              throw new Error(`Unknown parameter "${key}"`);
-            }
-            params[key] = value;
-          });
-        });
-        return configurations;
-      }
-      /**
-       * Decompress data. Concurrency limited.
-       *
-       * @param {Buffer} data Compressed data
-       * @param {Boolean} fin Specifies whether or not this is the last fragment
-       * @param {Function} callback Callback
-       * @public
-       */
-      decompress(data, fin, callback) {
-        zlibLimiter.add((done) => {
-          this._decompress(data, fin, (err, result) => {
-            done();
-            callback(err, result);
-          });
-        });
-      }
-      /**
-       * Compress data. Concurrency limited.
-       *
-       * @param {(Buffer|String)} data Data to compress
-       * @param {Boolean} fin Specifies whether or not this is the last fragment
-       * @param {Function} callback Callback
-       * @public
-       */
-      compress(data, fin, callback) {
-        zlibLimiter.add((done) => {
-          this._compress(data, fin, (err, result) => {
-            done();
-            callback(err, result);
-          });
-        });
-      }
-      /**
-       * Decompress data.
-       *
-       * @param {Buffer} data Compressed data
-       * @param {Boolean} fin Specifies whether or not this is the last fragment
-       * @param {Function} callback Callback
-       * @private
-       */
-      _decompress(data, fin, callback) {
-        const endpoint = this._isServer ? "client" : "server";
-        if (!this._inflate) {
-          const key = `${endpoint}_max_window_bits`;
-          const windowBits = typeof this.params[key] !== "number" ? zlib.Z_DEFAULT_WINDOWBITS : this.params[key];
-          this._inflate = zlib.createInflateRaw({
-            ...this._options.zlibInflateOptions,
-            windowBits
-          });
-          this._inflate[kPerMessageDeflate] = this;
-          this._inflate[kTotalLength] = 0;
-          this._inflate[kBuffers] = [];
-          this._inflate.on("error", inflateOnError);
-          this._inflate.on("data", inflateOnData);
-        }
-        this._inflate[kCallback] = callback;
-        this._inflate.write(data);
-        if (fin) this._inflate.write(TRAILER);
-        this._inflate.flush(() => {
-          const err = this._inflate[kError];
-          if (err) {
-            this._inflate.close();
-            this._inflate = null;
-            callback(err);
-            return;
-          }
-          const data2 = bufferUtil.concat(
-            this._inflate[kBuffers],
-            this._inflate[kTotalLength]
-          );
-          if (this._inflate._readableState.endEmitted) {
-            this._inflate.close();
-            this._inflate = null;
-          } else {
-            this._inflate[kTotalLength] = 0;
-            this._inflate[kBuffers] = [];
-            if (fin && this.params[`${endpoint}_no_context_takeover`]) {
-              this._inflate.reset();
-            }
-          }
-          callback(null, data2);
-        });
-      }
-      /**
-       * Compress data.
-       *
-       * @param {(Buffer|String)} data Data to compress
-       * @param {Boolean} fin Specifies whether or not this is the last fragment
-       * @param {Function} callback Callback
-       * @private
-       */
-      _compress(data, fin, callback) {
-        const endpoint = this._isServer ? "server" : "client";
-        if (!this._deflate) {
-          const key = `${endpoint}_max_window_bits`;
-          const windowBits = typeof this.params[key] !== "number" ? zlib.Z_DEFAULT_WINDOWBITS : this.params[key];
-          this._deflate = zlib.createDeflateRaw({
-            ...this._options.zlibDeflateOptions,
-            windowBits
-          });
-          this._deflate[kTotalLength] = 0;
-          this._deflate[kBuffers] = [];
-          this._deflate.on("data", deflateOnData);
-        }
-        this._deflate[kCallback] = callback;
-        this._deflate.write(data);
-        this._deflate.flush(zlib.Z_SYNC_FLUSH, () => {
-          if (!this._deflate) {
-            return;
-          }
-          let data2 = bufferUtil.concat(
-            this._deflate[kBuffers],
-            this._deflate[kTotalLength]
-          );
-          if (fin) {
-            data2 = new FastBuffer(data2.buffer, data2.byteOffset, data2.length - 4);
-          }
-          this._deflate[kCallback] = null;
-          this._deflate[kTotalLength] = 0;
-          this._deflate[kBuffers] = [];
-          if (fin && this.params[`${endpoint}_no_context_takeover`]) {
-            this._deflate.reset();
-          }
-          callback(null, data2);
-        });
-      }
-    };
-    module.exports = PerMessageDeflate2;
-    function deflateOnData(chunk) {
-      this[kBuffers].push(chunk);
-      this[kTotalLength] += chunk.length;
-    }
-    function inflateOnData(chunk) {
-      this[kTotalLength] += chunk.length;
-      if (this[kPerMessageDeflate]._maxPayload < 1 || this[kTotalLength] <= this[kPerMessageDeflate]._maxPayload) {
-        this[kBuffers].push(chunk);
-        return;
-      }
-      this[kError] = new RangeError("Max payload size exceeded");
-      this[kError].code = "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH";
-      this[kError][kStatusCode] = 1009;
-      this.removeListener("data", inflateOnData);
-      this.reset();
-    }
-    function inflateOnError(err) {
-      this[kPerMessageDeflate]._inflate = null;
-      if (this[kError]) {
-        this[kCallback](this[kError]);
-        return;
-      }
-      err[kStatusCode] = 1007;
-      this[kCallback](err);
-    }
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/validation.js
-var require_validation2 = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/validation.js"(exports, module) {
-    "use strict";
-    var { isUtf8 } = __require("buffer");
-    var { hasBlob } = require_constants();
-    var tokenChars = [
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 0 - 15
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 16 - 31
-      0,
-      1,
-      0,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      0,
-      1,
-      1,
-      0,
-      1,
-      1,
-      0,
-      // 32 - 47
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-      // 48 - 63
-      0,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      // 64 - 79
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      0,
-      0,
-      1,
-      1,
-      // 80 - 95
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      // 96 - 111
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      1,
-      0,
-      1,
-      0,
-      1,
-      0
-      // 112 - 127
-    ];
-    function isValidStatusCode(code) {
-      return code >= 1e3 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006 || code >= 3e3 && code <= 4999;
-    }
-    function _isValidUTF8(buf) {
-      const len = buf.length;
-      let i = 0;
-      while (i < len) {
-        if ((buf[i] & 128) === 0) {
-          i++;
-        } else if ((buf[i] & 224) === 192) {
-          if (i + 1 === len || (buf[i + 1] & 192) !== 128 || (buf[i] & 254) === 192) {
-            return false;
-          }
-          i += 2;
-        } else if ((buf[i] & 240) === 224) {
-          if (i + 2 >= len || (buf[i + 1] & 192) !== 128 || (buf[i + 2] & 192) !== 128 || buf[i] === 224 && (buf[i + 1] & 224) === 128 || // Overlong
-          buf[i] === 237 && (buf[i + 1] & 224) === 160) {
-            return false;
-          }
-          i += 3;
-        } else if ((buf[i] & 248) === 240) {
-          if (i + 3 >= len || (buf[i + 1] & 192) !== 128 || (buf[i + 2] & 192) !== 128 || (buf[i + 3] & 192) !== 128 || buf[i] === 240 && (buf[i + 1] & 240) === 128 || // Overlong
-          buf[i] === 244 && buf[i + 1] > 143 || buf[i] > 244) {
-            return false;
-          }
-          i += 4;
-        } else {
-          return false;
-        }
-      }
-      return true;
-    }
-    function isBlob(value) {
-      return hasBlob && typeof value === "object" && typeof value.arrayBuffer === "function" && typeof value.type === "string" && typeof value.stream === "function" && (value[Symbol.toStringTag] === "Blob" || value[Symbol.toStringTag] === "File");
-    }
-    module.exports = {
-      isBlob,
-      isValidStatusCode,
-      isValidUTF8: _isValidUTF8,
-      tokenChars
-    };
-    if (isUtf8) {
-      module.exports.isValidUTF8 = function(buf) {
-        return buf.length < 24 ? _isValidUTF8(buf) : isUtf8(buf);
-      };
-    } else if (!process.env.WS_NO_UTF_8_VALIDATE) {
-      try {
-        const isValidUTF8 = __require("utf-8-validate");
-        module.exports.isValidUTF8 = function(buf) {
-          return buf.length < 32 ? _isValidUTF8(buf) : isValidUTF8(buf);
-        };
-      } catch (e) {
-      }
-    }
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/receiver.js
-var require_receiver = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/receiver.js"(exports, module) {
-    "use strict";
-    var { Writable } = __require("stream");
-    var PerMessageDeflate2 = require_permessage_deflate();
-    var {
-      BINARY_TYPES,
-      EMPTY_BUFFER,
-      kStatusCode,
-      kWebSocket
-    } = require_constants();
-    var { concat, toArrayBuffer, unmask } = require_buffer_util();
-    var { isValidStatusCode, isValidUTF8 } = require_validation2();
-    var FastBuffer = Buffer[Symbol.species];
-    var GET_INFO = 0;
-    var GET_PAYLOAD_LENGTH_16 = 1;
-    var GET_PAYLOAD_LENGTH_64 = 2;
-    var GET_MASK = 3;
-    var GET_DATA = 4;
-    var INFLATING = 5;
-    var DEFER_EVENT = 6;
-    var Receiver2 = class extends Writable {
-      /**
-       * Creates a Receiver instance.
-       *
-       * @param {Object} [options] Options object
-       * @param {Boolean} [options.allowSynchronousEvents=true] Specifies whether
-       *     any of the `'message'`, `'ping'`, and `'pong'` events can be emitted
-       *     multiple times in the same tick
-       * @param {String} [options.binaryType=nodebuffer] The type for binary data
-       * @param {Object} [options.extensions] An object containing the negotiated
-       *     extensions
-       * @param {Boolean} [options.isServer=false] Specifies whether to operate in
-       *     client or server mode
-       * @param {Number} [options.maxBufferedChunks=0] The maximum number of
-       *     buffered data chunks
-       * @param {Number} [options.maxFragments=0] The maximum number of message
-       *     fragments
-       * @param {Number} [options.maxPayload=0] The maximum allowed message length
-       * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
-       *     not to skip UTF-8 validation for text and close messages
-       */
-      constructor(options = {}) {
-        super();
-        this._allowSynchronousEvents = options.allowSynchronousEvents !== void 0 ? options.allowSynchronousEvents : true;
-        this._binaryType = options.binaryType || BINARY_TYPES[0];
-        this._extensions = options.extensions || {};
-        this._isServer = !!options.isServer;
-        this._maxBufferedChunks = options.maxBufferedChunks | 0;
-        this._maxFragments = options.maxFragments | 0;
-        this._maxPayload = options.maxPayload | 0;
-        this._skipUTF8Validation = !!options.skipUTF8Validation;
-        this[kWebSocket] = void 0;
-        this._bufferedBytes = 0;
-        this._buffers = [];
-        this._compressed = false;
-        this._payloadLength = 0;
-        this._mask = void 0;
-        this._fragmented = 0;
-        this._masked = false;
-        this._fin = false;
-        this._opcode = 0;
-        this._totalPayloadLength = 0;
-        this._messageLength = 0;
-        this._numFragments = 0;
-        this._fragments = [];
-        this._errored = false;
-        this._loop = false;
-        this._state = GET_INFO;
-      }
-      /**
-       * Implements `Writable.prototype._write()`.
-       *
-       * @param {Buffer} chunk The chunk of data to write
-       * @param {String} encoding The character encoding of `chunk`
-       * @param {Function} cb Callback
-       * @private
-       */
-      _write(chunk, encoding, cb) {
-        if (this._opcode === 8 && this._state == GET_INFO) return cb();
-        if (this._maxBufferedChunks > 0 && this._buffers.length >= this._maxBufferedChunks) {
-          cb(
-            this.createError(
-              RangeError,
-              "Too many buffered chunks",
-              false,
-              1008,
-              "WS_ERR_TOO_MANY_BUFFERED_PARTS"
-            )
-          );
-          return;
-        }
-        this._bufferedBytes += chunk.length;
-        this._buffers.push(chunk);
-        this.startLoop(cb);
-      }
-      /**
-       * Consumes `n` bytes from the buffered data.
-       *
-       * @param {Number} n The number of bytes to consume
-       * @return {Buffer} The consumed bytes
-       * @private
-       */
-      consume(n) {
-        this._bufferedBytes -= n;
-        if (n === this._buffers[0].length) return this._buffers.shift();
-        if (n < this._buffers[0].length) {
-          const buf = this._buffers[0];
-          this._buffers[0] = new FastBuffer(
-            buf.buffer,
-            buf.byteOffset + n,
-            buf.length - n
-          );
-          return new FastBuffer(buf.buffer, buf.byteOffset, n);
-        }
-        const dst = Buffer.allocUnsafe(n);
-        do {
-          const buf = this._buffers[0];
-          const offset = dst.length - n;
-          if (n >= buf.length) {
-            dst.set(this._buffers.shift(), offset);
-          } else {
-            dst.set(new Uint8Array(buf.buffer, buf.byteOffset, n), offset);
-            this._buffers[0] = new FastBuffer(
-              buf.buffer,
-              buf.byteOffset + n,
-              buf.length - n
-            );
-          }
-          n -= buf.length;
-        } while (n > 0);
-        return dst;
-      }
-      /**
-       * Starts the parsing loop.
-       *
-       * @param {Function} cb Callback
-       * @private
-       */
-      startLoop(cb) {
-        this._loop = true;
-        do {
-          switch (this._state) {
-            case GET_INFO:
-              this.getInfo(cb);
-              break;
-            case GET_PAYLOAD_LENGTH_16:
-              this.getPayloadLength16(cb);
-              break;
-            case GET_PAYLOAD_LENGTH_64:
-              this.getPayloadLength64(cb);
-              break;
-            case GET_MASK:
-              this.getMask();
-              break;
-            case GET_DATA:
-              this.getData(cb);
-              break;
-            case INFLATING:
-            case DEFER_EVENT:
-              this._loop = false;
-              return;
-          }
-        } while (this._loop);
-        if (!this._errored) cb();
-      }
-      /**
-       * Reads the first two bytes of a frame.
-       *
-       * @param {Function} cb Callback
-       * @private
-       */
-      getInfo(cb) {
-        if (this._bufferedBytes < 2) {
-          this._loop = false;
-          return;
-        }
-        const buf = this.consume(2);
-        if ((buf[0] & 48) !== 0) {
-          const error62 = this.createError(
-            RangeError,
-            "RSV2 and RSV3 must be clear",
-            true,
-            1002,
-            "WS_ERR_UNEXPECTED_RSV_2_3"
-          );
-          cb(error62);
-          return;
-        }
-        const compressed = (buf[0] & 64) === 64;
-        if (compressed && !this._extensions[PerMessageDeflate2.extensionName]) {
-          const error62 = this.createError(
-            RangeError,
-            "RSV1 must be clear",
-            true,
-            1002,
-            "WS_ERR_UNEXPECTED_RSV_1"
-          );
-          cb(error62);
-          return;
-        }
-        this._fin = (buf[0] & 128) === 128;
-        this._opcode = buf[0] & 15;
-        this._payloadLength = buf[1] & 127;
-        if (this._opcode === 0) {
-          if (compressed) {
-            const error62 = this.createError(
-              RangeError,
-              "RSV1 must be clear",
-              true,
-              1002,
-              "WS_ERR_UNEXPECTED_RSV_1"
-            );
-            cb(error62);
-            return;
-          }
-          if (!this._fragmented) {
-            const error62 = this.createError(
-              RangeError,
-              "invalid opcode 0",
-              true,
-              1002,
-              "WS_ERR_INVALID_OPCODE"
-            );
-            cb(error62);
-            return;
-          }
-          this._opcode = this._fragmented;
-        } else if (this._opcode === 1 || this._opcode === 2) {
-          if (this._fragmented) {
-            const error62 = this.createError(
-              RangeError,
-              `invalid opcode ${this._opcode}`,
-              true,
-              1002,
-              "WS_ERR_INVALID_OPCODE"
-            );
-            cb(error62);
-            return;
-          }
-          this._compressed = compressed;
-        } else if (this._opcode > 7 && this._opcode < 11) {
-          if (!this._fin) {
-            const error62 = this.createError(
-              RangeError,
-              "FIN must be set",
-              true,
-              1002,
-              "WS_ERR_EXPECTED_FIN"
-            );
-            cb(error62);
-            return;
-          }
-          if (compressed) {
-            const error62 = this.createError(
-              RangeError,
-              "RSV1 must be clear",
-              true,
-              1002,
-              "WS_ERR_UNEXPECTED_RSV_1"
-            );
-            cb(error62);
-            return;
-          }
-          if (this._payloadLength > 125 || this._opcode === 8 && this._payloadLength === 1) {
-            const error62 = this.createError(
-              RangeError,
-              `invalid payload length ${this._payloadLength}`,
-              true,
-              1002,
-              "WS_ERR_INVALID_CONTROL_PAYLOAD_LENGTH"
-            );
-            cb(error62);
-            return;
-          }
-        } else {
-          const error62 = this.createError(
-            RangeError,
-            `invalid opcode ${this._opcode}`,
-            true,
-            1002,
-            "WS_ERR_INVALID_OPCODE"
-          );
-          cb(error62);
-          return;
-        }
-        if (!this._fin && !this._fragmented) this._fragmented = this._opcode;
-        this._masked = (buf[1] & 128) === 128;
-        if (this._isServer) {
-          if (!this._masked) {
-            const error62 = this.createError(
-              RangeError,
-              "MASK must be set",
-              true,
-              1002,
-              "WS_ERR_EXPECTED_MASK"
-            );
-            cb(error62);
-            return;
-          }
-        } else if (this._masked) {
-          const error62 = this.createError(
-            RangeError,
-            "MASK must be clear",
-            true,
-            1002,
-            "WS_ERR_UNEXPECTED_MASK"
-          );
-          cb(error62);
-          return;
-        }
-        if (this._payloadLength === 126) this._state = GET_PAYLOAD_LENGTH_16;
-        else if (this._payloadLength === 127) this._state = GET_PAYLOAD_LENGTH_64;
-        else this.haveLength(cb);
-      }
-      /**
-       * Gets extended payload length (7+16).
-       *
-       * @param {Function} cb Callback
-       * @private
-       */
-      getPayloadLength16(cb) {
-        if (this._bufferedBytes < 2) {
-          this._loop = false;
-          return;
-        }
-        this._payloadLength = this.consume(2).readUInt16BE(0);
-        this.haveLength(cb);
-      }
-      /**
-       * Gets extended payload length (7+64).
-       *
-       * @param {Function} cb Callback
-       * @private
-       */
-      getPayloadLength64(cb) {
-        if (this._bufferedBytes < 8) {
-          this._loop = false;
-          return;
-        }
-        const buf = this.consume(8);
-        const num = buf.readUInt32BE(0);
-        if (num > Math.pow(2, 53 - 32) - 1) {
-          const error62 = this.createError(
-            RangeError,
-            "Unsupported WebSocket frame: payload length > 2^53 - 1",
-            false,
-            1009,
-            "WS_ERR_UNSUPPORTED_DATA_PAYLOAD_LENGTH"
-          );
-          cb(error62);
-          return;
-        }
-        this._payloadLength = num * Math.pow(2, 32) + buf.readUInt32BE(4);
-        this.haveLength(cb);
-      }
-      /**
-       * Payload length has been read.
-       *
-       * @param {Function} cb Callback
-       * @private
-       */
-      haveLength(cb) {
-        if (this._payloadLength && this._opcode < 8) {
-          this._totalPayloadLength += this._payloadLength;
-          if (this._totalPayloadLength > this._maxPayload && this._maxPayload > 0) {
-            const error62 = this.createError(
-              RangeError,
-              "Max payload size exceeded",
-              false,
-              1009,
-              "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH"
-            );
-            cb(error62);
-            return;
-          }
-        }
-        if (this._masked) this._state = GET_MASK;
-        else this._state = GET_DATA;
-      }
-      /**
-       * Reads mask bytes.
-       *
-       * @private
-       */
-      getMask() {
-        if (this._bufferedBytes < 4) {
-          this._loop = false;
-          return;
-        }
-        this._mask = this.consume(4);
-        this._state = GET_DATA;
-      }
-      /**
-       * Reads data bytes.
-       *
-       * @param {Function} cb Callback
-       * @private
-       */
-      getData(cb) {
-        let data = EMPTY_BUFFER;
-        if (this._payloadLength) {
-          if (this._bufferedBytes < this._payloadLength) {
-            this._loop = false;
-            return;
-          }
-          data = this.consume(this._payloadLength);
-          if (this._masked && (this._mask[0] | this._mask[1] | this._mask[2] | this._mask[3]) !== 0) {
-            unmask(data, this._mask);
-          }
-        }
-        if (this._opcode > 7) {
-          this.controlMessage(data, cb);
-          return;
-        }
-        if (this._maxFragments > 0 && ++this._numFragments > this._maxFragments) {
-          const error62 = this.createError(
-            RangeError,
-            "Too many message fragments",
-            false,
-            1008,
-            "WS_ERR_TOO_MANY_BUFFERED_PARTS"
-          );
-          cb(error62);
-          return;
-        }
-        if (this._compressed) {
-          this._state = INFLATING;
-          this.decompress(data, cb);
-          return;
-        }
-        if (data.length) {
-          this._messageLength = this._totalPayloadLength;
-          this._fragments.push(data);
-        }
-        this.dataMessage(cb);
-      }
-      /**
-       * Decompresses data.
-       *
-       * @param {Buffer} data Compressed data
-       * @param {Function} cb Callback
-       * @private
-       */
-      decompress(data, cb) {
-        const perMessageDeflate = this._extensions[PerMessageDeflate2.extensionName];
-        perMessageDeflate.decompress(data, this._fin, (err, buf) => {
-          if (err) return cb(err);
-          if (buf.length) {
-            this._messageLength += buf.length;
-            if (this._messageLength > this._maxPayload && this._maxPayload > 0) {
-              const error62 = this.createError(
-                RangeError,
-                "Max payload size exceeded",
-                false,
-                1009,
-                "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH"
-              );
-              cb(error62);
-              return;
-            }
-            this._fragments.push(buf);
-          }
-          this.dataMessage(cb);
-          if (this._state === GET_INFO) this.startLoop(cb);
-        });
-      }
-      /**
-       * Handles a data message.
-       *
-       * @param {Function} cb Callback
-       * @private
-       */
-      dataMessage(cb) {
-        if (!this._fin) {
-          this._state = GET_INFO;
-          return;
-        }
-        const messageLength = this._messageLength;
-        const fragments = this._fragments;
-        this._totalPayloadLength = 0;
-        this._messageLength = 0;
-        this._fragmented = 0;
-        this._numFragments = 0;
-        this._fragments = [];
-        if (this._opcode === 2) {
-          let data;
-          if (this._binaryType === "nodebuffer") {
-            data = concat(fragments, messageLength);
-          } else if (this._binaryType === "arraybuffer") {
-            data = toArrayBuffer(concat(fragments, messageLength));
-          } else if (this._binaryType === "blob") {
-            data = new Blob(fragments);
-          } else {
-            data = fragments;
-          }
-          if (this._allowSynchronousEvents) {
-            this.emit("message", data, true);
-            this._state = GET_INFO;
-          } else {
-            this._state = DEFER_EVENT;
-            setImmediate(() => {
-              this.emit("message", data, true);
-              this._state = GET_INFO;
-              this.startLoop(cb);
-            });
-          }
-        } else {
-          const buf = concat(fragments, messageLength);
-          if (!this._skipUTF8Validation && !isValidUTF8(buf)) {
-            const error62 = this.createError(
-              Error,
-              "invalid UTF-8 sequence",
-              true,
-              1007,
-              "WS_ERR_INVALID_UTF8"
-            );
-            cb(error62);
-            return;
-          }
-          if (this._state === INFLATING || this._allowSynchronousEvents) {
-            this.emit("message", buf, false);
-            this._state = GET_INFO;
-          } else {
-            this._state = DEFER_EVENT;
-            setImmediate(() => {
-              this.emit("message", buf, false);
-              this._state = GET_INFO;
-              this.startLoop(cb);
-            });
-          }
-        }
-      }
-      /**
-       * Handles a control message.
-       *
-       * @param {Buffer} data Data to handle
-       * @return {(Error|RangeError|undefined)} A possible error
-       * @private
-       */
-      controlMessage(data, cb) {
-        if (this._opcode === 8) {
-          if (data.length === 0) {
-            this._loop = false;
-            this.emit("conclude", 1005, EMPTY_BUFFER);
-            this.end();
-          } else {
-            const code = data.readUInt16BE(0);
-            if (!isValidStatusCode(code)) {
-              const error62 = this.createError(
-                RangeError,
-                `invalid status code ${code}`,
-                true,
-                1002,
-                "WS_ERR_INVALID_CLOSE_CODE"
-              );
-              cb(error62);
-              return;
-            }
-            const buf = new FastBuffer(
-              data.buffer,
-              data.byteOffset + 2,
-              data.length - 2
-            );
-            if (!this._skipUTF8Validation && !isValidUTF8(buf)) {
-              const error62 = this.createError(
-                Error,
-                "invalid UTF-8 sequence",
-                true,
-                1007,
-                "WS_ERR_INVALID_UTF8"
-              );
-              cb(error62);
-              return;
-            }
-            this._loop = false;
-            this.emit("conclude", code, buf);
-            this.end();
-          }
-          this._state = GET_INFO;
-          return;
-        }
-        if (this._allowSynchronousEvents) {
-          this.emit(this._opcode === 9 ? "ping" : "pong", data);
-          this._state = GET_INFO;
-        } else {
-          this._state = DEFER_EVENT;
-          setImmediate(() => {
-            this.emit(this._opcode === 9 ? "ping" : "pong", data);
-            this._state = GET_INFO;
-            this.startLoop(cb);
-          });
-        }
-      }
-      /**
-       * Builds an error object.
-       *
-       * @param {function(new:Error|RangeError)} ErrorCtor The error constructor
-       * @param {String} message The error message
-       * @param {Boolean} prefix Specifies whether or not to add a default prefix to
-       *     `message`
-       * @param {Number} statusCode The status code
-       * @param {String} errorCode The exposed error code
-       * @return {(Error|RangeError)} The error
-       * @private
-       */
-      createError(ErrorCtor, message, prefix, statusCode, errorCode) {
-        this._loop = false;
-        this._errored = true;
-        const err = new ErrorCtor(
-          prefix ? `Invalid WebSocket frame: ${message}` : message
-        );
-        Error.captureStackTrace(err, this.createError);
-        err.code = errorCode;
-        err[kStatusCode] = statusCode;
-        return err;
-      }
-    };
-    module.exports = Receiver2;
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/sender.js
-var require_sender = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/sender.js"(exports, module) {
-    "use strict";
-    var { Duplex } = __require("stream");
-    var { randomFillSync } = __require("crypto");
-    var {
-      types: { isUint8Array }
-    } = __require("util");
-    var PerMessageDeflate2 = require_permessage_deflate();
-    var { EMPTY_BUFFER, kWebSocket, NOOP } = require_constants();
-    var { isBlob, isValidStatusCode } = require_validation2();
-    var { mask: applyMask, toBuffer } = require_buffer_util();
-    var kByteLength = /* @__PURE__ */ Symbol("kByteLength");
-    var maskBuffer = Buffer.alloc(4);
-    var RANDOM_POOL_SIZE = 8 * 1024;
-    var randomPool;
-    var randomPoolPointer = RANDOM_POOL_SIZE;
-    var DEFAULT = 0;
-    var DEFLATING = 1;
-    var GET_BLOB_DATA = 2;
-    var Sender2 = class _Sender {
-      /**
-       * Creates a Sender instance.
-       *
-       * @param {Duplex} socket The connection socket
-       * @param {Object} [extensions] An object containing the negotiated extensions
-       * @param {Function} [generateMask] The function used to generate the masking
-       *     key
-       */
-      constructor(socket, extensions, generateMask) {
-        this._extensions = extensions || {};
-        if (generateMask) {
-          this._generateMask = generateMask;
-          this._maskBuffer = Buffer.alloc(4);
-        }
-        this._socket = socket;
-        this._firstFragment = true;
-        this._compress = false;
-        this._bufferedBytes = 0;
-        this._queue = [];
-        this._state = DEFAULT;
-        this.onerror = NOOP;
-        this[kWebSocket] = void 0;
-      }
-      /**
-       * Frames a piece of data according to the HyBi WebSocket protocol.
-       *
-       * @param {(Buffer|String)} data The data to frame
-       * @param {Object} options Options object
-       * @param {Boolean} [options.fin=false] Specifies whether or not to set the
-       *     FIN bit
-       * @param {Function} [options.generateMask] The function used to generate the
-       *     masking key
-       * @param {Boolean} [options.mask=false] Specifies whether or not to mask
-       *     `data`
-       * @param {Buffer} [options.maskBuffer] The buffer used to store the masking
-       *     key
-       * @param {Number} options.opcode The opcode
-       * @param {Boolean} [options.readOnly=false] Specifies whether `data` can be
-       *     modified
-       * @param {Boolean} [options.rsv1=false] Specifies whether or not to set the
-       *     RSV1 bit
-       * @return {(Buffer|String)[]} The framed data
-       * @public
-       */
-      static frame(data, options) {
-        let mask;
-        let merge2 = false;
-        let offset = 2;
-        let skipMasking = false;
-        if (options.mask) {
-          mask = options.maskBuffer || maskBuffer;
-          if (options.generateMask) {
-            options.generateMask(mask);
-          } else {
-            if (randomPoolPointer === RANDOM_POOL_SIZE) {
-              if (randomPool === void 0) {
-                randomPool = Buffer.alloc(RANDOM_POOL_SIZE);
-              }
-              randomFillSync(randomPool, 0, RANDOM_POOL_SIZE);
-              randomPoolPointer = 0;
-            }
-            mask[0] = randomPool[randomPoolPointer++];
-            mask[1] = randomPool[randomPoolPointer++];
-            mask[2] = randomPool[randomPoolPointer++];
-            mask[3] = randomPool[randomPoolPointer++];
-          }
-          skipMasking = (mask[0] | mask[1] | mask[2] | mask[3]) === 0;
-          offset = 6;
-        }
-        let dataLength;
-        if (typeof data === "string") {
-          if ((!options.mask || skipMasking) && options[kByteLength] !== void 0) {
-            dataLength = options[kByteLength];
-          } else {
-            data = Buffer.from(data);
-            dataLength = data.length;
-          }
-        } else {
-          dataLength = data.length;
-          merge2 = options.mask && options.readOnly && !skipMasking;
-        }
-        let payloadLength = dataLength;
-        if (dataLength >= 65536) {
-          offset += 8;
-          payloadLength = 127;
-        } else if (dataLength > 125) {
-          offset += 2;
-          payloadLength = 126;
-        }
-        const target = Buffer.allocUnsafe(merge2 ? dataLength + offset : offset);
-        target[0] = options.fin ? options.opcode | 128 : options.opcode;
-        if (options.rsv1) target[0] |= 64;
-        target[1] = payloadLength;
-        if (payloadLength === 126) {
-          target.writeUInt16BE(dataLength, 2);
-        } else if (payloadLength === 127) {
-          target[2] = target[3] = 0;
-          target.writeUIntBE(dataLength, 4, 6);
-        }
-        if (!options.mask) return [target, data];
-        target[1] |= 128;
-        target[offset - 4] = mask[0];
-        target[offset - 3] = mask[1];
-        target[offset - 2] = mask[2];
-        target[offset - 1] = mask[3];
-        if (skipMasking) return [target, data];
-        if (merge2) {
-          applyMask(data, mask, target, offset, dataLength);
-          return [target];
-        }
-        applyMask(data, mask, data, 0, dataLength);
-        return [target, data];
-      }
-      /**
-       * Sends a close message to the other peer.
-       *
-       * @param {Number} [code] The status code component of the body
-       * @param {(String|Buffer)} [data] The message component of the body
-       * @param {Boolean} [mask=false] Specifies whether or not to mask the message
-       * @param {Function} [cb] Callback
-       * @public
-       */
-      close(code, data, mask, cb) {
-        let buf;
-        if (code === void 0) {
-          buf = EMPTY_BUFFER;
-        } else if (typeof code !== "number" || !isValidStatusCode(code)) {
-          throw new TypeError("First argument must be a valid error code number");
-        } else if (data === void 0 || !data.length) {
-          buf = Buffer.allocUnsafe(2);
-          buf.writeUInt16BE(code, 0);
-        } else {
-          const length = Buffer.byteLength(data);
-          if (length > 123) {
-            throw new RangeError("The message must not be greater than 123 bytes");
-          }
-          buf = Buffer.allocUnsafe(2 + length);
-          buf.writeUInt16BE(code, 0);
-          if (typeof data === "string") {
-            buf.write(data, 2);
-          } else if (isUint8Array(data)) {
-            buf.set(data, 2);
-          } else {
-            throw new TypeError("Second argument must be a string or a Uint8Array");
-          }
-        }
-        const options = {
-          [kByteLength]: buf.length,
-          fin: true,
-          generateMask: this._generateMask,
-          mask,
-          maskBuffer: this._maskBuffer,
-          opcode: 8,
-          readOnly: false,
-          rsv1: false
-        };
-        if (this._state !== DEFAULT) {
-          this.enqueue([this.dispatch, buf, false, options, cb]);
-        } else {
-          this.sendFrame(_Sender.frame(buf, options), cb);
-        }
-      }
-      /**
-       * Sends a ping message to the other peer.
-       *
-       * @param {*} data The message to send
-       * @param {Boolean} [mask=false] Specifies whether or not to mask `data`
-       * @param {Function} [cb] Callback
-       * @public
-       */
-      ping(data, mask, cb) {
-        let byteLength;
-        let readOnly;
-        if (typeof data === "string") {
-          byteLength = Buffer.byteLength(data);
-          readOnly = false;
-        } else if (isBlob(data)) {
-          byteLength = data.size;
-          readOnly = false;
-        } else {
-          data = toBuffer(data);
-          byteLength = data.length;
-          readOnly = toBuffer.readOnly;
-        }
-        if (byteLength > 125) {
-          throw new RangeError("The data size must not be greater than 125 bytes");
-        }
-        const options = {
-          [kByteLength]: byteLength,
-          fin: true,
-          generateMask: this._generateMask,
-          mask,
-          maskBuffer: this._maskBuffer,
-          opcode: 9,
-          readOnly,
-          rsv1: false
-        };
-        if (isBlob(data)) {
-          if (this._state !== DEFAULT) {
-            this.enqueue([this.getBlobData, data, false, options, cb]);
-          } else {
-            this.getBlobData(data, false, options, cb);
-          }
-        } else if (this._state !== DEFAULT) {
-          this.enqueue([this.dispatch, data, false, options, cb]);
-        } else {
-          this.sendFrame(_Sender.frame(data, options), cb);
-        }
-      }
-      /**
-       * Sends a pong message to the other peer.
-       *
-       * @param {*} data The message to send
-       * @param {Boolean} [mask=false] Specifies whether or not to mask `data`
-       * @param {Function} [cb] Callback
-       * @public
-       */
-      pong(data, mask, cb) {
-        let byteLength;
-        let readOnly;
-        if (typeof data === "string") {
-          byteLength = Buffer.byteLength(data);
-          readOnly = false;
-        } else if (isBlob(data)) {
-          byteLength = data.size;
-          readOnly = false;
-        } else {
-          data = toBuffer(data);
-          byteLength = data.length;
-          readOnly = toBuffer.readOnly;
-        }
-        if (byteLength > 125) {
-          throw new RangeError("The data size must not be greater than 125 bytes");
-        }
-        const options = {
-          [kByteLength]: byteLength,
-          fin: true,
-          generateMask: this._generateMask,
-          mask,
-          maskBuffer: this._maskBuffer,
-          opcode: 10,
-          readOnly,
-          rsv1: false
-        };
-        if (isBlob(data)) {
-          if (this._state !== DEFAULT) {
-            this.enqueue([this.getBlobData, data, false, options, cb]);
-          } else {
-            this.getBlobData(data, false, options, cb);
-          }
-        } else if (this._state !== DEFAULT) {
-          this.enqueue([this.dispatch, data, false, options, cb]);
-        } else {
-          this.sendFrame(_Sender.frame(data, options), cb);
-        }
-      }
-      /**
-       * Sends a data message to the other peer.
-       *
-       * @param {*} data The message to send
-       * @param {Object} options Options object
-       * @param {Boolean} [options.binary=false] Specifies whether `data` is binary
-       *     or text
-       * @param {Boolean} [options.compress=false] Specifies whether or not to
-       *     compress `data`
-       * @param {Boolean} [options.fin=false] Specifies whether the fragment is the
-       *     last one
-       * @param {Boolean} [options.mask=false] Specifies whether or not to mask
-       *     `data`
-       * @param {Function} [cb] Callback
-       * @public
-       */
-      send(data, options, cb) {
-        const perMessageDeflate = this._extensions[PerMessageDeflate2.extensionName];
-        let opcode = options.binary ? 2 : 1;
-        let rsv1 = options.compress;
-        let byteLength;
-        let readOnly;
-        if (typeof data === "string") {
-          byteLength = Buffer.byteLength(data);
-          readOnly = false;
-        } else if (isBlob(data)) {
-          byteLength = data.size;
-          readOnly = false;
-        } else {
-          data = toBuffer(data);
-          byteLength = data.length;
-          readOnly = toBuffer.readOnly;
-        }
-        if (this._firstFragment) {
-          this._firstFragment = false;
-          if (rsv1 && perMessageDeflate && perMessageDeflate.params[perMessageDeflate._isServer ? "server_no_context_takeover" : "client_no_context_takeover"]) {
-            rsv1 = byteLength >= perMessageDeflate._threshold;
-          }
-          this._compress = rsv1;
-        } else {
-          rsv1 = false;
-          opcode = 0;
-        }
-        if (options.fin) this._firstFragment = true;
-        const opts = {
-          [kByteLength]: byteLength,
-          fin: options.fin,
-          generateMask: this._generateMask,
-          mask: options.mask,
-          maskBuffer: this._maskBuffer,
-          opcode,
-          readOnly,
-          rsv1
-        };
-        if (isBlob(data)) {
-          if (this._state !== DEFAULT) {
-            this.enqueue([this.getBlobData, data, this._compress, opts, cb]);
-          } else {
-            this.getBlobData(data, this._compress, opts, cb);
-          }
-        } else if (this._state !== DEFAULT) {
-          this.enqueue([this.dispatch, data, this._compress, opts, cb]);
-        } else {
-          this.dispatch(data, this._compress, opts, cb);
-        }
-      }
-      /**
-       * Gets the contents of a blob as binary data.
-       *
-       * @param {Blob} blob The blob
-       * @param {Boolean} [compress=false] Specifies whether or not to compress
-       *     the data
-       * @param {Object} options Options object
-       * @param {Boolean} [options.fin=false] Specifies whether or not to set the
-       *     FIN bit
-       * @param {Function} [options.generateMask] The function used to generate the
-       *     masking key
-       * @param {Boolean} [options.mask=false] Specifies whether or not to mask
-       *     `data`
-       * @param {Buffer} [options.maskBuffer] The buffer used to store the masking
-       *     key
-       * @param {Number} options.opcode The opcode
-       * @param {Boolean} [options.readOnly=false] Specifies whether `data` can be
-       *     modified
-       * @param {Boolean} [options.rsv1=false] Specifies whether or not to set the
-       *     RSV1 bit
-       * @param {Function} [cb] Callback
-       * @private
-       */
-      getBlobData(blob, compress, options, cb) {
-        this._bufferedBytes += options[kByteLength];
-        this._state = GET_BLOB_DATA;
-        blob.arrayBuffer().then((arrayBuffer) => {
-          if (this._socket.destroyed) {
-            const err = new Error(
-              "The socket was closed while the blob was being read"
-            );
-            process.nextTick(callCallbacks, this, err, cb);
-            return;
-          }
-          this._bufferedBytes -= options[kByteLength];
-          const data = toBuffer(arrayBuffer);
-          if (!compress) {
-            this._state = DEFAULT;
-            this.sendFrame(_Sender.frame(data, options), cb);
-            this.dequeue();
-          } else {
-            this.dispatch(data, compress, options, cb);
-          }
-        }).catch((err) => {
-          process.nextTick(onError, this, err, cb);
-        });
-      }
-      /**
-       * Dispatches a message.
-       *
-       * @param {(Buffer|String)} data The message to send
-       * @param {Boolean} [compress=false] Specifies whether or not to compress
-       *     `data`
-       * @param {Object} options Options object
-       * @param {Boolean} [options.fin=false] Specifies whether or not to set the
-       *     FIN bit
-       * @param {Function} [options.generateMask] The function used to generate the
-       *     masking key
-       * @param {Boolean} [options.mask=false] Specifies whether or not to mask
-       *     `data`
-       * @param {Buffer} [options.maskBuffer] The buffer used to store the masking
-       *     key
-       * @param {Number} options.opcode The opcode
-       * @param {Boolean} [options.readOnly=false] Specifies whether `data` can be
-       *     modified
-       * @param {Boolean} [options.rsv1=false] Specifies whether or not to set the
-       *     RSV1 bit
-       * @param {Function} [cb] Callback
-       * @private
-       */
-      dispatch(data, compress, options, cb) {
-        if (!compress) {
-          this.sendFrame(_Sender.frame(data, options), cb);
-          return;
-        }
-        const perMessageDeflate = this._extensions[PerMessageDeflate2.extensionName];
-        this._bufferedBytes += options[kByteLength];
-        this._state = DEFLATING;
-        perMessageDeflate.compress(data, options.fin, (_, buf) => {
-          if (this._socket.destroyed) {
-            const err = new Error(
-              "The socket was closed while data was being compressed"
-            );
-            callCallbacks(this, err, cb);
-            return;
-          }
-          this._bufferedBytes -= options[kByteLength];
-          this._state = DEFAULT;
-          options.readOnly = false;
-          this.sendFrame(_Sender.frame(buf, options), cb);
-          this.dequeue();
-        });
-      }
-      /**
-       * Executes queued send operations.
-       *
-       * @private
-       */
-      dequeue() {
-        while (this._state === DEFAULT && this._queue.length) {
-          const params = this._queue.shift();
-          this._bufferedBytes -= params[3][kByteLength];
-          Reflect.apply(params[0], this, params.slice(1));
-        }
-      }
-      /**
-       * Enqueues a send operation.
-       *
-       * @param {Array} params Send operation parameters.
-       * @private
-       */
-      enqueue(params) {
-        this._bufferedBytes += params[3][kByteLength];
-        this._queue.push(params);
-      }
-      /**
-       * Sends a frame.
-       *
-       * @param {(Buffer | String)[]} list The frame to send
-       * @param {Function} [cb] Callback
-       * @private
-       */
-      sendFrame(list, cb) {
-        if (list.length === 2) {
-          this._socket.cork();
-          this._socket.write(list[0]);
-          this._socket.write(list[1], cb);
-          this._socket.uncork();
-        } else {
-          this._socket.write(list[0], cb);
-        }
-      }
-    };
-    module.exports = Sender2;
-    function callCallbacks(sender, err, cb) {
-      if (typeof cb === "function") cb(err);
-      for (let i = 0; i < sender._queue.length; i++) {
-        const params = sender._queue[i];
-        const callback = params[params.length - 1];
-        if (typeof callback === "function") callback(err);
-      }
-    }
-    function onError(sender, err, cb) {
-      callCallbacks(sender, err, cb);
-      sender.onerror(err);
-    }
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/event-target.js
-var require_event_target = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/event-target.js"(exports, module) {
-    "use strict";
-    var { kForOnEventAttribute, kListener } = require_constants();
-    var kCode = /* @__PURE__ */ Symbol("kCode");
-    var kData = /* @__PURE__ */ Symbol("kData");
-    var kError = /* @__PURE__ */ Symbol("kError");
-    var kMessage = /* @__PURE__ */ Symbol("kMessage");
-    var kReason = /* @__PURE__ */ Symbol("kReason");
-    var kTarget = /* @__PURE__ */ Symbol("kTarget");
-    var kType = /* @__PURE__ */ Symbol("kType");
-    var kWasClean = /* @__PURE__ */ Symbol("kWasClean");
-    var Event = class {
-      /**
-       * Create a new `Event`.
-       *
-       * @param {String} type The name of the event
-       * @throws {TypeError} If the `type` argument is not specified
-       */
-      constructor(type) {
-        this[kTarget] = null;
-        this[kType] = type;
-      }
-      /**
-       * @type {*}
-       */
-      get target() {
-        return this[kTarget];
-      }
-      /**
-       * @type {String}
-       */
-      get type() {
-        return this[kType];
-      }
-    };
-    Object.defineProperty(Event.prototype, "target", { enumerable: true });
-    Object.defineProperty(Event.prototype, "type", { enumerable: true });
-    var CloseEvent = class extends Event {
-      /**
-       * Create a new `CloseEvent`.
-       *
-       * @param {String} type The name of the event
-       * @param {Object} [options] A dictionary object that allows for setting
-       *     attributes via object members of the same name
-       * @param {Number} [options.code=0] The status code explaining why the
-       *     connection was closed
-       * @param {String} [options.reason=''] A human-readable string explaining why
-       *     the connection was closed
-       * @param {Boolean} [options.wasClean=false] Indicates whether or not the
-       *     connection was cleanly closed
-       */
-      constructor(type, options = {}) {
-        super(type);
-        this[kCode] = options.code === void 0 ? 0 : options.code;
-        this[kReason] = options.reason === void 0 ? "" : options.reason;
-        this[kWasClean] = options.wasClean === void 0 ? false : options.wasClean;
-      }
-      /**
-       * @type {Number}
-       */
-      get code() {
-        return this[kCode];
-      }
-      /**
-       * @type {String}
-       */
-      get reason() {
-        return this[kReason];
-      }
-      /**
-       * @type {Boolean}
-       */
-      get wasClean() {
-        return this[kWasClean];
-      }
-    };
-    Object.defineProperty(CloseEvent.prototype, "code", { enumerable: true });
-    Object.defineProperty(CloseEvent.prototype, "reason", { enumerable: true });
-    Object.defineProperty(CloseEvent.prototype, "wasClean", { enumerable: true });
-    var ErrorEvent = class extends Event {
-      /**
-       * Create a new `ErrorEvent`.
-       *
-       * @param {String} type The name of the event
-       * @param {Object} [options] A dictionary object that allows for setting
-       *     attributes via object members of the same name
-       * @param {*} [options.error=null] The error that generated this event
-       * @param {String} [options.message=''] The error message
-       */
-      constructor(type, options = {}) {
-        super(type);
-        this[kError] = options.error === void 0 ? null : options.error;
-        this[kMessage] = options.message === void 0 ? "" : options.message;
-      }
-      /**
-       * @type {*}
-       */
-      get error() {
-        return this[kError];
-      }
-      /**
-       * @type {String}
-       */
-      get message() {
-        return this[kMessage];
-      }
-    };
-    Object.defineProperty(ErrorEvent.prototype, "error", { enumerable: true });
-    Object.defineProperty(ErrorEvent.prototype, "message", { enumerable: true });
-    var MessageEvent = class extends Event {
-      /**
-       * Create a new `MessageEvent`.
-       *
-       * @param {String} type The name of the event
-       * @param {Object} [options] A dictionary object that allows for setting
-       *     attributes via object members of the same name
-       * @param {*} [options.data=null] The message content
-       */
-      constructor(type, options = {}) {
-        super(type);
-        this[kData] = options.data === void 0 ? null : options.data;
-      }
-      /**
-       * @type {*}
-       */
-      get data() {
-        return this[kData];
-      }
-    };
-    Object.defineProperty(MessageEvent.prototype, "data", { enumerable: true });
-    var EventTarget = {
-      /**
-       * Register an event listener.
-       *
-       * @param {String} type A string representing the event type to listen for
-       * @param {(Function|Object)} handler The listener to add
-       * @param {Object} [options] An options object specifies characteristics about
-       *     the event listener
-       * @param {Boolean} [options.once=false] A `Boolean` indicating that the
-       *     listener should be invoked at most once after being added. If `true`,
-       *     the listener would be automatically removed when invoked.
-       * @public
-       */
-      addEventListener(type, handler, options = {}) {
-        for (const listener of this.listeners(type)) {
-          if (!options[kForOnEventAttribute] && listener[kListener] === handler && !listener[kForOnEventAttribute]) {
-            return;
-          }
-        }
-        let wrapper;
-        if (type === "message") {
-          wrapper = function onMessage(data, isBinary) {
-            const event = new MessageEvent("message", {
-              data: isBinary ? data : data.toString()
-            });
-            event[kTarget] = this;
-            callListener(handler, this, event);
-          };
-        } else if (type === "close") {
-          wrapper = function onClose(code, message) {
-            const event = new CloseEvent("close", {
-              code,
-              reason: message.toString(),
-              wasClean: this._closeFrameReceived && this._closeFrameSent
-            });
-            event[kTarget] = this;
-            callListener(handler, this, event);
-          };
-        } else if (type === "error") {
-          wrapper = function onError(error62) {
-            const event = new ErrorEvent("error", {
-              error: error62,
-              message: error62.message
-            });
-            event[kTarget] = this;
-            callListener(handler, this, event);
-          };
-        } else if (type === "open") {
-          wrapper = function onOpen() {
-            const event = new Event("open");
-            event[kTarget] = this;
-            callListener(handler, this, event);
-          };
-        } else {
-          return;
-        }
-        wrapper[kForOnEventAttribute] = !!options[kForOnEventAttribute];
-        wrapper[kListener] = handler;
-        if (options.once) {
-          this.once(type, wrapper);
-        } else {
-          this.on(type, wrapper);
-        }
-      },
-      /**
-       * Remove an event listener.
-       *
-       * @param {String} type A string representing the event type to remove
-       * @param {(Function|Object)} handler The listener to remove
-       * @public
-       */
-      removeEventListener(type, handler) {
-        for (const listener of this.listeners(type)) {
-          if (listener[kListener] === handler && !listener[kForOnEventAttribute]) {
-            this.removeListener(type, listener);
-            break;
-          }
-        }
-      }
-    };
-    module.exports = {
-      CloseEvent,
-      ErrorEvent,
-      Event,
-      EventTarget,
-      MessageEvent
-    };
-    function callListener(listener, thisArg, event) {
-      if (typeof listener === "object" && listener.handleEvent) {
-        listener.handleEvent.call(listener, event);
-      } else {
-        listener.call(thisArg, event);
-      }
-    }
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/extension.js
-var require_extension = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/extension.js"(exports, module) {
-    "use strict";
-    var { tokenChars } = require_validation2();
-    function push(dest, name, elem) {
-      if (dest[name] === void 0) dest[name] = [elem];
-      else dest[name].push(elem);
-    }
-    function parse3(header) {
-      const offers = /* @__PURE__ */ Object.create(null);
-      let params = /* @__PURE__ */ Object.create(null);
-      let mustUnescape = false;
-      let isEscaping = false;
-      let inQuotes = false;
-      let extensionName;
-      let paramName;
-      let start = -1;
-      let code = -1;
-      let end = -1;
-      let i = 0;
-      for (; i < header.length; i++) {
-        code = header.charCodeAt(i);
-        if (extensionName === void 0) {
-          if (end === -1 && tokenChars[code] === 1) {
-            if (start === -1) start = i;
-          } else if (i !== 0 && (code === 32 || code === 9)) {
-            if (end === -1 && start !== -1) end = i;
-          } else if (code === 59 || code === 44) {
-            if (start === -1) {
-              throw new SyntaxError(`Unexpected character at index ${i}`);
-            }
-            if (end === -1) end = i;
-            const name = header.slice(start, end);
-            if (code === 44) {
-              push(offers, name, params);
-              params = /* @__PURE__ */ Object.create(null);
-            } else {
-              extensionName = name;
-            }
-            start = end = -1;
-          } else {
-            throw new SyntaxError(`Unexpected character at index ${i}`);
-          }
-        } else if (paramName === void 0) {
-          if (end === -1 && tokenChars[code] === 1) {
-            if (start === -1) start = i;
-          } else if (code === 32 || code === 9) {
-            if (end === -1 && start !== -1) end = i;
-          } else if (code === 59 || code === 44) {
-            if (start === -1) {
-              throw new SyntaxError(`Unexpected character at index ${i}`);
-            }
-            if (end === -1) end = i;
-            push(params, header.slice(start, end), true);
-            if (code === 44) {
-              push(offers, extensionName, params);
-              params = /* @__PURE__ */ Object.create(null);
-              extensionName = void 0;
-            }
-            start = end = -1;
-          } else if (code === 61 && start !== -1 && end === -1) {
-            paramName = header.slice(start, i);
-            start = end = -1;
-          } else {
-            throw new SyntaxError(`Unexpected character at index ${i}`);
-          }
-        } else {
-          if (isEscaping) {
-            if (tokenChars[code] !== 1) {
-              throw new SyntaxError(`Unexpected character at index ${i}`);
-            }
-            if (start === -1) start = i;
-            else if (!mustUnescape) mustUnescape = true;
-            isEscaping = false;
-          } else if (inQuotes) {
-            if (tokenChars[code] === 1) {
-              if (start === -1) start = i;
-            } else if (code === 34 && start !== -1) {
-              inQuotes = false;
-              end = i;
-            } else if (code === 92) {
-              isEscaping = true;
-            } else {
-              throw new SyntaxError(`Unexpected character at index ${i}`);
-            }
-          } else if (code === 34 && header.charCodeAt(i - 1) === 61) {
-            inQuotes = true;
-          } else if (end === -1 && tokenChars[code] === 1) {
-            if (start === -1) start = i;
-          } else if (start !== -1 && (code === 32 || code === 9)) {
-            if (end === -1) end = i;
-          } else if (code === 59 || code === 44) {
-            if (start === -1) {
-              throw new SyntaxError(`Unexpected character at index ${i}`);
-            }
-            if (end === -1) end = i;
-            let value = header.slice(start, end);
-            if (mustUnescape) {
-              value = value.replace(/\\/g, "");
-              mustUnescape = false;
-            }
-            push(params, paramName, value);
-            if (code === 44) {
-              push(offers, extensionName, params);
-              params = /* @__PURE__ */ Object.create(null);
-              extensionName = void 0;
-            }
-            paramName = void 0;
-            start = end = -1;
-          } else {
-            throw new SyntaxError(`Unexpected character at index ${i}`);
-          }
-        }
-      }
-      if (start === -1 || inQuotes || code === 32 || code === 9) {
-        throw new SyntaxError("Unexpected end of input");
-      }
-      if (end === -1) end = i;
-      const token = header.slice(start, end);
-      if (extensionName === void 0) {
-        push(offers, token, params);
-      } else {
-        if (paramName === void 0) {
-          push(params, token, true);
-        } else if (mustUnescape) {
-          push(params, paramName, token.replace(/\\/g, ""));
-        } else {
-          push(params, paramName, token);
-        }
-        push(offers, extensionName, params);
-      }
-      return offers;
-    }
-    function format(extensions) {
-      return Object.keys(extensions).map((extension2) => {
-        let configurations = extensions[extension2];
-        if (!Array.isArray(configurations)) configurations = [configurations];
-        return configurations.map((params) => {
-          return [extension2].concat(
-            Object.keys(params).map((k) => {
-              let values = params[k];
-              if (!Array.isArray(values)) values = [values];
-              return values.map((v) => v === true ? k : `${k}=${v}`).join("; ");
-            })
-          ).join("; ");
-        }).join(", ");
-      }).join(", ");
-    }
-    module.exports = { format, parse: parse3 };
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/websocket.js
-var require_websocket = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/websocket.js"(exports, module) {
-    "use strict";
-    var EventEmitter = __require("events");
-    var https2 = __require("https");
-    var http3 = __require("http");
-    var net2 = __require("net");
-    var tls = __require("tls");
-    var { randomBytes: randomBytes4, createHash: createHash5 } = __require("crypto");
-    var { Duplex, Readable } = __require("stream");
-    var { URL: URL2 } = __require("url");
-    var PerMessageDeflate2 = require_permessage_deflate();
-    var Receiver2 = require_receiver();
-    var Sender2 = require_sender();
-    var { isBlob } = require_validation2();
-    var {
-      BINARY_TYPES,
-      CLOSE_TIMEOUT,
-      EMPTY_BUFFER,
-      GUID,
-      kForOnEventAttribute,
-      kListener,
-      kStatusCode,
-      kWebSocket,
-      NOOP
-    } = require_constants();
-    var {
-      EventTarget: { addEventListener, removeEventListener }
-    } = require_event_target();
-    var { format, parse: parse3 } = require_extension();
-    var { toBuffer } = require_buffer_util();
-    var kAborted = /* @__PURE__ */ Symbol("kAborted");
-    var protocolVersions = [8, 13];
-    var readyStates = ["CONNECTING", "OPEN", "CLOSING", "CLOSED"];
-    var subprotocolRegex = /^[!#$%&'*+\-.0-9A-Z^_`|a-z~]+$/;
-    var WebSocket2 = class _WebSocket extends EventEmitter {
-      /**
-       * Create a new `WebSocket`.
-       *
-       * @param {(String|URL)} address The URL to which to connect
-       * @param {(String|String[])} [protocols] The subprotocols
-       * @param {Object} [options] Connection options
-       */
-      constructor(address, protocols, options) {
-        super();
-        this._binaryType = BINARY_TYPES[0];
-        this._closeCode = 1006;
-        this._closeFrameReceived = false;
-        this._closeFrameSent = false;
-        this._closeMessage = EMPTY_BUFFER;
-        this._closeTimer = null;
-        this._errorEmitted = false;
-        this._extensions = {};
-        this._paused = false;
-        this._protocol = "";
-        this._readyState = _WebSocket.CONNECTING;
-        this._receiver = null;
-        this._sender = null;
-        this._socket = null;
-        if (address !== null) {
-          this._bufferedAmount = 0;
-          this._isServer = false;
-          this._redirects = 0;
-          if (protocols === void 0) {
-            if (!options || options.protocols === void 0) {
-              protocols = [];
-            } else if (Array.isArray(options.protocols)) {
-              protocols = options.protocols;
-            } else {
-              protocols = [options.protocols];
-            }
-          } else if (!Array.isArray(protocols)) {
-            if (typeof protocols === "object" && protocols !== null) {
-              options = protocols;
-              if (options.protocols === void 0) {
-                protocols = [];
-              } else if (Array.isArray(options.protocols)) {
-                protocols = options.protocols;
-              } else {
-                protocols = [options.protocols];
-              }
-            } else {
-              protocols = [protocols];
-            }
-          }
-          initAsClient(this, address, protocols, options);
-        } else {
-          this._autoPong = options.autoPong;
-          this._closeTimeout = options.closeTimeout;
-          this._isServer = true;
-        }
-      }
-      /**
-       * For historical reasons, the custom "nodebuffer" type is used by the default
-       * instead of "blob".
-       *
-       * @type {String}
-       */
-      get binaryType() {
-        return this._binaryType;
-      }
-      set binaryType(type) {
-        if (!BINARY_TYPES.includes(type)) return;
-        this._binaryType = type;
-        if (this._receiver) this._receiver._binaryType = type;
-      }
-      /**
-       * @type {Number}
-       */
-      get bufferedAmount() {
-        if (!this._socket) return this._bufferedAmount;
-        return this._socket._writableState.length + this._sender._bufferedBytes;
-      }
-      /**
-       * @type {String}
-       */
-      get extensions() {
-        return Object.keys(this._extensions).join();
-      }
-      /**
-       * @type {Boolean}
-       */
-      get isPaused() {
-        return this._paused;
-      }
-      /**
-       * @type {Function}
-       */
-      /* istanbul ignore next */
-      get onclose() {
-        return null;
-      }
-      /**
-       * @type {Function}
-       */
-      /* istanbul ignore next */
-      get onerror() {
-        return null;
-      }
-      /**
-       * @type {Function}
-       */
-      /* istanbul ignore next */
-      get onopen() {
-        return null;
-      }
-      /**
-       * @type {Function}
-       */
-      /* istanbul ignore next */
-      get onmessage() {
-        return null;
-      }
-      /**
-       * @type {String}
-       */
-      get protocol() {
-        return this._protocol;
-      }
-      /**
-       * @type {Number}
-       */
-      get readyState() {
-        return this._readyState;
-      }
-      /**
-       * @type {String}
-       */
-      get url() {
-        return this._url;
-      }
-      /**
-       * Set up the socket and the internal resources.
-       *
-       * @param {Duplex} socket The network socket between the server and client
-       * @param {Buffer} head The first packet of the upgraded stream
-       * @param {Object} options Options object
-       * @param {Boolean} [options.allowSynchronousEvents=false] Specifies whether
-       *     any of the `'message'`, `'ping'`, and `'pong'` events can be emitted
-       *     multiple times in the same tick
-       * @param {Function} [options.generateMask] The function used to generate the
-       *     masking key
-       * @param {Number} [options.maxBufferedChunks=0] The maximum number of
-       *     buffered data chunks
-       * @param {Number} [options.maxFragments=0] The maximum number of message
-       *     fragments
-       * @param {Number} [options.maxPayload=0] The maximum allowed message size
-       * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
-       *     not to skip UTF-8 validation for text and close messages
-       * @private
-       */
-      setSocket(socket, head, options) {
-        const receiver = new Receiver2({
-          allowSynchronousEvents: options.allowSynchronousEvents,
-          binaryType: this.binaryType,
-          extensions: this._extensions,
-          isServer: this._isServer,
-          maxBufferedChunks: options.maxBufferedChunks,
-          maxFragments: options.maxFragments,
-          maxPayload: options.maxPayload,
-          skipUTF8Validation: options.skipUTF8Validation
-        });
-        const sender = new Sender2(socket, this._extensions, options.generateMask);
-        this._receiver = receiver;
-        this._sender = sender;
-        this._socket = socket;
-        receiver[kWebSocket] = this;
-        sender[kWebSocket] = this;
-        socket[kWebSocket] = this;
-        receiver.on("conclude", receiverOnConclude);
-        receiver.on("drain", receiverOnDrain);
-        receiver.on("error", receiverOnError);
-        receiver.on("message", receiverOnMessage);
-        receiver.on("ping", receiverOnPing);
-        receiver.on("pong", receiverOnPong);
-        sender.onerror = senderOnError;
-        if (socket.setTimeout) socket.setTimeout(0);
-        if (socket.setNoDelay) socket.setNoDelay();
-        if (head.length > 0) socket.unshift(head);
-        socket.on("close", socketOnClose);
-        socket.on("data", socketOnData);
-        socket.on("end", socketOnEnd);
-        socket.on("error", socketOnError);
-        this._readyState = _WebSocket.OPEN;
-        this.emit("open");
-      }
-      /**
-       * Emit the `'close'` event.
-       *
-       * @private
-       */
-      emitClose() {
-        if (!this._socket) {
-          this._readyState = _WebSocket.CLOSED;
-          this.emit("close", this._closeCode, this._closeMessage);
-          return;
-        }
-        if (this._extensions[PerMessageDeflate2.extensionName]) {
-          this._extensions[PerMessageDeflate2.extensionName].cleanup();
-        }
-        this._receiver.removeAllListeners();
-        this._readyState = _WebSocket.CLOSED;
-        this.emit("close", this._closeCode, this._closeMessage);
-      }
-      /**
-       * Start a closing handshake.
-       *
-       *          +----------+   +-----------+   +----------+
-       *     - - -|ws.close()|-->|close frame|-->|ws.close()|- - -
-       *    |     +----------+   +-----------+   +----------+     |
-       *          +----------+   +-----------+         |
-       * CLOSING  |ws.close()|<--|close frame|<--+-----+       CLOSING
-       *          +----------+   +-----------+   |
-       *    |           |                        |   +---+        |
-       *                +------------------------+-->|fin| - - - -
-       *    |         +---+                      |   +---+
-       *     - - - - -|fin|<---------------------+
-       *              +---+
-       *
-       * @param {Number} [code] Status code explaining why the connection is closing
-       * @param {(String|Buffer)} [data] The reason why the connection is
-       *     closing
-       * @public
-       */
-      close(code, data) {
-        if (this.readyState === _WebSocket.CLOSED) return;
-        if (this.readyState === _WebSocket.CONNECTING) {
-          const msg = "WebSocket was closed before the connection was established";
-          abortHandshake(this, this._req, msg);
-          return;
-        }
-        if (this.readyState === _WebSocket.CLOSING) {
-          if (this._closeFrameSent && (this._closeFrameReceived || this._receiver._writableState.errorEmitted)) {
-            this._socket.end();
-          }
-          return;
-        }
-        this._sender.close(code, data, !this._isServer, (err) => {
-          if (err) return;
-          this._closeFrameSent = true;
-          if (this._closeFrameReceived || this._receiver._writableState.errorEmitted) {
-            this._socket.end();
-          }
-        });
-        this._readyState = _WebSocket.CLOSING;
-        setCloseTimer(this);
-      }
-      /**
-       * Pause the socket.
-       *
-       * @public
-       */
-      pause() {
-        if (this.readyState === _WebSocket.CONNECTING || this.readyState === _WebSocket.CLOSED) {
-          return;
-        }
-        this._paused = true;
-        this._socket.pause();
-      }
-      /**
-       * Send a ping.
-       *
-       * @param {*} [data] The data to send
-       * @param {Boolean} [mask] Indicates whether or not to mask `data`
-       * @param {Function} [cb] Callback which is executed when the ping is sent
-       * @public
-       */
-      ping(data, mask, cb) {
-        if (this.readyState === _WebSocket.CONNECTING) {
-          throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
-        }
-        if (typeof data === "function") {
-          cb = data;
-          data = mask = void 0;
-        } else if (typeof mask === "function") {
-          cb = mask;
-          mask = void 0;
-        }
-        if (typeof data === "number") data = data.toString();
-        if (this.readyState !== _WebSocket.OPEN) {
-          sendAfterClose(this, data, cb);
-          return;
-        }
-        if (mask === void 0) mask = !this._isServer;
-        this._sender.ping(data || EMPTY_BUFFER, mask, cb);
-      }
-      /**
-       * Send a pong.
-       *
-       * @param {*} [data] The data to send
-       * @param {Boolean} [mask] Indicates whether or not to mask `data`
-       * @param {Function} [cb] Callback which is executed when the pong is sent
-       * @public
-       */
-      pong(data, mask, cb) {
-        if (this.readyState === _WebSocket.CONNECTING) {
-          throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
-        }
-        if (typeof data === "function") {
-          cb = data;
-          data = mask = void 0;
-        } else if (typeof mask === "function") {
-          cb = mask;
-          mask = void 0;
-        }
-        if (typeof data === "number") data = data.toString();
-        if (this.readyState !== _WebSocket.OPEN) {
-          sendAfterClose(this, data, cb);
-          return;
-        }
-        if (mask === void 0) mask = !this._isServer;
-        this._sender.pong(data || EMPTY_BUFFER, mask, cb);
-      }
-      /**
-       * Resume the socket.
-       *
-       * @public
-       */
-      resume() {
-        if (this.readyState === _WebSocket.CONNECTING || this.readyState === _WebSocket.CLOSED) {
-          return;
-        }
-        this._paused = false;
-        if (!this._receiver._writableState.needDrain) this._socket.resume();
-      }
-      /**
-       * Send a data message.
-       *
-       * @param {*} data The message to send
-       * @param {Object} [options] Options object
-       * @param {Boolean} [options.binary] Specifies whether `data` is binary or
-       *     text
-       * @param {Boolean} [options.compress] Specifies whether or not to compress
-       *     `data`
-       * @param {Boolean} [options.fin=true] Specifies whether the fragment is the
-       *     last one
-       * @param {Boolean} [options.mask] Specifies whether or not to mask `data`
-       * @param {Function} [cb] Callback which is executed when data is written out
-       * @public
-       */
-      send(data, options, cb) {
-        if (this.readyState === _WebSocket.CONNECTING) {
-          throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
-        }
-        if (typeof options === "function") {
-          cb = options;
-          options = {};
-        }
-        if (typeof data === "number") data = data.toString();
-        if (this.readyState !== _WebSocket.OPEN) {
-          sendAfterClose(this, data, cb);
-          return;
-        }
-        const opts = {
-          binary: typeof data !== "string",
-          mask: !this._isServer,
-          compress: true,
-          fin: true,
-          ...options
-        };
-        if (!this._extensions[PerMessageDeflate2.extensionName]) {
-          opts.compress = false;
-        }
-        this._sender.send(data || EMPTY_BUFFER, opts, cb);
-      }
-      /**
-       * Forcibly close the connection.
-       *
-       * @public
-       */
-      terminate() {
-        if (this.readyState === _WebSocket.CLOSED) return;
-        if (this.readyState === _WebSocket.CONNECTING) {
-          const msg = "WebSocket was closed before the connection was established";
-          abortHandshake(this, this._req, msg);
-          return;
-        }
-        if (this._socket) {
-          this._readyState = _WebSocket.CLOSING;
-          this._socket.destroy();
-        }
-      }
-    };
-    Object.defineProperty(WebSocket2, "CONNECTING", {
-      enumerable: true,
-      value: readyStates.indexOf("CONNECTING")
-    });
-    Object.defineProperty(WebSocket2.prototype, "CONNECTING", {
-      enumerable: true,
-      value: readyStates.indexOf("CONNECTING")
-    });
-    Object.defineProperty(WebSocket2, "OPEN", {
-      enumerable: true,
-      value: readyStates.indexOf("OPEN")
-    });
-    Object.defineProperty(WebSocket2.prototype, "OPEN", {
-      enumerable: true,
-      value: readyStates.indexOf("OPEN")
-    });
-    Object.defineProperty(WebSocket2, "CLOSING", {
-      enumerable: true,
-      value: readyStates.indexOf("CLOSING")
-    });
-    Object.defineProperty(WebSocket2.prototype, "CLOSING", {
-      enumerable: true,
-      value: readyStates.indexOf("CLOSING")
-    });
-    Object.defineProperty(WebSocket2, "CLOSED", {
-      enumerable: true,
-      value: readyStates.indexOf("CLOSED")
-    });
-    Object.defineProperty(WebSocket2.prototype, "CLOSED", {
-      enumerable: true,
-      value: readyStates.indexOf("CLOSED")
-    });
-    [
-      "binaryType",
-      "bufferedAmount",
-      "extensions",
-      "isPaused",
-      "protocol",
-      "readyState",
-      "url"
-    ].forEach((property) => {
-      Object.defineProperty(WebSocket2.prototype, property, { enumerable: true });
-    });
-    ["open", "error", "close", "message"].forEach((method) => {
-      Object.defineProperty(WebSocket2.prototype, `on${method}`, {
-        enumerable: true,
-        get() {
-          for (const listener of this.listeners(method)) {
-            if (listener[kForOnEventAttribute]) return listener[kListener];
-          }
-          return null;
-        },
-        set(handler) {
-          for (const listener of this.listeners(method)) {
-            if (listener[kForOnEventAttribute]) {
-              this.removeListener(method, listener);
-              break;
-            }
-          }
-          if (typeof handler !== "function") return;
-          this.addEventListener(method, handler, {
-            [kForOnEventAttribute]: true
-          });
-        }
-      });
-    });
-    WebSocket2.prototype.addEventListener = addEventListener;
-    WebSocket2.prototype.removeEventListener = removeEventListener;
-    module.exports = WebSocket2;
-    function initAsClient(websocket, address, protocols, options) {
-      const opts = {
-        allowSynchronousEvents: true,
-        autoPong: true,
-        closeTimeout: CLOSE_TIMEOUT,
-        protocolVersion: protocolVersions[1],
-        maxBufferedChunks: 256 * 1024,
-        maxFragments: 16 * 1024,
-        maxPayload: 100 * 1024 * 1024,
-        skipUTF8Validation: false,
-        perMessageDeflate: true,
-        followRedirects: false,
-        maxRedirects: 10,
-        ...options,
-        socketPath: void 0,
-        hostname: void 0,
-        protocol: void 0,
-        protocols: void 0,
-        timeout: void 0,
-        method: "GET",
-        host: void 0,
-        path: void 0,
-        port: void 0
-      };
-      websocket._autoPong = opts.autoPong;
-      websocket._closeTimeout = opts.closeTimeout;
-      if (!protocolVersions.includes(opts.protocolVersion)) {
-        throw new RangeError(
-          `Unsupported protocol version: ${opts.protocolVersion} (supported versions: ${protocolVersions.join(", ")})`
-        );
-      }
-      let parsedUrl;
-      if (address instanceof URL2) {
-        parsedUrl = address;
-      } else {
-        try {
-          parsedUrl = new URL2(address);
-        } catch {
-          throw new SyntaxError(`Invalid URL: ${address}`);
-        }
-      }
-      if (parsedUrl.protocol === "http:") {
-        parsedUrl.protocol = "ws:";
-      } else if (parsedUrl.protocol === "https:") {
-        parsedUrl.protocol = "wss:";
-      }
-      websocket._url = parsedUrl.href;
-      const isSecure = parsedUrl.protocol === "wss:";
-      const isIpcUrl = parsedUrl.protocol === "ws+unix:";
-      let invalidUrlMessage;
-      if (parsedUrl.protocol !== "ws:" && !isSecure && !isIpcUrl) {
-        invalidUrlMessage = `The URL's protocol must be one of "ws:", "wss:", "http:", "https:", or "ws+unix:"`;
-      } else if (isIpcUrl && !parsedUrl.pathname) {
-        invalidUrlMessage = "The URL's pathname is empty";
-      } else if (parsedUrl.hash) {
-        invalidUrlMessage = "The URL contains a fragment identifier";
-      }
-      if (invalidUrlMessage) {
-        const err = new SyntaxError(invalidUrlMessage);
-        if (websocket._redirects === 0) {
-          throw err;
-        } else {
-          emitErrorAndClose(websocket, err);
-          return;
-        }
-      }
-      const defaultPort = isSecure ? 443 : 80;
-      const key = randomBytes4(16).toString("base64");
-      const request3 = isSecure ? https2.request : http3.request;
-      const protocolSet = /* @__PURE__ */ new Set();
-      let perMessageDeflate;
-      opts.createConnection = opts.createConnection || (isSecure ? tlsConnect : netConnect);
-      opts.defaultPort = opts.defaultPort || defaultPort;
-      opts.port = parsedUrl.port || defaultPort;
-      opts.host = parsedUrl.hostname.startsWith("[") ? parsedUrl.hostname.slice(1, -1) : parsedUrl.hostname;
-      opts.headers = {
-        ...opts.headers,
-        "Sec-WebSocket-Version": opts.protocolVersion,
-        "Sec-WebSocket-Key": key,
-        Connection: "Upgrade",
-        Upgrade: "websocket"
-      };
-      opts.path = parsedUrl.pathname + parsedUrl.search;
-      opts.timeout = opts.handshakeTimeout;
-      if (opts.perMessageDeflate) {
-        perMessageDeflate = new PerMessageDeflate2({
-          ...opts.perMessageDeflate,
-          isServer: false,
-          maxPayload: opts.maxPayload
-        });
-        opts.headers["Sec-WebSocket-Extensions"] = format({
-          [PerMessageDeflate2.extensionName]: perMessageDeflate.offer()
-        });
-      }
-      if (protocols.length) {
-        for (const protocol of protocols) {
-          if (typeof protocol !== "string" || !subprotocolRegex.test(protocol) || protocolSet.has(protocol)) {
-            throw new SyntaxError(
-              "An invalid or duplicated subprotocol was specified"
-            );
-          }
-          protocolSet.add(protocol);
-        }
-        opts.headers["Sec-WebSocket-Protocol"] = protocols.join(",");
-      }
-      if (opts.origin) {
-        if (opts.protocolVersion < 13) {
-          opts.headers["Sec-WebSocket-Origin"] = opts.origin;
-        } else {
-          opts.headers.Origin = opts.origin;
-        }
-      }
-      if (parsedUrl.username || parsedUrl.password) {
-        opts.auth = `${parsedUrl.username}:${parsedUrl.password}`;
-      }
-      if (isIpcUrl) {
-        const parts = opts.path.split(":");
-        opts.socketPath = parts[0];
-        opts.path = parts[1];
-      }
-      let req;
-      if (opts.followRedirects) {
-        if (websocket._redirects === 0) {
-          websocket._originalIpc = isIpcUrl;
-          websocket._originalSecure = isSecure;
-          websocket._originalHostOrSocketPath = isIpcUrl ? opts.socketPath : parsedUrl.host;
-          const headers = options && options.headers;
-          options = { ...options, headers: {} };
-          if (headers) {
-            for (const [key2, value] of Object.entries(headers)) {
-              options.headers[key2.toLowerCase()] = value;
-            }
-          }
-        } else if (websocket.listenerCount("redirect") === 0) {
-          const isSameHost = isIpcUrl ? websocket._originalIpc ? opts.socketPath === websocket._originalHostOrSocketPath : false : websocket._originalIpc ? false : parsedUrl.host === websocket._originalHostOrSocketPath;
-          if (!isSameHost || websocket._originalSecure && !isSecure) {
-            delete opts.headers.authorization;
-            delete opts.headers.cookie;
-            if (!isSameHost) delete opts.headers.host;
-            opts.auth = void 0;
-          }
-        }
-        if (opts.auth && !options.headers.authorization) {
-          options.headers.authorization = "Basic " + Buffer.from(opts.auth).toString("base64");
-        }
-        req = websocket._req = request3(opts);
-        if (websocket._redirects) {
-          websocket.emit("redirect", websocket.url, req);
-        }
-      } else {
-        req = websocket._req = request3(opts);
-      }
-      if (opts.timeout) {
-        req.on("timeout", () => {
-          abortHandshake(websocket, req, "Opening handshake has timed out");
-        });
-      }
-      req.on("error", (err) => {
-        if (req === null || req[kAborted]) return;
-        req = websocket._req = null;
-        emitErrorAndClose(websocket, err);
-      });
-      req.on("response", (res) => {
-        const location = res.headers.location;
-        const statusCode = res.statusCode;
-        if (location && opts.followRedirects && statusCode >= 300 && statusCode < 400) {
-          if (++websocket._redirects > opts.maxRedirects) {
-            abortHandshake(websocket, req, "Maximum redirects exceeded");
-            return;
-          }
-          req.abort();
-          let addr;
-          try {
-            addr = new URL2(location, address);
-          } catch (e) {
-            const err = new SyntaxError(`Invalid URL: ${location}`);
-            emitErrorAndClose(websocket, err);
-            return;
-          }
-          initAsClient(websocket, addr, protocols, options);
-        } else if (!websocket.emit("unexpected-response", req, res)) {
-          abortHandshake(
-            websocket,
-            req,
-            `Unexpected server response: ${res.statusCode}`
-          );
-        }
-      });
-      req.on("upgrade", (res, socket, head) => {
-        websocket.emit("upgrade", res);
-        if (websocket.readyState !== WebSocket2.CONNECTING) return;
-        req = websocket._req = null;
-        const upgrade = res.headers.upgrade;
-        if (upgrade === void 0 || upgrade.toLowerCase() !== "websocket") {
-          abortHandshake(websocket, socket, "Invalid Upgrade header");
-          return;
-        }
-        const digest = createHash5("sha1").update(key + GUID).digest("base64");
-        if (res.headers["sec-websocket-accept"] !== digest) {
-          abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
-          return;
-        }
-        const serverProt = res.headers["sec-websocket-protocol"];
-        let protError;
-        if (serverProt !== void 0) {
-          if (!protocolSet.size) {
-            protError = "Server sent a subprotocol but none was requested";
-          } else if (!protocolSet.has(serverProt)) {
-            protError = "Server sent an invalid subprotocol";
-          }
-        } else if (protocolSet.size) {
-          protError = "Server sent no subprotocol";
-        }
-        if (protError) {
-          abortHandshake(websocket, socket, protError);
-          return;
-        }
-        if (serverProt) websocket._protocol = serverProt;
-        const secWebSocketExtensions = res.headers["sec-websocket-extensions"];
-        if (secWebSocketExtensions !== void 0) {
-          if (!perMessageDeflate) {
-            const message = "Server sent a Sec-WebSocket-Extensions header but no extension was requested";
-            abortHandshake(websocket, socket, message);
-            return;
-          }
-          let extensions;
-          try {
-            extensions = parse3(secWebSocketExtensions);
-          } catch (err) {
-            const message = "Invalid Sec-WebSocket-Extensions header";
-            abortHandshake(websocket, socket, message);
-            return;
-          }
-          const extensionNames = Object.keys(extensions);
-          if (extensionNames.length !== 1 || extensionNames[0] !== PerMessageDeflate2.extensionName) {
-            const message = "Server indicated an extension that was not requested";
-            abortHandshake(websocket, socket, message);
-            return;
-          }
-          try {
-            perMessageDeflate.accept(extensions[PerMessageDeflate2.extensionName]);
-          } catch (err) {
-            const message = "Invalid Sec-WebSocket-Extensions header";
-            abortHandshake(websocket, socket, message);
-            return;
-          }
-          websocket._extensions[PerMessageDeflate2.extensionName] = perMessageDeflate;
-        }
-        websocket.setSocket(socket, head, {
-          allowSynchronousEvents: opts.allowSynchronousEvents,
-          generateMask: opts.generateMask,
-          maxBufferedChunks: opts.maxBufferedChunks,
-          maxFragments: opts.maxFragments,
-          maxPayload: opts.maxPayload,
-          skipUTF8Validation: opts.skipUTF8Validation
-        });
-      });
-      if (opts.finishRequest) {
-        opts.finishRequest(req, websocket);
-      } else {
-        req.end();
-      }
-    }
-    function emitErrorAndClose(websocket, err) {
-      websocket._readyState = WebSocket2.CLOSING;
-      websocket._errorEmitted = true;
-      websocket.emit("error", err);
-      websocket.emitClose();
-    }
-    function netConnect(options) {
-      options.path = options.socketPath;
-      return net2.connect(options);
-    }
-    function tlsConnect(options) {
-      options.path = void 0;
-      if (!options.servername && options.servername !== "") {
-        options.servername = net2.isIP(options.host) ? "" : options.host;
-      }
-      return tls.connect(options);
-    }
-    function abortHandshake(websocket, stream, message) {
-      websocket._readyState = WebSocket2.CLOSING;
-      const err = new Error(message);
-      Error.captureStackTrace(err, abortHandshake);
-      if (stream.setHeader) {
-        stream[kAborted] = true;
-        stream.abort();
-        if (stream.socket && !stream.socket.destroyed) {
-          stream.socket.destroy();
-        }
-        process.nextTick(emitErrorAndClose, websocket, err);
-      } else {
-        stream.destroy(err);
-        stream.once("error", websocket.emit.bind(websocket, "error"));
-        stream.once("close", websocket.emitClose.bind(websocket));
-      }
-    }
-    function sendAfterClose(websocket, data, cb) {
-      if (data) {
-        const length = isBlob(data) ? data.size : toBuffer(data).length;
-        if (websocket._socket) websocket._sender._bufferedBytes += length;
-        else websocket._bufferedAmount += length;
-      }
-      if (cb) {
-        const err = new Error(
-          `WebSocket is not open: readyState ${websocket.readyState} (${readyStates[websocket.readyState]})`
-        );
-        process.nextTick(cb, err);
-      }
-    }
-    function receiverOnConclude(code, reason) {
-      const websocket = this[kWebSocket];
-      websocket._closeFrameReceived = true;
-      websocket._closeMessage = reason;
-      websocket._closeCode = code;
-      if (websocket._socket[kWebSocket] === void 0) return;
-      websocket._socket.removeListener("data", socketOnData);
-      process.nextTick(resume, websocket._socket);
-      if (code === 1005) websocket.close();
-      else websocket.close(code, reason);
-    }
-    function receiverOnDrain() {
-      const websocket = this[kWebSocket];
-      if (!websocket.isPaused) websocket._socket.resume();
-    }
-    function receiverOnError(err) {
-      const websocket = this[kWebSocket];
-      if (websocket._socket[kWebSocket] !== void 0) {
-        websocket._socket.removeListener("data", socketOnData);
-        process.nextTick(resume, websocket._socket);
-        websocket.close(err[kStatusCode]);
-      }
-      if (!websocket._errorEmitted) {
-        websocket._errorEmitted = true;
-        websocket.emit("error", err);
-      }
-    }
-    function receiverOnFinish() {
-      this[kWebSocket].emitClose();
-    }
-    function receiverOnMessage(data, isBinary) {
-      this[kWebSocket].emit("message", data, isBinary);
-    }
-    function receiverOnPing(data) {
-      const websocket = this[kWebSocket];
-      if (websocket._autoPong) websocket.pong(data, !this._isServer, NOOP);
-      websocket.emit("ping", data);
-    }
-    function receiverOnPong(data) {
-      this[kWebSocket].emit("pong", data);
-    }
-    function resume(stream) {
-      stream.resume();
-    }
-    function senderOnError(err) {
-      const websocket = this[kWebSocket];
-      if (websocket.readyState === WebSocket2.CLOSED) return;
-      if (websocket.readyState === WebSocket2.OPEN) {
-        websocket._readyState = WebSocket2.CLOSING;
-        setCloseTimer(websocket);
-      }
-      this._socket.end();
-      if (!websocket._errorEmitted) {
-        websocket._errorEmitted = true;
-        websocket.emit("error", err);
-      }
-    }
-    function setCloseTimer(websocket) {
-      websocket._closeTimer = setTimeout(
-        websocket._socket.destroy.bind(websocket._socket),
-        websocket._closeTimeout
-      );
-    }
-    function socketOnClose() {
-      const websocket = this[kWebSocket];
-      this.removeListener("close", socketOnClose);
-      this.removeListener("data", socketOnData);
-      this.removeListener("end", socketOnEnd);
-      websocket._readyState = WebSocket2.CLOSING;
-      if (!this._readableState.endEmitted && !websocket._closeFrameReceived && !websocket._receiver._writableState.errorEmitted && this._readableState.length !== 0) {
-        const chunk = this.read(this._readableState.length);
-        websocket._receiver.write(chunk);
-      }
-      websocket._receiver.end();
-      this[kWebSocket] = void 0;
-      clearTimeout(websocket._closeTimer);
-      if (websocket._receiver._writableState.finished || websocket._receiver._writableState.errorEmitted) {
-        websocket.emitClose();
-      } else {
-        websocket._receiver.on("error", receiverOnFinish);
-        websocket._receiver.on("finish", receiverOnFinish);
-      }
-    }
-    function socketOnData(chunk) {
-      if (!this[kWebSocket]._receiver.write(chunk)) {
-        this.pause();
-      }
-    }
-    function socketOnEnd() {
-      const websocket = this[kWebSocket];
-      websocket._readyState = WebSocket2.CLOSING;
-      websocket._receiver.end();
-      this.end();
-    }
-    function socketOnError() {
-      const websocket = this[kWebSocket];
-      this.removeListener("error", socketOnError);
-      this.on("error", NOOP);
-      if (websocket) {
-        websocket._readyState = WebSocket2.CLOSING;
-        this.destroy();
-      }
-    }
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/stream.js
-var require_stream = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/stream.js"(exports, module) {
-    "use strict";
-    var WebSocket2 = require_websocket();
-    var { Duplex } = __require("stream");
-    function emitClose(stream) {
-      stream.emit("close");
-    }
-    function duplexOnEnd() {
-      if (!this.destroyed && this._writableState.finished) {
-        this.destroy();
-      }
-    }
-    function duplexOnError(err) {
-      this.removeListener("error", duplexOnError);
-      this.destroy();
-      if (this.listenerCount("error") === 0) {
-        this.emit("error", err);
-      }
-    }
-    function createWebSocketStream2(ws, options) {
-      let terminateOnDestroy = true;
-      const duplex = new Duplex({
-        ...options,
-        autoDestroy: false,
-        emitClose: false,
-        objectMode: false,
-        writableObjectMode: false
-      });
-      ws.on("message", function message(msg, isBinary) {
-        const data = !isBinary && duplex._readableState.objectMode ? msg.toString() : msg;
-        if (!duplex.push(data)) ws.pause();
-      });
-      ws.once("error", function error62(err) {
-        if (duplex.destroyed) return;
-        terminateOnDestroy = false;
-        duplex.destroy(err);
-      });
-      ws.once("close", function close() {
-        if (duplex.destroyed) return;
-        duplex.push(null);
-      });
-      duplex._destroy = function(err, callback) {
-        if (ws.readyState === ws.CLOSED) {
-          callback(err);
-          process.nextTick(emitClose, duplex);
-          return;
-        }
-        let called = false;
-        ws.once("error", function error62(err2) {
-          called = true;
-          callback(err2);
-        });
-        ws.once("close", function close() {
-          if (!called) callback(err);
-          process.nextTick(emitClose, duplex);
-        });
-        if (terminateOnDestroy) ws.terminate();
-      };
-      duplex._final = function(callback) {
-        if (ws.readyState === ws.CONNECTING) {
-          ws.once("open", function open2() {
-            duplex._final(callback);
-          });
-          return;
-        }
-        if (ws._socket === null) return;
-        if (ws._socket._writableState.finished) {
-          callback();
-          if (duplex._readableState.endEmitted) duplex.destroy();
-        } else {
-          ws._socket.once("finish", function finish() {
-            callback();
-          });
-          ws.close();
-        }
-      };
-      duplex._read = function() {
-        if (ws.isPaused) ws.resume();
-      };
-      duplex._write = function(chunk, encoding, callback) {
-        if (ws.readyState === ws.CONNECTING) {
-          ws.once("open", function open2() {
-            duplex._write(chunk, encoding, callback);
-          });
-          return;
-        }
-        ws.send(chunk, callback);
-      };
-      duplex.on("end", duplexOnEnd);
-      duplex.on("error", duplexOnError);
-      return duplex;
-    }
-    module.exports = createWebSocketStream2;
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/subprotocol.js
-var require_subprotocol = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/subprotocol.js"(exports, module) {
-    "use strict";
-    var { tokenChars } = require_validation2();
-    function parse3(header) {
-      const protocols = /* @__PURE__ */ new Set();
-      let start = -1;
-      let end = -1;
-      let i = 0;
-      for (i; i < header.length; i++) {
-        const code = header.charCodeAt(i);
-        if (end === -1 && tokenChars[code] === 1) {
-          if (start === -1) start = i;
-        } else if (i !== 0 && (code === 32 || code === 9)) {
-          if (end === -1 && start !== -1) end = i;
-        } else if (code === 44) {
-          if (start === -1) {
-            throw new SyntaxError(`Unexpected character at index ${i}`);
-          }
-          if (end === -1) end = i;
-          const protocol2 = header.slice(start, end);
-          if (protocols.has(protocol2)) {
-            throw new SyntaxError(`The "${protocol2}" subprotocol is duplicated`);
-          }
-          protocols.add(protocol2);
-          start = end = -1;
-        } else {
-          throw new SyntaxError(`Unexpected character at index ${i}`);
-        }
-      }
-      if (start === -1 || end !== -1) {
-        throw new SyntaxError("Unexpected end of input");
-      }
-      const protocol = header.slice(start, i);
-      if (protocols.has(protocol)) {
-        throw new SyntaxError(`The "${protocol}" subprotocol is duplicated`);
-      }
-      protocols.add(protocol);
-      return protocols;
-    }
-    module.exports = { parse: parse3 };
-  }
-});
-
-// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/websocket-server.js
-var require_websocket_server = __commonJS({
-  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/websocket-server.js"(exports, module) {
-    "use strict";
-    var EventEmitter = __require("events");
-    var http3 = __require("http");
-    var { Duplex } = __require("stream");
-    var { createHash: createHash5 } = __require("crypto");
-    var extension2 = require_extension();
-    var PerMessageDeflate2 = require_permessage_deflate();
-    var subprotocol2 = require_subprotocol();
-    var WebSocket2 = require_websocket();
-    var { CLOSE_TIMEOUT, GUID, kWebSocket } = require_constants();
-    var keyRegex = /^[+/0-9A-Za-z]{22}==$/;
-    var RUNNING = 0;
-    var CLOSING = 1;
-    var CLOSED = 2;
-    var WebSocketServer2 = class extends EventEmitter {
-      /**
-       * Create a `WebSocketServer` instance.
-       *
-       * @param {Object} options Configuration options
-       * @param {Boolean} [options.allowSynchronousEvents=true] Specifies whether
-       *     any of the `'message'`, `'ping'`, and `'pong'` events can be emitted
-       *     multiple times in the same tick
-       * @param {Boolean} [options.autoPong=true] Specifies whether or not to
-       *     automatically send a pong in response to a ping
-       * @param {Number} [options.backlog=511] The maximum length of the queue of
-       *     pending connections
-       * @param {Boolean} [options.clientTracking=true] Specifies whether or not to
-       *     track clients
-       * @param {Number} [options.closeTimeout=30000] Duration in milliseconds to
-       *     wait for the closing handshake to finish after `websocket.close()` is
-       *     called
-       * @param {Function} [options.handleProtocols] A hook to handle protocols
-       * @param {String} [options.host] The hostname where to bind the server
-       * @param {Number} [options.maxBufferedChunks=262144] The maximum number of
-       *     buffered data chunks
-       * @param {Number} [options.maxFragments=16384] The maximum number of message
-       *     fragments
-       * @param {Number} [options.maxPayload=104857600] The maximum allowed message
-       *     size
-       * @param {Boolean} [options.noServer=false] Enable no server mode
-       * @param {String} [options.path] Accept only connections matching this path
-       * @param {(Boolean|Object)} [options.perMessageDeflate=false] Enable/disable
-       *     permessage-deflate
-       * @param {Number} [options.port] The port where to bind the server
-       * @param {(http.Server|https.Server)} [options.server] A pre-created HTTP/S
-       *     server to use
-       * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
-       *     not to skip UTF-8 validation for text and close messages
-       * @param {Function} [options.verifyClient] A hook to reject connections
-       * @param {Function} [options.WebSocket=WebSocket] Specifies the `WebSocket`
-       *     class to use. It must be the `WebSocket` class or class that extends it
-       * @param {Function} [callback] A listener for the `listening` event
-       */
-      constructor(options, callback) {
-        super();
-        options = {
-          allowSynchronousEvents: true,
-          autoPong: true,
-          maxBufferedChunks: 256 * 1024,
-          maxFragments: 16 * 1024,
-          maxPayload: 100 * 1024 * 1024,
-          skipUTF8Validation: false,
-          perMessageDeflate: false,
-          handleProtocols: null,
-          clientTracking: true,
-          closeTimeout: CLOSE_TIMEOUT,
-          verifyClient: null,
-          noServer: false,
-          backlog: null,
-          // use default (511 as implemented in net.js)
-          server: null,
-          host: null,
-          path: null,
-          port: null,
-          WebSocket: WebSocket2,
-          ...options
-        };
-        if (options.port == null && !options.server && !options.noServer || options.port != null && (options.server || options.noServer) || options.server && options.noServer) {
-          throw new TypeError(
-            'One and only one of the "port", "server", or "noServer" options must be specified'
-          );
-        }
-        if (options.port != null) {
-          this._server = http3.createServer((req, res) => {
-            const body = http3.STATUS_CODES[426];
-            res.writeHead(426, {
-              "Content-Length": body.length,
-              "Content-Type": "text/plain"
-            });
-            res.end(body);
-          });
-          this._server.listen(
-            options.port,
-            options.host,
-            options.backlog,
-            callback
-          );
-        } else if (options.server) {
-          this._server = options.server;
-        }
-        if (this._server) {
-          const emitConnection = this.emit.bind(this, "connection");
-          this._removeListeners = addListeners(this._server, {
-            listening: this.emit.bind(this, "listening"),
-            error: this.emit.bind(this, "error"),
-            upgrade: (req, socket, head) => {
-              this.handleUpgrade(req, socket, head, emitConnection);
-            }
-          });
-        }
-        if (options.perMessageDeflate === true) options.perMessageDeflate = {};
-        if (options.clientTracking) {
-          this.clients = /* @__PURE__ */ new Set();
-          this._shouldEmitClose = false;
-        }
-        this.options = options;
-        this._state = RUNNING;
-      }
-      /**
-       * Returns the bound address, the address family name, and port of the server
-       * as reported by the operating system if listening on an IP socket.
-       * If the server is listening on a pipe or UNIX domain socket, the name is
-       * returned as a string.
-       *
-       * @return {(Object|String|null)} The address of the server
-       * @public
-       */
-      address() {
-        if (this.options.noServer) {
-          throw new Error('The server is operating in "noServer" mode');
-        }
-        if (!this._server) return null;
-        return this._server.address();
-      }
-      /**
-       * Stop the server from accepting new connections and emit the `'close'` event
-       * when all existing connections are closed.
-       *
-       * @param {Function} [cb] A one-time listener for the `'close'` event
-       * @public
-       */
-      close(cb) {
-        if (this._state === CLOSED) {
-          if (cb) {
-            this.once("close", () => {
-              cb(new Error("The server is not running"));
-            });
-          }
-          process.nextTick(emitClose, this);
-          return;
-        }
-        if (cb) this.once("close", cb);
-        if (this._state === CLOSING) return;
-        this._state = CLOSING;
-        if (this.options.noServer || this.options.server) {
-          if (this._server) {
-            this._removeListeners();
-            this._removeListeners = this._server = null;
-          }
-          if (this.clients) {
-            if (!this.clients.size) {
-              process.nextTick(emitClose, this);
-            } else {
-              this._shouldEmitClose = true;
-            }
-          } else {
-            process.nextTick(emitClose, this);
-          }
-        } else {
-          const server = this._server;
-          this._removeListeners();
-          this._removeListeners = this._server = null;
-          server.close(() => {
-            emitClose(this);
-          });
-        }
-      }
-      /**
-       * See if a given request should be handled by this server instance.
-       *
-       * @param {http.IncomingMessage} req Request object to inspect
-       * @return {Boolean} `true` if the request is valid, else `false`
-       * @public
-       */
-      shouldHandle(req) {
-        if (this.options.path) {
-          const index = req.url.indexOf("?");
-          const pathname = index !== -1 ? req.url.slice(0, index) : req.url;
-          if (pathname !== this.options.path) return false;
-        }
-        return true;
-      }
-      /**
-       * Handle a HTTP Upgrade request.
-       *
-       * @param {http.IncomingMessage} req The request object
-       * @param {Duplex} socket The network socket between the server and client
-       * @param {Buffer} head The first packet of the upgraded stream
-       * @param {Function} cb Callback
-       * @public
-       */
-      handleUpgrade(req, socket, head, cb) {
-        socket.on("error", socketOnError);
-        const key = req.headers["sec-websocket-key"];
-        const upgrade = req.headers.upgrade;
-        const version2 = +req.headers["sec-websocket-version"];
-        if (req.method !== "GET") {
-          const message = "Invalid HTTP method";
-          abortHandshakeOrEmitwsClientError(this, req, socket, 405, message);
-          return;
-        }
-        if (upgrade === void 0 || upgrade.toLowerCase() !== "websocket") {
-          const message = "Invalid Upgrade header";
-          abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
-          return;
-        }
-        if (key === void 0 || !keyRegex.test(key)) {
-          const message = "Missing or invalid Sec-WebSocket-Key header";
-          abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
-          return;
-        }
-        if (version2 !== 13 && version2 !== 8) {
-          const message = "Missing or invalid Sec-WebSocket-Version header";
-          abortHandshakeOrEmitwsClientError(this, req, socket, 400, message, {
-            "Sec-WebSocket-Version": "13, 8"
-          });
-          return;
-        }
-        if (!this.shouldHandle(req)) {
-          abortHandshake(socket, 400);
-          return;
-        }
-        const secWebSocketProtocol = req.headers["sec-websocket-protocol"];
-        let protocols = /* @__PURE__ */ new Set();
-        if (secWebSocketProtocol !== void 0) {
-          try {
-            protocols = subprotocol2.parse(secWebSocketProtocol);
-          } catch (err) {
-            const message = "Invalid Sec-WebSocket-Protocol header";
-            abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
-            return;
-          }
-        }
-        const secWebSocketExtensions = req.headers["sec-websocket-extensions"];
-        const extensions = {};
-        if (this.options.perMessageDeflate && secWebSocketExtensions !== void 0) {
-          const perMessageDeflate = new PerMessageDeflate2({
-            ...this.options.perMessageDeflate,
-            isServer: true,
-            maxPayload: this.options.maxPayload
-          });
-          try {
-            const offers = extension2.parse(secWebSocketExtensions);
-            if (offers[PerMessageDeflate2.extensionName]) {
-              perMessageDeflate.accept(offers[PerMessageDeflate2.extensionName]);
-              extensions[PerMessageDeflate2.extensionName] = perMessageDeflate;
-            }
-          } catch (err) {
-            const message = "Invalid or unacceptable Sec-WebSocket-Extensions header";
-            abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
-            return;
-          }
-        }
-        if (this.options.verifyClient) {
-          const info = {
-            origin: req.headers[`${version2 === 8 ? "sec-websocket-origin" : "origin"}`],
-            secure: !!(req.socket.authorized || req.socket.encrypted),
-            req
-          };
-          if (this.options.verifyClient.length === 2) {
-            this.options.verifyClient(info, (verified, code, message, headers) => {
-              if (!verified) {
-                return abortHandshake(socket, code || 401, message, headers);
-              }
-              this.completeUpgrade(
-                extensions,
-                key,
-                protocols,
-                req,
-                socket,
-                head,
-                cb
-              );
-            });
-            return;
-          }
-          if (!this.options.verifyClient(info)) return abortHandshake(socket, 401);
-        }
-        this.completeUpgrade(extensions, key, protocols, req, socket, head, cb);
-      }
-      /**
-       * Upgrade the connection to WebSocket.
-       *
-       * @param {Object} extensions The accepted extensions
-       * @param {String} key The value of the `Sec-WebSocket-Key` header
-       * @param {Set} protocols The subprotocols
-       * @param {http.IncomingMessage} req The request object
-       * @param {Duplex} socket The network socket between the server and client
-       * @param {Buffer} head The first packet of the upgraded stream
-       * @param {Function} cb Callback
-       * @throws {Error} If called more than once with the same socket
-       * @private
-       */
-      completeUpgrade(extensions, key, protocols, req, socket, head, cb) {
-        if (!socket.readable || !socket.writable) return socket.destroy();
-        if (socket[kWebSocket]) {
-          throw new Error(
-            "server.handleUpgrade() was called more than once with the same socket, possibly due to a misconfiguration"
-          );
-        }
-        if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest = createHash5("sha1").update(key + GUID).digest("base64");
-        const headers = [
-          "HTTP/1.1 101 Switching Protocols",
-          "Upgrade: websocket",
-          "Connection: Upgrade",
-          `Sec-WebSocket-Accept: ${digest}`
-        ];
-        const ws = new this.options.WebSocket(null, void 0, this.options);
-        if (protocols.size) {
-          const protocol = this.options.handleProtocols ? this.options.handleProtocols(protocols, req) : protocols.values().next().value;
-          if (protocol) {
-            headers.push(`Sec-WebSocket-Protocol: ${protocol}`);
-            ws._protocol = protocol;
-          }
-        }
-        if (extensions[PerMessageDeflate2.extensionName]) {
-          const params = extensions[PerMessageDeflate2.extensionName].params;
-          const value = extension2.format({
-            [PerMessageDeflate2.extensionName]: [params]
-          });
-          headers.push(`Sec-WebSocket-Extensions: ${value}`);
-          ws._extensions = extensions;
-        }
-        this.emit("headers", headers, req);
-        socket.write(headers.concat("\r\n").join("\r\n"));
-        socket.removeListener("error", socketOnError);
-        ws.setSocket(socket, head, {
-          allowSynchronousEvents: this.options.allowSynchronousEvents,
-          maxBufferedChunks: this.options.maxBufferedChunks,
-          maxFragments: this.options.maxFragments,
-          maxPayload: this.options.maxPayload,
-          skipUTF8Validation: this.options.skipUTF8Validation
-        });
-        if (this.clients) {
-          this.clients.add(ws);
-          ws.on("close", () => {
-            this.clients.delete(ws);
-            if (this._shouldEmitClose && !this.clients.size) {
-              process.nextTick(emitClose, this);
-            }
-          });
-        }
-        cb(ws, req);
-      }
-    };
-    module.exports = WebSocketServer2;
-    function addListeners(server, map2) {
-      for (const event of Object.keys(map2)) server.on(event, map2[event]);
-      return function removeListeners() {
-        for (const event of Object.keys(map2)) {
-          server.removeListener(event, map2[event]);
-        }
-      };
-    }
-    function emitClose(server) {
-      server._state = CLOSED;
-      server.emit("close");
-    }
-    function socketOnError() {
-      this.destroy();
-    }
-    function abortHandshake(socket, code, message, headers) {
-      message = message || http3.STATUS_CODES[code];
-      headers = {
-        Connection: "close",
-        "Content-Type": "text/html",
-        "Content-Length": Buffer.byteLength(message),
-        ...headers
-      };
-      socket.once("finish", socket.destroy);
-      socket.end(
-        `HTTP/1.1 ${code} ${http3.STATUS_CODES[code]}\r
-` + Object.keys(headers).map((h) => `${h}: ${headers[h]}`).join("\r\n") + "\r\n\r\n" + message
-      );
-    }
-    function abortHandshakeOrEmitwsClientError(server, req, socket, code, message, headers) {
-      if (server.listenerCount("wsClientError")) {
-        const err = new Error(message);
-        Error.captureStackTrace(err, abortHandshakeOrEmitwsClientError);
-        server.emit("wsClientError", err, socket, req);
-      } else {
-        abortHandshake(socket, code, message, headers);
-      }
-    }
-  }
-});
-
 // ../../node_modules/.pnpm/yaml@2.9.1/node_modules/yaml/dist/nodes/identity.js
 var require_identity = __commonJS({
   "../../node_modules/.pnpm/yaml@2.9.1/node_modules/yaml/dist/nodes/identity.js"(exports) {
@@ -8548,17 +4865,17 @@ var require_visit = __commonJS({
     visit2.BREAK = BREAK;
     visit2.SKIP = SKIP;
     visit2.REMOVE = REMOVE;
-    function visit_(key, node2, visitor, path5) {
-      const ctrl = callVisitor(key, node2, visitor, path5);
+    function visit_(key, node2, visitor, path6) {
+      const ctrl = callVisitor(key, node2, visitor, path6);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path5, ctrl);
-        return visit_(key, ctrl, visitor, path5);
+        replaceNode(key, path6, ctrl);
+        return visit_(key, ctrl, visitor, path6);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node2)) {
-          path5 = Object.freeze(path5.concat(node2));
+          path6 = Object.freeze(path6.concat(node2));
           for (let i = 0; i < node2.items.length; ++i) {
-            const ci = visit_(i, node2.items[i], visitor, path5);
+            const ci = visit_(i, node2.items[i], visitor, path6);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -8569,13 +4886,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node2)) {
-          path5 = Object.freeze(path5.concat(node2));
-          const ck = visit_("key", node2.key, visitor, path5);
+          path6 = Object.freeze(path6.concat(node2));
+          const ck = visit_("key", node2.key, visitor, path6);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node2.key = null;
-          const cv = visit_("value", node2.value, visitor, path5);
+          const cv = visit_("value", node2.value, visitor, path6);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -8596,17 +4913,17 @@ var require_visit = __commonJS({
     visitAsync.BREAK = BREAK;
     visitAsync.SKIP = SKIP;
     visitAsync.REMOVE = REMOVE;
-    async function visitAsync_(key, node2, visitor, path5) {
-      const ctrl = await callVisitor(key, node2, visitor, path5);
+    async function visitAsync_(key, node2, visitor, path6) {
+      const ctrl = await callVisitor(key, node2, visitor, path6);
       if (identity.isNode(ctrl) || identity.isPair(ctrl)) {
-        replaceNode(key, path5, ctrl);
-        return visitAsync_(key, ctrl, visitor, path5);
+        replaceNode(key, path6, ctrl);
+        return visitAsync_(key, ctrl, visitor, path6);
       }
       if (typeof ctrl !== "symbol") {
         if (identity.isCollection(node2)) {
-          path5 = Object.freeze(path5.concat(node2));
+          path6 = Object.freeze(path6.concat(node2));
           for (let i = 0; i < node2.items.length; ++i) {
-            const ci = await visitAsync_(i, node2.items[i], visitor, path5);
+            const ci = await visitAsync_(i, node2.items[i], visitor, path6);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -8617,13 +4934,13 @@ var require_visit = __commonJS({
             }
           }
         } else if (identity.isPair(node2)) {
-          path5 = Object.freeze(path5.concat(node2));
-          const ck = await visitAsync_("key", node2.key, visitor, path5);
+          path6 = Object.freeze(path6.concat(node2));
+          const ck = await visitAsync_("key", node2.key, visitor, path6);
           if (ck === BREAK)
             return BREAK;
           else if (ck === REMOVE)
             node2.key = null;
-          const cv = await visitAsync_("value", node2.value, visitor, path5);
+          const cv = await visitAsync_("value", node2.value, visitor, path6);
           if (cv === BREAK)
             return BREAK;
           else if (cv === REMOVE)
@@ -8650,23 +4967,23 @@ var require_visit = __commonJS({
       }
       return visitor;
     }
-    function callVisitor(key, node2, visitor, path5) {
+    function callVisitor(key, node2, visitor, path6) {
       if (typeof visitor === "function")
-        return visitor(key, node2, path5);
+        return visitor(key, node2, path6);
       if (identity.isMap(node2))
-        return visitor.Map?.(key, node2, path5);
+        return visitor.Map?.(key, node2, path6);
       if (identity.isSeq(node2))
-        return visitor.Seq?.(key, node2, path5);
+        return visitor.Seq?.(key, node2, path6);
       if (identity.isPair(node2))
-        return visitor.Pair?.(key, node2, path5);
+        return visitor.Pair?.(key, node2, path6);
       if (identity.isScalar(node2))
-        return visitor.Scalar?.(key, node2, path5);
+        return visitor.Scalar?.(key, node2, path6);
       if (identity.isAlias(node2))
-        return visitor.Alias?.(key, node2, path5);
+        return visitor.Alias?.(key, node2, path6);
       return void 0;
     }
-    function replaceNode(key, path5, node2) {
-      const parent = path5[path5.length - 1];
+    function replaceNode(key, path6, node2) {
+      const parent = path6[path6.length - 1];
       if (identity.isCollection(parent)) {
         parent.items[key] = node2;
       } else if (identity.isPair(parent)) {
@@ -9278,10 +5595,10 @@ var require_Collection = __commonJS({
     var createNode = require_createNode();
     var identity = require_identity();
     var Node = require_Node();
-    function collectionFromPath(schema, path5, value) {
+    function collectionFromPath(schema, path6, value) {
       let v = value;
-      for (let i = path5.length - 1; i >= 0; --i) {
-        const k = path5[i];
+      for (let i = path6.length - 1; i >= 0; --i) {
+        const k = path6[i];
         if (typeof k === "number" && Number.isInteger(k) && k >= 0) {
           const a = [];
           a[k] = v;
@@ -9300,7 +5617,7 @@ var require_Collection = __commonJS({
         sourceObjects: /* @__PURE__ */ new Map()
       });
     }
-    var isEmptyPath = (path5) => path5 == null || typeof path5 === "object" && !!path5[Symbol.iterator]().next().done;
+    var isEmptyPath = (path6) => path6 == null || typeof path6 === "object" && !!path6[Symbol.iterator]().next().done;
     var Collection = class extends Node.NodeBase {
       constructor(type, schema) {
         super(type);
@@ -9330,11 +5647,11 @@ var require_Collection = __commonJS({
        * be a Pair instance or a `{ key, value }` object, which may not have a key
        * that already exists in the map.
        */
-      addIn(path5, value) {
-        if (isEmptyPath(path5))
+      addIn(path6, value) {
+        if (isEmptyPath(path6))
           this.add(value);
         else {
-          const [key, ...rest] = path5;
+          const [key, ...rest] = path6;
           const node2 = this.get(key, true);
           if (identity.isCollection(node2))
             node2.addIn(rest, value);
@@ -9348,8 +5665,8 @@ var require_Collection = __commonJS({
        * Removes a value from the collection.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path5) {
-        const [key, ...rest] = path5;
+      deleteIn(path6) {
+        const [key, ...rest] = path6;
         if (rest.length === 0)
           return this.delete(key);
         const node2 = this.get(key, true);
@@ -9363,8 +5680,8 @@ var require_Collection = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path5, keepScalar) {
-        const [key, ...rest] = path5;
+      getIn(path6, keepScalar) {
+        const [key, ...rest] = path6;
         const node2 = this.get(key, true);
         if (rest.length === 0)
           return !keepScalar && identity.isScalar(node2) ? node2.value : node2;
@@ -9382,8 +5699,8 @@ var require_Collection = __commonJS({
       /**
        * Checks if the collection includes a value with the key `key`.
        */
-      hasIn(path5) {
-        const [key, ...rest] = path5;
+      hasIn(path6) {
+        const [key, ...rest] = path6;
         if (rest.length === 0)
           return this.has(key);
         const node2 = this.get(key, true);
@@ -9393,8 +5710,8 @@ var require_Collection = __commonJS({
        * Sets a value in this collection. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path5, value) {
-        const [key, ...rest] = path5;
+      setIn(path6, value) {
+        const [key, ...rest] = path6;
         if (rest.length === 0) {
           this.set(key, value);
         } else {
@@ -11909,9 +8226,9 @@ var require_Document = __commonJS({
           this.contents.add(value);
       }
       /** Adds a value to the document. */
-      addIn(path5, value) {
+      addIn(path6, value) {
         if (assertCollection(this.contents))
-          this.contents.addIn(path5, value);
+          this.contents.addIn(path6, value);
       }
       /**
        * Create a new `Alias` node, ensuring that the target `node` has the required anchor.
@@ -11986,14 +8303,14 @@ var require_Document = __commonJS({
        * Removes a value from the document.
        * @returns `true` if the item was found and removed.
        */
-      deleteIn(path5) {
-        if (Collection.isEmptyPath(path5)) {
+      deleteIn(path6) {
+        if (Collection.isEmptyPath(path6)) {
           if (this.contents == null)
             return false;
           this.contents = null;
           return true;
         }
-        return assertCollection(this.contents) ? this.contents.deleteIn(path5) : false;
+        return assertCollection(this.contents) ? this.contents.deleteIn(path6) : false;
       }
       /**
        * Returns item at `key`, or `undefined` if not found. By default unwraps
@@ -12008,10 +8325,10 @@ var require_Document = __commonJS({
        * scalar values from their surrounding node; to disable set `keepScalar` to
        * `true` (collections are always returned intact).
        */
-      getIn(path5, keepScalar) {
-        if (Collection.isEmptyPath(path5))
+      getIn(path6, keepScalar) {
+        if (Collection.isEmptyPath(path6))
           return !keepScalar && identity.isScalar(this.contents) ? this.contents.value : this.contents;
-        return identity.isCollection(this.contents) ? this.contents.getIn(path5, keepScalar) : void 0;
+        return identity.isCollection(this.contents) ? this.contents.getIn(path6, keepScalar) : void 0;
       }
       /**
        * Checks if the document includes a value with the key `key`.
@@ -12022,10 +8339,10 @@ var require_Document = __commonJS({
       /**
        * Checks if the document includes a value at `path`.
        */
-      hasIn(path5) {
-        if (Collection.isEmptyPath(path5))
+      hasIn(path6) {
+        if (Collection.isEmptyPath(path6))
           return this.contents !== void 0;
-        return identity.isCollection(this.contents) ? this.contents.hasIn(path5) : false;
+        return identity.isCollection(this.contents) ? this.contents.hasIn(path6) : false;
       }
       /**
        * Sets a value in this document. For `!!set`, `value` needs to be a
@@ -12042,13 +8359,13 @@ var require_Document = __commonJS({
        * Sets a value in this document. For `!!set`, `value` needs to be a
        * boolean to add/remove the item from the set.
        */
-      setIn(path5, value) {
-        if (Collection.isEmptyPath(path5)) {
+      setIn(path6, value) {
+        if (Collection.isEmptyPath(path6)) {
           this.contents = value;
         } else if (this.contents == null) {
-          this.contents = Collection.collectionFromPath(this.schema, Array.from(path5), value);
+          this.contents = Collection.collectionFromPath(this.schema, Array.from(path6), value);
         } else if (assertCollection(this.contents)) {
-          this.contents.setIn(path5, value);
+          this.contents.setIn(path6, value);
         }
       }
       /**
@@ -14009,9 +10326,9 @@ var require_cst_visit = __commonJS({
     visit2.BREAK = BREAK;
     visit2.SKIP = SKIP;
     visit2.REMOVE = REMOVE;
-    visit2.itemAtPath = (cst, path5) => {
+    visit2.itemAtPath = (cst, path6) => {
       let item = cst;
-      for (const [field, index] of path5) {
+      for (const [field, index] of path6) {
         const tok = item?.[field];
         if (tok && "items" in tok) {
           item = tok.items[index];
@@ -14020,23 +10337,23 @@ var require_cst_visit = __commonJS({
       }
       return item;
     };
-    visit2.parentCollection = (cst, path5) => {
-      const parent = visit2.itemAtPath(cst, path5.slice(0, -1));
-      const field = path5[path5.length - 1][0];
+    visit2.parentCollection = (cst, path6) => {
+      const parent = visit2.itemAtPath(cst, path6.slice(0, -1));
+      const field = path6[path6.length - 1][0];
       const coll = parent?.[field];
       if (coll && "items" in coll)
         return coll;
       throw new Error("Parent collection not found");
     };
-    function _visit(path5, item, visitor) {
-      let ctrl = visitor(item, path5);
+    function _visit(path6, item, visitor) {
+      let ctrl = visitor(item, path6);
       if (typeof ctrl === "symbol")
         return ctrl;
       for (const field of ["key", "value"]) {
         const token = item[field];
         if (token && "items" in token) {
           for (let i = 0; i < token.items.length; ++i) {
-            const ci = _visit(Object.freeze(path5.concat([[field, i]])), token.items[i], visitor);
+            const ci = _visit(Object.freeze(path6.concat([[field, i]])), token.items[i], visitor);
             if (typeof ci === "number")
               i = ci - 1;
             else if (ci === BREAK)
@@ -14047,10 +10364,10 @@ var require_cst_visit = __commonJS({
             }
           }
           if (typeof ctrl === "function" && field === "key")
-            ctrl = ctrl(item, path5);
+            ctrl = ctrl(item, path6);
         }
       }
-      return typeof ctrl === "function" ? ctrl(item, path5) : ctrl;
+      return typeof ctrl === "function" ? ctrl(item, path6) : ctrl;
     }
     exports.visit = visit2;
   }
@@ -15352,14 +11669,14 @@ var require_parser = __commonJS({
             case "scalar":
             case "single-quoted-scalar":
             case "double-quoted-scalar": {
-              const fs7 = this.flowScalar(this.type);
+              const fs8 = this.flowScalar(this.type);
               if (atNextItem || it.value) {
-                map2.items.push({ start, key: fs7, sep: [] });
+                map2.items.push({ start, key: fs8, sep: [] });
                 this.onKeyLine = true;
               } else if (it.sep) {
-                this.stack.push(fs7);
+                this.stack.push(fs8);
               } else {
-                Object.assign(it, { key: fs7, sep: [] });
+                Object.assign(it, { key: fs8, sep: [] });
                 this.onKeyLine = true;
               }
               return;
@@ -15487,13 +11804,13 @@ var require_parser = __commonJS({
             case "scalar":
             case "single-quoted-scalar":
             case "double-quoted-scalar": {
-              const fs7 = this.flowScalar(this.type);
+              const fs8 = this.flowScalar(this.type);
               if (!it || it.value)
-                fc.items.push({ start: [], key: fs7, sep: [] });
+                fc.items.push({ start: [], key: fs8, sep: [] });
               else if (it.sep)
-                this.stack.push(fs7);
+                this.stack.push(fs8);
               else
-                Object.assign(it, { key: fs7, sep: [] });
+                Object.assign(it, { key: fs8, sep: [] });
               return;
             }
             case "flow-map-end":
@@ -15798,6 +12115,3689 @@ var require_dist = __commonJS({
     exports.stringify = publicApi.stringify;
     exports.visit = visit2.visit;
     exports.visitAsync = visit2.visitAsync;
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/constants.js
+var require_constants = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/constants.js"(exports, module) {
+    "use strict";
+    var BINARY_TYPES = ["nodebuffer", "arraybuffer", "fragments"];
+    var hasBlob = typeof Blob !== "undefined";
+    if (hasBlob) BINARY_TYPES.push("blob");
+    module.exports = {
+      BINARY_TYPES,
+      CLOSE_TIMEOUT: 3e4,
+      EMPTY_BUFFER: Buffer.alloc(0),
+      GUID: "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+      hasBlob,
+      kForOnEventAttribute: /* @__PURE__ */ Symbol("kIsForOnEventAttribute"),
+      kListener: /* @__PURE__ */ Symbol("kListener"),
+      kStatusCode: /* @__PURE__ */ Symbol("status-code"),
+      kWebSocket: /* @__PURE__ */ Symbol("websocket"),
+      NOOP: () => {
+      }
+    };
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/buffer-util.js
+var require_buffer_util = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/buffer-util.js"(exports, module) {
+    "use strict";
+    var { EMPTY_BUFFER } = require_constants();
+    var FastBuffer = Buffer[Symbol.species];
+    function concat(list, totalLength) {
+      if (list.length === 0) return EMPTY_BUFFER;
+      if (list.length === 1) return list[0];
+      const target = Buffer.allocUnsafe(totalLength);
+      let offset = 0;
+      for (let i = 0; i < list.length; i++) {
+        const buf = list[i];
+        target.set(buf, offset);
+        offset += buf.length;
+      }
+      if (offset < totalLength) {
+        return new FastBuffer(target.buffer, target.byteOffset, offset);
+      }
+      return target;
+    }
+    function _mask(source, mask, output2, offset, length) {
+      for (let i = 0; i < length; i++) {
+        output2[offset + i] = source[i] ^ mask[i & 3];
+      }
+    }
+    function _unmask(buffer, mask) {
+      for (let i = 0; i < buffer.length; i++) {
+        buffer[i] ^= mask[i & 3];
+      }
+    }
+    function toArrayBuffer(buf) {
+      if (buf.length === buf.buffer.byteLength) {
+        return buf.buffer;
+      }
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length);
+    }
+    function toBuffer(data) {
+      toBuffer.readOnly = true;
+      if (Buffer.isBuffer(data)) return data;
+      let buf;
+      if (data instanceof ArrayBuffer) {
+        buf = new FastBuffer(data);
+      } else if (ArrayBuffer.isView(data)) {
+        buf = new FastBuffer(data.buffer, data.byteOffset, data.byteLength);
+      } else {
+        buf = Buffer.from(data);
+        toBuffer.readOnly = false;
+      }
+      return buf;
+    }
+    module.exports = {
+      concat,
+      mask: _mask,
+      toArrayBuffer,
+      toBuffer,
+      unmask: _unmask
+    };
+    if (!process.env.WS_NO_BUFFER_UTIL) {
+      try {
+        const bufferUtil = __require("bufferutil");
+        module.exports.mask = function(source, mask, output2, offset, length) {
+          if (length < 48) _mask(source, mask, output2, offset, length);
+          else bufferUtil.mask(source, mask, output2, offset, length);
+        };
+        module.exports.unmask = function(buffer, mask) {
+          if (buffer.length < 32) _unmask(buffer, mask);
+          else bufferUtil.unmask(buffer, mask);
+        };
+      } catch (e) {
+      }
+    }
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/limiter.js
+var require_limiter = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/limiter.js"(exports, module) {
+    "use strict";
+    var kDone = /* @__PURE__ */ Symbol("kDone");
+    var kRun = /* @__PURE__ */ Symbol("kRun");
+    var Limiter = class {
+      /**
+       * Creates a new `Limiter`.
+       *
+       * @param {Number} [concurrency=Infinity] The maximum number of jobs allowed
+       *     to run concurrently
+       */
+      constructor(concurrency) {
+        this[kDone] = () => {
+          this.pending--;
+          this[kRun]();
+        };
+        this.concurrency = concurrency || Infinity;
+        this.jobs = [];
+        this.pending = 0;
+      }
+      /**
+       * Adds a job to the queue.
+       *
+       * @param {Function} job The job to run
+       * @public
+       */
+      add(job) {
+        this.jobs.push(job);
+        this[kRun]();
+      }
+      /**
+       * Removes a job from the queue and runs it if possible.
+       *
+       * @private
+       */
+      [kRun]() {
+        if (this.pending === this.concurrency) return;
+        if (this.jobs.length) {
+          const job = this.jobs.shift();
+          this.pending++;
+          job(this[kDone]);
+        }
+      }
+    };
+    module.exports = Limiter;
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/permessage-deflate.js
+var require_permessage_deflate = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/permessage-deflate.js"(exports, module) {
+    "use strict";
+    var zlib = __require("zlib");
+    var bufferUtil = require_buffer_util();
+    var Limiter = require_limiter();
+    var { kStatusCode } = require_constants();
+    var FastBuffer = Buffer[Symbol.species];
+    var TRAILER = Buffer.from([0, 0, 255, 255]);
+    var kPerMessageDeflate = /* @__PURE__ */ Symbol("permessage-deflate");
+    var kTotalLength = /* @__PURE__ */ Symbol("total-length");
+    var kCallback = /* @__PURE__ */ Symbol("callback");
+    var kBuffers = /* @__PURE__ */ Symbol("buffers");
+    var kError = /* @__PURE__ */ Symbol("error");
+    var zlibLimiter;
+    var PerMessageDeflate2 = class {
+      /**
+       * Creates a PerMessageDeflate instance.
+       *
+       * @param {Object} [options] Configuration options
+       * @param {(Boolean|Number)} [options.clientMaxWindowBits] Advertise support
+       *     for, or request, a custom client window size
+       * @param {Boolean} [options.clientNoContextTakeover=false] Advertise/
+       *     acknowledge disabling of client context takeover
+       * @param {Number} [options.concurrencyLimit=10] The number of concurrent
+       *     calls to zlib
+       * @param {Boolean} [options.isServer=false] Create the instance in either
+       *     server or client mode
+       * @param {Number} [options.maxPayload=0] The maximum allowed message length
+       * @param {(Boolean|Number)} [options.serverMaxWindowBits] Request/confirm the
+       *     use of a custom server window size
+       * @param {Boolean} [options.serverNoContextTakeover=false] Request/accept
+       *     disabling of server context takeover
+       * @param {Number} [options.threshold=1024] Size (in bytes) below which
+       *     messages should not be compressed if context takeover is disabled
+       * @param {Object} [options.zlibDeflateOptions] Options to pass to zlib on
+       *     deflate
+       * @param {Object} [options.zlibInflateOptions] Options to pass to zlib on
+       *     inflate
+       */
+      constructor(options) {
+        this._options = options || {};
+        this._threshold = this._options.threshold !== void 0 ? this._options.threshold : 1024;
+        this._maxPayload = this._options.maxPayload | 0;
+        this._isServer = !!this._options.isServer;
+        this._deflate = null;
+        this._inflate = null;
+        this.params = null;
+        if (!zlibLimiter) {
+          const concurrency = this._options.concurrencyLimit !== void 0 ? this._options.concurrencyLimit : 10;
+          zlibLimiter = new Limiter(concurrency);
+        }
+      }
+      /**
+       * @type {String}
+       */
+      static get extensionName() {
+        return "permessage-deflate";
+      }
+      /**
+       * Create an extension negotiation offer.
+       *
+       * @return {Object} Extension parameters
+       * @public
+       */
+      offer() {
+        const params = {};
+        if (this._options.serverNoContextTakeover) {
+          params.server_no_context_takeover = true;
+        }
+        if (this._options.clientNoContextTakeover) {
+          params.client_no_context_takeover = true;
+        }
+        if (this._options.serverMaxWindowBits) {
+          params.server_max_window_bits = this._options.serverMaxWindowBits;
+        }
+        if (this._options.clientMaxWindowBits) {
+          params.client_max_window_bits = this._options.clientMaxWindowBits;
+        } else if (this._options.clientMaxWindowBits == null) {
+          params.client_max_window_bits = true;
+        }
+        return params;
+      }
+      /**
+       * Accept an extension negotiation offer/response.
+       *
+       * @param {Array} configurations The extension negotiation offers/reponse
+       * @return {Object} Accepted configuration
+       * @public
+       */
+      accept(configurations) {
+        configurations = this.normalizeParams(configurations);
+        this.params = this._isServer ? this.acceptAsServer(configurations) : this.acceptAsClient(configurations);
+        return this.params;
+      }
+      /**
+       * Releases all resources used by the extension.
+       *
+       * @public
+       */
+      cleanup() {
+        if (this._inflate) {
+          this._inflate.close();
+          this._inflate = null;
+        }
+        if (this._deflate) {
+          const callback = this._deflate[kCallback];
+          this._deflate.close();
+          this._deflate = null;
+          if (callback) {
+            callback(
+              new Error(
+                "The deflate stream was closed while data was being processed"
+              )
+            );
+          }
+        }
+      }
+      /**
+       *  Accept an extension negotiation offer.
+       *
+       * @param {Array} offers The extension negotiation offers
+       * @return {Object} Accepted configuration
+       * @private
+       */
+      acceptAsServer(offers) {
+        const opts = this._options;
+        const accepted = offers.find((params) => {
+          if (opts.serverNoContextTakeover === false && params.server_no_context_takeover || params.server_max_window_bits && (opts.serverMaxWindowBits === false || typeof opts.serverMaxWindowBits === "number" && opts.serverMaxWindowBits > params.server_max_window_bits) || typeof opts.clientMaxWindowBits === "number" && (typeof params.client_max_window_bits === "number" ? opts.clientMaxWindowBits > params.client_max_window_bits : !params.client_max_window_bits)) {
+            return false;
+          }
+          return true;
+        });
+        if (!accepted) {
+          throw new Error("None of the extension offers can be accepted");
+        }
+        if (opts.serverNoContextTakeover) {
+          accepted.server_no_context_takeover = true;
+        }
+        if (opts.clientNoContextTakeover) {
+          accepted.client_no_context_takeover = true;
+        }
+        if (typeof opts.serverMaxWindowBits === "number") {
+          accepted.server_max_window_bits = opts.serverMaxWindowBits;
+        }
+        if (typeof opts.clientMaxWindowBits === "number") {
+          accepted.client_max_window_bits = opts.clientMaxWindowBits;
+        } else if (accepted.client_max_window_bits === true || opts.clientMaxWindowBits === false) {
+          delete accepted.client_max_window_bits;
+        }
+        return accepted;
+      }
+      /**
+       * Accept the extension negotiation response.
+       *
+       * @param {Array} response The extension negotiation response
+       * @return {Object} Accepted configuration
+       * @private
+       */
+      acceptAsClient(response) {
+        const params = response[0];
+        if (this._options.clientNoContextTakeover === false && params.client_no_context_takeover) {
+          throw new Error('Unexpected parameter "client_no_context_takeover"');
+        }
+        if (!params.client_max_window_bits) {
+          if (typeof this._options.clientMaxWindowBits === "number") {
+            params.client_max_window_bits = this._options.clientMaxWindowBits;
+          }
+        } else if (this._options.clientMaxWindowBits === false || typeof this._options.clientMaxWindowBits === "number" && params.client_max_window_bits > this._options.clientMaxWindowBits) {
+          throw new Error(
+            'Unexpected or invalid parameter "client_max_window_bits"'
+          );
+        }
+        return params;
+      }
+      /**
+       * Normalize parameters.
+       *
+       * @param {Array} configurations The extension negotiation offers/reponse
+       * @return {Array} The offers/response with normalized parameters
+       * @private
+       */
+      normalizeParams(configurations) {
+        configurations.forEach((params) => {
+          Object.keys(params).forEach((key) => {
+            let value = params[key];
+            if (value.length > 1) {
+              throw new Error(`Parameter "${key}" must have only a single value`);
+            }
+            value = value[0];
+            if (key === "client_max_window_bits") {
+              if (value !== true) {
+                const num = +value;
+                if (!Number.isInteger(num) || num < 8 || num > 15) {
+                  throw new TypeError(
+                    `Invalid value for parameter "${key}": ${value}`
+                  );
+                }
+                value = num;
+              } else if (!this._isServer) {
+                throw new TypeError(
+                  `Invalid value for parameter "${key}": ${value}`
+                );
+              }
+            } else if (key === "server_max_window_bits") {
+              const num = +value;
+              if (!Number.isInteger(num) || num < 8 || num > 15) {
+                throw new TypeError(
+                  `Invalid value for parameter "${key}": ${value}`
+                );
+              }
+              value = num;
+            } else if (key === "client_no_context_takeover" || key === "server_no_context_takeover") {
+              if (value !== true) {
+                throw new TypeError(
+                  `Invalid value for parameter "${key}": ${value}`
+                );
+              }
+            } else {
+              throw new Error(`Unknown parameter "${key}"`);
+            }
+            params[key] = value;
+          });
+        });
+        return configurations;
+      }
+      /**
+       * Decompress data. Concurrency limited.
+       *
+       * @param {Buffer} data Compressed data
+       * @param {Boolean} fin Specifies whether or not this is the last fragment
+       * @param {Function} callback Callback
+       * @public
+       */
+      decompress(data, fin, callback) {
+        zlibLimiter.add((done) => {
+          this._decompress(data, fin, (err, result) => {
+            done();
+            callback(err, result);
+          });
+        });
+      }
+      /**
+       * Compress data. Concurrency limited.
+       *
+       * @param {(Buffer|String)} data Data to compress
+       * @param {Boolean} fin Specifies whether or not this is the last fragment
+       * @param {Function} callback Callback
+       * @public
+       */
+      compress(data, fin, callback) {
+        zlibLimiter.add((done) => {
+          this._compress(data, fin, (err, result) => {
+            done();
+            callback(err, result);
+          });
+        });
+      }
+      /**
+       * Decompress data.
+       *
+       * @param {Buffer} data Compressed data
+       * @param {Boolean} fin Specifies whether or not this is the last fragment
+       * @param {Function} callback Callback
+       * @private
+       */
+      _decompress(data, fin, callback) {
+        const endpoint = this._isServer ? "client" : "server";
+        if (!this._inflate) {
+          const key = `${endpoint}_max_window_bits`;
+          const windowBits = typeof this.params[key] !== "number" ? zlib.Z_DEFAULT_WINDOWBITS : this.params[key];
+          this._inflate = zlib.createInflateRaw({
+            ...this._options.zlibInflateOptions,
+            windowBits
+          });
+          this._inflate[kPerMessageDeflate] = this;
+          this._inflate[kTotalLength] = 0;
+          this._inflate[kBuffers] = [];
+          this._inflate.on("error", inflateOnError);
+          this._inflate.on("data", inflateOnData);
+        }
+        this._inflate[kCallback] = callback;
+        this._inflate.write(data);
+        if (fin) this._inflate.write(TRAILER);
+        this._inflate.flush(() => {
+          const err = this._inflate[kError];
+          if (err) {
+            this._inflate.close();
+            this._inflate = null;
+            callback(err);
+            return;
+          }
+          const data2 = bufferUtil.concat(
+            this._inflate[kBuffers],
+            this._inflate[kTotalLength]
+          );
+          if (this._inflate._readableState.endEmitted) {
+            this._inflate.close();
+            this._inflate = null;
+          } else {
+            this._inflate[kTotalLength] = 0;
+            this._inflate[kBuffers] = [];
+            if (fin && this.params[`${endpoint}_no_context_takeover`]) {
+              this._inflate.reset();
+            }
+          }
+          callback(null, data2);
+        });
+      }
+      /**
+       * Compress data.
+       *
+       * @param {(Buffer|String)} data Data to compress
+       * @param {Boolean} fin Specifies whether or not this is the last fragment
+       * @param {Function} callback Callback
+       * @private
+       */
+      _compress(data, fin, callback) {
+        const endpoint = this._isServer ? "server" : "client";
+        if (!this._deflate) {
+          const key = `${endpoint}_max_window_bits`;
+          const windowBits = typeof this.params[key] !== "number" ? zlib.Z_DEFAULT_WINDOWBITS : this.params[key];
+          this._deflate = zlib.createDeflateRaw({
+            ...this._options.zlibDeflateOptions,
+            windowBits
+          });
+          this._deflate[kTotalLength] = 0;
+          this._deflate[kBuffers] = [];
+          this._deflate.on("data", deflateOnData);
+        }
+        this._deflate[kCallback] = callback;
+        this._deflate.write(data);
+        this._deflate.flush(zlib.Z_SYNC_FLUSH, () => {
+          if (!this._deflate) {
+            return;
+          }
+          let data2 = bufferUtil.concat(
+            this._deflate[kBuffers],
+            this._deflate[kTotalLength]
+          );
+          if (fin) {
+            data2 = new FastBuffer(data2.buffer, data2.byteOffset, data2.length - 4);
+          }
+          this._deflate[kCallback] = null;
+          this._deflate[kTotalLength] = 0;
+          this._deflate[kBuffers] = [];
+          if (fin && this.params[`${endpoint}_no_context_takeover`]) {
+            this._deflate.reset();
+          }
+          callback(null, data2);
+        });
+      }
+    };
+    module.exports = PerMessageDeflate2;
+    function deflateOnData(chunk) {
+      this[kBuffers].push(chunk);
+      this[kTotalLength] += chunk.length;
+    }
+    function inflateOnData(chunk) {
+      this[kTotalLength] += chunk.length;
+      if (this[kPerMessageDeflate]._maxPayload < 1 || this[kTotalLength] <= this[kPerMessageDeflate]._maxPayload) {
+        this[kBuffers].push(chunk);
+        return;
+      }
+      this[kError] = new RangeError("Max payload size exceeded");
+      this[kError].code = "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH";
+      this[kError][kStatusCode] = 1009;
+      this.removeListener("data", inflateOnData);
+      this.reset();
+    }
+    function inflateOnError(err) {
+      this[kPerMessageDeflate]._inflate = null;
+      if (this[kError]) {
+        this[kCallback](this[kError]);
+        return;
+      }
+      err[kStatusCode] = 1007;
+      this[kCallback](err);
+    }
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/validation.js
+var require_validation2 = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/validation.js"(exports, module) {
+    "use strict";
+    var { isUtf8 } = __require("buffer");
+    var { hasBlob } = require_constants();
+    var tokenChars = [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      // 0 - 15
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      // 16 - 31
+      0,
+      1,
+      0,
+      1,
+      1,
+      1,
+      1,
+      1,
+      0,
+      0,
+      1,
+      1,
+      0,
+      1,
+      1,
+      0,
+      // 32 - 47
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      // 48 - 63
+      0,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      // 64 - 79
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      0,
+      0,
+      0,
+      1,
+      1,
+      // 80 - 95
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      // 96 - 111
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      0,
+      1,
+      0,
+      1,
+      0
+      // 112 - 127
+    ];
+    function isValidStatusCode(code) {
+      return code >= 1e3 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006 || code >= 3e3 && code <= 4999;
+    }
+    function _isValidUTF8(buf) {
+      const len = buf.length;
+      let i = 0;
+      while (i < len) {
+        if ((buf[i] & 128) === 0) {
+          i++;
+        } else if ((buf[i] & 224) === 192) {
+          if (i + 1 === len || (buf[i + 1] & 192) !== 128 || (buf[i] & 254) === 192) {
+            return false;
+          }
+          i += 2;
+        } else if ((buf[i] & 240) === 224) {
+          if (i + 2 >= len || (buf[i + 1] & 192) !== 128 || (buf[i + 2] & 192) !== 128 || buf[i] === 224 && (buf[i + 1] & 224) === 128 || // Overlong
+          buf[i] === 237 && (buf[i + 1] & 224) === 160) {
+            return false;
+          }
+          i += 3;
+        } else if ((buf[i] & 248) === 240) {
+          if (i + 3 >= len || (buf[i + 1] & 192) !== 128 || (buf[i + 2] & 192) !== 128 || (buf[i + 3] & 192) !== 128 || buf[i] === 240 && (buf[i + 1] & 240) === 128 || // Overlong
+          buf[i] === 244 && buf[i + 1] > 143 || buf[i] > 244) {
+            return false;
+          }
+          i += 4;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    }
+    function isBlob(value) {
+      return hasBlob && typeof value === "object" && typeof value.arrayBuffer === "function" && typeof value.type === "string" && typeof value.stream === "function" && (value[Symbol.toStringTag] === "Blob" || value[Symbol.toStringTag] === "File");
+    }
+    module.exports = {
+      isBlob,
+      isValidStatusCode,
+      isValidUTF8: _isValidUTF8,
+      tokenChars
+    };
+    if (isUtf8) {
+      module.exports.isValidUTF8 = function(buf) {
+        return buf.length < 24 ? _isValidUTF8(buf) : isUtf8(buf);
+      };
+    } else if (!process.env.WS_NO_UTF_8_VALIDATE) {
+      try {
+        const isValidUTF8 = __require("utf-8-validate");
+        module.exports.isValidUTF8 = function(buf) {
+          return buf.length < 32 ? _isValidUTF8(buf) : isValidUTF8(buf);
+        };
+      } catch (e) {
+      }
+    }
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/receiver.js
+var require_receiver = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/receiver.js"(exports, module) {
+    "use strict";
+    var { Writable } = __require("stream");
+    var PerMessageDeflate2 = require_permessage_deflate();
+    var {
+      BINARY_TYPES,
+      EMPTY_BUFFER,
+      kStatusCode,
+      kWebSocket
+    } = require_constants();
+    var { concat, toArrayBuffer, unmask } = require_buffer_util();
+    var { isValidStatusCode, isValidUTF8 } = require_validation2();
+    var FastBuffer = Buffer[Symbol.species];
+    var GET_INFO = 0;
+    var GET_PAYLOAD_LENGTH_16 = 1;
+    var GET_PAYLOAD_LENGTH_64 = 2;
+    var GET_MASK = 3;
+    var GET_DATA = 4;
+    var INFLATING = 5;
+    var DEFER_EVENT = 6;
+    var Receiver2 = class extends Writable {
+      /**
+       * Creates a Receiver instance.
+       *
+       * @param {Object} [options] Options object
+       * @param {Boolean} [options.allowSynchronousEvents=true] Specifies whether
+       *     any of the `'message'`, `'ping'`, and `'pong'` events can be emitted
+       *     multiple times in the same tick
+       * @param {String} [options.binaryType=nodebuffer] The type for binary data
+       * @param {Object} [options.extensions] An object containing the negotiated
+       *     extensions
+       * @param {Boolean} [options.isServer=false] Specifies whether to operate in
+       *     client or server mode
+       * @param {Number} [options.maxBufferedChunks=0] The maximum number of
+       *     buffered data chunks
+       * @param {Number} [options.maxFragments=0] The maximum number of message
+       *     fragments
+       * @param {Number} [options.maxPayload=0] The maximum allowed message length
+       * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
+       *     not to skip UTF-8 validation for text and close messages
+       */
+      constructor(options = {}) {
+        super();
+        this._allowSynchronousEvents = options.allowSynchronousEvents !== void 0 ? options.allowSynchronousEvents : true;
+        this._binaryType = options.binaryType || BINARY_TYPES[0];
+        this._extensions = options.extensions || {};
+        this._isServer = !!options.isServer;
+        this._maxBufferedChunks = options.maxBufferedChunks | 0;
+        this._maxFragments = options.maxFragments | 0;
+        this._maxPayload = options.maxPayload | 0;
+        this._skipUTF8Validation = !!options.skipUTF8Validation;
+        this[kWebSocket] = void 0;
+        this._bufferedBytes = 0;
+        this._buffers = [];
+        this._compressed = false;
+        this._payloadLength = 0;
+        this._mask = void 0;
+        this._fragmented = 0;
+        this._masked = false;
+        this._fin = false;
+        this._opcode = 0;
+        this._totalPayloadLength = 0;
+        this._messageLength = 0;
+        this._numFragments = 0;
+        this._fragments = [];
+        this._errored = false;
+        this._loop = false;
+        this._state = GET_INFO;
+      }
+      /**
+       * Implements `Writable.prototype._write()`.
+       *
+       * @param {Buffer} chunk The chunk of data to write
+       * @param {String} encoding The character encoding of `chunk`
+       * @param {Function} cb Callback
+       * @private
+       */
+      _write(chunk, encoding, cb) {
+        if (this._opcode === 8 && this._state == GET_INFO) return cb();
+        if (this._maxBufferedChunks > 0 && this._buffers.length >= this._maxBufferedChunks) {
+          cb(
+            this.createError(
+              RangeError,
+              "Too many buffered chunks",
+              false,
+              1008,
+              "WS_ERR_TOO_MANY_BUFFERED_PARTS"
+            )
+          );
+          return;
+        }
+        this._bufferedBytes += chunk.length;
+        this._buffers.push(chunk);
+        this.startLoop(cb);
+      }
+      /**
+       * Consumes `n` bytes from the buffered data.
+       *
+       * @param {Number} n The number of bytes to consume
+       * @return {Buffer} The consumed bytes
+       * @private
+       */
+      consume(n) {
+        this._bufferedBytes -= n;
+        if (n === this._buffers[0].length) return this._buffers.shift();
+        if (n < this._buffers[0].length) {
+          const buf = this._buffers[0];
+          this._buffers[0] = new FastBuffer(
+            buf.buffer,
+            buf.byteOffset + n,
+            buf.length - n
+          );
+          return new FastBuffer(buf.buffer, buf.byteOffset, n);
+        }
+        const dst = Buffer.allocUnsafe(n);
+        do {
+          const buf = this._buffers[0];
+          const offset = dst.length - n;
+          if (n >= buf.length) {
+            dst.set(this._buffers.shift(), offset);
+          } else {
+            dst.set(new Uint8Array(buf.buffer, buf.byteOffset, n), offset);
+            this._buffers[0] = new FastBuffer(
+              buf.buffer,
+              buf.byteOffset + n,
+              buf.length - n
+            );
+          }
+          n -= buf.length;
+        } while (n > 0);
+        return dst;
+      }
+      /**
+       * Starts the parsing loop.
+       *
+       * @param {Function} cb Callback
+       * @private
+       */
+      startLoop(cb) {
+        this._loop = true;
+        do {
+          switch (this._state) {
+            case GET_INFO:
+              this.getInfo(cb);
+              break;
+            case GET_PAYLOAD_LENGTH_16:
+              this.getPayloadLength16(cb);
+              break;
+            case GET_PAYLOAD_LENGTH_64:
+              this.getPayloadLength64(cb);
+              break;
+            case GET_MASK:
+              this.getMask();
+              break;
+            case GET_DATA:
+              this.getData(cb);
+              break;
+            case INFLATING:
+            case DEFER_EVENT:
+              this._loop = false;
+              return;
+          }
+        } while (this._loop);
+        if (!this._errored) cb();
+      }
+      /**
+       * Reads the first two bytes of a frame.
+       *
+       * @param {Function} cb Callback
+       * @private
+       */
+      getInfo(cb) {
+        if (this._bufferedBytes < 2) {
+          this._loop = false;
+          return;
+        }
+        const buf = this.consume(2);
+        if ((buf[0] & 48) !== 0) {
+          const error62 = this.createError(
+            RangeError,
+            "RSV2 and RSV3 must be clear",
+            true,
+            1002,
+            "WS_ERR_UNEXPECTED_RSV_2_3"
+          );
+          cb(error62);
+          return;
+        }
+        const compressed = (buf[0] & 64) === 64;
+        if (compressed && !this._extensions[PerMessageDeflate2.extensionName]) {
+          const error62 = this.createError(
+            RangeError,
+            "RSV1 must be clear",
+            true,
+            1002,
+            "WS_ERR_UNEXPECTED_RSV_1"
+          );
+          cb(error62);
+          return;
+        }
+        this._fin = (buf[0] & 128) === 128;
+        this._opcode = buf[0] & 15;
+        this._payloadLength = buf[1] & 127;
+        if (this._opcode === 0) {
+          if (compressed) {
+            const error62 = this.createError(
+              RangeError,
+              "RSV1 must be clear",
+              true,
+              1002,
+              "WS_ERR_UNEXPECTED_RSV_1"
+            );
+            cb(error62);
+            return;
+          }
+          if (!this._fragmented) {
+            const error62 = this.createError(
+              RangeError,
+              "invalid opcode 0",
+              true,
+              1002,
+              "WS_ERR_INVALID_OPCODE"
+            );
+            cb(error62);
+            return;
+          }
+          this._opcode = this._fragmented;
+        } else if (this._opcode === 1 || this._opcode === 2) {
+          if (this._fragmented) {
+            const error62 = this.createError(
+              RangeError,
+              `invalid opcode ${this._opcode}`,
+              true,
+              1002,
+              "WS_ERR_INVALID_OPCODE"
+            );
+            cb(error62);
+            return;
+          }
+          this._compressed = compressed;
+        } else if (this._opcode > 7 && this._opcode < 11) {
+          if (!this._fin) {
+            const error62 = this.createError(
+              RangeError,
+              "FIN must be set",
+              true,
+              1002,
+              "WS_ERR_EXPECTED_FIN"
+            );
+            cb(error62);
+            return;
+          }
+          if (compressed) {
+            const error62 = this.createError(
+              RangeError,
+              "RSV1 must be clear",
+              true,
+              1002,
+              "WS_ERR_UNEXPECTED_RSV_1"
+            );
+            cb(error62);
+            return;
+          }
+          if (this._payloadLength > 125 || this._opcode === 8 && this._payloadLength === 1) {
+            const error62 = this.createError(
+              RangeError,
+              `invalid payload length ${this._payloadLength}`,
+              true,
+              1002,
+              "WS_ERR_INVALID_CONTROL_PAYLOAD_LENGTH"
+            );
+            cb(error62);
+            return;
+          }
+        } else {
+          const error62 = this.createError(
+            RangeError,
+            `invalid opcode ${this._opcode}`,
+            true,
+            1002,
+            "WS_ERR_INVALID_OPCODE"
+          );
+          cb(error62);
+          return;
+        }
+        if (!this._fin && !this._fragmented) this._fragmented = this._opcode;
+        this._masked = (buf[1] & 128) === 128;
+        if (this._isServer) {
+          if (!this._masked) {
+            const error62 = this.createError(
+              RangeError,
+              "MASK must be set",
+              true,
+              1002,
+              "WS_ERR_EXPECTED_MASK"
+            );
+            cb(error62);
+            return;
+          }
+        } else if (this._masked) {
+          const error62 = this.createError(
+            RangeError,
+            "MASK must be clear",
+            true,
+            1002,
+            "WS_ERR_UNEXPECTED_MASK"
+          );
+          cb(error62);
+          return;
+        }
+        if (this._payloadLength === 126) this._state = GET_PAYLOAD_LENGTH_16;
+        else if (this._payloadLength === 127) this._state = GET_PAYLOAD_LENGTH_64;
+        else this.haveLength(cb);
+      }
+      /**
+       * Gets extended payload length (7+16).
+       *
+       * @param {Function} cb Callback
+       * @private
+       */
+      getPayloadLength16(cb) {
+        if (this._bufferedBytes < 2) {
+          this._loop = false;
+          return;
+        }
+        this._payloadLength = this.consume(2).readUInt16BE(0);
+        this.haveLength(cb);
+      }
+      /**
+       * Gets extended payload length (7+64).
+       *
+       * @param {Function} cb Callback
+       * @private
+       */
+      getPayloadLength64(cb) {
+        if (this._bufferedBytes < 8) {
+          this._loop = false;
+          return;
+        }
+        const buf = this.consume(8);
+        const num = buf.readUInt32BE(0);
+        if (num > Math.pow(2, 53 - 32) - 1) {
+          const error62 = this.createError(
+            RangeError,
+            "Unsupported WebSocket frame: payload length > 2^53 - 1",
+            false,
+            1009,
+            "WS_ERR_UNSUPPORTED_DATA_PAYLOAD_LENGTH"
+          );
+          cb(error62);
+          return;
+        }
+        this._payloadLength = num * Math.pow(2, 32) + buf.readUInt32BE(4);
+        this.haveLength(cb);
+      }
+      /**
+       * Payload length has been read.
+       *
+       * @param {Function} cb Callback
+       * @private
+       */
+      haveLength(cb) {
+        if (this._payloadLength && this._opcode < 8) {
+          this._totalPayloadLength += this._payloadLength;
+          if (this._totalPayloadLength > this._maxPayload && this._maxPayload > 0) {
+            const error62 = this.createError(
+              RangeError,
+              "Max payload size exceeded",
+              false,
+              1009,
+              "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH"
+            );
+            cb(error62);
+            return;
+          }
+        }
+        if (this._masked) this._state = GET_MASK;
+        else this._state = GET_DATA;
+      }
+      /**
+       * Reads mask bytes.
+       *
+       * @private
+       */
+      getMask() {
+        if (this._bufferedBytes < 4) {
+          this._loop = false;
+          return;
+        }
+        this._mask = this.consume(4);
+        this._state = GET_DATA;
+      }
+      /**
+       * Reads data bytes.
+       *
+       * @param {Function} cb Callback
+       * @private
+       */
+      getData(cb) {
+        let data = EMPTY_BUFFER;
+        if (this._payloadLength) {
+          if (this._bufferedBytes < this._payloadLength) {
+            this._loop = false;
+            return;
+          }
+          data = this.consume(this._payloadLength);
+          if (this._masked && (this._mask[0] | this._mask[1] | this._mask[2] | this._mask[3]) !== 0) {
+            unmask(data, this._mask);
+          }
+        }
+        if (this._opcode > 7) {
+          this.controlMessage(data, cb);
+          return;
+        }
+        if (this._maxFragments > 0 && ++this._numFragments > this._maxFragments) {
+          const error62 = this.createError(
+            RangeError,
+            "Too many message fragments",
+            false,
+            1008,
+            "WS_ERR_TOO_MANY_BUFFERED_PARTS"
+          );
+          cb(error62);
+          return;
+        }
+        if (this._compressed) {
+          this._state = INFLATING;
+          this.decompress(data, cb);
+          return;
+        }
+        if (data.length) {
+          this._messageLength = this._totalPayloadLength;
+          this._fragments.push(data);
+        }
+        this.dataMessage(cb);
+      }
+      /**
+       * Decompresses data.
+       *
+       * @param {Buffer} data Compressed data
+       * @param {Function} cb Callback
+       * @private
+       */
+      decompress(data, cb) {
+        const perMessageDeflate = this._extensions[PerMessageDeflate2.extensionName];
+        perMessageDeflate.decompress(data, this._fin, (err, buf) => {
+          if (err) return cb(err);
+          if (buf.length) {
+            this._messageLength += buf.length;
+            if (this._messageLength > this._maxPayload && this._maxPayload > 0) {
+              const error62 = this.createError(
+                RangeError,
+                "Max payload size exceeded",
+                false,
+                1009,
+                "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH"
+              );
+              cb(error62);
+              return;
+            }
+            this._fragments.push(buf);
+          }
+          this.dataMessage(cb);
+          if (this._state === GET_INFO) this.startLoop(cb);
+        });
+      }
+      /**
+       * Handles a data message.
+       *
+       * @param {Function} cb Callback
+       * @private
+       */
+      dataMessage(cb) {
+        if (!this._fin) {
+          this._state = GET_INFO;
+          return;
+        }
+        const messageLength = this._messageLength;
+        const fragments = this._fragments;
+        this._totalPayloadLength = 0;
+        this._messageLength = 0;
+        this._fragmented = 0;
+        this._numFragments = 0;
+        this._fragments = [];
+        if (this._opcode === 2) {
+          let data;
+          if (this._binaryType === "nodebuffer") {
+            data = concat(fragments, messageLength);
+          } else if (this._binaryType === "arraybuffer") {
+            data = toArrayBuffer(concat(fragments, messageLength));
+          } else if (this._binaryType === "blob") {
+            data = new Blob(fragments);
+          } else {
+            data = fragments;
+          }
+          if (this._allowSynchronousEvents) {
+            this.emit("message", data, true);
+            this._state = GET_INFO;
+          } else {
+            this._state = DEFER_EVENT;
+            setImmediate(() => {
+              this.emit("message", data, true);
+              this._state = GET_INFO;
+              this.startLoop(cb);
+            });
+          }
+        } else {
+          const buf = concat(fragments, messageLength);
+          if (!this._skipUTF8Validation && !isValidUTF8(buf)) {
+            const error62 = this.createError(
+              Error,
+              "invalid UTF-8 sequence",
+              true,
+              1007,
+              "WS_ERR_INVALID_UTF8"
+            );
+            cb(error62);
+            return;
+          }
+          if (this._state === INFLATING || this._allowSynchronousEvents) {
+            this.emit("message", buf, false);
+            this._state = GET_INFO;
+          } else {
+            this._state = DEFER_EVENT;
+            setImmediate(() => {
+              this.emit("message", buf, false);
+              this._state = GET_INFO;
+              this.startLoop(cb);
+            });
+          }
+        }
+      }
+      /**
+       * Handles a control message.
+       *
+       * @param {Buffer} data Data to handle
+       * @return {(Error|RangeError|undefined)} A possible error
+       * @private
+       */
+      controlMessage(data, cb) {
+        if (this._opcode === 8) {
+          if (data.length === 0) {
+            this._loop = false;
+            this.emit("conclude", 1005, EMPTY_BUFFER);
+            this.end();
+          } else {
+            const code = data.readUInt16BE(0);
+            if (!isValidStatusCode(code)) {
+              const error62 = this.createError(
+                RangeError,
+                `invalid status code ${code}`,
+                true,
+                1002,
+                "WS_ERR_INVALID_CLOSE_CODE"
+              );
+              cb(error62);
+              return;
+            }
+            const buf = new FastBuffer(
+              data.buffer,
+              data.byteOffset + 2,
+              data.length - 2
+            );
+            if (!this._skipUTF8Validation && !isValidUTF8(buf)) {
+              const error62 = this.createError(
+                Error,
+                "invalid UTF-8 sequence",
+                true,
+                1007,
+                "WS_ERR_INVALID_UTF8"
+              );
+              cb(error62);
+              return;
+            }
+            this._loop = false;
+            this.emit("conclude", code, buf);
+            this.end();
+          }
+          this._state = GET_INFO;
+          return;
+        }
+        if (this._allowSynchronousEvents) {
+          this.emit(this._opcode === 9 ? "ping" : "pong", data);
+          this._state = GET_INFO;
+        } else {
+          this._state = DEFER_EVENT;
+          setImmediate(() => {
+            this.emit(this._opcode === 9 ? "ping" : "pong", data);
+            this._state = GET_INFO;
+            this.startLoop(cb);
+          });
+        }
+      }
+      /**
+       * Builds an error object.
+       *
+       * @param {function(new:Error|RangeError)} ErrorCtor The error constructor
+       * @param {String} message The error message
+       * @param {Boolean} prefix Specifies whether or not to add a default prefix to
+       *     `message`
+       * @param {Number} statusCode The status code
+       * @param {String} errorCode The exposed error code
+       * @return {(Error|RangeError)} The error
+       * @private
+       */
+      createError(ErrorCtor, message, prefix, statusCode, errorCode) {
+        this._loop = false;
+        this._errored = true;
+        const err = new ErrorCtor(
+          prefix ? `Invalid WebSocket frame: ${message}` : message
+        );
+        Error.captureStackTrace(err, this.createError);
+        err.code = errorCode;
+        err[kStatusCode] = statusCode;
+        return err;
+      }
+    };
+    module.exports = Receiver2;
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/sender.js
+var require_sender = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/sender.js"(exports, module) {
+    "use strict";
+    var { Duplex } = __require("stream");
+    var { randomFillSync } = __require("crypto");
+    var {
+      types: { isUint8Array }
+    } = __require("util");
+    var PerMessageDeflate2 = require_permessage_deflate();
+    var { EMPTY_BUFFER, kWebSocket, NOOP } = require_constants();
+    var { isBlob, isValidStatusCode } = require_validation2();
+    var { mask: applyMask, toBuffer } = require_buffer_util();
+    var kByteLength = /* @__PURE__ */ Symbol("kByteLength");
+    var maskBuffer = Buffer.alloc(4);
+    var RANDOM_POOL_SIZE = 8 * 1024;
+    var randomPool;
+    var randomPoolPointer = RANDOM_POOL_SIZE;
+    var DEFAULT = 0;
+    var DEFLATING = 1;
+    var GET_BLOB_DATA = 2;
+    var Sender2 = class _Sender {
+      /**
+       * Creates a Sender instance.
+       *
+       * @param {Duplex} socket The connection socket
+       * @param {Object} [extensions] An object containing the negotiated extensions
+       * @param {Function} [generateMask] The function used to generate the masking
+       *     key
+       */
+      constructor(socket, extensions, generateMask) {
+        this._extensions = extensions || {};
+        if (generateMask) {
+          this._generateMask = generateMask;
+          this._maskBuffer = Buffer.alloc(4);
+        }
+        this._socket = socket;
+        this._firstFragment = true;
+        this._compress = false;
+        this._bufferedBytes = 0;
+        this._queue = [];
+        this._state = DEFAULT;
+        this.onerror = NOOP;
+        this[kWebSocket] = void 0;
+      }
+      /**
+       * Frames a piece of data according to the HyBi WebSocket protocol.
+       *
+       * @param {(Buffer|String)} data The data to frame
+       * @param {Object} options Options object
+       * @param {Boolean} [options.fin=false] Specifies whether or not to set the
+       *     FIN bit
+       * @param {Function} [options.generateMask] The function used to generate the
+       *     masking key
+       * @param {Boolean} [options.mask=false] Specifies whether or not to mask
+       *     `data`
+       * @param {Buffer} [options.maskBuffer] The buffer used to store the masking
+       *     key
+       * @param {Number} options.opcode The opcode
+       * @param {Boolean} [options.readOnly=false] Specifies whether `data` can be
+       *     modified
+       * @param {Boolean} [options.rsv1=false] Specifies whether or not to set the
+       *     RSV1 bit
+       * @return {(Buffer|String)[]} The framed data
+       * @public
+       */
+      static frame(data, options) {
+        let mask;
+        let merge2 = false;
+        let offset = 2;
+        let skipMasking = false;
+        if (options.mask) {
+          mask = options.maskBuffer || maskBuffer;
+          if (options.generateMask) {
+            options.generateMask(mask);
+          } else {
+            if (randomPoolPointer === RANDOM_POOL_SIZE) {
+              if (randomPool === void 0) {
+                randomPool = Buffer.alloc(RANDOM_POOL_SIZE);
+              }
+              randomFillSync(randomPool, 0, RANDOM_POOL_SIZE);
+              randomPoolPointer = 0;
+            }
+            mask[0] = randomPool[randomPoolPointer++];
+            mask[1] = randomPool[randomPoolPointer++];
+            mask[2] = randomPool[randomPoolPointer++];
+            mask[3] = randomPool[randomPoolPointer++];
+          }
+          skipMasking = (mask[0] | mask[1] | mask[2] | mask[3]) === 0;
+          offset = 6;
+        }
+        let dataLength;
+        if (typeof data === "string") {
+          if ((!options.mask || skipMasking) && options[kByteLength] !== void 0) {
+            dataLength = options[kByteLength];
+          } else {
+            data = Buffer.from(data);
+            dataLength = data.length;
+          }
+        } else {
+          dataLength = data.length;
+          merge2 = options.mask && options.readOnly && !skipMasking;
+        }
+        let payloadLength = dataLength;
+        if (dataLength >= 65536) {
+          offset += 8;
+          payloadLength = 127;
+        } else if (dataLength > 125) {
+          offset += 2;
+          payloadLength = 126;
+        }
+        const target = Buffer.allocUnsafe(merge2 ? dataLength + offset : offset);
+        target[0] = options.fin ? options.opcode | 128 : options.opcode;
+        if (options.rsv1) target[0] |= 64;
+        target[1] = payloadLength;
+        if (payloadLength === 126) {
+          target.writeUInt16BE(dataLength, 2);
+        } else if (payloadLength === 127) {
+          target[2] = target[3] = 0;
+          target.writeUIntBE(dataLength, 4, 6);
+        }
+        if (!options.mask) return [target, data];
+        target[1] |= 128;
+        target[offset - 4] = mask[0];
+        target[offset - 3] = mask[1];
+        target[offset - 2] = mask[2];
+        target[offset - 1] = mask[3];
+        if (skipMasking) return [target, data];
+        if (merge2) {
+          applyMask(data, mask, target, offset, dataLength);
+          return [target];
+        }
+        applyMask(data, mask, data, 0, dataLength);
+        return [target, data];
+      }
+      /**
+       * Sends a close message to the other peer.
+       *
+       * @param {Number} [code] The status code component of the body
+       * @param {(String|Buffer)} [data] The message component of the body
+       * @param {Boolean} [mask=false] Specifies whether or not to mask the message
+       * @param {Function} [cb] Callback
+       * @public
+       */
+      close(code, data, mask, cb) {
+        let buf;
+        if (code === void 0) {
+          buf = EMPTY_BUFFER;
+        } else if (typeof code !== "number" || !isValidStatusCode(code)) {
+          throw new TypeError("First argument must be a valid error code number");
+        } else if (data === void 0 || !data.length) {
+          buf = Buffer.allocUnsafe(2);
+          buf.writeUInt16BE(code, 0);
+        } else {
+          const length = Buffer.byteLength(data);
+          if (length > 123) {
+            throw new RangeError("The message must not be greater than 123 bytes");
+          }
+          buf = Buffer.allocUnsafe(2 + length);
+          buf.writeUInt16BE(code, 0);
+          if (typeof data === "string") {
+            buf.write(data, 2);
+          } else if (isUint8Array(data)) {
+            buf.set(data, 2);
+          } else {
+            throw new TypeError("Second argument must be a string or a Uint8Array");
+          }
+        }
+        const options = {
+          [kByteLength]: buf.length,
+          fin: true,
+          generateMask: this._generateMask,
+          mask,
+          maskBuffer: this._maskBuffer,
+          opcode: 8,
+          readOnly: false,
+          rsv1: false
+        };
+        if (this._state !== DEFAULT) {
+          this.enqueue([this.dispatch, buf, false, options, cb]);
+        } else {
+          this.sendFrame(_Sender.frame(buf, options), cb);
+        }
+      }
+      /**
+       * Sends a ping message to the other peer.
+       *
+       * @param {*} data The message to send
+       * @param {Boolean} [mask=false] Specifies whether or not to mask `data`
+       * @param {Function} [cb] Callback
+       * @public
+       */
+      ping(data, mask, cb) {
+        let byteLength;
+        let readOnly;
+        if (typeof data === "string") {
+          byteLength = Buffer.byteLength(data);
+          readOnly = false;
+        } else if (isBlob(data)) {
+          byteLength = data.size;
+          readOnly = false;
+        } else {
+          data = toBuffer(data);
+          byteLength = data.length;
+          readOnly = toBuffer.readOnly;
+        }
+        if (byteLength > 125) {
+          throw new RangeError("The data size must not be greater than 125 bytes");
+        }
+        const options = {
+          [kByteLength]: byteLength,
+          fin: true,
+          generateMask: this._generateMask,
+          mask,
+          maskBuffer: this._maskBuffer,
+          opcode: 9,
+          readOnly,
+          rsv1: false
+        };
+        if (isBlob(data)) {
+          if (this._state !== DEFAULT) {
+            this.enqueue([this.getBlobData, data, false, options, cb]);
+          } else {
+            this.getBlobData(data, false, options, cb);
+          }
+        } else if (this._state !== DEFAULT) {
+          this.enqueue([this.dispatch, data, false, options, cb]);
+        } else {
+          this.sendFrame(_Sender.frame(data, options), cb);
+        }
+      }
+      /**
+       * Sends a pong message to the other peer.
+       *
+       * @param {*} data The message to send
+       * @param {Boolean} [mask=false] Specifies whether or not to mask `data`
+       * @param {Function} [cb] Callback
+       * @public
+       */
+      pong(data, mask, cb) {
+        let byteLength;
+        let readOnly;
+        if (typeof data === "string") {
+          byteLength = Buffer.byteLength(data);
+          readOnly = false;
+        } else if (isBlob(data)) {
+          byteLength = data.size;
+          readOnly = false;
+        } else {
+          data = toBuffer(data);
+          byteLength = data.length;
+          readOnly = toBuffer.readOnly;
+        }
+        if (byteLength > 125) {
+          throw new RangeError("The data size must not be greater than 125 bytes");
+        }
+        const options = {
+          [kByteLength]: byteLength,
+          fin: true,
+          generateMask: this._generateMask,
+          mask,
+          maskBuffer: this._maskBuffer,
+          opcode: 10,
+          readOnly,
+          rsv1: false
+        };
+        if (isBlob(data)) {
+          if (this._state !== DEFAULT) {
+            this.enqueue([this.getBlobData, data, false, options, cb]);
+          } else {
+            this.getBlobData(data, false, options, cb);
+          }
+        } else if (this._state !== DEFAULT) {
+          this.enqueue([this.dispatch, data, false, options, cb]);
+        } else {
+          this.sendFrame(_Sender.frame(data, options), cb);
+        }
+      }
+      /**
+       * Sends a data message to the other peer.
+       *
+       * @param {*} data The message to send
+       * @param {Object} options Options object
+       * @param {Boolean} [options.binary=false] Specifies whether `data` is binary
+       *     or text
+       * @param {Boolean} [options.compress=false] Specifies whether or not to
+       *     compress `data`
+       * @param {Boolean} [options.fin=false] Specifies whether the fragment is the
+       *     last one
+       * @param {Boolean} [options.mask=false] Specifies whether or not to mask
+       *     `data`
+       * @param {Function} [cb] Callback
+       * @public
+       */
+      send(data, options, cb) {
+        const perMessageDeflate = this._extensions[PerMessageDeflate2.extensionName];
+        let opcode = options.binary ? 2 : 1;
+        let rsv1 = options.compress;
+        let byteLength;
+        let readOnly;
+        if (typeof data === "string") {
+          byteLength = Buffer.byteLength(data);
+          readOnly = false;
+        } else if (isBlob(data)) {
+          byteLength = data.size;
+          readOnly = false;
+        } else {
+          data = toBuffer(data);
+          byteLength = data.length;
+          readOnly = toBuffer.readOnly;
+        }
+        if (this._firstFragment) {
+          this._firstFragment = false;
+          if (rsv1 && perMessageDeflate && perMessageDeflate.params[perMessageDeflate._isServer ? "server_no_context_takeover" : "client_no_context_takeover"]) {
+            rsv1 = byteLength >= perMessageDeflate._threshold;
+          }
+          this._compress = rsv1;
+        } else {
+          rsv1 = false;
+          opcode = 0;
+        }
+        if (options.fin) this._firstFragment = true;
+        const opts = {
+          [kByteLength]: byteLength,
+          fin: options.fin,
+          generateMask: this._generateMask,
+          mask: options.mask,
+          maskBuffer: this._maskBuffer,
+          opcode,
+          readOnly,
+          rsv1
+        };
+        if (isBlob(data)) {
+          if (this._state !== DEFAULT) {
+            this.enqueue([this.getBlobData, data, this._compress, opts, cb]);
+          } else {
+            this.getBlobData(data, this._compress, opts, cb);
+          }
+        } else if (this._state !== DEFAULT) {
+          this.enqueue([this.dispatch, data, this._compress, opts, cb]);
+        } else {
+          this.dispatch(data, this._compress, opts, cb);
+        }
+      }
+      /**
+       * Gets the contents of a blob as binary data.
+       *
+       * @param {Blob} blob The blob
+       * @param {Boolean} [compress=false] Specifies whether or not to compress
+       *     the data
+       * @param {Object} options Options object
+       * @param {Boolean} [options.fin=false] Specifies whether or not to set the
+       *     FIN bit
+       * @param {Function} [options.generateMask] The function used to generate the
+       *     masking key
+       * @param {Boolean} [options.mask=false] Specifies whether or not to mask
+       *     `data`
+       * @param {Buffer} [options.maskBuffer] The buffer used to store the masking
+       *     key
+       * @param {Number} options.opcode The opcode
+       * @param {Boolean} [options.readOnly=false] Specifies whether `data` can be
+       *     modified
+       * @param {Boolean} [options.rsv1=false] Specifies whether or not to set the
+       *     RSV1 bit
+       * @param {Function} [cb] Callback
+       * @private
+       */
+      getBlobData(blob, compress, options, cb) {
+        this._bufferedBytes += options[kByteLength];
+        this._state = GET_BLOB_DATA;
+        blob.arrayBuffer().then((arrayBuffer) => {
+          if (this._socket.destroyed) {
+            const err = new Error(
+              "The socket was closed while the blob was being read"
+            );
+            process.nextTick(callCallbacks, this, err, cb);
+            return;
+          }
+          this._bufferedBytes -= options[kByteLength];
+          const data = toBuffer(arrayBuffer);
+          if (!compress) {
+            this._state = DEFAULT;
+            this.sendFrame(_Sender.frame(data, options), cb);
+            this.dequeue();
+          } else {
+            this.dispatch(data, compress, options, cb);
+          }
+        }).catch((err) => {
+          process.nextTick(onError, this, err, cb);
+        });
+      }
+      /**
+       * Dispatches a message.
+       *
+       * @param {(Buffer|String)} data The message to send
+       * @param {Boolean} [compress=false] Specifies whether or not to compress
+       *     `data`
+       * @param {Object} options Options object
+       * @param {Boolean} [options.fin=false] Specifies whether or not to set the
+       *     FIN bit
+       * @param {Function} [options.generateMask] The function used to generate the
+       *     masking key
+       * @param {Boolean} [options.mask=false] Specifies whether or not to mask
+       *     `data`
+       * @param {Buffer} [options.maskBuffer] The buffer used to store the masking
+       *     key
+       * @param {Number} options.opcode The opcode
+       * @param {Boolean} [options.readOnly=false] Specifies whether `data` can be
+       *     modified
+       * @param {Boolean} [options.rsv1=false] Specifies whether or not to set the
+       *     RSV1 bit
+       * @param {Function} [cb] Callback
+       * @private
+       */
+      dispatch(data, compress, options, cb) {
+        if (!compress) {
+          this.sendFrame(_Sender.frame(data, options), cb);
+          return;
+        }
+        const perMessageDeflate = this._extensions[PerMessageDeflate2.extensionName];
+        this._bufferedBytes += options[kByteLength];
+        this._state = DEFLATING;
+        perMessageDeflate.compress(data, options.fin, (_, buf) => {
+          if (this._socket.destroyed) {
+            const err = new Error(
+              "The socket was closed while data was being compressed"
+            );
+            callCallbacks(this, err, cb);
+            return;
+          }
+          this._bufferedBytes -= options[kByteLength];
+          this._state = DEFAULT;
+          options.readOnly = false;
+          this.sendFrame(_Sender.frame(buf, options), cb);
+          this.dequeue();
+        });
+      }
+      /**
+       * Executes queued send operations.
+       *
+       * @private
+       */
+      dequeue() {
+        while (this._state === DEFAULT && this._queue.length) {
+          const params = this._queue.shift();
+          this._bufferedBytes -= params[3][kByteLength];
+          Reflect.apply(params[0], this, params.slice(1));
+        }
+      }
+      /**
+       * Enqueues a send operation.
+       *
+       * @param {Array} params Send operation parameters.
+       * @private
+       */
+      enqueue(params) {
+        this._bufferedBytes += params[3][kByteLength];
+        this._queue.push(params);
+      }
+      /**
+       * Sends a frame.
+       *
+       * @param {(Buffer | String)[]} list The frame to send
+       * @param {Function} [cb] Callback
+       * @private
+       */
+      sendFrame(list, cb) {
+        if (list.length === 2) {
+          this._socket.cork();
+          this._socket.write(list[0]);
+          this._socket.write(list[1], cb);
+          this._socket.uncork();
+        } else {
+          this._socket.write(list[0], cb);
+        }
+      }
+    };
+    module.exports = Sender2;
+    function callCallbacks(sender, err, cb) {
+      if (typeof cb === "function") cb(err);
+      for (let i = 0; i < sender._queue.length; i++) {
+        const params = sender._queue[i];
+        const callback = params[params.length - 1];
+        if (typeof callback === "function") callback(err);
+      }
+    }
+    function onError(sender, err, cb) {
+      callCallbacks(sender, err, cb);
+      sender.onerror(err);
+    }
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/event-target.js
+var require_event_target = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/event-target.js"(exports, module) {
+    "use strict";
+    var { kForOnEventAttribute, kListener } = require_constants();
+    var kCode = /* @__PURE__ */ Symbol("kCode");
+    var kData = /* @__PURE__ */ Symbol("kData");
+    var kError = /* @__PURE__ */ Symbol("kError");
+    var kMessage = /* @__PURE__ */ Symbol("kMessage");
+    var kReason = /* @__PURE__ */ Symbol("kReason");
+    var kTarget = /* @__PURE__ */ Symbol("kTarget");
+    var kType = /* @__PURE__ */ Symbol("kType");
+    var kWasClean = /* @__PURE__ */ Symbol("kWasClean");
+    var Event = class {
+      /**
+       * Create a new `Event`.
+       *
+       * @param {String} type The name of the event
+       * @throws {TypeError} If the `type` argument is not specified
+       */
+      constructor(type) {
+        this[kTarget] = null;
+        this[kType] = type;
+      }
+      /**
+       * @type {*}
+       */
+      get target() {
+        return this[kTarget];
+      }
+      /**
+       * @type {String}
+       */
+      get type() {
+        return this[kType];
+      }
+    };
+    Object.defineProperty(Event.prototype, "target", { enumerable: true });
+    Object.defineProperty(Event.prototype, "type", { enumerable: true });
+    var CloseEvent = class extends Event {
+      /**
+       * Create a new `CloseEvent`.
+       *
+       * @param {String} type The name of the event
+       * @param {Object} [options] A dictionary object that allows for setting
+       *     attributes via object members of the same name
+       * @param {Number} [options.code=0] The status code explaining why the
+       *     connection was closed
+       * @param {String} [options.reason=''] A human-readable string explaining why
+       *     the connection was closed
+       * @param {Boolean} [options.wasClean=false] Indicates whether or not the
+       *     connection was cleanly closed
+       */
+      constructor(type, options = {}) {
+        super(type);
+        this[kCode] = options.code === void 0 ? 0 : options.code;
+        this[kReason] = options.reason === void 0 ? "" : options.reason;
+        this[kWasClean] = options.wasClean === void 0 ? false : options.wasClean;
+      }
+      /**
+       * @type {Number}
+       */
+      get code() {
+        return this[kCode];
+      }
+      /**
+       * @type {String}
+       */
+      get reason() {
+        return this[kReason];
+      }
+      /**
+       * @type {Boolean}
+       */
+      get wasClean() {
+        return this[kWasClean];
+      }
+    };
+    Object.defineProperty(CloseEvent.prototype, "code", { enumerable: true });
+    Object.defineProperty(CloseEvent.prototype, "reason", { enumerable: true });
+    Object.defineProperty(CloseEvent.prototype, "wasClean", { enumerable: true });
+    var ErrorEvent = class extends Event {
+      /**
+       * Create a new `ErrorEvent`.
+       *
+       * @param {String} type The name of the event
+       * @param {Object} [options] A dictionary object that allows for setting
+       *     attributes via object members of the same name
+       * @param {*} [options.error=null] The error that generated this event
+       * @param {String} [options.message=''] The error message
+       */
+      constructor(type, options = {}) {
+        super(type);
+        this[kError] = options.error === void 0 ? null : options.error;
+        this[kMessage] = options.message === void 0 ? "" : options.message;
+      }
+      /**
+       * @type {*}
+       */
+      get error() {
+        return this[kError];
+      }
+      /**
+       * @type {String}
+       */
+      get message() {
+        return this[kMessage];
+      }
+    };
+    Object.defineProperty(ErrorEvent.prototype, "error", { enumerable: true });
+    Object.defineProperty(ErrorEvent.prototype, "message", { enumerable: true });
+    var MessageEvent = class extends Event {
+      /**
+       * Create a new `MessageEvent`.
+       *
+       * @param {String} type The name of the event
+       * @param {Object} [options] A dictionary object that allows for setting
+       *     attributes via object members of the same name
+       * @param {*} [options.data=null] The message content
+       */
+      constructor(type, options = {}) {
+        super(type);
+        this[kData] = options.data === void 0 ? null : options.data;
+      }
+      /**
+       * @type {*}
+       */
+      get data() {
+        return this[kData];
+      }
+    };
+    Object.defineProperty(MessageEvent.prototype, "data", { enumerable: true });
+    var EventTarget = {
+      /**
+       * Register an event listener.
+       *
+       * @param {String} type A string representing the event type to listen for
+       * @param {(Function|Object)} handler The listener to add
+       * @param {Object} [options] An options object specifies characteristics about
+       *     the event listener
+       * @param {Boolean} [options.once=false] A `Boolean` indicating that the
+       *     listener should be invoked at most once after being added. If `true`,
+       *     the listener would be automatically removed when invoked.
+       * @public
+       */
+      addEventListener(type, handler, options = {}) {
+        for (const listener of this.listeners(type)) {
+          if (!options[kForOnEventAttribute] && listener[kListener] === handler && !listener[kForOnEventAttribute]) {
+            return;
+          }
+        }
+        let wrapper;
+        if (type === "message") {
+          wrapper = function onMessage(data, isBinary) {
+            const event = new MessageEvent("message", {
+              data: isBinary ? data : data.toString()
+            });
+            event[kTarget] = this;
+            callListener(handler, this, event);
+          };
+        } else if (type === "close") {
+          wrapper = function onClose(code, message) {
+            const event = new CloseEvent("close", {
+              code,
+              reason: message.toString(),
+              wasClean: this._closeFrameReceived && this._closeFrameSent
+            });
+            event[kTarget] = this;
+            callListener(handler, this, event);
+          };
+        } else if (type === "error") {
+          wrapper = function onError(error62) {
+            const event = new ErrorEvent("error", {
+              error: error62,
+              message: error62.message
+            });
+            event[kTarget] = this;
+            callListener(handler, this, event);
+          };
+        } else if (type === "open") {
+          wrapper = function onOpen() {
+            const event = new Event("open");
+            event[kTarget] = this;
+            callListener(handler, this, event);
+          };
+        } else {
+          return;
+        }
+        wrapper[kForOnEventAttribute] = !!options[kForOnEventAttribute];
+        wrapper[kListener] = handler;
+        if (options.once) {
+          this.once(type, wrapper);
+        } else {
+          this.on(type, wrapper);
+        }
+      },
+      /**
+       * Remove an event listener.
+       *
+       * @param {String} type A string representing the event type to remove
+       * @param {(Function|Object)} handler The listener to remove
+       * @public
+       */
+      removeEventListener(type, handler) {
+        for (const listener of this.listeners(type)) {
+          if (listener[kListener] === handler && !listener[kForOnEventAttribute]) {
+            this.removeListener(type, listener);
+            break;
+          }
+        }
+      }
+    };
+    module.exports = {
+      CloseEvent,
+      ErrorEvent,
+      Event,
+      EventTarget,
+      MessageEvent
+    };
+    function callListener(listener, thisArg, event) {
+      if (typeof listener === "object" && listener.handleEvent) {
+        listener.handleEvent.call(listener, event);
+      } else {
+        listener.call(thisArg, event);
+      }
+    }
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/extension.js
+var require_extension = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/extension.js"(exports, module) {
+    "use strict";
+    var { tokenChars } = require_validation2();
+    function push(dest, name, elem) {
+      if (dest[name] === void 0) dest[name] = [elem];
+      else dest[name].push(elem);
+    }
+    function parse3(header) {
+      const offers = /* @__PURE__ */ Object.create(null);
+      let params = /* @__PURE__ */ Object.create(null);
+      let mustUnescape = false;
+      let isEscaping = false;
+      let inQuotes = false;
+      let extensionName;
+      let paramName;
+      let start = -1;
+      let code = -1;
+      let end = -1;
+      let i = 0;
+      for (; i < header.length; i++) {
+        code = header.charCodeAt(i);
+        if (extensionName === void 0) {
+          if (end === -1 && tokenChars[code] === 1) {
+            if (start === -1) start = i;
+          } else if (i !== 0 && (code === 32 || code === 9)) {
+            if (end === -1 && start !== -1) end = i;
+          } else if (code === 59 || code === 44) {
+            if (start === -1) {
+              throw new SyntaxError(`Unexpected character at index ${i}`);
+            }
+            if (end === -1) end = i;
+            const name = header.slice(start, end);
+            if (code === 44) {
+              push(offers, name, params);
+              params = /* @__PURE__ */ Object.create(null);
+            } else {
+              extensionName = name;
+            }
+            start = end = -1;
+          } else {
+            throw new SyntaxError(`Unexpected character at index ${i}`);
+          }
+        } else if (paramName === void 0) {
+          if (end === -1 && tokenChars[code] === 1) {
+            if (start === -1) start = i;
+          } else if (code === 32 || code === 9) {
+            if (end === -1 && start !== -1) end = i;
+          } else if (code === 59 || code === 44) {
+            if (start === -1) {
+              throw new SyntaxError(`Unexpected character at index ${i}`);
+            }
+            if (end === -1) end = i;
+            push(params, header.slice(start, end), true);
+            if (code === 44) {
+              push(offers, extensionName, params);
+              params = /* @__PURE__ */ Object.create(null);
+              extensionName = void 0;
+            }
+            start = end = -1;
+          } else if (code === 61 && start !== -1 && end === -1) {
+            paramName = header.slice(start, i);
+            start = end = -1;
+          } else {
+            throw new SyntaxError(`Unexpected character at index ${i}`);
+          }
+        } else {
+          if (isEscaping) {
+            if (tokenChars[code] !== 1) {
+              throw new SyntaxError(`Unexpected character at index ${i}`);
+            }
+            if (start === -1) start = i;
+            else if (!mustUnescape) mustUnescape = true;
+            isEscaping = false;
+          } else if (inQuotes) {
+            if (tokenChars[code] === 1) {
+              if (start === -1) start = i;
+            } else if (code === 34 && start !== -1) {
+              inQuotes = false;
+              end = i;
+            } else if (code === 92) {
+              isEscaping = true;
+            } else {
+              throw new SyntaxError(`Unexpected character at index ${i}`);
+            }
+          } else if (code === 34 && header.charCodeAt(i - 1) === 61) {
+            inQuotes = true;
+          } else if (end === -1 && tokenChars[code] === 1) {
+            if (start === -1) start = i;
+          } else if (start !== -1 && (code === 32 || code === 9)) {
+            if (end === -1) end = i;
+          } else if (code === 59 || code === 44) {
+            if (start === -1) {
+              throw new SyntaxError(`Unexpected character at index ${i}`);
+            }
+            if (end === -1) end = i;
+            let value = header.slice(start, end);
+            if (mustUnescape) {
+              value = value.replace(/\\/g, "");
+              mustUnescape = false;
+            }
+            push(params, paramName, value);
+            if (code === 44) {
+              push(offers, extensionName, params);
+              params = /* @__PURE__ */ Object.create(null);
+              extensionName = void 0;
+            }
+            paramName = void 0;
+            start = end = -1;
+          } else {
+            throw new SyntaxError(`Unexpected character at index ${i}`);
+          }
+        }
+      }
+      if (start === -1 || inQuotes || code === 32 || code === 9) {
+        throw new SyntaxError("Unexpected end of input");
+      }
+      if (end === -1) end = i;
+      const token = header.slice(start, end);
+      if (extensionName === void 0) {
+        push(offers, token, params);
+      } else {
+        if (paramName === void 0) {
+          push(params, token, true);
+        } else if (mustUnescape) {
+          push(params, paramName, token.replace(/\\/g, ""));
+        } else {
+          push(params, paramName, token);
+        }
+        push(offers, extensionName, params);
+      }
+      return offers;
+    }
+    function format(extensions) {
+      return Object.keys(extensions).map((extension2) => {
+        let configurations = extensions[extension2];
+        if (!Array.isArray(configurations)) configurations = [configurations];
+        return configurations.map((params) => {
+          return [extension2].concat(
+            Object.keys(params).map((k) => {
+              let values = params[k];
+              if (!Array.isArray(values)) values = [values];
+              return values.map((v) => v === true ? k : `${k}=${v}`).join("; ");
+            })
+          ).join("; ");
+        }).join(", ");
+      }).join(", ");
+    }
+    module.exports = { format, parse: parse3 };
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/websocket.js
+var require_websocket = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/websocket.js"(exports, module) {
+    "use strict";
+    var EventEmitter = __require("events");
+    var https2 = __require("https");
+    var http3 = __require("http");
+    var net2 = __require("net");
+    var tls = __require("tls");
+    var { randomBytes: randomBytes3, createHash: createHash5 } = __require("crypto");
+    var { Duplex, Readable } = __require("stream");
+    var { URL: URL2 } = __require("url");
+    var PerMessageDeflate2 = require_permessage_deflate();
+    var Receiver2 = require_receiver();
+    var Sender2 = require_sender();
+    var { isBlob } = require_validation2();
+    var {
+      BINARY_TYPES,
+      CLOSE_TIMEOUT,
+      EMPTY_BUFFER,
+      GUID,
+      kForOnEventAttribute,
+      kListener,
+      kStatusCode,
+      kWebSocket,
+      NOOP
+    } = require_constants();
+    var {
+      EventTarget: { addEventListener, removeEventListener }
+    } = require_event_target();
+    var { format, parse: parse3 } = require_extension();
+    var { toBuffer } = require_buffer_util();
+    var kAborted = /* @__PURE__ */ Symbol("kAborted");
+    var protocolVersions = [8, 13];
+    var readyStates = ["CONNECTING", "OPEN", "CLOSING", "CLOSED"];
+    var subprotocolRegex = /^[!#$%&'*+\-.0-9A-Z^_`|a-z~]+$/;
+    var WebSocket2 = class _WebSocket extends EventEmitter {
+      /**
+       * Create a new `WebSocket`.
+       *
+       * @param {(String|URL)} address The URL to which to connect
+       * @param {(String|String[])} [protocols] The subprotocols
+       * @param {Object} [options] Connection options
+       */
+      constructor(address, protocols, options) {
+        super();
+        this._binaryType = BINARY_TYPES[0];
+        this._closeCode = 1006;
+        this._closeFrameReceived = false;
+        this._closeFrameSent = false;
+        this._closeMessage = EMPTY_BUFFER;
+        this._closeTimer = null;
+        this._errorEmitted = false;
+        this._extensions = {};
+        this._paused = false;
+        this._protocol = "";
+        this._readyState = _WebSocket.CONNECTING;
+        this._receiver = null;
+        this._sender = null;
+        this._socket = null;
+        if (address !== null) {
+          this._bufferedAmount = 0;
+          this._isServer = false;
+          this._redirects = 0;
+          if (protocols === void 0) {
+            if (!options || options.protocols === void 0) {
+              protocols = [];
+            } else if (Array.isArray(options.protocols)) {
+              protocols = options.protocols;
+            } else {
+              protocols = [options.protocols];
+            }
+          } else if (!Array.isArray(protocols)) {
+            if (typeof protocols === "object" && protocols !== null) {
+              options = protocols;
+              if (options.protocols === void 0) {
+                protocols = [];
+              } else if (Array.isArray(options.protocols)) {
+                protocols = options.protocols;
+              } else {
+                protocols = [options.protocols];
+              }
+            } else {
+              protocols = [protocols];
+            }
+          }
+          initAsClient(this, address, protocols, options);
+        } else {
+          this._autoPong = options.autoPong;
+          this._closeTimeout = options.closeTimeout;
+          this._isServer = true;
+        }
+      }
+      /**
+       * For historical reasons, the custom "nodebuffer" type is used by the default
+       * instead of "blob".
+       *
+       * @type {String}
+       */
+      get binaryType() {
+        return this._binaryType;
+      }
+      set binaryType(type) {
+        if (!BINARY_TYPES.includes(type)) return;
+        this._binaryType = type;
+        if (this._receiver) this._receiver._binaryType = type;
+      }
+      /**
+       * @type {Number}
+       */
+      get bufferedAmount() {
+        if (!this._socket) return this._bufferedAmount;
+        return this._socket._writableState.length + this._sender._bufferedBytes;
+      }
+      /**
+       * @type {String}
+       */
+      get extensions() {
+        return Object.keys(this._extensions).join();
+      }
+      /**
+       * @type {Boolean}
+       */
+      get isPaused() {
+        return this._paused;
+      }
+      /**
+       * @type {Function}
+       */
+      /* istanbul ignore next */
+      get onclose() {
+        return null;
+      }
+      /**
+       * @type {Function}
+       */
+      /* istanbul ignore next */
+      get onerror() {
+        return null;
+      }
+      /**
+       * @type {Function}
+       */
+      /* istanbul ignore next */
+      get onopen() {
+        return null;
+      }
+      /**
+       * @type {Function}
+       */
+      /* istanbul ignore next */
+      get onmessage() {
+        return null;
+      }
+      /**
+       * @type {String}
+       */
+      get protocol() {
+        return this._protocol;
+      }
+      /**
+       * @type {Number}
+       */
+      get readyState() {
+        return this._readyState;
+      }
+      /**
+       * @type {String}
+       */
+      get url() {
+        return this._url;
+      }
+      /**
+       * Set up the socket and the internal resources.
+       *
+       * @param {Duplex} socket The network socket between the server and client
+       * @param {Buffer} head The first packet of the upgraded stream
+       * @param {Object} options Options object
+       * @param {Boolean} [options.allowSynchronousEvents=false] Specifies whether
+       *     any of the `'message'`, `'ping'`, and `'pong'` events can be emitted
+       *     multiple times in the same tick
+       * @param {Function} [options.generateMask] The function used to generate the
+       *     masking key
+       * @param {Number} [options.maxBufferedChunks=0] The maximum number of
+       *     buffered data chunks
+       * @param {Number} [options.maxFragments=0] The maximum number of message
+       *     fragments
+       * @param {Number} [options.maxPayload=0] The maximum allowed message size
+       * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
+       *     not to skip UTF-8 validation for text and close messages
+       * @private
+       */
+      setSocket(socket, head, options) {
+        const receiver = new Receiver2({
+          allowSynchronousEvents: options.allowSynchronousEvents,
+          binaryType: this.binaryType,
+          extensions: this._extensions,
+          isServer: this._isServer,
+          maxBufferedChunks: options.maxBufferedChunks,
+          maxFragments: options.maxFragments,
+          maxPayload: options.maxPayload,
+          skipUTF8Validation: options.skipUTF8Validation
+        });
+        const sender = new Sender2(socket, this._extensions, options.generateMask);
+        this._receiver = receiver;
+        this._sender = sender;
+        this._socket = socket;
+        receiver[kWebSocket] = this;
+        sender[kWebSocket] = this;
+        socket[kWebSocket] = this;
+        receiver.on("conclude", receiverOnConclude);
+        receiver.on("drain", receiverOnDrain);
+        receiver.on("error", receiverOnError);
+        receiver.on("message", receiverOnMessage);
+        receiver.on("ping", receiverOnPing);
+        receiver.on("pong", receiverOnPong);
+        sender.onerror = senderOnError;
+        if (socket.setTimeout) socket.setTimeout(0);
+        if (socket.setNoDelay) socket.setNoDelay();
+        if (head.length > 0) socket.unshift(head);
+        socket.on("close", socketOnClose);
+        socket.on("data", socketOnData);
+        socket.on("end", socketOnEnd);
+        socket.on("error", socketOnError);
+        this._readyState = _WebSocket.OPEN;
+        this.emit("open");
+      }
+      /**
+       * Emit the `'close'` event.
+       *
+       * @private
+       */
+      emitClose() {
+        if (!this._socket) {
+          this._readyState = _WebSocket.CLOSED;
+          this.emit("close", this._closeCode, this._closeMessage);
+          return;
+        }
+        if (this._extensions[PerMessageDeflate2.extensionName]) {
+          this._extensions[PerMessageDeflate2.extensionName].cleanup();
+        }
+        this._receiver.removeAllListeners();
+        this._readyState = _WebSocket.CLOSED;
+        this.emit("close", this._closeCode, this._closeMessage);
+      }
+      /**
+       * Start a closing handshake.
+       *
+       *          +----------+   +-----------+   +----------+
+       *     - - -|ws.close()|-->|close frame|-->|ws.close()|- - -
+       *    |     +----------+   +-----------+   +----------+     |
+       *          +----------+   +-----------+         |
+       * CLOSING  |ws.close()|<--|close frame|<--+-----+       CLOSING
+       *          +----------+   +-----------+   |
+       *    |           |                        |   +---+        |
+       *                +------------------------+-->|fin| - - - -
+       *    |         +---+                      |   +---+
+       *     - - - - -|fin|<---------------------+
+       *              +---+
+       *
+       * @param {Number} [code] Status code explaining why the connection is closing
+       * @param {(String|Buffer)} [data] The reason why the connection is
+       *     closing
+       * @public
+       */
+      close(code, data) {
+        if (this.readyState === _WebSocket.CLOSED) return;
+        if (this.readyState === _WebSocket.CONNECTING) {
+          const msg = "WebSocket was closed before the connection was established";
+          abortHandshake(this, this._req, msg);
+          return;
+        }
+        if (this.readyState === _WebSocket.CLOSING) {
+          if (this._closeFrameSent && (this._closeFrameReceived || this._receiver._writableState.errorEmitted)) {
+            this._socket.end();
+          }
+          return;
+        }
+        this._sender.close(code, data, !this._isServer, (err) => {
+          if (err) return;
+          this._closeFrameSent = true;
+          if (this._closeFrameReceived || this._receiver._writableState.errorEmitted) {
+            this._socket.end();
+          }
+        });
+        this._readyState = _WebSocket.CLOSING;
+        setCloseTimer(this);
+      }
+      /**
+       * Pause the socket.
+       *
+       * @public
+       */
+      pause() {
+        if (this.readyState === _WebSocket.CONNECTING || this.readyState === _WebSocket.CLOSED) {
+          return;
+        }
+        this._paused = true;
+        this._socket.pause();
+      }
+      /**
+       * Send a ping.
+       *
+       * @param {*} [data] The data to send
+       * @param {Boolean} [mask] Indicates whether or not to mask `data`
+       * @param {Function} [cb] Callback which is executed when the ping is sent
+       * @public
+       */
+      ping(data, mask, cb) {
+        if (this.readyState === _WebSocket.CONNECTING) {
+          throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+        }
+        if (typeof data === "function") {
+          cb = data;
+          data = mask = void 0;
+        } else if (typeof mask === "function") {
+          cb = mask;
+          mask = void 0;
+        }
+        if (typeof data === "number") data = data.toString();
+        if (this.readyState !== _WebSocket.OPEN) {
+          sendAfterClose(this, data, cb);
+          return;
+        }
+        if (mask === void 0) mask = !this._isServer;
+        this._sender.ping(data || EMPTY_BUFFER, mask, cb);
+      }
+      /**
+       * Send a pong.
+       *
+       * @param {*} [data] The data to send
+       * @param {Boolean} [mask] Indicates whether or not to mask `data`
+       * @param {Function} [cb] Callback which is executed when the pong is sent
+       * @public
+       */
+      pong(data, mask, cb) {
+        if (this.readyState === _WebSocket.CONNECTING) {
+          throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+        }
+        if (typeof data === "function") {
+          cb = data;
+          data = mask = void 0;
+        } else if (typeof mask === "function") {
+          cb = mask;
+          mask = void 0;
+        }
+        if (typeof data === "number") data = data.toString();
+        if (this.readyState !== _WebSocket.OPEN) {
+          sendAfterClose(this, data, cb);
+          return;
+        }
+        if (mask === void 0) mask = !this._isServer;
+        this._sender.pong(data || EMPTY_BUFFER, mask, cb);
+      }
+      /**
+       * Resume the socket.
+       *
+       * @public
+       */
+      resume() {
+        if (this.readyState === _WebSocket.CONNECTING || this.readyState === _WebSocket.CLOSED) {
+          return;
+        }
+        this._paused = false;
+        if (!this._receiver._writableState.needDrain) this._socket.resume();
+      }
+      /**
+       * Send a data message.
+       *
+       * @param {*} data The message to send
+       * @param {Object} [options] Options object
+       * @param {Boolean} [options.binary] Specifies whether `data` is binary or
+       *     text
+       * @param {Boolean} [options.compress] Specifies whether or not to compress
+       *     `data`
+       * @param {Boolean} [options.fin=true] Specifies whether the fragment is the
+       *     last one
+       * @param {Boolean} [options.mask] Specifies whether or not to mask `data`
+       * @param {Function} [cb] Callback which is executed when data is written out
+       * @public
+       */
+      send(data, options, cb) {
+        if (this.readyState === _WebSocket.CONNECTING) {
+          throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
+        }
+        if (typeof options === "function") {
+          cb = options;
+          options = {};
+        }
+        if (typeof data === "number") data = data.toString();
+        if (this.readyState !== _WebSocket.OPEN) {
+          sendAfterClose(this, data, cb);
+          return;
+        }
+        const opts = {
+          binary: typeof data !== "string",
+          mask: !this._isServer,
+          compress: true,
+          fin: true,
+          ...options
+        };
+        if (!this._extensions[PerMessageDeflate2.extensionName]) {
+          opts.compress = false;
+        }
+        this._sender.send(data || EMPTY_BUFFER, opts, cb);
+      }
+      /**
+       * Forcibly close the connection.
+       *
+       * @public
+       */
+      terminate() {
+        if (this.readyState === _WebSocket.CLOSED) return;
+        if (this.readyState === _WebSocket.CONNECTING) {
+          const msg = "WebSocket was closed before the connection was established";
+          abortHandshake(this, this._req, msg);
+          return;
+        }
+        if (this._socket) {
+          this._readyState = _WebSocket.CLOSING;
+          this._socket.destroy();
+        }
+      }
+    };
+    Object.defineProperty(WebSocket2, "CONNECTING", {
+      enumerable: true,
+      value: readyStates.indexOf("CONNECTING")
+    });
+    Object.defineProperty(WebSocket2.prototype, "CONNECTING", {
+      enumerable: true,
+      value: readyStates.indexOf("CONNECTING")
+    });
+    Object.defineProperty(WebSocket2, "OPEN", {
+      enumerable: true,
+      value: readyStates.indexOf("OPEN")
+    });
+    Object.defineProperty(WebSocket2.prototype, "OPEN", {
+      enumerable: true,
+      value: readyStates.indexOf("OPEN")
+    });
+    Object.defineProperty(WebSocket2, "CLOSING", {
+      enumerable: true,
+      value: readyStates.indexOf("CLOSING")
+    });
+    Object.defineProperty(WebSocket2.prototype, "CLOSING", {
+      enumerable: true,
+      value: readyStates.indexOf("CLOSING")
+    });
+    Object.defineProperty(WebSocket2, "CLOSED", {
+      enumerable: true,
+      value: readyStates.indexOf("CLOSED")
+    });
+    Object.defineProperty(WebSocket2.prototype, "CLOSED", {
+      enumerable: true,
+      value: readyStates.indexOf("CLOSED")
+    });
+    [
+      "binaryType",
+      "bufferedAmount",
+      "extensions",
+      "isPaused",
+      "protocol",
+      "readyState",
+      "url"
+    ].forEach((property) => {
+      Object.defineProperty(WebSocket2.prototype, property, { enumerable: true });
+    });
+    ["open", "error", "close", "message"].forEach((method) => {
+      Object.defineProperty(WebSocket2.prototype, `on${method}`, {
+        enumerable: true,
+        get() {
+          for (const listener of this.listeners(method)) {
+            if (listener[kForOnEventAttribute]) return listener[kListener];
+          }
+          return null;
+        },
+        set(handler) {
+          for (const listener of this.listeners(method)) {
+            if (listener[kForOnEventAttribute]) {
+              this.removeListener(method, listener);
+              break;
+            }
+          }
+          if (typeof handler !== "function") return;
+          this.addEventListener(method, handler, {
+            [kForOnEventAttribute]: true
+          });
+        }
+      });
+    });
+    WebSocket2.prototype.addEventListener = addEventListener;
+    WebSocket2.prototype.removeEventListener = removeEventListener;
+    module.exports = WebSocket2;
+    function initAsClient(websocket, address, protocols, options) {
+      const opts = {
+        allowSynchronousEvents: true,
+        autoPong: true,
+        closeTimeout: CLOSE_TIMEOUT,
+        protocolVersion: protocolVersions[1],
+        maxBufferedChunks: 256 * 1024,
+        maxFragments: 16 * 1024,
+        maxPayload: 100 * 1024 * 1024,
+        skipUTF8Validation: false,
+        perMessageDeflate: true,
+        followRedirects: false,
+        maxRedirects: 10,
+        ...options,
+        socketPath: void 0,
+        hostname: void 0,
+        protocol: void 0,
+        protocols: void 0,
+        timeout: void 0,
+        method: "GET",
+        host: void 0,
+        path: void 0,
+        port: void 0
+      };
+      websocket._autoPong = opts.autoPong;
+      websocket._closeTimeout = opts.closeTimeout;
+      if (!protocolVersions.includes(opts.protocolVersion)) {
+        throw new RangeError(
+          `Unsupported protocol version: ${opts.protocolVersion} (supported versions: ${protocolVersions.join(", ")})`
+        );
+      }
+      let parsedUrl;
+      if (address instanceof URL2) {
+        parsedUrl = address;
+      } else {
+        try {
+          parsedUrl = new URL2(address);
+        } catch {
+          throw new SyntaxError(`Invalid URL: ${address}`);
+        }
+      }
+      if (parsedUrl.protocol === "http:") {
+        parsedUrl.protocol = "ws:";
+      } else if (parsedUrl.protocol === "https:") {
+        parsedUrl.protocol = "wss:";
+      }
+      websocket._url = parsedUrl.href;
+      const isSecure = parsedUrl.protocol === "wss:";
+      const isIpcUrl = parsedUrl.protocol === "ws+unix:";
+      let invalidUrlMessage;
+      if (parsedUrl.protocol !== "ws:" && !isSecure && !isIpcUrl) {
+        invalidUrlMessage = `The URL's protocol must be one of "ws:", "wss:", "http:", "https:", or "ws+unix:"`;
+      } else if (isIpcUrl && !parsedUrl.pathname) {
+        invalidUrlMessage = "The URL's pathname is empty";
+      } else if (parsedUrl.hash) {
+        invalidUrlMessage = "The URL contains a fragment identifier";
+      }
+      if (invalidUrlMessage) {
+        const err = new SyntaxError(invalidUrlMessage);
+        if (websocket._redirects === 0) {
+          throw err;
+        } else {
+          emitErrorAndClose(websocket, err);
+          return;
+        }
+      }
+      const defaultPort = isSecure ? 443 : 80;
+      const key = randomBytes3(16).toString("base64");
+      const request3 = isSecure ? https2.request : http3.request;
+      const protocolSet = /* @__PURE__ */ new Set();
+      let perMessageDeflate;
+      opts.createConnection = opts.createConnection || (isSecure ? tlsConnect : netConnect);
+      opts.defaultPort = opts.defaultPort || defaultPort;
+      opts.port = parsedUrl.port || defaultPort;
+      opts.host = parsedUrl.hostname.startsWith("[") ? parsedUrl.hostname.slice(1, -1) : parsedUrl.hostname;
+      opts.headers = {
+        ...opts.headers,
+        "Sec-WebSocket-Version": opts.protocolVersion,
+        "Sec-WebSocket-Key": key,
+        Connection: "Upgrade",
+        Upgrade: "websocket"
+      };
+      opts.path = parsedUrl.pathname + parsedUrl.search;
+      opts.timeout = opts.handshakeTimeout;
+      if (opts.perMessageDeflate) {
+        perMessageDeflate = new PerMessageDeflate2({
+          ...opts.perMessageDeflate,
+          isServer: false,
+          maxPayload: opts.maxPayload
+        });
+        opts.headers["Sec-WebSocket-Extensions"] = format({
+          [PerMessageDeflate2.extensionName]: perMessageDeflate.offer()
+        });
+      }
+      if (protocols.length) {
+        for (const protocol of protocols) {
+          if (typeof protocol !== "string" || !subprotocolRegex.test(protocol) || protocolSet.has(protocol)) {
+            throw new SyntaxError(
+              "An invalid or duplicated subprotocol was specified"
+            );
+          }
+          protocolSet.add(protocol);
+        }
+        opts.headers["Sec-WebSocket-Protocol"] = protocols.join(",");
+      }
+      if (opts.origin) {
+        if (opts.protocolVersion < 13) {
+          opts.headers["Sec-WebSocket-Origin"] = opts.origin;
+        } else {
+          opts.headers.Origin = opts.origin;
+        }
+      }
+      if (parsedUrl.username || parsedUrl.password) {
+        opts.auth = `${parsedUrl.username}:${parsedUrl.password}`;
+      }
+      if (isIpcUrl) {
+        const parts = opts.path.split(":");
+        opts.socketPath = parts[0];
+        opts.path = parts[1];
+      }
+      let req;
+      if (opts.followRedirects) {
+        if (websocket._redirects === 0) {
+          websocket._originalIpc = isIpcUrl;
+          websocket._originalSecure = isSecure;
+          websocket._originalHostOrSocketPath = isIpcUrl ? opts.socketPath : parsedUrl.host;
+          const headers = options && options.headers;
+          options = { ...options, headers: {} };
+          if (headers) {
+            for (const [key2, value] of Object.entries(headers)) {
+              options.headers[key2.toLowerCase()] = value;
+            }
+          }
+        } else if (websocket.listenerCount("redirect") === 0) {
+          const isSameHost = isIpcUrl ? websocket._originalIpc ? opts.socketPath === websocket._originalHostOrSocketPath : false : websocket._originalIpc ? false : parsedUrl.host === websocket._originalHostOrSocketPath;
+          if (!isSameHost || websocket._originalSecure && !isSecure) {
+            delete opts.headers.authorization;
+            delete opts.headers.cookie;
+            if (!isSameHost) delete opts.headers.host;
+            opts.auth = void 0;
+          }
+        }
+        if (opts.auth && !options.headers.authorization) {
+          options.headers.authorization = "Basic " + Buffer.from(opts.auth).toString("base64");
+        }
+        req = websocket._req = request3(opts);
+        if (websocket._redirects) {
+          websocket.emit("redirect", websocket.url, req);
+        }
+      } else {
+        req = websocket._req = request3(opts);
+      }
+      if (opts.timeout) {
+        req.on("timeout", () => {
+          abortHandshake(websocket, req, "Opening handshake has timed out");
+        });
+      }
+      req.on("error", (err) => {
+        if (req === null || req[kAborted]) return;
+        req = websocket._req = null;
+        emitErrorAndClose(websocket, err);
+      });
+      req.on("response", (res) => {
+        const location = res.headers.location;
+        const statusCode = res.statusCode;
+        if (location && opts.followRedirects && statusCode >= 300 && statusCode < 400) {
+          if (++websocket._redirects > opts.maxRedirects) {
+            abortHandshake(websocket, req, "Maximum redirects exceeded");
+            return;
+          }
+          req.abort();
+          let addr;
+          try {
+            addr = new URL2(location, address);
+          } catch (e) {
+            const err = new SyntaxError(`Invalid URL: ${location}`);
+            emitErrorAndClose(websocket, err);
+            return;
+          }
+          initAsClient(websocket, addr, protocols, options);
+        } else if (!websocket.emit("unexpected-response", req, res)) {
+          abortHandshake(
+            websocket,
+            req,
+            `Unexpected server response: ${res.statusCode}`
+          );
+        }
+      });
+      req.on("upgrade", (res, socket, head) => {
+        websocket.emit("upgrade", res);
+        if (websocket.readyState !== WebSocket2.CONNECTING) return;
+        req = websocket._req = null;
+        const upgrade = res.headers.upgrade;
+        if (upgrade === void 0 || upgrade.toLowerCase() !== "websocket") {
+          abortHandshake(websocket, socket, "Invalid Upgrade header");
+          return;
+        }
+        const digest = createHash5("sha1").update(key + GUID).digest("base64");
+        if (res.headers["sec-websocket-accept"] !== digest) {
+          abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
+          return;
+        }
+        const serverProt = res.headers["sec-websocket-protocol"];
+        let protError;
+        if (serverProt !== void 0) {
+          if (!protocolSet.size) {
+            protError = "Server sent a subprotocol but none was requested";
+          } else if (!protocolSet.has(serverProt)) {
+            protError = "Server sent an invalid subprotocol";
+          }
+        } else if (protocolSet.size) {
+          protError = "Server sent no subprotocol";
+        }
+        if (protError) {
+          abortHandshake(websocket, socket, protError);
+          return;
+        }
+        if (serverProt) websocket._protocol = serverProt;
+        const secWebSocketExtensions = res.headers["sec-websocket-extensions"];
+        if (secWebSocketExtensions !== void 0) {
+          if (!perMessageDeflate) {
+            const message = "Server sent a Sec-WebSocket-Extensions header but no extension was requested";
+            abortHandshake(websocket, socket, message);
+            return;
+          }
+          let extensions;
+          try {
+            extensions = parse3(secWebSocketExtensions);
+          } catch (err) {
+            const message = "Invalid Sec-WebSocket-Extensions header";
+            abortHandshake(websocket, socket, message);
+            return;
+          }
+          const extensionNames = Object.keys(extensions);
+          if (extensionNames.length !== 1 || extensionNames[0] !== PerMessageDeflate2.extensionName) {
+            const message = "Server indicated an extension that was not requested";
+            abortHandshake(websocket, socket, message);
+            return;
+          }
+          try {
+            perMessageDeflate.accept(extensions[PerMessageDeflate2.extensionName]);
+          } catch (err) {
+            const message = "Invalid Sec-WebSocket-Extensions header";
+            abortHandshake(websocket, socket, message);
+            return;
+          }
+          websocket._extensions[PerMessageDeflate2.extensionName] = perMessageDeflate;
+        }
+        websocket.setSocket(socket, head, {
+          allowSynchronousEvents: opts.allowSynchronousEvents,
+          generateMask: opts.generateMask,
+          maxBufferedChunks: opts.maxBufferedChunks,
+          maxFragments: opts.maxFragments,
+          maxPayload: opts.maxPayload,
+          skipUTF8Validation: opts.skipUTF8Validation
+        });
+      });
+      if (opts.finishRequest) {
+        opts.finishRequest(req, websocket);
+      } else {
+        req.end();
+      }
+    }
+    function emitErrorAndClose(websocket, err) {
+      websocket._readyState = WebSocket2.CLOSING;
+      websocket._errorEmitted = true;
+      websocket.emit("error", err);
+      websocket.emitClose();
+    }
+    function netConnect(options) {
+      options.path = options.socketPath;
+      return net2.connect(options);
+    }
+    function tlsConnect(options) {
+      options.path = void 0;
+      if (!options.servername && options.servername !== "") {
+        options.servername = net2.isIP(options.host) ? "" : options.host;
+      }
+      return tls.connect(options);
+    }
+    function abortHandshake(websocket, stream, message) {
+      websocket._readyState = WebSocket2.CLOSING;
+      const err = new Error(message);
+      Error.captureStackTrace(err, abortHandshake);
+      if (stream.setHeader) {
+        stream[kAborted] = true;
+        stream.abort();
+        if (stream.socket && !stream.socket.destroyed) {
+          stream.socket.destroy();
+        }
+        process.nextTick(emitErrorAndClose, websocket, err);
+      } else {
+        stream.destroy(err);
+        stream.once("error", websocket.emit.bind(websocket, "error"));
+        stream.once("close", websocket.emitClose.bind(websocket));
+      }
+    }
+    function sendAfterClose(websocket, data, cb) {
+      if (data) {
+        const length = isBlob(data) ? data.size : toBuffer(data).length;
+        if (websocket._socket) websocket._sender._bufferedBytes += length;
+        else websocket._bufferedAmount += length;
+      }
+      if (cb) {
+        const err = new Error(
+          `WebSocket is not open: readyState ${websocket.readyState} (${readyStates[websocket.readyState]})`
+        );
+        process.nextTick(cb, err);
+      }
+    }
+    function receiverOnConclude(code, reason) {
+      const websocket = this[kWebSocket];
+      websocket._closeFrameReceived = true;
+      websocket._closeMessage = reason;
+      websocket._closeCode = code;
+      if (websocket._socket[kWebSocket] === void 0) return;
+      websocket._socket.removeListener("data", socketOnData);
+      process.nextTick(resume, websocket._socket);
+      if (code === 1005) websocket.close();
+      else websocket.close(code, reason);
+    }
+    function receiverOnDrain() {
+      const websocket = this[kWebSocket];
+      if (!websocket.isPaused) websocket._socket.resume();
+    }
+    function receiverOnError(err) {
+      const websocket = this[kWebSocket];
+      if (websocket._socket[kWebSocket] !== void 0) {
+        websocket._socket.removeListener("data", socketOnData);
+        process.nextTick(resume, websocket._socket);
+        websocket.close(err[kStatusCode]);
+      }
+      if (!websocket._errorEmitted) {
+        websocket._errorEmitted = true;
+        websocket.emit("error", err);
+      }
+    }
+    function receiverOnFinish() {
+      this[kWebSocket].emitClose();
+    }
+    function receiverOnMessage(data, isBinary) {
+      this[kWebSocket].emit("message", data, isBinary);
+    }
+    function receiverOnPing(data) {
+      const websocket = this[kWebSocket];
+      if (websocket._autoPong) websocket.pong(data, !this._isServer, NOOP);
+      websocket.emit("ping", data);
+    }
+    function receiverOnPong(data) {
+      this[kWebSocket].emit("pong", data);
+    }
+    function resume(stream) {
+      stream.resume();
+    }
+    function senderOnError(err) {
+      const websocket = this[kWebSocket];
+      if (websocket.readyState === WebSocket2.CLOSED) return;
+      if (websocket.readyState === WebSocket2.OPEN) {
+        websocket._readyState = WebSocket2.CLOSING;
+        setCloseTimer(websocket);
+      }
+      this._socket.end();
+      if (!websocket._errorEmitted) {
+        websocket._errorEmitted = true;
+        websocket.emit("error", err);
+      }
+    }
+    function setCloseTimer(websocket) {
+      websocket._closeTimer = setTimeout(
+        websocket._socket.destroy.bind(websocket._socket),
+        websocket._closeTimeout
+      );
+    }
+    function socketOnClose() {
+      const websocket = this[kWebSocket];
+      this.removeListener("close", socketOnClose);
+      this.removeListener("data", socketOnData);
+      this.removeListener("end", socketOnEnd);
+      websocket._readyState = WebSocket2.CLOSING;
+      if (!this._readableState.endEmitted && !websocket._closeFrameReceived && !websocket._receiver._writableState.errorEmitted && this._readableState.length !== 0) {
+        const chunk = this.read(this._readableState.length);
+        websocket._receiver.write(chunk);
+      }
+      websocket._receiver.end();
+      this[kWebSocket] = void 0;
+      clearTimeout(websocket._closeTimer);
+      if (websocket._receiver._writableState.finished || websocket._receiver._writableState.errorEmitted) {
+        websocket.emitClose();
+      } else {
+        websocket._receiver.on("error", receiverOnFinish);
+        websocket._receiver.on("finish", receiverOnFinish);
+      }
+    }
+    function socketOnData(chunk) {
+      if (!this[kWebSocket]._receiver.write(chunk)) {
+        this.pause();
+      }
+    }
+    function socketOnEnd() {
+      const websocket = this[kWebSocket];
+      websocket._readyState = WebSocket2.CLOSING;
+      websocket._receiver.end();
+      this.end();
+    }
+    function socketOnError() {
+      const websocket = this[kWebSocket];
+      this.removeListener("error", socketOnError);
+      this.on("error", NOOP);
+      if (websocket) {
+        websocket._readyState = WebSocket2.CLOSING;
+        this.destroy();
+      }
+    }
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/stream.js
+var require_stream = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/stream.js"(exports, module) {
+    "use strict";
+    var WebSocket2 = require_websocket();
+    var { Duplex } = __require("stream");
+    function emitClose(stream) {
+      stream.emit("close");
+    }
+    function duplexOnEnd() {
+      if (!this.destroyed && this._writableState.finished) {
+        this.destroy();
+      }
+    }
+    function duplexOnError(err) {
+      this.removeListener("error", duplexOnError);
+      this.destroy();
+      if (this.listenerCount("error") === 0) {
+        this.emit("error", err);
+      }
+    }
+    function createWebSocketStream2(ws, options) {
+      let terminateOnDestroy = true;
+      const duplex = new Duplex({
+        ...options,
+        autoDestroy: false,
+        emitClose: false,
+        objectMode: false,
+        writableObjectMode: false
+      });
+      ws.on("message", function message(msg, isBinary) {
+        const data = !isBinary && duplex._readableState.objectMode ? msg.toString() : msg;
+        if (!duplex.push(data)) ws.pause();
+      });
+      ws.once("error", function error62(err) {
+        if (duplex.destroyed) return;
+        terminateOnDestroy = false;
+        duplex.destroy(err);
+      });
+      ws.once("close", function close() {
+        if (duplex.destroyed) return;
+        duplex.push(null);
+      });
+      duplex._destroy = function(err, callback) {
+        if (ws.readyState === ws.CLOSED) {
+          callback(err);
+          process.nextTick(emitClose, duplex);
+          return;
+        }
+        let called = false;
+        ws.once("error", function error62(err2) {
+          called = true;
+          callback(err2);
+        });
+        ws.once("close", function close() {
+          if (!called) callback(err);
+          process.nextTick(emitClose, duplex);
+        });
+        if (terminateOnDestroy) ws.terminate();
+      };
+      duplex._final = function(callback) {
+        if (ws.readyState === ws.CONNECTING) {
+          ws.once("open", function open2() {
+            duplex._final(callback);
+          });
+          return;
+        }
+        if (ws._socket === null) return;
+        if (ws._socket._writableState.finished) {
+          callback();
+          if (duplex._readableState.endEmitted) duplex.destroy();
+        } else {
+          ws._socket.once("finish", function finish() {
+            callback();
+          });
+          ws.close();
+        }
+      };
+      duplex._read = function() {
+        if (ws.isPaused) ws.resume();
+      };
+      duplex._write = function(chunk, encoding, callback) {
+        if (ws.readyState === ws.CONNECTING) {
+          ws.once("open", function open2() {
+            duplex._write(chunk, encoding, callback);
+          });
+          return;
+        }
+        ws.send(chunk, callback);
+      };
+      duplex.on("end", duplexOnEnd);
+      duplex.on("error", duplexOnError);
+      return duplex;
+    }
+    module.exports = createWebSocketStream2;
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/subprotocol.js
+var require_subprotocol = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/subprotocol.js"(exports, module) {
+    "use strict";
+    var { tokenChars } = require_validation2();
+    function parse3(header) {
+      const protocols = /* @__PURE__ */ new Set();
+      let start = -1;
+      let end = -1;
+      let i = 0;
+      for (i; i < header.length; i++) {
+        const code = header.charCodeAt(i);
+        if (end === -1 && tokenChars[code] === 1) {
+          if (start === -1) start = i;
+        } else if (i !== 0 && (code === 32 || code === 9)) {
+          if (end === -1 && start !== -1) end = i;
+        } else if (code === 44) {
+          if (start === -1) {
+            throw new SyntaxError(`Unexpected character at index ${i}`);
+          }
+          if (end === -1) end = i;
+          const protocol2 = header.slice(start, end);
+          if (protocols.has(protocol2)) {
+            throw new SyntaxError(`The "${protocol2}" subprotocol is duplicated`);
+          }
+          protocols.add(protocol2);
+          start = end = -1;
+        } else {
+          throw new SyntaxError(`Unexpected character at index ${i}`);
+        }
+      }
+      if (start === -1 || end !== -1) {
+        throw new SyntaxError("Unexpected end of input");
+      }
+      const protocol = header.slice(start, i);
+      if (protocols.has(protocol)) {
+        throw new SyntaxError(`The "${protocol}" subprotocol is duplicated`);
+      }
+      protocols.add(protocol);
+      return protocols;
+    }
+    module.exports = { parse: parse3 };
+  }
+});
+
+// ../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/websocket-server.js
+var require_websocket_server = __commonJS({
+  "../../node_modules/.pnpm/ws@8.22.0/node_modules/ws/lib/websocket-server.js"(exports, module) {
+    "use strict";
+    var EventEmitter = __require("events");
+    var http3 = __require("http");
+    var { Duplex } = __require("stream");
+    var { createHash: createHash5 } = __require("crypto");
+    var extension2 = require_extension();
+    var PerMessageDeflate2 = require_permessage_deflate();
+    var subprotocol2 = require_subprotocol();
+    var WebSocket2 = require_websocket();
+    var { CLOSE_TIMEOUT, GUID, kWebSocket } = require_constants();
+    var keyRegex = /^[+/0-9A-Za-z]{22}==$/;
+    var RUNNING = 0;
+    var CLOSING = 1;
+    var CLOSED = 2;
+    var WebSocketServer2 = class extends EventEmitter {
+      /**
+       * Create a `WebSocketServer` instance.
+       *
+       * @param {Object} options Configuration options
+       * @param {Boolean} [options.allowSynchronousEvents=true] Specifies whether
+       *     any of the `'message'`, `'ping'`, and `'pong'` events can be emitted
+       *     multiple times in the same tick
+       * @param {Boolean} [options.autoPong=true] Specifies whether or not to
+       *     automatically send a pong in response to a ping
+       * @param {Number} [options.backlog=511] The maximum length of the queue of
+       *     pending connections
+       * @param {Boolean} [options.clientTracking=true] Specifies whether or not to
+       *     track clients
+       * @param {Number} [options.closeTimeout=30000] Duration in milliseconds to
+       *     wait for the closing handshake to finish after `websocket.close()` is
+       *     called
+       * @param {Function} [options.handleProtocols] A hook to handle protocols
+       * @param {String} [options.host] The hostname where to bind the server
+       * @param {Number} [options.maxBufferedChunks=262144] The maximum number of
+       *     buffered data chunks
+       * @param {Number} [options.maxFragments=16384] The maximum number of message
+       *     fragments
+       * @param {Number} [options.maxPayload=104857600] The maximum allowed message
+       *     size
+       * @param {Boolean} [options.noServer=false] Enable no server mode
+       * @param {String} [options.path] Accept only connections matching this path
+       * @param {(Boolean|Object)} [options.perMessageDeflate=false] Enable/disable
+       *     permessage-deflate
+       * @param {Number} [options.port] The port where to bind the server
+       * @param {(http.Server|https.Server)} [options.server] A pre-created HTTP/S
+       *     server to use
+       * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
+       *     not to skip UTF-8 validation for text and close messages
+       * @param {Function} [options.verifyClient] A hook to reject connections
+       * @param {Function} [options.WebSocket=WebSocket] Specifies the `WebSocket`
+       *     class to use. It must be the `WebSocket` class or class that extends it
+       * @param {Function} [callback] A listener for the `listening` event
+       */
+      constructor(options, callback) {
+        super();
+        options = {
+          allowSynchronousEvents: true,
+          autoPong: true,
+          maxBufferedChunks: 256 * 1024,
+          maxFragments: 16 * 1024,
+          maxPayload: 100 * 1024 * 1024,
+          skipUTF8Validation: false,
+          perMessageDeflate: false,
+          handleProtocols: null,
+          clientTracking: true,
+          closeTimeout: CLOSE_TIMEOUT,
+          verifyClient: null,
+          noServer: false,
+          backlog: null,
+          // use default (511 as implemented in net.js)
+          server: null,
+          host: null,
+          path: null,
+          port: null,
+          WebSocket: WebSocket2,
+          ...options
+        };
+        if (options.port == null && !options.server && !options.noServer || options.port != null && (options.server || options.noServer) || options.server && options.noServer) {
+          throw new TypeError(
+            'One and only one of the "port", "server", or "noServer" options must be specified'
+          );
+        }
+        if (options.port != null) {
+          this._server = http3.createServer((req, res) => {
+            const body = http3.STATUS_CODES[426];
+            res.writeHead(426, {
+              "Content-Length": body.length,
+              "Content-Type": "text/plain"
+            });
+            res.end(body);
+          });
+          this._server.listen(
+            options.port,
+            options.host,
+            options.backlog,
+            callback
+          );
+        } else if (options.server) {
+          this._server = options.server;
+        }
+        if (this._server) {
+          const emitConnection = this.emit.bind(this, "connection");
+          this._removeListeners = addListeners(this._server, {
+            listening: this.emit.bind(this, "listening"),
+            error: this.emit.bind(this, "error"),
+            upgrade: (req, socket, head) => {
+              this.handleUpgrade(req, socket, head, emitConnection);
+            }
+          });
+        }
+        if (options.perMessageDeflate === true) options.perMessageDeflate = {};
+        if (options.clientTracking) {
+          this.clients = /* @__PURE__ */ new Set();
+          this._shouldEmitClose = false;
+        }
+        this.options = options;
+        this._state = RUNNING;
+      }
+      /**
+       * Returns the bound address, the address family name, and port of the server
+       * as reported by the operating system if listening on an IP socket.
+       * If the server is listening on a pipe or UNIX domain socket, the name is
+       * returned as a string.
+       *
+       * @return {(Object|String|null)} The address of the server
+       * @public
+       */
+      address() {
+        if (this.options.noServer) {
+          throw new Error('The server is operating in "noServer" mode');
+        }
+        if (!this._server) return null;
+        return this._server.address();
+      }
+      /**
+       * Stop the server from accepting new connections and emit the `'close'` event
+       * when all existing connections are closed.
+       *
+       * @param {Function} [cb] A one-time listener for the `'close'` event
+       * @public
+       */
+      close(cb) {
+        if (this._state === CLOSED) {
+          if (cb) {
+            this.once("close", () => {
+              cb(new Error("The server is not running"));
+            });
+          }
+          process.nextTick(emitClose, this);
+          return;
+        }
+        if (cb) this.once("close", cb);
+        if (this._state === CLOSING) return;
+        this._state = CLOSING;
+        if (this.options.noServer || this.options.server) {
+          if (this._server) {
+            this._removeListeners();
+            this._removeListeners = this._server = null;
+          }
+          if (this.clients) {
+            if (!this.clients.size) {
+              process.nextTick(emitClose, this);
+            } else {
+              this._shouldEmitClose = true;
+            }
+          } else {
+            process.nextTick(emitClose, this);
+          }
+        } else {
+          const server = this._server;
+          this._removeListeners();
+          this._removeListeners = this._server = null;
+          server.close(() => {
+            emitClose(this);
+          });
+        }
+      }
+      /**
+       * See if a given request should be handled by this server instance.
+       *
+       * @param {http.IncomingMessage} req Request object to inspect
+       * @return {Boolean} `true` if the request is valid, else `false`
+       * @public
+       */
+      shouldHandle(req) {
+        if (this.options.path) {
+          const index = req.url.indexOf("?");
+          const pathname = index !== -1 ? req.url.slice(0, index) : req.url;
+          if (pathname !== this.options.path) return false;
+        }
+        return true;
+      }
+      /**
+       * Handle a HTTP Upgrade request.
+       *
+       * @param {http.IncomingMessage} req The request object
+       * @param {Duplex} socket The network socket between the server and client
+       * @param {Buffer} head The first packet of the upgraded stream
+       * @param {Function} cb Callback
+       * @public
+       */
+      handleUpgrade(req, socket, head, cb) {
+        socket.on("error", socketOnError);
+        const key = req.headers["sec-websocket-key"];
+        const upgrade = req.headers.upgrade;
+        const version2 = +req.headers["sec-websocket-version"];
+        if (req.method !== "GET") {
+          const message = "Invalid HTTP method";
+          abortHandshakeOrEmitwsClientError(this, req, socket, 405, message);
+          return;
+        }
+        if (upgrade === void 0 || upgrade.toLowerCase() !== "websocket") {
+          const message = "Invalid Upgrade header";
+          abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
+          return;
+        }
+        if (key === void 0 || !keyRegex.test(key)) {
+          const message = "Missing or invalid Sec-WebSocket-Key header";
+          abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
+          return;
+        }
+        if (version2 !== 13 && version2 !== 8) {
+          const message = "Missing or invalid Sec-WebSocket-Version header";
+          abortHandshakeOrEmitwsClientError(this, req, socket, 400, message, {
+            "Sec-WebSocket-Version": "13, 8"
+          });
+          return;
+        }
+        if (!this.shouldHandle(req)) {
+          abortHandshake(socket, 400);
+          return;
+        }
+        const secWebSocketProtocol = req.headers["sec-websocket-protocol"];
+        let protocols = /* @__PURE__ */ new Set();
+        if (secWebSocketProtocol !== void 0) {
+          try {
+            protocols = subprotocol2.parse(secWebSocketProtocol);
+          } catch (err) {
+            const message = "Invalid Sec-WebSocket-Protocol header";
+            abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
+            return;
+          }
+        }
+        const secWebSocketExtensions = req.headers["sec-websocket-extensions"];
+        const extensions = {};
+        if (this.options.perMessageDeflate && secWebSocketExtensions !== void 0) {
+          const perMessageDeflate = new PerMessageDeflate2({
+            ...this.options.perMessageDeflate,
+            isServer: true,
+            maxPayload: this.options.maxPayload
+          });
+          try {
+            const offers = extension2.parse(secWebSocketExtensions);
+            if (offers[PerMessageDeflate2.extensionName]) {
+              perMessageDeflate.accept(offers[PerMessageDeflate2.extensionName]);
+              extensions[PerMessageDeflate2.extensionName] = perMessageDeflate;
+            }
+          } catch (err) {
+            const message = "Invalid or unacceptable Sec-WebSocket-Extensions header";
+            abortHandshakeOrEmitwsClientError(this, req, socket, 400, message);
+            return;
+          }
+        }
+        if (this.options.verifyClient) {
+          const info = {
+            origin: req.headers[`${version2 === 8 ? "sec-websocket-origin" : "origin"}`],
+            secure: !!(req.socket.authorized || req.socket.encrypted),
+            req
+          };
+          if (this.options.verifyClient.length === 2) {
+            this.options.verifyClient(info, (verified, code, message, headers) => {
+              if (!verified) {
+                return abortHandshake(socket, code || 401, message, headers);
+              }
+              this.completeUpgrade(
+                extensions,
+                key,
+                protocols,
+                req,
+                socket,
+                head,
+                cb
+              );
+            });
+            return;
+          }
+          if (!this.options.verifyClient(info)) return abortHandshake(socket, 401);
+        }
+        this.completeUpgrade(extensions, key, protocols, req, socket, head, cb);
+      }
+      /**
+       * Upgrade the connection to WebSocket.
+       *
+       * @param {Object} extensions The accepted extensions
+       * @param {String} key The value of the `Sec-WebSocket-Key` header
+       * @param {Set} protocols The subprotocols
+       * @param {http.IncomingMessage} req The request object
+       * @param {Duplex} socket The network socket between the server and client
+       * @param {Buffer} head The first packet of the upgraded stream
+       * @param {Function} cb Callback
+       * @throws {Error} If called more than once with the same socket
+       * @private
+       */
+      completeUpgrade(extensions, key, protocols, req, socket, head, cb) {
+        if (!socket.readable || !socket.writable) return socket.destroy();
+        if (socket[kWebSocket]) {
+          throw new Error(
+            "server.handleUpgrade() was called more than once with the same socket, possibly due to a misconfiguration"
+          );
+        }
+        if (this._state > RUNNING) return abortHandshake(socket, 503);
+        const digest = createHash5("sha1").update(key + GUID).digest("base64");
+        const headers = [
+          "HTTP/1.1 101 Switching Protocols",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Accept: ${digest}`
+        ];
+        const ws = new this.options.WebSocket(null, void 0, this.options);
+        if (protocols.size) {
+          const protocol = this.options.handleProtocols ? this.options.handleProtocols(protocols, req) : protocols.values().next().value;
+          if (protocol) {
+            headers.push(`Sec-WebSocket-Protocol: ${protocol}`);
+            ws._protocol = protocol;
+          }
+        }
+        if (extensions[PerMessageDeflate2.extensionName]) {
+          const params = extensions[PerMessageDeflate2.extensionName].params;
+          const value = extension2.format({
+            [PerMessageDeflate2.extensionName]: [params]
+          });
+          headers.push(`Sec-WebSocket-Extensions: ${value}`);
+          ws._extensions = extensions;
+        }
+        this.emit("headers", headers, req);
+        socket.write(headers.concat("\r\n").join("\r\n"));
+        socket.removeListener("error", socketOnError);
+        ws.setSocket(socket, head, {
+          allowSynchronousEvents: this.options.allowSynchronousEvents,
+          maxBufferedChunks: this.options.maxBufferedChunks,
+          maxFragments: this.options.maxFragments,
+          maxPayload: this.options.maxPayload,
+          skipUTF8Validation: this.options.skipUTF8Validation
+        });
+        if (this.clients) {
+          this.clients.add(ws);
+          ws.on("close", () => {
+            this.clients.delete(ws);
+            if (this._shouldEmitClose && !this.clients.size) {
+              process.nextTick(emitClose, this);
+            }
+          });
+        }
+        cb(ws, req);
+      }
+    };
+    module.exports = WebSocketServer2;
+    function addListeners(server, map2) {
+      for (const event of Object.keys(map2)) server.on(event, map2[event]);
+      return function removeListeners() {
+        for (const event of Object.keys(map2)) {
+          server.removeListener(event, map2[event]);
+        }
+      };
+    }
+    function emitClose(server) {
+      server._state = CLOSED;
+      server.emit("close");
+    }
+    function socketOnError() {
+      this.destroy();
+    }
+    function abortHandshake(socket, code, message, headers) {
+      message = message || http3.STATUS_CODES[code];
+      headers = {
+        Connection: "close",
+        "Content-Type": "text/html",
+        "Content-Length": Buffer.byteLength(message),
+        ...headers
+      };
+      socket.once("finish", socket.destroy);
+      socket.end(
+        `HTTP/1.1 ${code} ${http3.STATUS_CODES[code]}\r
+` + Object.keys(headers).map((h) => `${h}: ${headers[h]}`).join("\r\n") + "\r\n\r\n" + message
+      );
+    }
+    function abortHandshakeOrEmitwsClientError(server, req, socket, code, message, headers) {
+      if (server.listenerCount("wsClientError")) {
+        const err = new Error(message);
+        Error.captureStackTrace(err, abortHandshakeOrEmitwsClientError);
+        server.emit("wsClientError", err, socket, req);
+      } else {
+        abortHandshake(socket, code, message, headers);
+      }
+    }
   }
 });
 
@@ -16621,10 +16621,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path5) {
-  if (!path5)
+function getElementAtPath(obj, path6) {
+  if (!path6)
     return obj;
-  return path5.reduce((acc, key) => acc?.[key], obj);
+  return path6.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -16964,11 +16964,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path5, issues) {
+function prefixIssues(path6, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path5);
+    iss.path.unshift(path6);
     return iss;
   });
 }
@@ -17430,16 +17430,16 @@ function flattenError(error62, mapper = (issue2) => issue2.message) {
 }
 function formatError(error62, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error63, path5 = []) => {
+  const processError = (error63, path6 = []) => {
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path5, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path6, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path6, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path6, ...issue2.path]);
       } else {
-        const fullpath = [...path5, ...issue2.path];
+        const fullpath = [...path6, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -17478,17 +17478,17 @@ function formatError(error62, mapper = (issue2) => issue2.message) {
 }
 function treeifyError(error62, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
-  const processError = (error63, path5 = []) => {
+  const processError = (error63, path6 = []) => {
     var _a3;
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path5, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path6, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path6, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path6, ...issue2.path]);
       } else {
-        const fullpath = [...path5, ...issue2.path];
+        const fullpath = [...path6, ...issue2.path];
         if (fullpath.length === 0) {
           result.errors.push(mapper(issue2));
           continue;
@@ -17527,8 +17527,8 @@ function treeifyError(error62, mapper = (issue2) => issue2.message) {
 }
 function toDotPath(_path) {
   const segs = [];
-  const path5 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
-  for (const seg of path5) {
+  const path6 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
+  for (const seg of path6) {
     if (typeof seg === "number")
       segs.push(`[${seg}]`);
     else if (typeof seg === "symbol")
@@ -34666,13 +34666,13 @@ function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
-  const path5 = ref.slice(1).split("/").filter(Boolean);
-  if (path5.length === 0) {
+  const path6 = ref.slice(1).split("/").filter(Boolean);
+  if (path6.length === 0) {
     return ctx.rootSchema;
   }
   const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-  if (path5[0] === defsKey) {
-    const key = path5[1] === void 0 ? void 0 : decodeJSONPointerSegment(path5[1]);
+  if (path6[0] === defsKey) {
+    const key = path6[1] === void 0 ? void 0 : decodeJSONPointerSegment(path6[1]);
     if (!key || !ctx.defs[key]) {
       throw new Error(`Reference not found: ${ref}`);
     }
@@ -35610,12 +35610,16 @@ var InterfaceTypeSchema = external_exports.enum([
   "wireguard",
   "loopback"
 ]);
+var InterfaceRoleSchema = external_exports.enum(["wan", "wan-delegated", "lan", "dmz", "opt", "mgmt", "ha-sync"]);
 var InterfaceSchema = external_exports.object({
   id: external_exports.string().uuid().optional(),
   name: external_exports.string().min(1).max(32).regex(/^[a-zA-Z0-9_.-]+$/, "Invalid interface name"),
-  // e.g. "wan", "lan", "opt1"
+  // e.g. "wan1", "wan2", "lan1", "lan2"
   device: external_exports.string().min(1).max(32).regex(/^[a-zA-Z0-9_.:-]+$/, "Invalid device identifier"),
-  // e.g. "eth0", "enp1s0"
+  // e.g. "eth0", "enp1s0", "ens18"
+  role: InterfaceRoleSchema.optional(),
+  ipv6Mode: external_exports.enum(["disabled", "auto", "static", "delegated", "ula-only"]).optional(),
+  dhcpServer: external_exports.boolean().optional(),
   type: InterfaceTypeSchema.default("static"),
   enabled: external_exports.boolean().default(true),
   description: external_exports.string().max(255).default(""),
@@ -35632,12 +35636,40 @@ var InterfaceSchema = external_exports.object({
     message: "Invalid MAC address"
   }).optional()
 });
+function inferInterfaceRole(iface) {
+  if (iface.role === "wan" || iface.role === "wan-delegated")
+    return "wan";
+  if (iface.role === "lan" || iface.role === "dmz" || iface.role === "opt" || iface.role === "mgmt" || iface.role === "ha-sync")
+    return "lan";
+  const n = (iface.name || "").toLowerCase().trim();
+  if (n === "wan" || n.startsWith("wan"))
+    return "wan";
+  return "lan";
+}
 var AliasTypeSchema = external_exports.enum(["host", "network", "port", "mac", "urltable", "geoip", "asn", "fqdn"]);
+function isValidFirewallEndpoint(val) {
+  if (!val || /[;#\r\n"'{}]/.test(val))
+    return false;
+  if (val === "any" || val === "wan_ip" || val === "lan_net" || val === "self")
+    return true;
+  if (isValidIPv4(val) || isValidIPv62(val) || isValidCIDR(val))
+    return true;
+  if (/^\$[a-zA-Z0-9_-]+$/.test(val))
+    return true;
+  return false;
+}
+function isValidPortSpec(val) {
+  if (!val || /[;#\r\n"'{}]/.test(val))
+    return false;
+  return isValidPortRange(val) || /^\$[a-zA-Z0-9_-]+$/.test(val);
+}
 var AliasSchema = external_exports.object({
   id: external_exports.string().uuid().optional(),
   name: external_exports.string().regex(/^[a-zA-Z0-9_]+$/, "Alias name must be alphanumeric or underscore"),
   type: AliasTypeSchema,
-  entries: external_exports.array(external_exports.string().min(1)),
+  entries: external_exports.array(external_exports.string().min(1).refine((v) => !/[;\r\n{}"']/.test(v), {
+    message: "Alias entry contains invalid characters"
+  })),
   url: external_exports.string().optional(),
   refreshIntervalHours: external_exports.number().int().optional(),
   description: external_exports.string().max(255).default(""),
@@ -35654,13 +35686,17 @@ var FirewallRuleSchema = external_exports.object({
   // interface name or 'any' or 'floating'
   quick: external_exports.boolean().default(true),
   protocol: RuleProtocolSchema.default("any"),
-  source: external_exports.string().default("any"),
+  source: external_exports.string().refine(isValidFirewallEndpoint, {
+    message: "Invalid source endpoint (must be any, wan_ip, lan_net, self, IP, CIDR, or $alias)"
+  }).default("any"),
   // 'any', IP, CIDR, or '$alias_name'
-  sourcePort: external_exports.string().refine((val) => val === "" || val === "any" || isValidPortRange(val) || val.startsWith("$"), {
+  sourcePort: external_exports.string().refine((val) => val === "" || val === "any" || isValidPortSpec(val), {
     message: "Invalid source port range or alias"
   }).default(""),
-  destination: external_exports.string().default("any"),
-  destinationPort: external_exports.string().refine((val) => val === "" || val === "any" || isValidPortRange(val) || val.startsWith("$"), {
+  destination: external_exports.string().refine(isValidFirewallEndpoint, {
+    message: "Invalid destination endpoint (must be any, wan_ip, lan_net, self, IP, CIDR, or $alias)"
+  }).default("any"),
+  destinationPort: external_exports.string().refine((val) => val === "" || val === "any" || isValidPortSpec(val), {
     message: "Invalid destination port range or alias"
   }).default(""),
   gateway: external_exports.string().optional(),
@@ -35678,13 +35714,25 @@ var NatRuleSchema = external_exports.object({
   type: NatTypeSchema.default("dnat"),
   interface: external_exports.string().min(1).default("wan"),
   protocol: RuleProtocolSchema.default("tcp"),
-  source: external_exports.string().default("any"),
-  sourcePort: external_exports.string().default(""),
-  destination: external_exports.string().default("wan_ip"),
-  destinationPort: external_exports.string().default(""),
-  targetIp: external_exports.string().optional(),
+  source: external_exports.string().refine(isValidFirewallEndpoint, {
+    message: "Invalid NAT source endpoint"
+  }).default("any"),
+  sourcePort: external_exports.string().refine((v) => !v || isValidPortSpec(v) || v === "any", {
+    message: "Invalid NAT source port"
+  }).default(""),
+  destination: external_exports.string().refine(isValidFirewallEndpoint, {
+    message: "Invalid NAT destination endpoint"
+  }).default("wan_ip"),
+  destinationPort: external_exports.string().refine((v) => !v || isValidPortSpec(v) || v === "any", {
+    message: "Invalid NAT destination port"
+  }).default(""),
+  targetIp: external_exports.string().refine((v) => !v || isValidIPv4(v) || isValidIPv62(v) || isValidCIDR(v) || v === "wan_ip", {
+    message: "Invalid NAT target IP"
+  }).optional(),
   // translated internal IP
-  targetPort: external_exports.string().optional(),
+  targetPort: external_exports.string().refine((v) => !v || isValidPortSpec(v) || v === "any", {
+    message: "Invalid NAT target port"
+  }).optional(),
   // translated internal port
   log: external_exports.boolean().default(false),
   enabled: external_exports.boolean().default(true),
@@ -35721,6 +35769,32 @@ var WireGuardConfigSchema = external_exports.object({
   privateKey: external_exports.string().min(32).optional(),
   address: external_exports.string().default("10.10.0.1/24"),
   peers: external_exports.array(WireGuardPeerSchema).default([])
+});
+var RosenpassPeerSchema = external_exports.object({
+  id: external_exports.string().optional(),
+  name: external_exports.string().min(1).max(64).regex(/^[a-zA-Z0-9_-]+$/, "Peer name must only contain alphanumeric characters, hyphens, and underscores"),
+  wgPeerPublicKey: external_exports.string().min(32),
+  endpoint: external_exports.string().optional(),
+  // host:port e.g. 203.0.113.20:9999
+  pqPublicKeyPath: external_exports.string().default("/etc/rosenpass/peers/peer-pq.pk"),
+  pqPublicKeySha256: external_exports.string().optional(),
+  wgDevice: external_exports.string().default("wg0"),
+  keyOut: external_exports.string().optional(),
+  enabled: external_exports.boolean().default(true)
+});
+var RosenpassConfigSchema = external_exports.object({
+  enabled: external_exports.boolean().default(false),
+  listenPort: external_exports.number().int().min(1).max(65535).default(9999),
+  listenAddresses: external_exports.array(external_exports.string()).default(["0.0.0.0:9999", "[::]:9999"]),
+  wgDevice: external_exports.string().default("wg0"),
+  verbosity: external_exports.enum(["Quiet", "Verbose"]).default("Quiet"),
+  rekeyIntervalSeconds: external_exports.number().int().min(30).max(300).default(120),
+  failClosedBootGuard: external_exports.boolean().default(true),
+  memfdSecret: external_exports.boolean().default(true),
+  publicKeyPath: external_exports.string().default("/etc/rosenpass/pq.pk"),
+  secretKeyPath: external_exports.string().default("/etc/rosenpass/pq.sk"),
+  publicKeySha256: external_exports.string().optional(),
+  peers: external_exports.array(RosenpassPeerSchema).default([])
 });
 var AntiLockoutSchema = external_exports.object({
   enabled: external_exports.boolean().default(true),
@@ -36042,6 +36116,7 @@ var CaptivePortalZoneSchema = external_exports.object({
   interface: external_exports.string().min(1),
   listenPort: external_exports.number().int().default(8999),
   authServers: external_exports.array(external_exports.string()).default(["ldap_internal"]),
+  radiusSecret: external_exports.string().optional(),
   sessionTimeoutMinutes: external_exports.number().int().min(1).default(720),
   idleTimeoutMinutes: external_exports.number().int().min(1).default(60),
   passThroughMacs: external_exports.array(external_exports.string()).default([]),
@@ -36053,6 +36128,7 @@ var CaptivePortalZoneSchema = external_exports.object({
 });
 var CaptivePortalConfigSchema = external_exports.object({
   enabled: external_exports.boolean().default(false),
+  radiusSecret: external_exports.string().optional(),
   zones: external_exports.array(CaptivePortalZoneSchema).default([])
 });
 var AcmeAccountSchema = external_exports.object({
@@ -36263,15 +36339,31 @@ var SnmpPluginConfigSchema = external_exports.object({
   listenPort: external_exports.number().int().default(161)
 });
 var PluginCategorySchema = external_exports.enum(["core_role", "extension"]);
+var PluginLdapGroupSpecSchema = external_exports.object({
+  cn: external_exports.string().min(1),
+  gidNumber: external_exports.number().int().min(1e3).max(65535),
+  description: external_exports.string().default(""),
+  role: external_exports.enum(["admin", "operator", "readonly"])
+});
+var PluginLdapIntegrationSpecSchema = external_exports.object({
+  enabledByDefault: external_exports.boolean().default(true),
+  serviceAccountCn: external_exports.string().min(1),
+  groups: external_exports.array(PluginLdapGroupSpecSchema).default([]),
+  inheritApplianceRoleGroups: external_exports.boolean().default(true),
+  envPrefix: external_exports.string().optional()
+});
 var PluginManifestSchema = external_exports.object({
   id: external_exports.string().min(1),
   name: external_exports.string().min(1),
   version: external_exports.string().min(1),
   category: PluginCategorySchema.default("extension").optional(),
+  defaultEnabled: external_exports.boolean().optional(),
+  dependencies: external_exports.array(external_exports.string()).default([]).optional(),
   description: external_exports.string().default(""),
   author: external_exports.string().default("Axonwall Community"),
   systemdUnits: external_exports.array(external_exports.string()).default([]),
   privileges: external_exports.array(external_exports.string()).default([]),
+  ldapIntegration: PluginLdapIntegrationSpecSchema.optional(),
   nftHooks: external_exports.array(external_exports.object({
     table: external_exports.string(),
     chain: external_exports.string(),
@@ -36346,6 +36438,46 @@ var AiConfigSchema = external_exports.object({
 var SatelliteNodeSchema = external_exports.object({
   id: external_exports.string(),
   name: external_exports.string(),
+  role: external_exports.enum(["satellite", "edge-ngfw"]).default("satellite").optional(),
+  edgePlacement: external_exports.enum(["hosted", "dedicated"]).default("hosted").optional(),
+  haState: external_exports.enum(["active", "standby", "standalone"]).default("standalone").optional(),
+  ipv6Mode: external_exports.enum(["disabled", "auto", "static", "delegated", "ula-only"]).default("auto").optional(),
+  wanIpv6Prefix: external_exports.string().optional(),
+  disabledIpv6Interfaces: external_exports.array(external_exports.string()).optional(),
+  hardwareOffload: external_exports.boolean().default(false).optional(),
+  portForwards: external_exports.array(external_exports.object({
+    proto: external_exports.enum(["tcp", "udp"]),
+    wanPort: external_exports.number().int().min(1).max(65535),
+    targetIp: external_exports.string(),
+    targetPort: external_exports.number().int().min(1).max(65535),
+    comment: external_exports.string().optional()
+  })).optional(),
+  ipv6Allow: external_exports.array(external_exports.object({
+    proto: external_exports.enum(["tcp", "udp", "ipv6-icmp"]),
+    dstIp6: external_exports.string(),
+    dstPort: external_exports.number().int().min(1).max(65535).optional(),
+    comment: external_exports.string().optional()
+  })).optional(),
+  zones: external_exports.array(external_exports.object({
+    name: external_exports.string(),
+    vlanId: external_exports.number().int().min(1).max(4094),
+    ipv4Cidr: external_exports.string(),
+    ipv6Mode: external_exports.enum(["disabled", "auto", "static", "delegated", "ula-only"]).default("delegated"),
+    isolateClients: external_exports.boolean().default(false).optional(),
+    allowInternet: external_exports.boolean().default(true).optional()
+  })).optional(),
+  skuProfile: external_exports.enum([
+    "sku-vm-virtio",
+    "sku-x86-intel-n100-i226",
+    "sku-x86-enterprise-10g-25g",
+    "sku-arm64-router",
+    "generic-edge"
+  ]).default("sku-vm-virtio").optional(),
+  fastpathOffload: external_exports.boolean().default(true).optional(),
+  wanInterface: external_exports.string().default("eth0").optional(),
+  lanInterface: external_exports.string().default("eth1").optional(),
+  wanAddress: external_exports.string().optional(),
+  lanAddress: external_exports.string().optional(),
   arch: external_exports.enum(["mipsle", "arm64", "amd64", "armv7", "unknown"]).default("unknown"),
   os: external_exports.string().default("Linux"),
   ip: external_exports.string().default("127.0.0.1"),
@@ -36376,8 +36508,12 @@ var SatelliteNodeSchema = external_exports.object({
     memUsagePercent: external_exports.number().default(0),
     uptimeSeconds: external_exports.number().int().default(0),
     activeConns: external_exports.number().int().default(0),
+    offloadedConns: external_exports.number().int().default(0).optional(),
     rxBytesTotal: external_exports.number().int().default(0),
-    txBytesTotal: external_exports.number().int().default(0)
+    txBytesTotal: external_exports.number().int().default(0),
+    pid1Mode: external_exports.boolean().optional(),
+    kernelVersion: external_exports.string().optional(),
+    skuProfile: external_exports.string().optional()
   }).optional(),
   activePolicyVersion: external_exports.number().int().default(1)
 });
@@ -36592,6 +36728,60 @@ var K3sConfigSchema = external_exports.object({
   openEbs: OpenEbsConfigSchema.optional(),
   workloads: external_exports.array(K3sWorkloadSpecSchema).default([])
 });
+var VowCdRunnerSchema = external_exports.enum(["argocd", "flux", "both"]);
+var VowAppOverrideSchema = external_exports.object({
+  appId: external_exports.string().min(1),
+  namespace: external_exports.string().default("default"),
+  storageClass: external_exports.enum(["axonwall-replicated-ha", "axonwall-zfs-local", "openebs-hostpath", "default"]).default("axonwall-zfs-local"),
+  customValuesYaml: external_exports.string().default(""),
+  customSubdomain: external_exports.string().optional()
+});
+var VowLdapAuthSchema = external_exports.object({
+  enabled: external_exports.boolean().default(true),
+  autoBindLocalLdap: external_exports.boolean().default(true),
+  allowLocalBreakGlass: external_exports.boolean().default(true),
+  autoProvisionPrincipals: external_exports.boolean().default(true),
+  syncKeycloakUserFederation: external_exports.boolean().default(true),
+  url: external_exports.string().default("ldap://127.0.0.1:389"),
+  baseDn: external_exports.string().optional(),
+  bindDn: external_exports.string().optional(),
+  userSearchBase: external_exports.string().optional(),
+  groupSearchBase: external_exports.string().optional(),
+  ownerGroups: external_exports.array(external_exports.string()).default(["axonwall-admin"]),
+  adminGroups: external_exports.array(external_exports.string()).default(["vow-admin"]),
+  operatorGroups: external_exports.array(external_exports.string()).default(["axonwall-operator", "vow-operator"]),
+  viewerGroups: external_exports.array(external_exports.string()).default(["axonwall-readonly", "vow-readonly"]),
+  defaultRole: external_exports.enum(["owner", "admin", "operator", "viewer", "none"]).default("viewer")
+});
+var VowConfigSchema = external_exports.object({
+  enabled: external_exports.boolean().default(false),
+  cdRunner: VowCdRunnerSchema.default("argocd"),
+  domain: external_exports.string().default("vow.axonwall.local"),
+  gitRepoUrl: external_exports.string().default("https://github.com/DeployCoop/vigilant-octo-waffle.git"),
+  gitBranch: external_exports.string().default("main"),
+  fluxInterval: external_exports.string().default("5m"),
+  localTlsMkcert: external_exports.boolean().default(true),
+  syncUnboundDns: external_exports.boolean().default(true),
+  authzEnabled: external_exports.boolean().default(true),
+  defaultRole: external_exports.enum(["owner", "admin", "operator", "viewer", "webhook"]).default("admin"),
+  ldapAuth: VowLdapAuthSchema.default({
+    enabled: true,
+    autoBindLocalLdap: true,
+    allowLocalBreakGlass: true,
+    autoProvisionPrincipals: true,
+    syncKeycloakUserFederation: true,
+    url: "ldap://127.0.0.1:389",
+    ownerGroups: ["axonwall-admin"],
+    adminGroups: ["vow-admin"],
+    operatorGroups: ["axonwall-operator", "vow-operator"],
+    viewerGroups: ["axonwall-readonly", "vow-readonly"],
+    defaultRole: "viewer"
+  }),
+  activePreset: external_exports.enum(["minimal", "storage", "observability", "ai", "collaboration", "full", "custom"]).default("minimal"),
+  activeBlueprint: external_exports.string().optional(),
+  enabledApps: external_exports.array(external_exports.string()).default(["argocd", "certmanager"]),
+  appOverrides: external_exports.array(VowAppOverrideSchema).default([])
+});
 var VmDiskBusSchema = external_exports.enum(["virtio", "scsi", "sata", "ide", "nvme"]);
 var VmDiskCacheSchema = external_exports.enum(["none", "writethrough", "writeback", "unsafe"]);
 var VmDiskSchema = external_exports.object({
@@ -36617,7 +36807,11 @@ var VmNicSchema = external_exports.object({
   vnet: external_exports.string().optional(),
   model: VmNicModelSchema.default("virtio"),
   firewall: external_exports.boolean().default(true),
-  rateLimitMbps: external_exports.number().int().min(0).default(0)
+  rateLimitMbps: external_exports.number().int().min(0).default(0),
+  attachMode: external_exports.enum(["bridge", "macvtap-passthru", "vfio"]).default("bridge").optional(),
+  hostDevice: external_exports.string().optional(),
+  queues: external_exports.number().int().min(1).max(16).optional(),
+  pciAddr: external_exports.string().optional()
 });
 var CloudInitConfigSchema = external_exports.object({
   user: external_exports.string().default("axonadmin"),
@@ -36641,9 +36835,15 @@ var VirtualMachineSchema = external_exports.object({
   sockets: external_exports.number().int().min(1).max(8).default(1),
   cores: external_exports.number().int().min(1).max(128).default(2),
   cpuType: external_exports.enum(["host", "x86-64-v2-AES", "kvm64", "qemu64"]).default("host"),
-  memoryMb: external_exports.number().int().min(512).default(2048),
+  memoryMb: external_exports.number().int().min(128).default(2048),
   balloonMinMb: external_exports.number().int().min(0).default(0),
   disks: external_exports.array(VmDiskSchema).default([]),
+  diskless: external_exports.boolean().default(false).optional(),
+  kernelPath: external_exports.string().optional(),
+  initrdPath: external_exports.string().optional(),
+  kernelArgs: external_exports.string().optional(),
+  fwCfg: external_exports.array(external_exports.object({ name: external_exports.string(), file: external_exports.string() })).optional(),
+  watchdog: external_exports.enum(["none", "i6300esb", "ib700"]).default("none").optional(),
   nics: external_exports.array(VmNicSchema).default([]),
   iso: external_exports.string().optional(),
   cloudInit: CloudInitConfigSchema.optional(),
@@ -36785,6 +36985,35 @@ var McpServerConfigSchema = external_exports.object({
   enabled: external_exports.boolean().default(true),
   disabledReason: external_exports.string().optional()
 });
+var HostMalwareDefenseConfigSchema = external_exports.object({
+  enabled: external_exports.boolean().default(true),
+  // Classic Host Malware, Rootkit & File Integrity Scanners
+  rkhunterEnabled: external_exports.boolean().default(true),
+  chkrootkitEnabled: external_exports.boolean().default(true),
+  clamavEnabled: external_exports.boolean().default(false),
+  aideEnabled: external_exports.boolean().default(true),
+  lynisEnabled: external_exports.boolean().default(true),
+  yaraEnabled: external_exports.boolean().default(true),
+  unhideEnabled: external_exports.boolean().default(true),
+  debsumsEnabled: external_exports.boolean().default(true),
+  scheduledScanCron: external_exports.string().regex(/^[0-9*,/-]+\s+[0-9*,/-]+\s+[0-9*,/-]+\s+[0-9*,/-]+\s+[0-9*,/-]+$/, "Invalid 5-field cron expression").default("0 3 * * *"),
+  // Ghost in the Ring: io_uring Syscall-Less Implant Hardening & Hunting (Curing / RingReaper)
+  ioUringDisabledMode: external_exports.enum(["0", "1", "2"]).default("1"),
+  ioUringAllowedGid: external_exports.number().int().min(0).max(65535).default(994),
+  blockIoUringSqpoll: external_exports.boolean().default(true),
+  // Ghost in the Ring: Offensive eBPF Rootkit Lockdown & Out-of-Band Detection (TripleCross / Boopkit / Symbiote)
+  unprivilegedBpfDisabled: external_exports.boolean().default(true),
+  bpfJitHardenMode: external_exports.enum(["0", "1", "2"]).default("2"),
+  kernelLockdownMode: external_exports.enum(["none", "integrity", "confidentiality"]).default("confidentiality"),
+  bpfLsmGuardEnabled: external_exports.boolean().default(true),
+  trustedBpfLoaderPaths: external_exports.array(external_exports.string().regex(/^\/[a-zA-Z0-9._/-]+$/, "Trusted BPF loader path must be a safe absolute path")).default([
+    "/usr/sbin/bpftool",
+    "/usr/local/bin/axonwalld"
+  ]),
+  progIdrKcoreDiffEnabled: external_exports.boolean().default(true),
+  pmuLbrBranchTracingEnabled: external_exports.boolean().default(true),
+  autoQuarantineOnCritical: external_exports.boolean().default(true)
+});
 var VigilanteDeceptionConfigSchema = external_exports.object({
   enabled: external_exports.boolean().default(true),
   canaryServiceAccounts: external_exports.array(external_exports.string()).default(["cluster-admin-backup", "vault-sync-sa"]),
@@ -36805,6 +37034,13 @@ var VigilanteFederationConfigSchema = external_exports.object({
   nodeName: external_exports.string().default("axonwall-soc-primary"),
   peers: external_exports.array(external_exports.string()).default([]),
   autoIngestPeerBlocks: external_exports.boolean().default(true)
+});
+var VigilanteLdapAuthSchema = external_exports.object({
+  enabled: external_exports.boolean().default(true),
+  autoProvisionPrincipals: external_exports.boolean().default(true),
+  allowLocalBreakGlass: external_exports.boolean().default(true),
+  defaultRole: external_exports.enum(["owner", "admin", "operator", "viewer"]).default("viewer"),
+  syncModuleSso: external_exports.boolean().default(true)
 });
 var VigilanteConfigSchema = external_exports.object({
   enabled: external_exports.boolean().default(false),
@@ -36852,6 +37088,13 @@ var VigilanteConfigSchema = external_exports.object({
     nodeName: "axonwall-soc-primary",
     peers: [],
     autoIngestPeerBlocks: true
+  }),
+  ldapAuth: VigilanteLdapAuthSchema.default({
+    enabled: true,
+    autoProvisionPrincipals: true,
+    allowLocalBreakGlass: true,
+    defaultRole: "viewer",
+    syncModuleSso: true
   })
 });
 var ApplianceRoleSchema = external_exports.enum(["admin", "operator", "readonly", "os_only"]);
@@ -36929,6 +37172,178 @@ var IdentityConfigSchema = external_exports.object({
     maxAgeDays: 0
   })
 });
+var EluvixTokenomicsSchema = external_exports.object({
+  strategy: external_exports.enum(["cost-complexity", "prefill-isolation", "lowest-latency", "round-robin", "priority"]).default("cost-complexity"),
+  semanticCacheEnabled: external_exports.boolean().default(true),
+  semanticCacheSimilarityThreshold: external_exports.number().min(0.5).max(1).default(0.92),
+  semanticCacheBackend: external_exports.enum(["sqlite", "redis", "milvus"]).default("sqlite"),
+  kvPrefixAffinityEnabled: external_exports.boolean().default(true),
+  prefillIsolationThresholdTokens: external_exports.number().int().min(128).max(131072).default(1024),
+  kvArchitecture: external_exports.enum(["deepseek-mla-fp8", "gqa-fp8", "gqa-bf16"]).default("deepseek-mla-fp8"),
+  rdmaConnector: external_exports.enum(["none", "vllm-nixl", "sglang-mooncake"]).default("vllm-nixl"),
+  monthlyPromptVolumeMillions: external_exports.number().min(0.1).max(1e5).default(50),
+  localOffloadTargetPct: external_exports.number().min(0).max(100).default(70)
+});
+var EluvixPromptGuardSchema = external_exports.object({
+  enabled: external_exports.boolean().default(true),
+  mode: external_exports.enum(["heuristic", "classifier", "llm-guard"]).default("heuristic"),
+  threshold: external_exports.number().min(0.1).max(1).default(0.8),
+  enforcementAction: external_exports.enum(["block", "strip", "divert", "warn"]).default("block"),
+  instructionOverride: external_exports.boolean().default(true),
+  danJailbreak: external_exports.boolean().default(true),
+  systemPromptLeak: external_exports.boolean().default(true),
+  obfuscation: external_exports.boolean().default(true),
+  bannedPhrases: external_exports.array(external_exports.string()).default([])
+});
+var EluvixPrivacyGuardSchema = external_exports.object({
+  enabled: external_exports.boolean().default(true),
+  action: external_exports.enum(["anonymize", "block", "warn"]).default("anonymize"),
+  redactionStyle: external_exports.enum(["token", "asterisk", "hash"]).default("token"),
+  detectEmail: external_exports.boolean().default(true),
+  detectSsn: external_exports.boolean().default(true),
+  detectCreditCard: external_exports.boolean().default(true),
+  detectApiKey: external_exports.boolean().default(true),
+  detectIpAddress: external_exports.boolean().default(false),
+  detectPhone: external_exports.boolean().default(true),
+  auditLogging: external_exports.boolean().default(true),
+  whitelist: external_exports.array(external_exports.string()).default([])
+});
+var EluvixHarnessMeshSchema = external_exports.object({
+  enabled: external_exports.boolean().default(true),
+  defaultHarness: external_exports.enum(["opencode", "trueforge", "acp", "openhands", "mastra", "letta", "a2a", "hermes"]).default("opencode"),
+  enabledHarnesses: external_exports.array(external_exports.enum(["opencode", "trueforge", "acp", "openhands", "mastra", "letta", "a2a", "hermes"])).default(["opencode", "trueforge", "acp", "openhands"]),
+  approvalPolicy: external_exports.enum(["auto-deny", "auto-approve-readonly", "read-only", "surface"]).default("auto-approve-readonly"),
+  sandboxBackend: external_exports.enum(["docker-local", "gvisor", "firecracker"]).default("gvisor"),
+  memoryEngine: external_exports.enum(["graphiti", "mem0", "letta", "lightrag"]).default("graphiti"),
+  injectAxonwallMcp: external_exports.boolean().default(true)
+});
+var EluvixLdapAuthSchema = external_exports.object({
+  enabled: external_exports.boolean().default(true),
+  autoBindLocalLdap: external_exports.boolean().default(true),
+  allowLocalBreakGlass: external_exports.boolean().default(true),
+  url: external_exports.string().default("ldap://127.0.0.1:389"),
+  baseDn: external_exports.string().optional(),
+  bindDn: external_exports.string().optional(),
+  userSearchBase: external_exports.string().optional(),
+  groupSearchBase: external_exports.string().optional(),
+  adminGroups: external_exports.array(external_exports.string()).default(["axonwall-admin", "eluvix-admin"]),
+  operatorGroups: external_exports.array(external_exports.string()).default(["axonwall-operator", "eluvix-operator"]),
+  readonlyGroups: external_exports.array(external_exports.string()).default(["axonwall-readonly", "eluvix-readonly"]),
+  defaultRole: external_exports.enum(["admin", "operator", "readonly", "none"]).default("readonly")
+});
+var EluvixConfigSchema = external_exports.object({
+  enabled: external_exports.boolean().default(false),
+  deploymentMode: external_exports.enum(["systemd", "docker", "k3s-helm"]).default("systemd"),
+  listenPort: external_exports.number().int().min(1).max(65535).default(3588),
+  switchyardPort: external_exports.number().int().min(1).max(65535).default(8080),
+  domain: external_exports.string().default("eluvix.axonwall.local"),
+  gitRepoUrl: external_exports.string().default("git@github.com:Eluvixrouter/eluvix.git"),
+  samePortTlsAutoUpgrade: external_exports.boolean().default(true),
+  syncUnboundDns: external_exports.boolean().default(true),
+  routeAxonwallCopilotThroughEluvix: external_exports.boolean().default(true),
+  teePolicy: external_exports.enum(["disabled", "prefer-tee", "require-tee", "require-dual-attestation"]).default("prefer-tee"),
+  ldapAuth: EluvixLdapAuthSchema.default({
+    enabled: true,
+    autoBindLocalLdap: true,
+    allowLocalBreakGlass: true,
+    url: "ldap://127.0.0.1:389",
+    adminGroups: ["axonwall-admin", "eluvix-admin"],
+    operatorGroups: ["axonwall-operator", "eluvix-operator"],
+    readonlyGroups: ["axonwall-readonly", "eluvix-readonly"],
+    defaultRole: "readonly"
+  }),
+  tokenomics: EluvixTokenomicsSchema.default({
+    strategy: "cost-complexity",
+    semanticCacheEnabled: true,
+    semanticCacheSimilarityThreshold: 0.92,
+    semanticCacheBackend: "sqlite",
+    kvPrefixAffinityEnabled: true,
+    prefillIsolationThresholdTokens: 1024,
+    kvArchitecture: "deepseek-mla-fp8",
+    rdmaConnector: "vllm-nixl",
+    monthlyPromptVolumeMillions: 50,
+    localOffloadTargetPct: 70
+  }),
+  promptGuard: EluvixPromptGuardSchema.default({
+    enabled: true,
+    mode: "heuristic",
+    threshold: 0.8,
+    enforcementAction: "block",
+    instructionOverride: true,
+    danJailbreak: true,
+    systemPromptLeak: true,
+    obfuscation: true,
+    bannedPhrases: []
+  }),
+  privacyGuard: EluvixPrivacyGuardSchema.default({
+    enabled: true,
+    action: "anonymize",
+    redactionStyle: "token",
+    detectEmail: true,
+    detectSsn: true,
+    detectCreditCard: true,
+    detectApiKey: true,
+    detectIpAddress: false,
+    detectPhone: true,
+    auditLogging: true,
+    whitelist: []
+  }),
+  harnessMesh: EluvixHarnessMeshSchema.default({
+    enabled: true,
+    defaultHarness: "opencode",
+    enabledHarnesses: ["opencode", "trueforge", "acp", "openhands"],
+    approvalPolicy: "auto-approve-readonly",
+    sandboxBackend: "gvisor",
+    memoryEngine: "graphiti",
+    injectAxonwallMcp: true
+  })
+});
+var HostedEdgeConfigSchema = external_exports.object({
+  enabled: external_exports.boolean().default(false),
+  placement: external_exports.enum(["hosted", "dedicated"]).default("hosted"),
+  ukiSlot: external_exports.enum(["A", "B"]).default("A"),
+  skuProfile: external_exports.enum(["sku-vm-virtio", "sku-x86-intel-n100-i226", "sku-x86-enterprise-10g-25g", "sku-arm64-router"]).default("sku-vm-virtio"),
+  vcpus: external_exports.number().int().min(1).max(64).default(2),
+  memoryMiB: external_exports.number().int().min(128).max(65536).default(256),
+  wan: external_exports.object({
+    hostDevice: external_exports.string().default("eth0"),
+    bridgeName: external_exports.string().default("br-wan"),
+    attachMode: external_exports.enum(["bridge", "macvtap-passthru", "vfio"]).default("bridge"),
+    macAddress: external_exports.string().optional(),
+    ipv4Mode: external_exports.enum(["dhcp", "static", "disabled"]).default("dhcp"),
+    ipv4Address: external_exports.string().optional(),
+    ipv4Gateway: external_exports.string().optional(),
+    ipv6Mode: external_exports.enum(["disabled", "auto", "static"]).default("auto"),
+    ipv6RequestPrefix: external_exports.number().int().min(48).max(64).default(56)
+  }).prefault({}),
+  lan: external_exports.object({
+    bridgeName: external_exports.string().default("br-lan"),
+    edgeAddress: external_exports.string().default("10.0.0.1/24"),
+    hostAddress: external_exports.string().default("10.0.0.2/24"),
+    ipv6Mode: external_exports.enum(["disabled", "delegated", "ula-only", "static"]).default("delegated"),
+    ulaPrefix: external_exports.string().optional()
+  }).prefault({}),
+  ha: external_exports.object({
+    enabled: external_exports.boolean().default(true),
+    role: external_exports.enum(["active", "standby"]).default("active"),
+    syncVlanId: external_exports.number().int().min(1).max(4094).default(4001),
+    wanTransitVlanId: external_exports.number().int().min(1).max(4094).default(4e3),
+    sharedWanMac: external_exports.string().optional()
+  }).prefault({}),
+  portForwards: external_exports.array(external_exports.object({
+    proto: external_exports.enum(["tcp", "udp"]),
+    wanPort: external_exports.number().int().min(1).max(65535),
+    targetIp: external_exports.string(),
+    targetPort: external_exports.number().int().min(1).max(65535),
+    comment: external_exports.string().optional()
+  })).default([]),
+  ipv6Allow: external_exports.array(external_exports.object({
+    proto: external_exports.enum(["tcp", "udp", "ipv6-icmp"]),
+    dstIp6: external_exports.string(),
+    dstPort: external_exports.number().int().min(1).max(65535).optional(),
+    comment: external_exports.string().optional()
+  })).default([])
+});
 var DesiredStateSchema = external_exports.object({
   version: external_exports.number().int().default(1),
   capabilities: CoreCapabilitiesSchema.optional(),
@@ -36949,6 +37364,7 @@ var DesiredStateSchema = external_exports.object({
   routes: external_exports.array(StaticRouteSchema).default([]),
   trafficShaper: TrafficShaperConfigSchema.optional(),
   wireguard: WireGuardConfigSchema.optional(),
+  rosenpass: RosenpassConfigSchema.optional(),
   ipsec: IpsecConfigSchema.optional(),
   openvpn: OpenVpnConfigSchema.optional(),
   headscale: HeadscaleConfigSchema.optional(),
@@ -36973,12 +37389,537 @@ var DesiredStateSchema = external_exports.object({
   zeroTrust: ZeroTrustConfigSchema.optional(),
   nas: NasConfigSchema.optional(),
   k3s: K3sConfigSchema.optional(),
+  vow: VowConfigSchema.optional(),
   virt: VirtConfigSchema.optional(),
+  hostedEdge: HostedEdgeConfigSchema.optional(),
   vigilante: VigilanteConfigSchema.optional(),
+  hostDefense: HostMalwareDefenseConfigSchema.optional(),
+  eluvix: EluvixConfigSchema.optional(),
   mcp: McpServerConfigSchema.optional()
 });
 
 // ../../packages/axonwall_lib/dist/plugins/index.js
+var BUILTIN_PLUGINS = [
+  {
+    id: "core-firewall",
+    name: "Axonwall Enterprise NGFW & Router Engine",
+    version: "0.3.1",
+    category: "core_role",
+    description: "Stateful nftables firewall, NAT/PAT, Multi-WAN SD-WAN, BGP/OSPF (FRR), Suricata IDS/IPS, CrowdSec, VPN concentrator, and Kea DHCP.",
+    author: "Axonwall Core",
+    systemdUnits: ["nftables.service", "suricata.service", "frr.service", "kea-dhcp4-server.service", "conntrackd.service"],
+    privileges: ["firewall.rules", "network.routing", "vpn.admin"],
+    nftHooks: [
+      { table: "inet axonwall", chain: "forward", priority: 0 },
+      { table: "ip axonwall_nat", chain: "postrouting", priority: 100 }
+    ],
+    menuEntry: {
+      title: "Firewall Rules",
+      path: "/firewall/rules",
+      icon: "Shield"
+    }
+  },
+  {
+    id: "core-nas",
+    name: "Axonwall Enterprise Grade OpenZFS Storage & Shares",
+    version: "0.3.1",
+    category: "core_role",
+    description: "Full OpenZFS pool/vdev manager (Stripe, Mirror, RAID-Z1/2/3, dRAID), datasets, zvols, automated snapshots, real-time HA ZFS replication, and SMB/NFSv4/iSCSI/S3 sharing.",
+    author: "Axonwall Core",
+    systemdUnits: ["zfs-import.target", "zfs-mount.service", "smbd.service", "nfs-server.service", "iscsid.service"],
+    privileges: ["storage.zfs", "storage.shares", "system.hardware"],
+    nftHooks: [
+      { table: "inet axonwall", chain: "input", priority: 0 }
+    ],
+    menuEntry: {
+      title: "ZFS Storage Pools",
+      path: "/storage/pools",
+      icon: "HardDrive"
+    }
+  },
+  {
+    id: "core-k3s",
+    name: "Kubernetes (K3s) & OpenEBS Distributed Storage",
+    version: "1.31.2",
+    category: "core_role",
+    description: "Lightweight multi-node Kubernetes control plane with automatic HA second-node cluster join, OpenEBS ZFS-LocalPV, and synchronous 2-node Replicated Persistent Volumes.",
+    author: "CNCF / OpenEBS / Axonwall Core",
+    systemdUnits: ["k3s.service"],
+    privileges: ["k3s.cluster", "storage.openebs"],
+    nftHooks: [
+      { table: "inet axonwall", chain: "input", priority: 0 }
+    ],
+    menuEntry: {
+      title: "K3s & OpenEBS Cluster",
+      path: "/k3s/cluster",
+      icon: "Boxes"
+    }
+  },
+  {
+    id: "core-virt",
+    name: "Axonwall Hypervisor (KVM/QEMU & LXC Containers)",
+    version: "0.3.1",
+    category: "core_role",
+    description: "Proxmox VE parity hypervisor with KVM hardware virtualization, Cloud-Init, LXC system containers, PCIe VFIO passthrough, and deduplicated backup engine.",
+    author: "Axonwall Core",
+    systemdUnits: ["qemu-kvm.service", "lxc.service"],
+    privileges: ["virt.vms", "virt.containers", "system.hardware"],
+    nftHooks: [
+      { table: "inet axonwall", chain: "forward", priority: 0 }
+    ],
+    menuEntry: {
+      title: "Virtual Machines",
+      path: "/compute/vms",
+      icon: "Cpu"
+    }
+  },
+  {
+    id: "core-vigilante",
+    name: "Vigilante Cyber Defense, SOAR & Autonomous SOC",
+    version: "0.1.0",
+    category: "core_role",
+    description: "Autonomous Cyber Defense Operations, real-time SOAR active containment, honeynet deception mesh, embedded security data lake, PCAP forensics, eBPF lineage, and 12 modular security packages.",
+    author: "DeployCoop / Axonwall Core",
+    dependencies: ["core-k3s"],
+    systemdUnits: ["axonwall-vigilante.service", "k3s.service"],
+    privileges: ["security.vigilante", "security.soar", "security.forensics", "k3s.cluster", "firewall.rules"],
+    ldapIntegration: {
+      enabledByDefault: true,
+      serviceAccountCn: "svc-vigilante",
+      inheritApplianceRoleGroups: true,
+      envPrefix: "VIGILANTE_LDAP_",
+      groups: [
+        {
+          cn: "vigilante-admin",
+          gidNumber: 10230,
+          description: "Vigilante SOC & SOAR Administrators",
+          role: "admin"
+        },
+        {
+          cn: "vigilante-operator",
+          gidNumber: 10231,
+          description: "Vigilante SOC Analysts, Threat Hunters & Incident Responders",
+          role: "operator"
+        },
+        {
+          cn: "vigilante-readonly",
+          gidNumber: 10232,
+          description: "Vigilante SOC Read-Only Auditors & Observers",
+          role: "readonly"
+        }
+      ]
+    },
+    nftHooks: [
+      { table: "inet axonwall", chain: "input", priority: -10 },
+      { table: "inet axonwall", chain: "forward", priority: -10 }
+    ],
+    menuEntry: {
+      title: "Vigilante SOC & SOAR",
+      path: "/vigilante/battlestation",
+      icon: "Radar"
+    }
+  },
+  {
+    id: "haproxy",
+    name: "HAProxy Load Balancer & Reverse Proxy",
+    version: "2.8.3",
+    category: "extension",
+    description: "High performance TCP/HTTP load balancer, reverse proxy, and SSL/TLS termination with ACME integration.",
+    author: "HAProxy Technologies / Axonwall Core",
+    systemdUnits: ["haproxy.service"],
+    privileges: ["services.haproxy", "system.certificates"],
+    packages: {
+      debian: ["haproxy"],
+      alpine: ["haproxy"]
+    },
+    cliBinaries: ["haproxy"],
+    nftHooks: [
+      { table: "inet axonwall", chain: "input", priority: 0 }
+    ],
+    menuEntry: {
+      title: "HAProxy Reverse Proxy",
+      path: "/services/haproxy",
+      icon: "Network"
+    }
+  },
+  {
+    id: "freeradius",
+    name: "FreeRADIUS AAA Suite",
+    version: "3.2.3",
+    category: "extension",
+    description: "High-performance RADIUS authentication and accounting server integrated with internal OpenLDAP.",
+    author: "Network RADIUS / Axonwall Core",
+    systemdUnits: ["freeradius.service"],
+    privileges: ["services.freeradius", "system.users"],
+    packages: {
+      debian: ["freeradius", "freeradius-ldap", "freeradius-utils"],
+      alpine: ["freeradius", "freeradius-ldap"]
+    },
+    cliBinaries: ["freeradius", "radtest"],
+    ldapIntegration: {
+      enabledByDefault: true,
+      serviceAccountCn: "svc-freeradius",
+      inheritApplianceRoleGroups: true,
+      envPrefix: "FREERADIUS_LDAP_",
+      groups: [
+        {
+          cn: "radius-users",
+          gidNumber: 10210,
+          description: "FreeRADIUS 802.1X and VPN Authenticated Users",
+          role: "operator"
+        }
+      ]
+    },
+    menuEntry: {
+      title: "FreeRADIUS Server",
+      path: "/services/freeradius",
+      icon: "ShieldCheck"
+    }
+  },
+  {
+    id: "snmp",
+    name: "Net-SNMP Daemon & MIBs",
+    version: "5.9.3",
+    category: "extension",
+    description: "SNMPv2c and SNMPv3 monitoring agent with standard MIBs for network management systems.",
+    author: "Net-SNMP Team / Axonwall Core",
+    systemdUnits: ["snmpd.service"],
+    privileges: ["system.monitoring"],
+    packages: {
+      debian: ["snmpd", "snmp"],
+      alpine: ["net-snmp", "net-snmp-tools"]
+    },
+    cliBinaries: ["snmpd", "snmpwalk"],
+    menuEntry: {
+      title: "SNMP Monitoring",
+      path: "/services/snmp",
+      icon: "Radio"
+    }
+  },
+  {
+    id: "nut-ups",
+    name: "Network UPS Tools (NUT)",
+    version: "2.8.0",
+    category: "extension",
+    description: "Reliable UPS monitoring and automated graceful shutdown for battery backups over USB and serial.",
+    author: "NUT Project / Axonwall Core",
+    systemdUnits: ["nut-server.service", "nut-client.service"],
+    privileges: ["system.hardware", "system.power"],
+    packages: {
+      debian: ["nut", "nut-server", "nut-client"],
+      alpine: ["nut"]
+    },
+    cliBinaries: ["upsc", "upsd", "upsmon"],
+    menuEntry: {
+      title: "UPS Battery (NUT)",
+      path: "/system/ups",
+      icon: "BatteryCharging"
+    }
+  },
+  {
+    id: "headscale",
+    name: "Headscale Mesh VPN Coordination Server",
+    version: "0.29.4",
+    category: "extension",
+    description: "Self-hosted, open source WireGuard mesh coordination server with MagicDNS, multi-tenant namespaces, and route distribution.",
+    author: "Juan Font / Axonwall Core",
+    systemdUnits: ["headscale.service"],
+    privileges: ["vpn.admin", "network.interfaces"],
+    packages: {
+      debian: ["wireguard-tools", "sqlite3"],
+      alpine: ["wireguard-tools", "sqlite"]
+    },
+    cliBinaries: ["headscale", "wg"],
+    menuEntry: {
+      title: "Mesh VPN (Headscale)",
+      path: "/vpn/mesh",
+      icon: "Network"
+    }
+  },
+  {
+    id: "tailscale",
+    name: "Tailscale Mesh VPN",
+    version: "1.74.0",
+    category: "extension",
+    description: "Zero-config WireGuard mesh VPN for secure fleet connectivity and subnet routing.",
+    author: "Tailscale Inc. / Axonwall Community",
+    systemdUnits: ["tailscaled.service"],
+    privileges: ["vpn.tailscale", "network.interfaces"],
+    packages: {
+      debian: ["wireguard-tools", "ca-certificates", "curl"],
+      alpine: ["tailscale", "wireguard-tools"]
+    },
+    cliBinaries: ["tailscale", "tailscaled"],
+    menuEntry: {
+      title: "Tailscale Mesh",
+      path: "/vpn/tailscale",
+      icon: "Globe"
+    }
+  },
+  {
+    id: "ntopng",
+    name: "ntopng High-Speed Flow Analysis",
+    version: "5.6.0",
+    category: "extension",
+    description: "Next-generation web-based traffic analysis and flow visibility.",
+    author: "ntop / Axonwall Community",
+    systemdUnits: ["ntopng.service"],
+    privileges: ["reporting.flows", "system.monitoring"],
+    packages: {
+      debian: ["tcpdump", "ethtool"],
+      alpine: ["tcpdump", "ethtool"]
+    },
+    cliBinaries: ["ntopng", "tcpdump"],
+    menuEntry: {
+      title: "ntopng Flow Analyzer",
+      path: "/reporting/ntopng",
+      icon: "Activity"
+    }
+  },
+  {
+    id: "cli-workstation",
+    name: "Modern Operator Shell & Editor (ZSH, Oh My Zsh, Starship, VIM & Neovim Super Configurator)",
+    version: "1.2.0",
+    category: "extension",
+    defaultEnabled: true,
+    description: "Enabled by default: first-class shell environment with ZSH, Oh My Zsh (https://ohmyz.sh), Starship cyber-emerald prompt, Neovim Super Configurator (axonwall-config / nui \u2014 zero-chrome Lua form TUI with full Vim motions), VIM syntax defaults, Tmux multiplexer, and deep stack autocompletions (kubectl, helm, k3s, zfs/zpool, nftables, wireguard, rosenpass, virsh, lxc, axonwallctl, axonwall-tui, axonwall-config). Can be disabled to minimize attack surface.",
+    author: "Axonwall Core",
+    systemdUnits: [],
+    privileges: ["system.users", "system.hardware"],
+    packages: {
+      debian: [
+        "zsh",
+        "vim",
+        "neovim",
+        "tmux",
+        "zsh-autosuggestions",
+        "zsh-syntax-highlighting",
+        "fzf",
+        "zoxide",
+        "bat",
+        "ripgrep",
+        "fd-find",
+        "git",
+        "kubectl"
+      ],
+      alpine: [
+        "zsh",
+        "vim",
+        "neovim",
+        "starship",
+        "tmux",
+        "zsh-vcs",
+        "fzf",
+        "zoxide",
+        "bat",
+        "ripgrep",
+        "fd",
+        "git",
+        "kubectl"
+      ]
+    },
+    cliBinaries: ["zsh", "vim", "nvim", "starship", "tmux", "kubectl", "helm"]
+  },
+  {
+    id: "cli-diagnostics-nastymap",
+    name: "NastyMap & Live CLI Telemetry Suite",
+    version: "1.0.0",
+    category: "extension",
+    description: "Autonomous host discovery and vulnerability auditing with NastyMap & Nmap, plus real-time system/network monitors (btop, htop, iftop, iotop, slurm, sysstat, dnsutils).",
+    author: "Axonwall Core / NastyMap",
+    systemdUnits: [],
+    privileges: ["system.monitoring", "network.interfaces"],
+    packages: {
+      debian: ["nmap", "dnsutils", "net-tools", "btop", "htop", "iftop", "iotop", "slurm", "sysstat"],
+      alpine: ["nmap", "bind-tools", "net-tools", "btop", "htop", "iftop", "sysstat"]
+    },
+    cliBinaries: ["nmap", "dig", "netstat", "btop", "htop", "iftop", "iostat", "mpstat"],
+    menuEntry: {
+      title: "Diagnostics & NastyMap",
+      path: "/diagnostics",
+      icon: "Terminal"
+    }
+  },
+  {
+    id: "rosenpass",
+    name: "Rosenpass Post-Quantum WireGuard (McEliece + ML-KEM)",
+    version: "0.2.2",
+    category: "extension",
+    description: "Hybrid Dual-KEM post-quantum key exchange daemon (Classic McEliece 460896 static authentication + ephemeral ML-KEM-512 forward secrecy) that rotates kernel WireGuard pre-shared keys every 120s with fail-closed boot protection.",
+    author: "Rosenpass Project / Axonwall Core",
+    systemdUnits: ["rosenpass.service"],
+    privileges: ["vpn.admin", "network.interfaces"],
+    nftHooks: [{ table: "inet axonwall", chain: "input", priority: 0 }],
+    packages: {
+      debian: ["wireguard-tools"],
+      alpine: ["rosenpass", "wireguard-tools"]
+    },
+    cliBinaries: ["rosenpass", "wg"],
+    menuEntry: {
+      title: "Post-Quantum (Rosenpass)",
+      path: "/vpn/rosenpass",
+      icon: "ShieldCheck"
+    }
+  },
+  {
+    id: "vigilant-octo-waffle",
+    name: "Vigilant Octo Waffle (K8s GitOps & App Platform)",
+    version: "1.0.0",
+    category: "extension",
+    defaultEnabled: false,
+    dependencies: ["core-k3s"],
+    description: "Cloud-native Kubernetes GitOps & App Platform for K3s with dual ArgoCD + FluxCD runners (automatic Argo-to-Flux synthesis), 45+ curated apps (Harbor, Rancher, Keycloak, OpenBao, Supabase, Kubeflow, Ollama, vLLM, Nextcloud), Waffle Blueprints, local mkcert TLS + Unbound DNS auto-zones, and 33-permission CASL authorization.",
+    author: "DeployCoop / Axonwall Core",
+    systemdUnits: ["k3s.service"],
+    privileges: ["k3s.cluster", "services.vow", "security.certificates", "services.dns"],
+    menuEntry: {
+      title: "Vigilant Octo Waffle",
+      path: "/k3s/vow",
+      icon: "Layers"
+    },
+    packages: {
+      debian: ["kubectl", "mkcert", "libnss3-tools", "gettext-base", "git", "curl", "jq"],
+      alpine: ["mkcert", "nss-tools", "gettext", "git", "curl", "jq"]
+    },
+    cliBinaries: ["vow", "kubectl", "helm", "mkcert"],
+    ldapIntegration: {
+      enabledByDefault: true,
+      serviceAccountCn: "svc-vow",
+      inheritApplianceRoleGroups: true,
+      envPrefix: "VOW_LDAP_",
+      groups: [
+        {
+          cn: "vow-admin",
+          gidNumber: 10220,
+          description: "Vigilant Octo Waffle Platform Administrators",
+          role: "admin"
+        },
+        {
+          cn: "vow-operator",
+          gidNumber: 10221,
+          description: "Vigilant Octo Waffle GitOps & Workload Operators",
+          role: "operator"
+        },
+        {
+          cn: "vow-readonly",
+          gidNumber: 10222,
+          description: "Vigilant Octo Waffle Read-Only Viewers",
+          role: "readonly"
+        }
+      ]
+    }
+  },
+  {
+    id: "host-malware-rootkit",
+    name: "Host Malware, Rootkit & Ghost-in-the-Ring Kernel Hunter",
+    version: "1.0.0",
+    category: "extension",
+    defaultEnabled: true,
+    description: "Defense-in-depth host malware, rootkit, and Ring-0 implant suite combining classic scanners (rkhunter, chkrootkit, ClamAV, AIDE, Lynis, YARA, unhide, debsums) with Ghost-in-the-Ring telemetry: io_uring SQPOLL/FIXED_FILE implant hunting (Curing/RingReaper), drgn /proc/kcore prog_idr XArray vs sys_bpf diffing for self-hiding eBPF rootkits (TripleCross/Boopkit/Symbiote), Silicon PMU LBR/BRS branch tracing, and preventive BPF_LSM + sysctl kernel lockdown.",
+    author: "Tekromancy / Axonwall Core",
+    systemdUnits: ["clamav-freshclam.service"],
+    privileges: ["security.forensics", "system.hardware", "system.monitoring"],
+    menuEntry: {
+      title: "Rootkit & Kernel Hunter",
+      path: "/security/rootkit-hunter",
+      icon: "ShieldAlert"
+    },
+    packages: {
+      debian: [
+        "rkhunter",
+        "chkrootkit",
+        "clamav",
+        "clamav-freshclam",
+        "lynis",
+        "aide",
+        "yara",
+        "unhide",
+        "debsums",
+        "bpftool",
+        "bpftrace",
+        "python3-drgn",
+        "linux-perf"
+      ],
+      alpine: [
+        "rkhunter",
+        "chkrootkit",
+        "clamav",
+        "lynis",
+        "aide",
+        "yara",
+        "bpftool",
+        "bpftrace",
+        "perf"
+      ]
+    },
+    cliBinaries: [
+      "rkhunter",
+      "chkrootkit",
+      "clamscan",
+      "lynis",
+      "aide",
+      "yara",
+      "unhide",
+      "debsums",
+      "bpftool",
+      "bpftrace",
+      "drgn",
+      "perf",
+      "axonwall-hunt-rootkits",
+      "hunt-io-uring-implants.sh",
+      "hunt-ebpf-rootkits.sh",
+      "audit_hidden_bpf_prog_idr.py"
+    ]
+  },
+  {
+    id: "eluvix",
+    name: "Eluvix Sovereign AI Router, Enterprise Tokenomics & Prompt/PII Guard",
+    version: "1.0.0",
+    category: "extension",
+    defaultEnabled: false,
+    description: "Enterprise-wide LLM routing gateway (git@github.com:Eluvixrouter/eluvix.git) delivering up to 85% tokenomics savings via Switchyard cost-complexity routing, sub-2ms Semantic Caching, and DeepSeek MLA FP8 / RDMA KV-cache disaggregation (vLLM NIXL & SGLang Mooncake), paired with inline PromptGuard injection defense, PrivacyGuard PII/secret DLP redaction, confidential TEE attestation, and an 8-harness agent mesh (OpenCode, ACP, TrueForge, OpenHands, Mastra, Letta, A2A, Hermes).",
+    author: "Eluvix Router / Axonwall Core",
+    systemdUnits: ["eluvix.service"],
+    privileges: ["system.ai", "security.forensics", "services.dns"],
+    ldapIntegration: {
+      enabledByDefault: true,
+      serviceAccountCn: "svc-eluvix",
+      inheritApplianceRoleGroups: true,
+      envPrefix: "ELUVIX_LDAP_",
+      groups: [
+        {
+          cn: "eluvix-admin",
+          gidNumber: 10200,
+          description: "Eluvix AI Router Full Administrators",
+          role: "admin"
+        },
+        {
+          cn: "eluvix-operator",
+          gidNumber: 10201,
+          description: "Eluvix AI Router Operators (Chat & Playground)",
+          role: "operator"
+        },
+        {
+          cn: "eluvix-readonly",
+          gidNumber: 10202,
+          description: "Eluvix AI Router Read-Only Auditors",
+          role: "readonly"
+        }
+      ]
+    },
+    nftHooks: [{ table: "inet axonwall", chain: "input", priority: 0 }],
+    menuEntry: {
+      title: "Eluvix AI Router & DLP",
+      path: "/ai/eluvix",
+      icon: "Sparkles"
+    },
+    packages: {
+      debian: ["nodejs", "git", "curl", "jq", "sqlite3"],
+      alpine: ["nodejs", "git", "curl", "jq", "sqlite"]
+    },
+    cliBinaries: ["eluvix", "opencode", "agy"]
+  }
+];
 function resolveCapabilities(state) {
   const plugins = state?.plugins ?? [];
   const fwPlugin = plugins.find((p) => p.id === "core-firewall");
@@ -36998,6 +37939,75 @@ function resolveCapabilities(state) {
     virtEnabled,
     vigilanteEnabled
   };
+}
+function findPluginById(id) {
+  return BUILTIN_PLUGINS.find((p) => p.id === id);
+}
+function getPluginDependencies(pluginId) {
+  const manifest = findPluginById(pluginId);
+  return manifest?.dependencies ?? [];
+}
+function isPluginEnabled(pluginId, state) {
+  if (!state) {
+    return pluginId === "core-firewall" || pluginId === "cli-workstation" || pluginId === "host-malware-rootkit";
+  }
+  const deps = getPluginDependencies(pluginId);
+  for (const depId of deps) {
+    if (depId !== pluginId && !isPluginEnabled(depId, state)) {
+      return false;
+    }
+  }
+  if (pluginId === "core-firewall") {
+    return state.capabilities?.firewallEnabled !== false;
+  }
+  if (pluginId === "core-nas") {
+    return Boolean(state.capabilities?.nasEnabled ?? state.nas?.enabled);
+  }
+  if (pluginId === "core-k3s") {
+    return Boolean(state.capabilities?.k3sEnabled ?? state.k3s?.enabled);
+  }
+  if (pluginId === "core-virt") {
+    return Boolean(state.capabilities?.virtEnabled ?? state.virt?.enabled);
+  }
+  if (pluginId === "core-vigilante") {
+    return Boolean(state.capabilities?.vigilanteEnabled ?? state.vigilante?.enabled);
+  }
+  if (pluginId === "cli-workstation") {
+    const entry = state.plugins?.find((p) => p.id === "cli-workstation");
+    return entry ? entry.enabled !== false : true;
+  }
+  if (pluginId === "host-malware-rootkit") {
+    if (state.hostDefense?.enabled !== void 0) {
+      return state.hostDefense.enabled;
+    }
+    const entry = state.plugins?.find((p) => p.id === "host-malware-rootkit");
+    return entry ? entry.enabled !== false : true;
+  }
+  if (pluginId === "vigilant-octo-waffle") {
+    return Boolean(state.vow?.enabled) || Boolean(state.plugins?.some((p) => p.id === "vigilant-octo-waffle" && p.enabled));
+  }
+  if (pluginId === "eluvix") {
+    return Boolean(state.eluvix?.enabled) || Boolean(state.plugins?.some((p) => p.id === "eluvix" && p.enabled));
+  }
+  if (pluginId === "nut-ups") {
+    return Boolean(state.ups?.enabled) || Boolean(state.plugins?.some((p) => p.id === "nut-ups" && p.enabled));
+  }
+  if (pluginId === "headscale") {
+    return Boolean(state.headscale?.enabled) || Boolean(state.plugins?.some((p) => p.id === "headscale" && p.enabled));
+  }
+  if (pluginId === "rosenpass") {
+    return Boolean(state.rosenpass?.enabled) || Boolean(state.plugins?.some((p) => p.id === "rosenpass" && p.enabled));
+  }
+  if (pluginId === "haproxy") {
+    return Boolean(state.haproxy?.enabled) || Boolean(state.plugins?.some((p) => p.id === "haproxy" && p.enabled));
+  }
+  if (pluginId === "freeradius") {
+    return Boolean(state.freeradius?.enabled) || Boolean(state.plugins?.some((p) => p.id === "freeradius" && p.enabled));
+  }
+  if (pluginId === "snmp") {
+    return Boolean(state.snmp?.enabled) || Boolean(state.plugins?.some((p) => p.id === "snmp" && p.enabled));
+  }
+  return Boolean(state.plugins?.some((p) => p.id === pluginId && p.enabled));
 }
 
 // ../../packages/axonwall_lib/dist/compile/suricata/index.js
@@ -37533,9 +38543,9 @@ function compileNfsExports(nas) {
     const syncMode = exp.async ? "async" : "sync";
     const squash = exp.mapRootUser === "root" ? "no_root_squash" : "root_squash";
     const rawNets = exp.allowedNetworks && exp.allowedNetworks.length > 0 ? exp.allowedNetworks : ["*"];
-    const nets = rawNets.map(sanitizeIniVal).filter(Boolean);
+    const nets = rawNets.map((n) => sanitizeIniVal(n).replace(/[\s()]/g, "")).filter(Boolean);
     const clientSpecs = nets.map((net2) => `${net2}(${mode},${syncMode},no_subtree_check,${squash})`).join(" ");
-    lines.push(`${sanitizeIniVal(exp.path)} ${clientSpecs}`);
+    lines.push(`${sanitizeIniVal(exp.path).replace(/[\s()]/g, "")} ${clientSpecs}`);
   }
   lines.push("");
   return lines.join("\n");
@@ -37550,6 +38560,7 @@ function compileIscsiConfig(nas) {
       allowedInitiators: t.allowedInitiators,
       chapEnabled: Boolean(t.chapUser && t.chapSecret),
       chapUser: t.chapUser || void 0,
+      chapSecret: t.chapSecret || void 0,
       luns: t.luns.map((l) => ({
         lunId: l.lunId,
         zvolDevice: l.zvolPath.startsWith("/dev/") ? l.zvolPath : `/dev/zvol/${l.zvolPath.replace(/^\/+/, "")}`,
@@ -37614,7 +38625,7 @@ function compileK3s(state, joinToken) {
     `service-cidr: "${k3s.serviceCidr}"`,
     `flannel-backend: "${k3s.flannelBackend}"`
   ];
-  const ifaceObj = state.interfaces.find((i) => i.name === k3s.nodeIpInterface);
+  const ifaceObj = state.interfaces.find((i) => i.enabled && i.name === k3s.nodeIpInterface && isValidDevice(i.device)) || state.interfaces.find((i) => i.name === k3s.nodeIpInterface && isValidDevice(i.device)) || state.interfaces.find((i) => i.enabled && isValidDevice(i.device));
   if (isValidDevice(ifaceObj?.device)) {
     configLines.push(`flannel-iface: "${ifaceObj.device}"`);
   }
@@ -37743,12 +38754,116 @@ function compileK3s(state, joinToken) {
 }
 
 // ../../packages/axonwall_lib/dist/compile/kea/index.js
+function ipToUint32(ip) {
+  const parts = ip.trim().split(".");
+  if (parts.length !== 4)
+    return null;
+  let val = 0;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p))
+      return null;
+    const n = Number.parseInt(p, 10);
+    if (Number.isNaN(n) || n < 0 || n > 255)
+      return null;
+    val = (val << 8 | n) >>> 0;
+  }
+  return val >>> 0;
+}
+function uint32ToIp(val) {
+  return `${val >>> 24 & 255}.${val >>> 16 & 255}.${val >>> 8 & 255}.${val & 255}`;
+}
+function synthesizeDefaultDhcpSubnet(iface) {
+  if (!iface.ipv4Address)
+    return null;
+  const parts = iface.ipv4Address.trim().split("/");
+  const ipStr = parts[0] || "";
+  const prefix = parts[1] ? Number.parseInt(parts[1], 10) : 24;
+  const ipInt = ipToUint32(ipStr);
+  if (ipInt === null || Number.isNaN(prefix) || prefix < 8 || prefix > 30) {
+    return null;
+  }
+  const mask = prefix === 0 ? 0 : 4294967295 << 32 - prefix >>> 0;
+  const netInt = (ipInt & mask) >>> 0;
+  const bcastInt = (netInt | ~mask >>> 0) >>> 0;
+  const firstUsableInt = netInt + 1 >>> 0;
+  const lastUsableInt = bcastInt - 1 >>> 0;
+  const subnetCidr = `${uint32ToIp(netInt)}/${prefix}`;
+  let startInt = firstUsableInt;
+  let endInt = lastUsableInt;
+  if (prefix <= 24) {
+    const base24 = (ipInt & 4294967040) >>> 0;
+    startInt = base24 + 100 >>> 0;
+    endInt = base24 + 200 >>> 0;
+    if (ipInt >= startInt && ipInt <= endInt) {
+      startInt = base24 + 10 >>> 0;
+      endInt = base24 + 99 >>> 0;
+    }
+  } else if (ipInt === firstUsableInt && firstUsableInt < lastUsableInt) {
+    startInt = firstUsableInt + 1 >>> 0;
+  } else if (ipInt === lastUsableInt && lastUsableInt > firstUsableInt) {
+    endInt = lastUsableInt - 1 >>> 0;
+  } else if (ipInt > firstUsableInt && ipInt < lastUsableInt) {
+    const lowerSpan = ipInt - firstUsableInt;
+    const upperSpan = lastUsableInt - ipInt;
+    if (upperSpan >= lowerSpan) {
+      startInt = ipInt + 1 >>> 0;
+    } else {
+      endInt = ipInt - 1 >>> 0;
+    }
+  }
+  return {
+    interface: iface.name,
+    subnet: subnetCidr,
+    poolStart: uint32ToIp(Math.min(startInt, endInt)),
+    poolEnd: uint32ToIp(Math.max(startInt, endInt)),
+    routers: [ipStr],
+    dnsServers: [ipStr],
+    staticMappings: [],
+    enabled: true
+  };
+}
 function compileKeaDhcp4(dhcp, interfaces) {
   const ifDeviceMap = /* @__PURE__ */ new Map();
+  const ifaceByName = /* @__PURE__ */ new Map();
   for (const iface of interfaces) {
     ifDeviceMap.set(iface.name, iface.device);
+    ifaceByName.set(iface.name, iface);
   }
-  const activeSubnets = dhcp.subnets.filter((s) => s.enabled);
+  const candidateSubnets = [...dhcp.subnets || []];
+  if (dhcp.enabled !== false) {
+    for (const iface of interfaces) {
+      if (!iface.enabled || !isValidDevice(iface.device))
+        continue;
+      if (inferInterfaceRole(iface) === "wan")
+        continue;
+      if (iface.type !== "static" || iface.dhcpServer !== true || !iface.ipv4Address)
+        continue;
+      const alreadyConfigured = candidateSubnets.some((s) => s.interface === iface.name);
+      if (!alreadyConfigured) {
+        const synthesized = synthesizeDefaultDhcpSubnet(iface);
+        if (synthesized) {
+          candidateSubnets.push(synthesized);
+        }
+      }
+    }
+  }
+  const activeSubnets = dhcp.enabled === false ? [] : candidateSubnets.filter((s) => {
+    if (!s.enabled)
+      return false;
+    const iface = ifaceByName.get(s.interface);
+    if (iface) {
+      if (!iface.enabled || !isValidDevice(iface.device))
+        return false;
+      if (inferInterfaceRole(iface) === "wan")
+        return false;
+      if (iface.type !== "static")
+        return false;
+      if (iface.dhcpServer === false)
+        return false;
+    }
+    const dev = ifDeviceMap.get(s.interface) || s.interface;
+    return isValidDevice(dev);
+  });
   const activeInterfaces = Array.from(new Set(activeSubnets.map((s) => ifDeviceMap.get(s.interface) || s.interface).filter(isValidDevice)));
   const keaConfig = {
     Dhcp4: {
@@ -37759,7 +38874,7 @@ function compileKeaDhcp4(dhcp, interfaces) {
       "lease-database": {
         type: "memfile",
         persist: true,
-        name: "/var/lib/axonwall/kea/dhcp4.leases"
+        name: "/var/lib/kea/kea-leases4.csv"
       },
       "valid-lifetime": 7200,
       "renew-timer": 1800,
@@ -37908,10 +39023,1918 @@ function generateDaemonsConf(daemons) {
   ].join("\n");
 }
 
+// ../../packages/axonwall_lib/dist/compile/unbound/index.js
+function compileUnbound(dns, headscale) {
+  const lines = [];
+  lines.push("# Axonwall Unbound DNS Configuration");
+  lines.push("# Generated automatically by @axonwall/lib");
+  lines.push("");
+  lines.push("server:");
+  lines.push(`  port: ${dns.listenPort}`);
+  lines.push("  interface: 0.0.0.0");
+  lines.push("  interface: ::0");
+  lines.push("  access-control: 127.0.0.0/8 allow");
+  lines.push("  access-control: 10.0.0.0/8 allow");
+  lines.push("  access-control: 172.16.0.0/12 allow");
+  lines.push("  access-control: 192.168.0.0/16 allow");
+  lines.push("  access-control: fc00::/7 allow");
+  lines.push("  access-control: fe80::/10 allow");
+  lines.push("");
+  lines.push("  hide-identity: yes");
+  lines.push("  hide-version: yes");
+  lines.push("  harden-glue: yes");
+  lines.push("  harden-dnssec-stripped: yes");
+  lines.push('  tls-cert-bundle: "/etc/ssl/certs/ca-certificates.crt"');
+  if (dns.dnssec) {
+    lines.push('  auto-trust-anchor-file: "/var/lib/unbound/root.key"');
+  }
+  lines.push("");
+  if (dns.hostOverrides.length > 0) {
+    lines.push("  # Local Host Overrides");
+    for (const override of dns.hostOverrides) {
+      const safeHostname = override.hostname.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, "");
+      const safeDomain = override.domain.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, "");
+      const safeIp = override.ip.split(/[\r\n]/)[0].trim().replace(/[^a-fA-F0-9:.]/g, "");
+      if (!safeHostname || !safeDomain || !safeIp)
+        continue;
+      const fqdn = `${safeHostname}.${safeDomain}.`;
+      const recordType = safeIp.includes(":") ? "IN AAAA" : "IN A";
+      lines.push(`  local-data: "${fqdn} ${recordType} ${safeIp}"`);
+      lines.push(`  local-data-ptr: "${safeIp} ${fqdn}"`);
+    }
+    lines.push("");
+  }
+  if (dns.blocklist && dns.blocklist.enabled) {
+    const rawAction = (dns.blocklist.action || "always_null").split(/[\r\n]/)[0].trim();
+    const action = rawAction === "always_nxdomain" ? "always_nxdomain" : "always_null";
+    lines.push("  # AdBlock and Malware Domain Sinkholing");
+    for (const domain2 of dns.blocklist.whitelist) {
+      const safeDomain = domain2.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, "");
+      if (safeDomain) {
+        lines.push(`  local-zone: "${safeDomain}." transparent`);
+      }
+    }
+    for (const domain2 of dns.blocklist.blacklist) {
+      const safeDomain = domain2.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, "");
+      if (safeDomain) {
+        lines.push(`  local-zone: "${safeDomain}." ${action}`);
+      }
+    }
+    lines.push("");
+  }
+  if (dns.dotEnabled && dns.dotUpstreams.length > 0) {
+    lines.push("forward-zone:");
+    lines.push('  name: "."');
+    lines.push("  forward-tls-upstream: yes");
+    for (const upstream of dns.dotUpstreams) {
+      const safeUpstream = upstream.split(/[\r\n]/)[0].trim().replace(/[\r\n\s"';]/g, "");
+      if (safeUpstream) {
+        lines.push(`  forward-addr: ${safeUpstream}`);
+      }
+    }
+  } else if (dns.dotUpstreams.length > 0) {
+    lines.push("forward-zone:");
+    lines.push('  name: "."');
+    for (const upstream of dns.dotUpstreams) {
+      const plain = upstream.split(/[\r\n]/)[0].split("@")[0].trim().replace(/[\r\n\s"';]/g, "");
+      if (plain) {
+        lines.push(`  forward-addr: ${plain}`);
+      }
+    }
+  }
+  if (headscale?.enabled && headscale.magicDnsDomain) {
+    const safeMagicDomain = headscale.magicDnsDomain.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, "");
+    if (safeMagicDomain) {
+      lines.push("");
+      lines.push("# Headscale MagicDNS Forwarding");
+      lines.push("server:");
+      lines.push("  do-not-query-localhost: no");
+      lines.push(`  local-zone: "${safeMagicDomain}." transparent`);
+      lines.push("forward-zone:");
+      lines.push(`  name: "${safeMagicDomain}."`);
+      lines.push("  forward-addr: 127.0.0.1@5353");
+    }
+  }
+  return {
+    unboundConfig: lines.join("\n") + "\n"
+  };
+}
+
+// ../../packages/axonwall_lib/dist/compile/wireguard/index.js
+var SAFE_WG_PUBKEY_RE = /^[A-Za-z0-9+/=]{32,64}$/;
+function compileWireGuard(wg, rosenpass) {
+  const lines = [];
+  lines.push("# Axonwall WireGuard Server Configuration");
+  lines.push("# Auto-generated by @axonwall/lib");
+  lines.push("");
+  lines.push("[Interface]");
+  lines.push(`Address = ${wg.address.replace(/[\r\n\s]+/g, "")}`);
+  lines.push(`ListenPort = ${wg.listenPort}`);
+  if (wg.privateKey) {
+    lines.push(`PrivateKey = ${wg.privateKey.replace(/[\r\n\s]+/g, "")}`);
+  }
+  if (rosenpass?.enabled && rosenpass.failClosedBootGuard !== false) {
+    const pqPubKeys = /* @__PURE__ */ new Set();
+    for (const rpPeer of rosenpass.peers ?? []) {
+      if (!rpPeer.enabled)
+        continue;
+      const cleanKey = rpPeer.wgPeerPublicKey.replace(/[\r\n\s]+/g, "");
+      if (SAFE_WG_PUBKEY_RE.test(cleanKey)) {
+        pqPubKeys.add(cleanKey);
+      }
+    }
+    if (pqPubKeys.size === 0) {
+      for (const wgPeer of wg.peers) {
+        if (!wgPeer.enabled)
+          continue;
+        const cleanKey = wgPeer.publicKey.replace(/[\r\n\s]+/g, "");
+        if (SAFE_WG_PUBKEY_RE.test(cleanKey)) {
+          pqPubKeys.add(cleanKey);
+        }
+      }
+    }
+    if (pqPubKeys.size > 0) {
+      lines.push("# Fail-Closed Post-Quantum Boot Guard: Seed random 256-bit PSK before Rosenpass completes first Dual-KEM exchange");
+      for (const pubKey of pqPubKeys) {
+        lines.push(`PostUp = sh -c 'head -c 32 /dev/urandom | base64 | wg set %i peer ${pubKey} preshared-key /dev/stdin'`);
+      }
+    }
+  }
+  lines.push("");
+  for (const peer of wg.peers) {
+    if (!peer.enabled)
+      continue;
+    const safeName = peer.name.replace(/[\r\n]+/g, " ").trim();
+    lines.push("# Peer: " + safeName);
+    lines.push("[Peer]");
+    lines.push(`PublicKey = ${peer.publicKey.replace(/[\r\n\s]+/g, "")}`);
+    if (peer.presharedKey) {
+      lines.push(`PresharedKey = ${peer.presharedKey.replace(/[\r\n\s]+/g, "")}`);
+    }
+    const safeAllowed = peer.allowedIps.map((ip) => ip.replace(/[\r\n\s]+/g, "")).join(", ");
+    lines.push(`AllowedIPs = ${safeAllowed}`);
+    if (peer.endpoint) {
+      lines.push(`Endpoint = ${peer.endpoint.replace(/[\r\n\s]+/g, "")}`);
+    }
+    if (peer.persistentKeepalive > 0) {
+      lines.push(`PersistentKeepalive = ${peer.persistentKeepalive}`);
+    }
+    lines.push("");
+  }
+  return {
+    wgConfig: lines.join("\n")
+  };
+}
+
+// ../../packages/axonwall_lib/dist/compile/rosenpass/index.js
+function sanitizeTomlString(input2) {
+  return input2.replace(/[\r\n"\\]+/g, "").trim();
+}
+function compileRosenpass(config2) {
+  const lines = [];
+  const listenPort = config2?.listenPort && config2.listenPort >= 1 && config2.listenPort <= 65535 ? config2.listenPort : 9999;
+  const rawListen = config2?.listenAddresses && config2.listenAddresses.length > 0 ? config2.listenAddresses : [`0.0.0.0:${listenPort}`, `[::]:${listenPort}`];
+  const listenList = rawListen.map((addr) => sanitizeTomlString(addr)).filter(Boolean).map((addr) => `"${addr}"`).join(", ");
+  const pubKeyPath = sanitizeTomlString(config2?.publicKeyPath || "/etc/rosenpass/pq.pk");
+  const secKeyPath = sanitizeTomlString(config2?.secretKeyPath || "/etc/rosenpass/pq.sk");
+  const verbosity = config2?.verbosity === "Verbose" ? "Verbose" : "Quiet";
+  const defaultWgDevice = sanitizeTomlString(config2?.wgDevice || "wg0") || "wg0";
+  lines.push("# Axonwall Rosenpass Post-Quantum Hybrid Dual-KEM Configuration");
+  lines.push("# Primitives: Classic McEliece 460896 (Static KEM Auth) + ML-KEM-512 / Kyber-512 (Ephemeral Forward Secrecy)");
+  lines.push("# Auto-generated by @axonwall/lib \u2014 DO NOT EDIT MANUALLY");
+  lines.push("");
+  lines.push(`public_key = "${pubKeyPath}"`);
+  lines.push(`secret_key = "${secKeyPath}"`);
+  lines.push(`listen = [${listenList}]`);
+  lines.push(`verbosity = "${verbosity}"`);
+  lines.push("");
+  const peers = config2?.peers ?? [];
+  for (const peer of peers) {
+    if (!peer.enabled)
+      continue;
+    const safeName = peer.name.replace(/[^a-zA-Z0-9_-]/g, "");
+    const peerPubPath = sanitizeTomlString(peer.pqPublicKeyPath || `/etc/rosenpass/peers/${safeName || "peer"}-pq.pk`);
+    const wgPeerKey = sanitizeTomlString(peer.wgPeerPublicKey);
+    if (!wgPeerKey)
+      continue;
+    const wgDev = sanitizeTomlString(peer.wgDevice || defaultWgDevice) || defaultWgDevice;
+    lines.push(`# Peer: ${safeName || "unnamed"}${peer.pqPublicKeySha256 ? ` (SHA-256: ${sanitizeTomlString(peer.pqPublicKeySha256).slice(0, 16)}...)` : ""}`);
+    lines.push("[[peers]]");
+    lines.push(`public_key = "${peerPubPath}"`);
+    if (peer.endpoint && sanitizeTomlString(peer.endpoint)) {
+      lines.push(`endpoint = "${sanitizeTomlString(peer.endpoint)}"`);
+    }
+    if (peer.keyOut && sanitizeTomlString(peer.keyOut)) {
+      lines.push(`key_out = "${sanitizeTomlString(peer.keyOut)}"`);
+    } else {
+      lines.push(`wg_device = "${wgDev}"`);
+      lines.push(`wg_peer = "${wgPeerKey}"`);
+    }
+    lines.push("");
+  }
+  const systemdUnit = [
+    "[Unit]",
+    "Description=Rosenpass Post-Quantum Hybrid Dual-KEM Key Exchange Daemon (Axonwall)",
+    "Documentation=https://rosenpass.eu/",
+    `After=network-online.target wg-quick@${defaultWgDevice}.service`,
+    "Wants=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    "ExecStart=/usr/bin/rosenpass exchange-config /etc/rosenpass/config.toml",
+    "Restart=on-failure",
+    "RestartSec=5s",
+    "CapabilityBoundingSet=CAP_NET_ADMIN",
+    "AmbientCapabilities=CAP_NET_ADMIN",
+    "NoNewPrivileges=true",
+    "PrivateTmp=true",
+    "ProtectHome=true",
+    "ProtectSystem=strict",
+    "ReadWritePaths=/etc/rosenpass /run",
+    "LockPersonality=true",
+    "MemoryDenyWriteExecute=true",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target",
+    ""
+  ].join("\n");
+  return {
+    configToml: lines.join("\n"),
+    systemdUnit
+  };
+}
+
+// ../../packages/axonwall_lib/dist/compile/vigilante/index.js
+var import_yaml = __toESM(require_dist(), 1);
+function compileVigilanteNftables(state) {
+  const vigilante = state.vigilante;
+  if (!vigilante?.enabled) {
+    return "# Vigilante SOAR nftables integration is disabled\n";
+  }
+  const lines = [
+    "# =============================================================================",
+    "# Axonwall / Vigilante SOAR Active Containment nftables Integration",
+    "# =============================================================================",
+    "table inet axonwall {",
+    "  set vigilante_soar_blocklist_v4 {",
+    "    type ipv4_addr",
+    "    flags interval, timeout",
+    '    comment "Vigilante SOAR dynamic C2 / honeytoken attacker blocklist"',
+    "  }",
+    "",
+    "  set vigilante_soar_blocklist_v6 {",
+    "    type ipv6_addr",
+    "    flags interval, timeout",
+    '    comment "Vigilante SOAR dynamic C2 / honeytoken IPv6 attacker blocklist"',
+    "  }",
+    "",
+    "  chain vigilante_soar_filter {",
+    "    type filter hook prerouting priority -15; policy accept;",
+    "    ip saddr @vigilante_soar_blocklist_v4 counter drop",
+    "    ip daddr @vigilante_soar_blocklist_v4 counter drop",
+    "    ip6 saddr @vigilante_soar_blocklist_v6 counter drop",
+    "    ip6 daddr @vigilante_soar_blocklist_v6 counter drop",
+    "  }",
+    "}",
+    ""
+  ];
+  return lines.join("\n");
+}
+function compileVigilanteUnboundOverrides(state) {
+  const vigilante = state.vigilante;
+  if (!vigilante?.enabled) {
+    return "# Vigilante DNS integration disabled\n";
+  }
+  const domain2 = vigilante.domain || "vigilante.local";
+  const lanIface = state.interfaces.find((i) => i.enabled && i.name.toLowerCase() === "lan" && i.ipv4Address) || state.interfaces.find((i) => i.enabled && inferInterfaceRole(i) === "lan" && i.ipv4Address) || state.interfaces.find((i) => i.name.toLowerCase() === "lan");
+  const lanIp = lanIface?.ipv4Address?.split("/")[0] || "192.168.1.1";
+  const defaultSubdomains = {
+    "vigil-soc": "vigil",
+    "vigil-local": "local",
+    opensearch: "siem",
+    wazuh: "wazuh",
+    bloodhound: "bloodhound",
+    zap: "zap",
+    flamingo: "flamingo",
+    kctf: "ctf",
+    openvas: "openvas"
+  };
+  const lines = [
+    `# Vigilante Local DNS Ingress Zone (${domain2})`,
+    `server:`,
+    `  local-zone: "${domain2}." transparent`
+  ];
+  for (const mod of vigilante.modules ?? []) {
+    if (!mod.enabled)
+      continue;
+    const sub = defaultSubdomains[mod.id] || mod.id;
+    const host = mod.ingressHostname || `${sub}.${domain2}`;
+    lines.push(`  local-data: "${host}. IN A ${lanIp}"`);
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+function compileVigilanteK3sManifests(state) {
+  const vigilante = state.vigilante;
+  if (!vigilante?.enabled) {
+    return "# Vigilante K3s integration disabled\n";
+  }
+  const docs = [];
+  docs.push((0, import_yaml.stringify)({
+    apiVersion: "v1",
+    kind: "Namespace",
+    metadata: {
+      name: "vigilante-soc",
+      labels: {
+        "app.kubernetes.io/name": "vigilante-soc",
+        "app.kubernetes.io/managed-by": "axonwall",
+        "pod-security.kubernetes.io/enforce": "privileged"
+      }
+    }
+  }).trim());
+  if (vigilante.deception?.enabled) {
+    for (const sa of vigilante.deception.canaryServiceAccounts ?? []) {
+      docs.push((0, import_yaml.stringify)({
+        apiVersion: "v1",
+        kind: "ServiceAccount",
+        metadata: {
+          name: sa,
+          namespace: "vigilante-soc",
+          labels: {
+            "vigilante.deception/canary": "true",
+            "app.kubernetes.io/managed-by": "vigilante-deception"
+          },
+          annotations: {
+            "vigilante.io/canary-trap": "true",
+            "vigilante.io/trip-action": "isolate-pod"
+          }
+        }
+      }).trim());
+    }
+  }
+  const ldapEnabled = vigilante.ldapAuth?.enabled ?? true;
+  const syncModuleSso = vigilante.ldapAuth?.syncModuleSso ?? true;
+  if (ldapEnabled && syncModuleSso) {
+    docs.push((0, import_yaml.stringify)({
+      apiVersion: "v1",
+      kind: "ConfigMap",
+      metadata: {
+        name: "vigilante-ldap-sso",
+        namespace: "vigilante-soc",
+        labels: {
+          "app.kubernetes.io/name": "vigilante-ldap-sso",
+          "app.kubernetes.io/part-of": "vigilante",
+          "app.kubernetes.io/managed-by": "axonwall"
+        }
+      },
+      data: {
+        VIGILANTE_LDAP_ENABLED: "true",
+        VIGILANTE_LDAP_URI: "ldap://127.0.0.1:389",
+        VIGILANTE_LDAP_CONFIG_PATH: "/etc/axonwall/vigilante/ldap.json",
+        VIGILANTE_LDAP_DEFAULT_ROLE: vigilante.ldapAuth?.defaultRole || "viewer",
+        VIGILANTE_LDAP_OWNER_GROUPS: "axonwall-admin",
+        VIGILANTE_LDAP_ADMIN_GROUPS: "vigilante-admin",
+        VIGILANTE_LDAP_OPERATOR_GROUPS: "axonwall-operator,vigilante-operator",
+        VIGILANTE_LDAP_VIEWER_GROUPS: "axonwall-readonly,vigilante-readonly",
+        VIGILANTE_CLUSTER_PROVIDER: "k3s",
+        VIGILANTE_CLUSTER_NAME: "axonwall-k3s",
+        KUBECONFIG: "/etc/rancher/k3s/k3s.yaml"
+      }
+    }).trim());
+  }
+  for (const mod of vigilante.modules ?? []) {
+    if (!mod.enabled)
+      continue;
+    const ns = mod.namespace || "vigilante-soc";
+    const sc = mod.storageClass || "axonwall-zfs-local";
+    if (["opensearch", "wazuh", "bloodhound", "vigil-soc", "openvas"].includes(mod.id)) {
+      docs.push((0, import_yaml.stringify)({
+        apiVersion: "v1",
+        kind: "PersistentVolumeClaim",
+        metadata: {
+          name: `${mod.id}-data-pvc`,
+          namespace: ns,
+          labels: {
+            "app.kubernetes.io/name": mod.id,
+            "app.kubernetes.io/part-of": "vigilante"
+          }
+        },
+        spec: {
+          accessModes: ["ReadWriteOnce"],
+          storageClassName: sc,
+          resources: {
+            requests: {
+              storage: `${mod.storageSizeGb || 10}Gi`
+            }
+          }
+        }
+      }).trim());
+    }
+    docs.push((0, import_yaml.stringify)({
+      apiVersion: "helm.cattle.io/v1",
+      kind: "HelmChart",
+      metadata: {
+        name: `vigilante-${mod.id}`,
+        namespace: "kube-system"
+      },
+      spec: {
+        chart: mod.id,
+        repo: "https://charts.vigilante.local",
+        targetNamespace: ns,
+        valuesContent: mod.customValuesYaml || ""
+      }
+    }).trim());
+  }
+  return docs.join("\n---\n") + "\n";
+}
+function compileVigilanteLdapEnv(state) {
+  const vigilante = state.vigilante;
+  const ldapAuth = vigilante?.ldapAuth;
+  const enabled = ldapAuth?.enabled ?? true;
+  const autoProvision = ldapAuth?.autoProvisionPrincipals ?? true;
+  const allowBreakGlass = ldapAuth?.allowLocalBreakGlass ?? true;
+  const defaultRole = ldapAuth?.defaultRole || "viewer";
+  const syncModuleSso = ldapAuth?.syncModuleSso ?? true;
+  return [
+    "# Managed by Axonwall Vigilante OpenLDAP Compiler",
+    `VIGILANTE_LDAP_ENABLED=${enabled ? "true" : "false"}`,
+    "VIGILANTE_LDAP_CONFIG_PATH=/etc/axonwall/vigilante/ldap.json",
+    "VIGILANTE_LDAP_PLUGIN_CONFIG_PATH=/etc/axonwall/ldap-plugins/vigilante.json",
+    `VIGILANTE_LDAP_AUTO_PROVISION=${autoProvision ? "true" : "false"}`,
+    `VIGILANTE_LDAP_ALLOW_BREAK_GLASS=${allowBreakGlass ? "true" : "false"}`,
+    `VIGILANTE_LDAP_DEFAULT_ROLE=${defaultRole}`,
+    `VIGILANTE_LDAP_SYNC_MODULE_SSO=${syncModuleSso ? "true" : "false"}`,
+    "VIGILANTE_LDAP_OWNER_GROUPS=axonwall-admin",
+    "VIGILANTE_LDAP_ADMIN_GROUPS=vigilante-admin",
+    "VIGILANTE_LDAP_OPERATOR_GROUPS=axonwall-operator,vigilante-operator",
+    "VIGILANTE_LDAP_VIEWER_GROUPS=axonwall-readonly,vigilante-readonly",
+    "KUBECONFIG=/etc/rancher/k3s/k3s.yaml",
+    "VIGILANTE_CLUSTER_PROVIDER=k3s",
+    "VIGILANTE_CLUSTER_NAME=axonwall-k3s",
+    "VIGILANTE_STORAGE_CLASS=axonwall-zfs-local",
+    ""
+  ].join("\n");
+}
+function compileVigilanteConfigYaml(state) {
+  const vigilante = state.vigilante;
+  const defaultStorageClass = state.k3s?.openEbs?.replicatedStorageEnabled ? "axonwall-replicated-ha" : "axonwall-zfs-local";
+  const config2 = {
+    theme: {
+      name: "cyberpunk"
+    },
+    defaults: {
+      domain: vigilante?.domain || "vigilante.local",
+      clusterName: "axonwall-k3s",
+      clusterProvider: "k3s",
+      kubeconfig: "/etc/rancher/k3s/k3s.yaml",
+      storageClass: defaultStorageClass,
+      ip: "127.0.0.1",
+      valuesDir: "/var/lib/axonwall/vigilante/values"
+    },
+    hostr: {
+      enabled: false
+      // In Axonwall, Unbound DNS is compiled natively
+    },
+    gpg: {
+      enabled: Boolean(vigilante?.evidenceVault?.gpgEnabled),
+      keyId: vigilante?.evidenceVault?.gpgKeyId || "",
+      autoSign: true,
+      detached: true
+    },
+    datalake: {
+      backend: vigilante?.evidenceVault?.dataLakeBackend || "sqlite"
+    },
+    soar: vigilante?.soar || {
+      autoBlockC2Ips: true,
+      autoIsolateCompromisedPods: true,
+      autoFreezeRansomwarePods: true,
+      ransomwareEntropyDeltaThreshold: 2,
+      warRoomQuorumThreshold: 0.75,
+      blocklistTimeoutSeconds: 86400
+    },
+    deception: vigilante?.deception || {
+      enabled: true,
+      canaryServiceAccounts: ["cluster-admin-backup", "vault-sync-sa"],
+      honeytokens: ["aws-sts", "kubeconfig"],
+      decoyServices: [],
+      ransomwareCanaryDirs: ["/mnt/tank/shares"]
+    },
+    federation: vigilante?.federation || {
+      enabled: false,
+      nodeName: "axonwall-soc-primary",
+      peers: [],
+      autoIngestPeerBlocks: true
+    },
+    ldap: {
+      enabled: vigilante?.ldapAuth?.enabled ?? true,
+      configPath: "/etc/axonwall/vigilante/ldap.json",
+      pluginConfigPath: "/etc/axonwall/ldap-plugins/vigilante.json",
+      uri: "ldap://127.0.0.1:389",
+      autoProvisionPrincipals: vigilante?.ldapAuth?.autoProvisionPrincipals ?? true,
+      allowLocalBreakGlass: vigilante?.ldapAuth?.allowLocalBreakGlass ?? true,
+      defaultRole: vigilante?.ldapAuth?.defaultRole || "viewer",
+      syncModuleSso: vigilante?.ldapAuth?.syncModuleSso ?? true,
+      roleMapping: {
+        ownerGroups: ["axonwall-admin"],
+        adminGroups: ["vigilante-admin"],
+        operatorGroups: ["axonwall-operator", "vigilante-operator"],
+        viewerGroups: ["axonwall-readonly", "vigilante-readonly"]
+      }
+    }
+  };
+  return (0, import_yaml.stringify)(config2);
+}
+function compileVigilanteBundle(state) {
+  return {
+    k3sDependencyMet: isPluginEnabled("core-k3s", state),
+    nftablesRuleset: compileVigilanteNftables(state),
+    unboundOverrides: compileVigilanteUnboundOverrides(state),
+    k3sManifests: compileVigilanteK3sManifests(state),
+    configYaml: compileVigilanteConfigYaml(state),
+    ldapEnv: compileVigilanteLdapEnv(state)
+  };
+}
+
+// ../../packages/axonwall_lib/dist/compile/vow/index.js
+var import_yaml2 = __toESM(require_dist(), 1);
+var VOW_PERMISSIONS = [
+  "apps:read",
+  "apps:deploy",
+  "apps:override",
+  "argo:sync",
+  "flux:sync",
+  "flux:bootstrap",
+  "webhook:argo",
+  "cluster:read",
+  "cluster:manage",
+  "cluster:nodes:join",
+  "config:read",
+  "config:update",
+  "k8s:read",
+  "k8s:logs:read",
+  "k8s:exec",
+  "tasks:read",
+  "tasks:run",
+  "data:query",
+  "remote:exec",
+  "secrets:read",
+  "security:read",
+  "backups:manage",
+  "chaos:run",
+  "dns:update",
+  "export:run",
+  "helm:manage",
+  "namespaces:manage",
+  "network:manage",
+  "rollouts:manage",
+  "storage:manage",
+  "builder:run",
+  "ai:diagnose",
+  "system:manage",
+  "users:manage_permissions"
+];
+var VOW_ROLE_PERMISSIONS = {
+  owner: VOW_PERMISSIONS,
+  admin: VOW_PERMISSIONS.filter((p) => p !== "users:manage_permissions"),
+  operator: [
+    "apps:read",
+    "apps:deploy",
+    "argo:sync",
+    "flux:sync",
+    "cluster:read",
+    "config:read",
+    "k8s:read",
+    "k8s:logs:read",
+    "tasks:read",
+    "tasks:run",
+    "namespaces:manage",
+    "rollouts:manage",
+    "helm:manage",
+    "backups:manage",
+    "security:read"
+  ],
+  viewer: ["apps:read", "cluster:read", "config:read", "k8s:read", "tasks:read", "security:read"],
+  webhook: ["webhook:argo"]
+};
+var VOW_APP_CATALOG = [
+  // DevOps & GitOps
+  {
+    id: "argocd",
+    name: "ArgoCD",
+    category: "DevOps & GitOps",
+    description: "Declarative, GitOps continuous delivery tool for Kubernetes",
+    enablerVar: "ARGOCD_ENABLED",
+    argoPath: "argo/argo-cd",
+    subdomain: "argocd",
+    port: 443,
+    docsUrl: "https://argo-cd.readthedocs.io/",
+    icon: "GitBranch",
+    estimatedMemoryMb: 512,
+    namespace: "argocd",
+    isHelm: true
+  },
+  {
+    id: "flux",
+    name: "FluxCD",
+    category: "DevOps & GitOps",
+    description: "Open and extensible GitOps continuous delivery solution for Kubernetes (Toolkit v2)",
+    enablerVar: "FLUX_ENABLED",
+    argoPath: "argo/flux",
+    subdomain: "flux",
+    port: 443,
+    docsUrl: "https://fluxcd.io/",
+    icon: "GitBranch",
+    estimatedMemoryMb: 512,
+    namespace: "flux-system",
+    isHelm: true
+  },
+  {
+    id: "goharbor",
+    name: "Harbor Registry",
+    category: "DevOps & GitOps",
+    description: "Cloud Native repository for storing and scanning container images and Helm charts",
+    enablerVar: "GOHARBOR_ENABLED",
+    argoPath: "argo/goharbor",
+    subdomain: "harbor",
+    port: 443,
+    docsUrl: "https://goharbor.io/docs/",
+    icon: "Container",
+    estimatedMemoryMb: 1024,
+    dependencies: ["kubegres"],
+    namespace: "harbor",
+    isHelm: true
+  },
+  {
+    id: "rancher",
+    name: "Rancher",
+    category: "DevOps & GitOps",
+    description: "Complete container management platform for multi-cluster Kubernetes",
+    enablerVar: "RANCHER_ENABLED",
+    argoPath: "argo/rancher",
+    subdomain: "rancher",
+    port: 443,
+    docsUrl: "https://rancher.com/docs/",
+    icon: "LayoutGrid",
+    estimatedMemoryMb: 1536,
+    namespace: "cattle-system",
+    isHelm: true
+  },
+  {
+    id: "velero",
+    name: "Velero",
+    category: "DevOps & GitOps",
+    description: "Backup and migrate Kubernetes applications and persistent volumes",
+    enablerVar: "VELERO_ENABLED",
+    argoPath: "argo/velero",
+    docsUrl: "https://velero.io/docs/",
+    icon: "Archive",
+    estimatedMemoryMb: 256,
+    namespace: "velero",
+    isHelm: true
+  },
+  {
+    id: "spegel",
+    name: "Spegel",
+    category: "DevOps & GitOps",
+    description: "Stateless peer-to-peer registry mirror for Kubernetes worker nodes",
+    enablerVar: "SPEGEL_ENABLED",
+    argoPath: "argo/spegel",
+    subdomain: "spegel",
+    docsUrl: "https://spegel.dev/",
+    icon: "Share2",
+    estimatedMemoryMb: 128,
+    namespace: "spegel",
+    isHelm: true
+  },
+  {
+    id: "nextjs-docker",
+    name: "Next.js App",
+    category: "DevOps & GitOps",
+    description: "Containerized Next.js application deployment with cache PVC and ingress",
+    enablerVar: "NEXTJS_DOCKER_ENABLED",
+    argoPath: "argo/nextjs-docker",
+    subdomain: "nextjsdocker",
+    port: 443,
+    icon: "AppWindow",
+    estimatedMemoryMb: 256,
+    namespace: "nextjs",
+    isHelm: true
+  },
+  // Security & Identity
+  {
+    id: "keycloak",
+    name: "Keycloak",
+    category: "Security & Identity",
+    description: "Open source Identity and Access Management (OAuth2, OIDC, SAML)",
+    enablerVar: "KEYCLOAK_ENABLED",
+    argoPath: "argo/keycloak",
+    initPath: "init/keycloak",
+    subdomain: "keycloak",
+    port: 443,
+    docsUrl: "https://www.keycloak.org/documentation",
+    icon: "ShieldCheck",
+    estimatedMemoryMb: 1024,
+    dependencies: ["kubegres"],
+    namespace: "keycloak",
+    isHelm: true
+  },
+  {
+    id: "bao",
+    name: "OpenBao",
+    category: "Security & Identity",
+    description: "Open source secret management, dynamic credentials, and encryption-as-a-service",
+    enablerVar: "BAO_ENABLED",
+    argoPath: "argo/bao",
+    initPath: "init/bao",
+    subdomain: "baoui",
+    port: 443,
+    docsUrl: "https://openbao.org/docs/",
+    icon: "KeyRound",
+    estimatedMemoryMb: 256,
+    namespace: "bao",
+    isHelm: true
+  },
+  {
+    id: "openldap",
+    name: "OpenLDAP & phpLDAPadmin",
+    category: "Security & Identity",
+    description: "Directory service daemon and web-based administration client",
+    enablerVar: "OPENLDAP_ENABLED",
+    argoPath: "argo/openldap",
+    subdomain: "phpldapadmin",
+    port: 443,
+    docsUrl: "https://www.openldap.org/doc/",
+    icon: "Users",
+    estimatedMemoryMb: 256,
+    namespace: "openldap",
+    isHelm: true
+  },
+  {
+    id: "certmanager",
+    name: "Cert-Manager & mkcert",
+    category: "Security & Identity",
+    description: "Automated TLS certificate controller using local mkcert CA or Let's Encrypt",
+    enablerVar: "CERTMANAGER_ENABLED",
+    initPath: "init/certmanager-mkcert",
+    docsUrl: "https://cert-manager.io/docs/",
+    icon: "Lock",
+    estimatedMemoryMb: 256,
+    namespace: "cert-manager",
+    isHelm: true
+  },
+  // Databases & Storage
+  {
+    id: "kubegres",
+    name: "Kubegres (PostgreSQL)",
+    category: "Databases & Storage",
+    description: "Kubernetes operator to manage PostgreSQL clusters with replication & failover",
+    enablerVar: "KUBEGRES_ENABLED",
+    initPath: "init/kubegres",
+    docsUrl: "https://www.kubegres.io/",
+    icon: "Database",
+    estimatedMemoryMb: 512,
+    namespace: "kubegres-system",
+    isHelm: false
+  },
+  {
+    id: "mariadb-operator",
+    name: "MariaDB Operator",
+    category: "Databases & Storage",
+    description: "Kubernetes native operator for managing MariaDB Galera clusters and backups",
+    enablerVar: "MARIADB_OPERATOR_ENABLED",
+    argoPath: "argo/mariadb-operator",
+    subdomain: "mariadb-operator",
+    docsUrl: "https://mariadb.com/kb/en/mariadb-kubernetes-operator/",
+    icon: "Database",
+    estimatedMemoryMb: 384,
+    namespace: "mariadb-system",
+    isHelm: true
+  },
+  {
+    id: "minio-tenant",
+    name: "MinIO Object Storage",
+    category: "Databases & Storage",
+    description: "High-performance, S3-compatible enterprise object storage tenant",
+    enablerVar: "MINIO_TENANT_ENABLED",
+    argoPath: "argo/minio-tenant",
+    initPath: "init/pre-minio-tenant",
+    subdomain: "minio-console",
+    port: 443,
+    docsUrl: "https://min.io/docs/minio/kubernetes/upstream/",
+    icon: "HardDrive",
+    estimatedMemoryMb: 512,
+    namespace: "minio",
+    isHelm: true
+  },
+  {
+    id: "seaweedfs",
+    name: "SeaweedFS",
+    category: "Databases & Storage",
+    description: "Fast distributed storage system for blobs, objects, files, and data lakes",
+    enablerVar: "SEAWEEDFS_ENABLED",
+    argoPath: "argo/seaweedFS",
+    subdomain: "seaweedfs",
+    docsUrl: "https://github.com/seaweedfs/seaweedfs",
+    icon: "Layers",
+    estimatedMemoryMb: 512,
+    namespace: "seaweedfs",
+    isHelm: true
+  },
+  {
+    id: "openebs",
+    name: "OpenEBS",
+    category: "Databases & Storage",
+    description: "Container Attached Storage providing Local PVs (LVM/ZFS) and ReadWriteMany NFS",
+    enablerVar: "OPENEBS_ENABLED",
+    argoPath: "argo/openebs",
+    initPath: "init/openebs",
+    docsUrl: "https://openebs.io/docs",
+    icon: "Server",
+    estimatedMemoryMb: 512,
+    namespace: "openebs",
+    isHelm: true
+  },
+  {
+    id: "rook-ceph-operator",
+    name: "Rook Ceph",
+    category: "Databases & Storage",
+    description: "Cloud-native storage orchestrator for distributed Ceph clusters",
+    enablerVar: "ROOK_CEPH_OPERATOR_ENABLED",
+    argoPath: "argo/rook-ceph-operator",
+    initPath: "init/pre-rook-ceph-operator",
+    docsUrl: "https://rook.io/docs/rook/latest/",
+    icon: "Cpu",
+    estimatedMemoryMb: 1024,
+    namespace: "rook-ceph",
+    isHelm: true
+  },
+  {
+    id: "supabase",
+    name: "Supabase",
+    category: "Databases & Storage",
+    description: "Open source Firebase alternative: Postgres, Auth, Realtime, Instant APIs",
+    enablerVar: "SUPABASE_ENABLED",
+    argoPath: "argo/supabase",
+    initPath: "init/pre-supabase",
+    subdomain: "supa",
+    port: 443,
+    docsUrl: "https://supabase.com/docs",
+    icon: "Zap",
+    estimatedMemoryMb: 1024,
+    dependencies: ["kubegres"],
+    namespace: "supabase",
+    isHelm: true
+  },
+  {
+    id: "trino",
+    name: "Trino",
+    category: "Databases & Storage",
+    description: "Fast distributed SQL query engine for big data and lakehouses",
+    enablerVar: "TRINO_ENABLED",
+    argoPath: "argo/trino",
+    subdomain: "trino",
+    docsUrl: "https://trino.io/docs/current/",
+    icon: "Search",
+    estimatedMemoryMb: 1024,
+    namespace: "trino",
+    isHelm: true
+  },
+  // Observability & Monitoring
+  {
+    id: "kube-prometheus-stack",
+    name: "Prometheus & Grafana",
+    category: "Observability & Monitoring",
+    description: "Full metrics monitoring stack with Prometheus, Grafana, and Alertmanager",
+    enablerVar: "KUBE_PROMETHEUS_STACK_ENABLED",
+    argoPath: "argo/kube-prometheus-stack",
+    subdomain: "grafana",
+    port: 443,
+    docsUrl: "https://prometheus-community.github.io/helm-charts/",
+    icon: "LineChart",
+    estimatedMemoryMb: 1536,
+    namespace: "monitoring",
+    isHelm: true
+  },
+  {
+    id: "opensearch",
+    name: "OpenSearch & Dashboards",
+    category: "Observability & Monitoring",
+    description: "Distributed search and analytics suite with real-time visualization dashboards",
+    enablerVar: "OPENSEARCH_ENABLED",
+    argoPath: "argo/opensearch",
+    subdomain: "opensearch-dashboards",
+    port: 443,
+    docsUrl: "https://opensearch.org/docs/latest/",
+    icon: "SearchCode",
+    estimatedMemoryMb: 2048,
+    namespace: "opensearch",
+    isHelm: true
+  },
+  {
+    id: "kubeshark",
+    name: "Kubeshark",
+    category: "Observability & Monitoring",
+    description: "Deep network packet inspector and traffic analyzer for Kubernetes (Wireshark for k8s)",
+    enablerVar: "KUBESHARK_ENABLED",
+    argoPath: "argo/kubeshark",
+    subdomain: "kubeshark",
+    port: 443,
+    docsUrl: "https://docs.kubeshark.co/",
+    icon: "Radio",
+    estimatedMemoryMb: 512,
+    namespace: "kubeshark",
+    isHelm: true
+  },
+  {
+    id: "opentelemetry-operator",
+    name: "OpenTelemetry Operator",
+    category: "Observability & Monitoring",
+    description: "Manages OpenTelemetry Collectors and auto-instrumentation for traces and metrics",
+    enablerVar: "OPENTELEMETRY_OPERATOR_ENABLED",
+    argoPath: "argo/opentelemetry-operator",
+    initPath: "init/opentelemetry-operator",
+    docsUrl: "https://opentelemetry.io/docs/",
+    icon: "Activity",
+    estimatedMemoryMb: 256,
+    namespace: "opentelemetry-operator-system",
+    isHelm: true
+  },
+  {
+    id: "fluent-bit",
+    name: "Fluent Bit",
+    category: "Observability & Monitoring",
+    description: "Fast, lightweight log processor and forwarder for Kubernetes",
+    enablerVar: "FLUENT_BIT_ENABLED",
+    argoPath: "argo/fluent-bit",
+    docsUrl: "https://fluentbit.io/documentation/",
+    icon: "FileText",
+    estimatedMemoryMb: 128,
+    namespace: "fluent-bit",
+    isHelm: true
+  },
+  {
+    id: "sloth",
+    name: "Sloth",
+    category: "Observability & Monitoring",
+    description: "Easy, reliable Prometheus Service Level Objectives (SLOs) and error budgets",
+    enablerVar: "SLOTH_ENABLED",
+    argoPath: "argo/sloth",
+    subdomain: "sloth",
+    docsUrl: "https://sloth.dev/",
+    icon: "Gauge",
+    estimatedMemoryMb: 128,
+    namespace: "sloth",
+    isHelm: true
+  },
+  {
+    id: "vigil",
+    name: "Vigil",
+    category: "Observability & Monitoring",
+    description: "Open source status page and infrastructure monitoring service",
+    enablerVar: "VIGIL_ENABLED",
+    argoPath: "argo/vigil",
+    subdomain: "vigil",
+    docsUrl: "https://github.com/valeriansaliou/vigil",
+    icon: "BellRing",
+    estimatedMemoryMb: 128,
+    namespace: "vigil",
+    isHelm: true
+  },
+  // Collaboration & Business
+  {
+    id: "nextcloud",
+    name: "Nextcloud Hub",
+    category: "Collaboration & Business",
+    description: "Self-hosted productivity platform: file storage, calendar, contacts, and Collabora Office",
+    enablerVar: "NEXTCLOUD_ENABLED",
+    argoPath: "argo/nextcloud",
+    subdomain: "nextcloud",
+    port: 443,
+    docsUrl: "https://docs.nextcloud.com/",
+    icon: "Cloud",
+    estimatedMemoryMb: 1024,
+    dependencies: ["kubegres", "openebs"],
+    namespace: "nextcloud",
+    isHelm: true
+  },
+  {
+    id: "openproject",
+    name: "OpenProject",
+    category: "Collaboration & Business",
+    description: "Open source project management software for classic, agile, and hybrid workflows",
+    enablerVar: "OPENPROJECT_ENABLED",
+    argoPath: "argo/openproject",
+    subdomain: "openproject",
+    port: 443,
+    docsUrl: "https://www.openproject.org/docs/",
+    icon: "CheckSquare",
+    estimatedMemoryMb: 1024,
+    dependencies: ["kubegres"],
+    namespace: "openproject",
+    isHelm: true
+  },
+  {
+    id: "drupal",
+    name: "Drupal CMS",
+    category: "Collaboration & Business",
+    description: "Enterprise open-source content management framework",
+    enablerVar: "DRUPAL_ENABLED",
+    argoPath: "argo/drupal",
+    subdomain: "drupal",
+    port: 443,
+    docsUrl: "https://www.drupal.org/docs",
+    icon: "FileCode",
+    estimatedMemoryMb: 512,
+    dependencies: ["mariadb-operator"],
+    namespace: "drupal",
+    isHelm: true
+  },
+  {
+    id: "fossbilling",
+    name: "FOSSBilling",
+    category: "Collaboration & Business",
+    description: "Free and open source hosting management and client billing platform",
+    enablerVar: "FOSSBILLING_ENABLED",
+    argoPath: "argo/fossbilling",
+    initPath: "init/fossbilling",
+    subdomain: "fossbilling",
+    port: 443,
+    docsUrl: "https://fossbilling.org/docs",
+    icon: "CreditCard",
+    estimatedMemoryMb: 256,
+    dependencies: ["mariadb-operator"],
+    namespace: "fossbilling",
+    isHelm: true
+  },
+  {
+    id: "opencti",
+    name: "OpenCTI",
+    category: "Collaboration & Business",
+    description: "Cyber Threat Intelligence knowledge platform for managing cybersecurity threats",
+    enablerVar: "OPENCTI_ENABLED",
+    argoPath: "argo/opencti",
+    initPath: "init/opencti",
+    subdomain: "opencti",
+    port: 443,
+    docsUrl: "https://docs.opencti.io/",
+    icon: "ShieldAlert",
+    estimatedMemoryMb: 1024,
+    dependencies: ["opensearch", "minio-tenant"],
+    namespace: "opencti",
+    isHelm: true
+  },
+  {
+    id: "resourcespace",
+    name: "ResourceSpace",
+    category: "Collaboration & Business",
+    description: "Digital asset management (DAM) platform for enterprise media and branding",
+    enablerVar: "RESOURCESPACE_ENABLED",
+    argoPath: "argo/resourcespace",
+    subdomain: "resourcespace",
+    port: 443,
+    docsUrl: "https://www.resourcespace.com/knowledge-base/",
+    icon: "Image",
+    estimatedMemoryMb: 512,
+    dependencies: ["mariadb-operator"],
+    namespace: "resourcespace",
+    isHelm: true
+  },
+  // AI, ML & GPU
+  {
+    id: "kubeflow",
+    name: "Kubeflow",
+    category: "AI, ML & GPU",
+    description: "Complete cloud-native machine learning toolkit for Kubernetes",
+    enablerVar: "KUBEFLOW_ENABLED",
+    argoPath: "argo/kubeflow",
+    initPath: "init/kubeflow",
+    docsUrl: "https://www.kubeflow.org/docs/",
+    icon: "Sparkles",
+    estimatedMemoryMb: 4096,
+    namespace: "kubeflow",
+    isHelm: false
+  },
+  {
+    id: "gpu-operator",
+    name: "NVIDIA GPU Operator",
+    category: "AI, ML & GPU",
+    description: "Automates provisioning of NVIDIA software components on Kubernetes nodes",
+    enablerVar: "GPU_OPERATOR_ENABLED",
+    argoPath: "argo/gpu-operator",
+    initPath: "init/pre-gpu-operator",
+    docsUrl: "https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/",
+    icon: "Cpu",
+    estimatedMemoryMb: 512,
+    namespace: "gpu-operator",
+    isHelm: true
+  },
+  {
+    id: "cvat",
+    name: "CVAT",
+    category: "AI, ML & GPU",
+    description: "Computer Vision Annotation Tool for images, video, and AI dataset labeling",
+    enablerVar: "CVAT_ENABLED",
+    argoPath: "argo/cvat",
+    subdomain: "cvat",
+    port: 443,
+    docsUrl: "https://opencv.github.io/cvat/docs/",
+    icon: "Video",
+    estimatedMemoryMb: 1024,
+    dependencies: ["kubegres"],
+    namespace: "cvat",
+    isHelm: true
+  },
+  {
+    id: "node-feature-discovery",
+    name: "Node Feature Discovery",
+    category: "AI, ML & GPU",
+    description: "Detects hardware features, instruction sets, and accelerators on k8s nodes",
+    enablerVar: "NODE_FEATURE_DISCOVERY_ENABLED",
+    argoPath: "argo/node-feature-discovery",
+    initPath: "init/pre-node-feature-discovery",
+    docsUrl: "https://kubernetes-sigs.github.io/node-feature-discovery/",
+    icon: "Microchip",
+    estimatedMemoryMb: 128,
+    namespace: "node-feature-discovery",
+    isHelm: true
+  },
+  {
+    id: "ollama",
+    name: "Ollama (In-Cluster LLM)",
+    category: "AI, ML & GPU",
+    description: "Get up and running with large language models locally inside your Kubernetes cluster",
+    enablerVar: "OLLAMA_ENABLED",
+    argoPath: "argo/ollama",
+    subdomain: "ollama",
+    port: 11434,
+    docsUrl: "https://ollama.com/",
+    icon: "Bot",
+    estimatedMemoryMb: 2048,
+    namespace: "ollama",
+    isHelm: true
+  },
+  {
+    id: "vllm",
+    name: "vLLM Inference Server",
+    category: "AI, ML & GPU",
+    description: "High-throughput and memory-efficient LLM serving engine for Kubernetes clusters",
+    enablerVar: "VLLM_ENABLED",
+    argoPath: "argo/vllm",
+    subdomain: "vllm",
+    port: 8e3,
+    docsUrl: "https://docs.vllm.ai/",
+    icon: "Cpu",
+    estimatedMemoryMb: 4096,
+    namespace: "vllm",
+    isHelm: true
+  },
+  // Messaging & IoT
+  {
+    id: "mosquitto",
+    name: "Eclipse Mosquitto (MQTT)",
+    category: "Messaging & IoT",
+    description: "Lightweight publish/subscribe message broker using the MQTT protocol",
+    enablerVar: "AR80_MOSQUITTO_ENABLED",
+    argoPath: "argo/ar80-mosquitto",
+    subdomain: "ar80-mosquitto",
+    docsUrl: "https://mosquitto.org/documentation/",
+    icon: "RadioTower",
+    estimatedMemoryMb: 128,
+    namespace: "mosquitto",
+    isHelm: true
+  },
+  {
+    id: "vmq-operator",
+    name: "VerneMQ Operator",
+    category: "Messaging & IoT",
+    description: "High-performance, distributed MQTT broker operator with clustering",
+    enablerVar: "VMQ_OPERATOR_ENABLED",
+    argoPath: "argo/vmq-operator",
+    initPath: "init/vmq-operator",
+    docsUrl: "https://vernemq.com/docs/",
+    icon: "Share2",
+    estimatedMemoryMb: 256,
+    namespace: "vernemq",
+    isHelm: true
+  },
+  {
+    id: "airflow",
+    name: "Apache Airflow",
+    category: "Messaging & IoT",
+    description: "Platform to programmatically author, schedule, and monitor data workflows",
+    enablerVar: "AIRFLOW_ENABLED",
+    argoPath: "argo/airflow",
+    subdomain: "airflow",
+    port: 443,
+    docsUrl: "https://airflow.apache.org/docs/",
+    icon: "Workflow",
+    estimatedMemoryMb: 1536,
+    dependencies: ["kubegres"],
+    namespace: "airflow",
+    isHelm: true
+  }
+];
+var VOW_DEPLOYMENT_PRESETS = [
+  {
+    id: "minimal",
+    name: "Core / Minimal",
+    description: "ArgoCD + Ingress + Cert-Manager (Ideal for low-resource appliances)",
+    estimatedMemoryMb: 1536,
+    apps: ["argocd", "certmanager"]
+  },
+  {
+    id: "storage",
+    name: "Dev & Storage",
+    description: "Core + PostgreSQL (Kubegres) + MinIO S3 + OpenEBS",
+    estimatedMemoryMb: 3584,
+    apps: ["argocd", "certmanager", "kubegres", "minio-tenant", "openebs"]
+  },
+  {
+    id: "observability",
+    name: "Observability Stack",
+    description: "Core + Prometheus, Grafana, OpenSearch & Dashboards, Sloth, Vigil",
+    estimatedMemoryMb: 6144,
+    apps: ["argocd", "certmanager", "kube-prometheus-stack", "opensearch", "sloth", "vigil"]
+  },
+  {
+    id: "ai",
+    name: "AI & Machine Learning",
+    description: "Core + Kubeflow, CVAT, NVIDIA GPU Operator, Node Feature Discovery, Ollama, vLLM",
+    estimatedMemoryMb: 12288,
+    apps: ["argocd", "certmanager", "kubegres", "kubeflow", "cvat", "gpu-operator", "node-feature-discovery", "ollama", "vllm"]
+  },
+  {
+    id: "collaboration",
+    name: "Productivity & Business",
+    description: "Core + Nextcloud, OpenProject, Drupal CMS, Keycloak IAM",
+    estimatedMemoryMb: 6144,
+    apps: ["argocd", "certmanager", "kubegres", "openebs", "keycloak", "nextcloud", "openproject", "drupal"]
+  },
+  {
+    id: "full",
+    name: "Full Suite",
+    description: "All 40+ applications and operators (High-memory appliance / 32GB+ RAM)",
+    estimatedMemoryMb: 24576,
+    apps: VOW_APP_CATALOG.map((a) => a.id)
+  }
+];
+function findVowAppById(id) {
+  return VOW_APP_CATALOG.find((a) => a.id === id);
+}
+function resolveVowAppDependencies(enabledAppIds) {
+  const resolved = /* @__PURE__ */ new Set();
+  const autoAdded = [];
+  const initialSet = new Set(enabledAppIds);
+  const visit2 = (appId, isDep) => {
+    const app = findVowAppById(appId);
+    if (!app)
+      return;
+    for (const depId of app.dependencies ?? []) {
+      visit2(depId, true);
+    }
+    if (!resolved.has(appId)) {
+      resolved.add(appId);
+      if (isDep && !initialSet.has(appId)) {
+        autoAdded.push(appId);
+      }
+    }
+  };
+  for (const id of enabledAppIds) {
+    visit2(id, false);
+  }
+  return {
+    resolvedApps: Array.from(resolved),
+    autoAddedDependencies: autoAdded
+  };
+}
+function synthesizeFluxFromArgo(argoContent, appName, fluxNs = "flux-system", resolved = {}) {
+  const interval = resolved.interval ?? "${THIS_FLUX_INTERVAL:-5m}";
+  const branch = resolved.branch ?? "${THIS_FLUX_BRANCH:-main}";
+  let parsed;
+  try {
+    parsed = (0, import_yaml2.parse)(argoContent, { uniqueKeys: false }) || {};
+  } catch {
+    parsed = {};
+  }
+  const spec = parsed.spec || {};
+  const source = spec.source || {};
+  const destination = spec.destination || {};
+  const targetNs = destination.namespace || "${THIS_NAMESPACE}";
+  const repoUrl = source.repoURL || "${THIS_REPO_URL}";
+  const chartPath = source.path || "";
+  const isHelm = Boolean(source.helm);
+  const gitRepoDoc = {
+    apiVersion: "source.toolkit.fluxcd.io/v1",
+    kind: "GitRepository",
+    metadata: {
+      name: `${appName}-repo`,
+      namespace: fluxNs
+    },
+    spec: {
+      interval,
+      url: repoUrl,
+      ref: {
+        branch
+      }
+    }
+  };
+  if (isHelm) {
+    let helmValues = {};
+    const rawValues = source.helm?.valuesObject || source.helm?.values;
+    if (rawValues) {
+      try {
+        helmValues = typeof rawValues === "string" ? (0, import_yaml2.parse)(rawValues, { uniqueKeys: false }) || {} : rawValues;
+      } catch {
+        helmValues = {};
+      }
+    }
+    const helmReleaseDoc = {
+      apiVersion: "helm.toolkit.fluxcd.io/v2",
+      kind: "HelmRelease",
+      metadata: {
+        name: appName,
+        namespace: targetNs
+      },
+      spec: {
+        interval,
+        targetNamespace: targetNs,
+        chart: {
+          spec: {
+            chart: chartPath,
+            sourceRef: {
+              kind: "GitRepository",
+              name: `${appName}-repo`,
+              namespace: fluxNs
+            }
+          }
+        },
+        values: helmValues
+      }
+    };
+    return `${(0, import_yaml2.stringify)(gitRepoDoc).trim()}
+---
+${(0, import_yaml2.stringify)(helmReleaseDoc).trim()}
+`;
+  }
+  const kustomizationDoc = {
+    apiVersion: "kustomize.toolkit.fluxcd.io/v1",
+    kind: "Kustomization",
+    metadata: {
+      name: appName,
+      namespace: fluxNs
+    },
+    spec: {
+      interval,
+      targetNamespace: targetNs,
+      prune: true,
+      sourceRef: {
+        kind: "GitRepository",
+        name: `${appName}-repo`
+      },
+      path: `./${chartPath}`
+    }
+  };
+  return `${(0, import_yaml2.stringify)(gitRepoDoc).trim()}
+---
+${(0, import_yaml2.stringify)(kustomizationDoc).trim()}
+`;
+}
+function deriveRfc2247BaseDn(domain2) {
+  const cleaned = (domain2 || "axonwall.local").trim().replace(/^\.+|\.+$/g, "").toLowerCase();
+  if (!cleaned || cleaned === "local" || cleaned === "localhost") {
+    return "dc=axonwall,dc=local";
+  }
+  const parts = cleaned.split(".").filter(Boolean);
+  if (parts.length === 1) {
+    return `dc=${parts[0]},dc=local`;
+  }
+  return parts.map((p) => `dc=${p}`).join(",");
+}
+function compileVowArgoApplicationYaml(app, config2, override, baseDn = "dc=axonwall,dc=local") {
+  const targetNs = override?.namespace || app.namespace || app.id;
+  const storageClass = override?.storageClass || "axonwall-zfs-local";
+  const subdomain = override?.customSubdomain || app.subdomain || app.id;
+  const fqdn = `${subdomain}.${config2.domain}`;
+  const chartPath = app.argoPath || app.initPath || `argo/${app.id}`;
+  let customValuesObj = {};
+  if (override?.customValuesYaml?.trim()) {
+    try {
+      const parsed = (0, import_yaml2.parse)(override.customValuesYaml, { uniqueKeys: false });
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        customValuesObj = parsed;
+      }
+    } catch {
+    }
+  }
+  const ldap = config2.ldapAuth ?? {
+    enabled: true,
+    autoBindLocalLdap: true,
+    allowLocalBreakGlass: true,
+    autoProvisionPrincipals: true,
+    syncKeycloakUserFederation: true,
+    url: "ldap://127.0.0.1:389",
+    ownerGroups: ["axonwall-admin"],
+    adminGroups: ["vow-admin"],
+    operatorGroups: ["axonwall-operator", "vow-operator"],
+    viewerGroups: ["axonwall-readonly", "vow-readonly"],
+    defaultRole: "viewer"
+  };
+  const resolvedBaseDn = ldap.baseDn?.trim() || baseDn;
+  const resolvedBindDn = ldap.bindDn?.trim() || `cn=svc-vow,ou=services,${resolvedBaseDn}`;
+  const keycloakLdapFederationValues = app.id === "keycloak" && ldap.enabled && ldap.syncKeycloakUserFederation ? {
+    ldapFederation: {
+      enabled: true,
+      providerId: "axonwall-openldap",
+      connectionUrl: ldap.url || "ldap://127.0.0.1:389",
+      baseDn: resolvedBaseDn,
+      bindDn: resolvedBindDn,
+      usersDn: ldap.userSearchBase?.trim() || `ou=users,${resolvedBaseDn}`,
+      groupsDn: ldap.groupSearchBase?.trim() || `ou=groups,${resolvedBaseDn}`,
+      usernameLdapAttribute: "uid",
+      rdnLdapAttribute: "uid",
+      uuidLdapAttribute: "entryUUID",
+      userObjectClasses: "inetOrgPerson,posixAccount"
+    }
+  } : {};
+  const valuesObject = {
+    global: {
+      domain: config2.domain,
+      storageClass
+    },
+    ...app.subdomain ? {
+      ingress: {
+        enabled: true,
+        hostname: fqdn,
+        tls: config2.localTlsMkcert,
+        annotations: {
+          "cert-manager.io/cluster-issuer": config2.localTlsMkcert ? "mkcert-ca-issuer" : "letsencrypt-prod"
+        }
+      }
+    } : {},
+    ...keycloakLdapFederationValues,
+    ...customValuesObj
+  };
+  const argoDoc = {
+    apiVersion: "argoproj.io/v1alpha1",
+    kind: "Application",
+    metadata: {
+      name: app.id,
+      namespace: "argocd",
+      labels: {
+        "app.kubernetes.io/managed-by": "vigilant-octo-waffle",
+        "axonwall.io/plugin": "vigilant-octo-waffle"
+      }
+    },
+    spec: {
+      project: "default",
+      source: {
+        repoURL: config2.gitRepoUrl,
+        targetRevision: config2.gitBranch,
+        path: chartPath,
+        ...app.isHelm !== false ? {
+          helm: {
+            valuesObject
+          }
+        } : {}
+      },
+      destination: {
+        server: "https://kubernetes.default.svc",
+        namespace: targetNs
+      },
+      syncPolicy: {
+        automated: {
+          prune: true,
+          selfHeal: true
+        },
+        syncOptions: ["CreateNamespace=true", "ServerSideApply=true"]
+      }
+    }
+  };
+  return (0, import_yaml2.stringify)(argoDoc).trim();
+}
+var SAFE_DNS_DOMAIN_REGEX = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+var SAFE_DNS_LABEL_REGEX = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+function escapeEnvDoubleQuoted(val) {
+  return String(val ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`").replace(/\r/g, "").replace(/\n/g, "\\n");
+}
+function compileVowUnboundOverrides(state) {
+  const vow = state.vow;
+  if (!vow?.enabled || !vow.syncUnboundDns) {
+    return "# Vigilant Octo Waffle DNS integration is disabled\n";
+  }
+  if (!isPluginEnabled("core-k3s", state)) {
+    return "# Vigilant Octo Waffle DNS integration skipped: dependency core-k3s is disabled\n";
+  }
+  const domain2 = vow.domain || "vow.axonwall.local";
+  if (!SAFE_DNS_DOMAIN_REGEX.test(domain2)) {
+    throw new Error(`Invalid VOW DNS domain: ${domain2}`);
+  }
+  const lanIface = state.interfaces.find((i) => i.enabled && i.name.toLowerCase() === "lan" && i.ipv4Address) || state.interfaces.find((i) => i.enabled && inferInterfaceRole(i) === "lan" && i.ipv4Address) || state.interfaces.find((i) => i.name.toLowerCase() === "lan");
+  const lanIp = lanIface?.ipv4Address?.split("/")[0] || "192.168.1.1";
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(lanIp)) {
+    throw new Error(`Invalid LAN IPv4 address for Unbound override: ${lanIp}`);
+  }
+  const { resolvedApps } = resolveVowAppDependencies(vow.enabledApps ?? []);
+  const lines = [
+    `# Vigilant Octo Waffle (VOW) Local DNS Ingress Zone (${domain2})`,
+    `server:`,
+    `  local-zone: "${domain2}." transparent`,
+    `  local-data: "vow.${domain2}. IN A ${lanIp}"`
+  ];
+  for (const appId of resolvedApps) {
+    const app = findVowAppById(appId);
+    if (!app)
+      continue;
+    const override = vow.appOverrides?.find((o) => o.appId === appId);
+    const sub = override?.customSubdomain || app.subdomain;
+    if (!sub)
+      continue;
+    if (!SAFE_DNS_LABEL_REGEX.test(sub)) {
+      throw new Error(`Invalid VOW custom subdomain label: ${sub}`);
+    }
+    lines.push(`  local-data: "${sub}.${domain2}. IN A ${lanIp}"`);
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+function compileVowEnablerEnv(config2, baseDn = "dc=axonwall,dc=local") {
+  const { resolvedApps } = resolveVowAppDependencies(config2.enabledApps ?? []);
+  const enabledSet = new Set(resolvedApps);
+  const ldap = config2.ldapAuth ?? {
+    enabled: true,
+    autoBindLocalLdap: true,
+    allowLocalBreakGlass: true,
+    autoProvisionPrincipals: true,
+    syncKeycloakUserFederation: true,
+    url: "ldap://127.0.0.1:389",
+    ownerGroups: ["axonwall-admin"],
+    adminGroups: ["vow-admin"],
+    operatorGroups: ["axonwall-operator", "vow-operator"],
+    viewerGroups: ["axonwall-readonly", "vow-readonly"],
+    defaultRole: "viewer"
+  };
+  const resolvedBaseDn = ldap.baseDn?.trim() || baseDn;
+  const resolvedBindDn = ldap.bindDn?.trim() || `cn=svc-vow,ou=services,${resolvedBaseDn}`;
+  const resolvedUserBase = ldap.userSearchBase?.trim() || `ou=users,${resolvedBaseDn}`;
+  const resolvedGroupBase = ldap.groupSearchBase?.trim() || `ou=groups,${resolvedBaseDn}`;
+  const authzActive = Boolean(config2.authzEnabled || ldap.enabled);
+  const lines = [
+    "# =============================================================================",
+    "# Vigilant Octo Waffle (VOW) \u2014 Auto-Generated Environment & Enabler Flags",
+    "# Managed by Axonwall Plugin: vigilant-octo-waffle (Requires: core-k3s)",
+    "# =============================================================================",
+    `CD_RUNNER="${escapeEnvDoubleQuoted(config2.cdRunner)}"`,
+    `K8S_DISTRO="k3s"`,
+    `THIS_K8S_TYPE="k3s"`,
+    `KUBECONFIG="/etc/rancher/k3s/k3s.yaml"`,
+    `THIS_STORAGECLASS="axonwall-zfs-local"`,
+    `THIS_OPENEBS_NAMESPACE="openebs"`,
+    `THIS_OPENEBS_ENGINE_ZFS="true"`,
+    `THIS_DOMAIN_NAME="${escapeEnvDoubleQuoted(config2.domain)}"`,
+    `THIS_REPO_URL="${escapeEnvDoubleQuoted(config2.gitRepoUrl)}"`,
+    `THIS_FLUX_BRANCH="${escapeEnvDoubleQuoted(config2.gitBranch)}"`,
+    `THIS_FLUX_INTERVAL="${escapeEnvDoubleQuoted(config2.fluxInterval)}"`,
+    `LOCAL_TLS_MKCERT="${config2.localTlsMkcert ? "true" : "false"}"`,
+    `VOW_AUTHZ="${authzActive ? "on" : "off"}"`,
+    `VOW_AUTHZ_ENABLED="${authzActive ? "true" : "false"}"`,
+    "",
+    "# Axonwall Local OpenLDAP Integration (cn=svc-vow,ou=services,<baseDN>)",
+    `VOW_LDAP_ENABLED="${ldap.enabled ? "true" : "false"}"`,
+    `VOW_LDAP_BINDING_FILE="/etc/axonwall/ldap-plugins/vigilant-octo-waffle.json"`,
+    `VOW_LDAP_URL="${escapeEnvDoubleQuoted(ldap.url || "ldap://127.0.0.1:389")}"`,
+    `VOW_LDAP_BASE_DN="${escapeEnvDoubleQuoted(resolvedBaseDn)}"`,
+    `VOW_LDAP_BIND_DN="${escapeEnvDoubleQuoted(resolvedBindDn)}"`,
+    `VOW_LDAP_USER_SEARCH_BASE="${escapeEnvDoubleQuoted(resolvedUserBase)}"`,
+    `VOW_LDAP_GROUP_SEARCH_BASE="${escapeEnvDoubleQuoted(resolvedGroupBase)}"`,
+    `VOW_LDAP_OWNER_GROUPS="${escapeEnvDoubleQuoted((ldap.ownerGroups ?? ["axonwall-admin"]).join(","))}"`,
+    `VOW_LDAP_ADMIN_GROUPS="${escapeEnvDoubleQuoted((ldap.adminGroups ?? ["vow-admin"]).join(","))}"`,
+    `VOW_LDAP_OPERATOR_GROUPS="${escapeEnvDoubleQuoted((ldap.operatorGroups ?? ["axonwall-operator", "vow-operator"]).join(","))}"`,
+    `VOW_LDAP_VIEWER_GROUPS="${escapeEnvDoubleQuoted((ldap.viewerGroups ?? ["axonwall-readonly", "vow-readonly"]).join(","))}"`,
+    `VOW_LDAP_DEFAULT_ROLE="${escapeEnvDoubleQuoted(ldap.defaultRole || "viewer")}"`,
+    `VOW_LDAP_AUTO_PROVISION="${ldap.autoProvisionPrincipals !== false ? "true" : "false"}"`,
+    `VOW_LDAP_ALLOW_BREAK_GLASS="${ldap.allowLocalBreakGlass !== false ? "true" : "false"}"`,
+    "",
+    "# Application Enabler Flags"
+  ];
+  for (const app of VOW_APP_CATALOG) {
+    const isEnabled = enabledSet.has(app.id);
+    lines.push(`export ${app.enablerVar}=${isEnabled ? "true" : "false"}`);
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+function compileVowAuthzYaml(config2, baseDn = "dc=axonwall,dc=local") {
+  const role = config2.defaultRole || "admin";
+  const ldap = config2.ldapAuth ?? {
+    enabled: true,
+    autoBindLocalLdap: true,
+    allowLocalBreakGlass: true,
+    autoProvisionPrincipals: true,
+    syncKeycloakUserFederation: true,
+    url: "ldap://127.0.0.1:389",
+    ownerGroups: ["axonwall-admin"],
+    adminGroups: ["vow-admin"],
+    operatorGroups: ["axonwall-operator", "vow-operator"],
+    viewerGroups: ["axonwall-readonly", "vow-readonly"],
+    defaultRole: "viewer"
+  };
+  const resolvedBaseDn = ldap.baseDn?.trim() || baseDn;
+  const resolvedBindDn = ldap.bindDn?.trim() || `cn=svc-vow,ou=services,${resolvedBaseDn}`;
+  const doc = {
+    version: 1,
+    enabled: Boolean(config2.authzEnabled || ldap.enabled),
+    defaultRole: role,
+    ldap: {
+      enabled: ldap.enabled,
+      autoBindLocalLdap: ldap.autoBindLocalLdap,
+      allowLocalBreakGlass: ldap.allowLocalBreakGlass,
+      autoProvisionPrincipals: ldap.autoProvisionPrincipals,
+      bindingFile: "/etc/axonwall/ldap-plugins/vigilant-octo-waffle.json",
+      url: ldap.url || "ldap://127.0.0.1:389",
+      baseDn: resolvedBaseDn,
+      bindDn: resolvedBindDn,
+      userSearchBase: ldap.userSearchBase?.trim() || `ou=users,${resolvedBaseDn}`,
+      userSearchFilter: "(uid={username})",
+      groupSearchBase: ldap.groupSearchBase?.trim() || `ou=groups,${resolvedBaseDn}`,
+      groupSearchFilter: "(|(&(objectClass=posixGroup)(memberUid={username}))(&(objectClass=groupOfNames)(member={userDn})))",
+      ownerGroups: ldap.ownerGroups ?? ["axonwall-admin"],
+      adminGroups: ldap.adminGroups ?? ["vow-admin"],
+      operatorGroups: ldap.operatorGroups ?? ["axonwall-operator", "vow-operator"],
+      viewerGroups: ldap.viewerGroups ?? ["axonwall-readonly", "vow-readonly"],
+      defaultRole: ldap.defaultRole || "viewer"
+    },
+    roles: {
+      owner: VOW_ROLE_PERMISSIONS.owner,
+      admin: VOW_ROLE_PERMISSIONS.admin,
+      operator: VOW_ROLE_PERMISSIONS.operator,
+      viewer: VOW_ROLE_PERMISSIONS.viewer,
+      webhook: VOW_ROLE_PERMISSIONS.webhook
+    },
+    principals: [
+      {
+        id: "axonwall-admin",
+        name: "Axonwall Appliance Administrator",
+        kind: "human",
+        displayName: "Axonwall Appliance Administrator",
+        role: "owner",
+        ldapUid: "admin",
+        ldapGroups: ["axonwall-admin", "vow-admin"],
+        grants: [],
+        revocations: []
+      }
+    ]
+  };
+  return `# Vigilant Octo Waffle CASL Authorization Policy (.vow/authz.yaml)
+${(0, import_yaml2.stringify)(doc)}`;
+}
+function compileVowBundle(state) {
+  const k3sEnabled = isPluginEnabled("core-k3s", state);
+  const vowConfig = state.vow ?? VowConfigSchema.parse({ enabled: false });
+  const vowRequested = Boolean(vowConfig.enabled || state.plugins?.some((p) => p.id === "vigilant-octo-waffle" && p.enabled));
+  const baseDn = state.identity?.baseDn?.trim() || deriveRfc2247BaseDn(state.system?.domain || "axonwall.local");
+  if (!vowRequested) {
+    return {
+      enabled: false,
+      k3sDependencyMet: k3sEnabled,
+      resolvedApps: [],
+      autoAddedDependencies: [],
+      estimatedMemoryMb: 0,
+      argoManifestsYaml: "# Vigilant Octo Waffle is disabled\n",
+      fluxManifestsYaml: "# Vigilant Octo Waffle is disabled\n",
+      combinedK3sManifestsYaml: "# Vigilant Octo Waffle is disabled\n",
+      unboundOverrides: "# Vigilant Octo Waffle DNS integration is disabled\n",
+      enablerEnv: "# Vigilant Octo Waffle is disabled\n",
+      authzYaml: "# Vigilant Octo Waffle CASL AuthZ is disabled\n"
+    };
+  }
+  if (!k3sEnabled) {
+    const depMsg = "# ERROR: Vigilant Octo Waffle (vigilant-octo-waffle) requires the Kubernetes (core-k3s) plugin to be enabled.\n";
+    return {
+      enabled: false,
+      k3sDependencyMet: false,
+      resolvedApps: [],
+      autoAddedDependencies: [],
+      estimatedMemoryMb: 0,
+      argoManifestsYaml: depMsg,
+      fluxManifestsYaml: depMsg,
+      combinedK3sManifestsYaml: depMsg,
+      unboundOverrides: depMsg,
+      enablerEnv: depMsg,
+      authzYaml: depMsg
+    };
+  }
+  const { resolvedApps, autoAddedDependencies } = resolveVowAppDependencies(vowConfig.enabledApps ?? []);
+  let estimatedMemoryMb = 0;
+  const argoDocs = [];
+  const fluxDocs = [];
+  for (const appId of resolvedApps) {
+    const app = findVowAppById(appId);
+    if (!app)
+      continue;
+    estimatedMemoryMb += app.estimatedMemoryMb;
+    const override = vowConfig.appOverrides?.find((o) => o.appId === appId);
+    const argoYaml = compileVowArgoApplicationYaml(app, vowConfig, override, baseDn);
+    argoDocs.push(argoYaml);
+    const fluxYaml = synthesizeFluxFromArgo(argoYaml, app.id, "flux-system", {
+      interval: vowConfig.fluxInterval,
+      branch: vowConfig.gitBranch
+    });
+    fluxDocs.push(fluxYaml.trim());
+  }
+  const argoManifestsYaml = argoDocs.length > 0 ? `${argoDocs.join("\n---\n")}
+` : "# No ArgoCD applications enabled\n";
+  const fluxManifestsYaml = fluxDocs.length > 0 ? `${fluxDocs.join("\n---\n")}
+` : "# No FluxCD applications enabled\n";
+  let combinedK3sManifestsYaml;
+  if (vowConfig.cdRunner === "argocd") {
+    combinedK3sManifestsYaml = argoManifestsYaml;
+  } else if (vowConfig.cdRunner === "flux") {
+    combinedK3sManifestsYaml = fluxManifestsYaml;
+  } else {
+    combinedK3sManifestsYaml = `${argoManifestsYaml}---
+${fluxManifestsYaml}`;
+  }
+  return {
+    enabled: true,
+    k3sDependencyMet: true,
+    resolvedApps,
+    autoAddedDependencies,
+    estimatedMemoryMb,
+    argoManifestsYaml,
+    fluxManifestsYaml,
+    combinedK3sManifestsYaml,
+    unboundOverrides: compileVowUnboundOverrides(state),
+    enablerEnv: compileVowEnablerEnv(vowConfig, baseDn),
+    authzYaml: compileVowAuthzYaml(vowConfig, baseDn)
+  };
+}
+
+// ../../packages/axonwall_lib/dist/compile/haproxy/index.js
+function safeIdentifier(str) {
+  return str.replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+function compileHaProxy(config2) {
+  const lines = [];
+  const safeConfigMode = safeIdentifier(config2.mode);
+  lines.push("# /etc/haproxy/haproxy.cfg - Managed by Axonwall HAProxy Plugin");
+  lines.push("");
+  lines.push("global");
+  lines.push("    log /dev/log local0");
+  lines.push("    log /dev/log local1 notice");
+  lines.push("    chroot /var/lib/haproxy");
+  lines.push("    user haproxy");
+  lines.push("    group haproxy");
+  lines.push("    daemon");
+  lines.push("    stats socket /run/haproxy/admin.sock mode 660 level admin");
+  lines.push("    stats timeout 30s");
+  lines.push("    maxconn 4096");
+  lines.push("    ssl-default-bind-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384");
+  lines.push("    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets");
+  lines.push("");
+  lines.push("defaults");
+  lines.push("    log global");
+  lines.push(`    mode ${safeConfigMode}`);
+  lines.push("    option httplog");
+  lines.push("    option dontlognull");
+  lines.push("    timeout connect 5000ms");
+  lines.push("    timeout client  50000ms");
+  lines.push("    timeout server  50000ms");
+  lines.push("");
+  for (const fe of config2.frontends) {
+    const safeFeName = safeIdentifier(fe.name);
+    lines.push(`frontend ${safeFeName}`);
+    let bindLine = `    bind *:${fe.bindPort}`;
+    if (fe.ssl && fe.certName) {
+      const safeCert = safeIdentifier(fe.certName);
+      bindLine += ` ssl crt /etc/axonwall/certs/${safeCert}.pem`;
+    }
+    lines.push(bindLine);
+    lines.push(`    mode ${safeConfigMode}`);
+    if (safeConfigMode === "http") {
+      lines.push("    option forwardfor");
+      lines.push("    http-request set-header X-Forwarded-Proto https if { ssl_fc }");
+    }
+    lines.push(`    default_backend ${safeIdentifier(fe.defaultBackend)}`);
+    lines.push("");
+  }
+  for (const be of config2.backends) {
+    const safeBeName = safeIdentifier(be.name);
+    lines.push(`backend ${safeBeName}`);
+    lines.push(`    mode ${safeIdentifier(be.mode)}`);
+    lines.push(`    balance ${safeIdentifier(be.balance)}`);
+    if (be.mode === "http") {
+      lines.push("    option httpchk GET /");
+    }
+    for (const srv of be.servers) {
+      const safeSrvName = safeIdentifier(srv.name);
+      const safeAddr = srv.address.replace(/[\r\n\s]+/g, "");
+      let srvLine = `    server ${safeSrvName} ${safeAddr}:${srv.port}`;
+      if (srv.check) {
+        srvLine += " check";
+      }
+      lines.push(srvLine);
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+// ../../packages/axonwall_lib/dist/compile/freeradius/index.js
+function compileFreeRadiusClients(config2) {
+  const lines = [];
+  lines.push("# clients.conf - FreeRADIUS client configuration (Axonwall Managed)");
+  lines.push("");
+  lines.push("client localhost {");
+  lines.push("    ipaddr = 127.0.0.1");
+  lines.push("    proto = *");
+  lines.push("    secret = testing123");
+  lines.push("    require_message_authenticator = no");
+  lines.push("    nas_type = other");
+  lines.push("    limit {");
+  lines.push("        max_connections = 16");
+  lines.push("        lifetime = 0");
+  lines.push("        idle_timeout = 30");
+  lines.push("    }");
+  lines.push("}");
+  lines.push("");
+  for (const client of config2.clients) {
+    const safeName = client.name.split(/[\r\n\}]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, "");
+    const safeIp = client.ipAddress.split(/[\r\n\}]/)[0].trim().replace(/[^a-fA-F0-9:./]/g, "");
+    const rawSecret = client.secret.split(/[\r\n]/)[0];
+    const safeSecret = rawSecret.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    if (!safeName || !safeIp)
+      continue;
+    lines.push(`client ${safeName} {`);
+    lines.push(`    ipaddr = ${safeIp}`);
+    lines.push(`    secret = "${safeSecret}"`);
+    lines.push("    require_message_authenticator = auto");
+    lines.push("    nas_type = other");
+    lines.push("    limit {");
+    lines.push("        max_connections = 64");
+    lines.push("        lifetime = 3600");
+    lines.push("        idle_timeout = 60");
+    lines.push("    }");
+    lines.push("}");
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+// ../../packages/axonwall_lib/dist/compile/snmp/index.js
+function compileSnmpd(config2) {
+  const lines = [];
+  const safeCommunity = config2.community.split(/[\r\n]/)[0].trim().replace(/[\r\n\s]+/g, "");
+  const safeLocation = config2.sysLocation.split(/[\r\n]/)[0].trim();
+  const safeContact = config2.sysContact.split(/[\r\n]/)[0].trim();
+  const port = Math.max(1, Math.min(65535, Number(config2.listenPort) || 161));
+  lines.push("# /etc/snmp/snmpd.conf - Managed by Axonwall SNMP Plugin");
+  lines.push(`agentAddress udp:${port},udp6:[::1]:${port}`);
+  lines.push("");
+  lines.push(`rocommunity ${safeCommunity} default`);
+  lines.push(`sysLocation ${safeLocation}`);
+  lines.push(`sysContact ${safeContact}`);
+  lines.push("");
+  lines.push("# Include network interface stats and host resources");
+  lines.push("view   systemonly  included   .1.3.6.1.2.1.1");
+  lines.push("view   systemonly  included   .1.3.6.1.2.1.25.1");
+  lines.push("view   all         included   .1");
+  lines.push(`rocommunity ${safeCommunity} default -V all`);
+  lines.push("");
+  return lines.join("\n");
+}
+
+// ../../packages/axonwall_lib/dist/compile/nut/index.js
+function compileNutUps(config2) {
+  const safeName = config2.name.split(/[\r\n\]]/)[0].trim().replace(/[^a-zA-Z0-9_-]/g, "") || "ups";
+  const safeDriver = config2.driver.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, "") || "usbhid-ups";
+  const safePort = config2.port.split(/[\r\n]/)[0].trim().replace(/[\r\n\s]+/g, "") || "auto";
+  const safeShutdownBatteryPct = Math.max(1, Math.min(100, Number(config2.shutdownBatteryPct) || 20));
+  const safeLowBatteryRuntimeSec = Math.max(0, Math.min(86400, Number(config2.lowBatteryRuntimeSec) || 300));
+  const upsLines = [];
+  upsLines.push("# /etc/nut/ups.conf - Managed by Axonwall UPS");
+  upsLines.push("maxretry = 3");
+  upsLines.push("");
+  upsLines.push(`[${safeName}]`);
+  upsLines.push(`    driver = ${safeDriver}`);
+  upsLines.push(`    port = ${safePort}`);
+  upsLines.push('    desc = "Axonwall Protected Battery Backup"');
+  upsLines.push(`    override.battery.charge.low = ${safeShutdownBatteryPct}`);
+  upsLines.push(`    override.battery.runtime.low = ${safeLowBatteryRuntimeSec}`);
+  upsLines.push("");
+  const nutLines = [];
+  nutLines.push("# /etc/nut/nut.conf - Managed by Axonwall UPS");
+  nutLines.push("MODE=standalone");
+  nutLines.push("");
+  return {
+    upsConf: upsLines.join("\n"),
+    nutConf: nutLines.join("\n")
+  };
+}
+
 // ../../packages/axonwall_lib/dist/compile/nft/index.js
-function buildNasAndK3sInputRules(state, ifDeviceMap, nasEnabled, k3sEnabled) {
+function buildNasAndK3sInputRules(state, ifDeviceMap, nasEnabled, k3sEnabled, firewallEnabled = true) {
   const hostRules = [];
-  const trustedDevs = state.interfaces.filter((i) => i.enabled && i.name !== "wan" && isValidDevice(i.device)).map((i) => `"${i.device}"`);
+  const trustedDevs = state.interfaces.filter((i) => i.enabled && (!firewallEnabled || inferInterfaceRole(i) !== "wan") && isValidDevice(i.device)).map((i) => `"${i.device}"`);
   if (state.ha?.enabled && state.ha.syncInterface) {
     const syncDev = ifDeviceMap.get(state.ha.syncInterface) || state.ha.syncInterface;
     if (isValidDevice(syncDev)) {
@@ -37924,6 +40947,9 @@ function buildNasAndK3sInputRules(state, ifDeviceMap, nasEnabled, k3sEnabled) {
       hostRules.push(`    iifname "${syncDev}" tcp dport 636 accept comment "ha-openldap-ldaps-syncrepl"`);
       hostRules.push(`    iifname "${syncDev}" udp dport 123 accept comment "ha-chrony-ntp-sync"`);
     }
+  }
+  if (firewallEnabled && trustedDevs.length === 0) {
+    return [];
   }
   const devSet = trustedDevs.length > 0 ? `iifname { ${trustedDevs.join(", ")} } ` : "";
   if (nasEnabled) {
@@ -37952,6 +40978,13 @@ function compileNftables(state) {
   const files = [];
   const reloadServices = [];
   const capabilities = resolveCapabilities(state);
+  files.push({
+    path: "/etc/axonwall/managed/firewall_config.json",
+    content: JSON.stringify({
+      enabled: capabilities.firewallEnabled
+    }, null, 2),
+    fileMode: 384
+  });
   if (state.nas || capabilities.nasEnabled) {
     const nasCompiled = compileNas(state.nas);
     files.push({
@@ -37972,14 +41005,19 @@ function compileNftables(state) {
     const k3sCompiled = compileK3s(state);
     const effectiveRole = state.ha?.role || state.ha?.nodeRole || "master";
     const effectivePeer = state.ha?.peerIp || state.ha?.peerAddress || "";
+    const effectiveSecret = state.ha?.sqliteSync?.authToken || state.ha?.vrrpInstances?.[0]?.authPassword || "";
     files.push({
       path: "/etc/axonwall/managed/k3s_config.json",
       content: JSON.stringify({
         enabled: capabilities.k3sEnabled,
         haEnabled: Boolean(state.ha?.enabled),
+        role: effectiveRole,
         haRole: effectiveRole,
+        peerIp: effectivePeer,
         haPeerAddress: effectivePeer,
-        haSharedSecret: state.ha?.sqliteSync?.authToken || state.ha?.vrrpInstances?.[0]?.authPassword || "",
+        syncPort: state.ha?.sqliteSync?.listenPort ?? state.ha?.peerPort ?? 9876,
+        authToken: effectiveSecret,
+        haSharedSecret: effectiveSecret,
         autoJoinHaPeer: state.k3s?.autoJoinHaPeer !== false,
         zfsLocalPvPool: state.k3s?.openEbs?.zfsLocalPvPool || "tank",
         replicatedPool: state.k3s?.openEbs?.replicatedBackingPool || "tank/openebs-replicated",
@@ -37997,10 +41035,11 @@ function compileNftables(state) {
       fileMode: 384
     });
   }
-  if (state.gateways && state.gateways.length > 0 || state.gatewayGroups && state.gatewayGroups.length > 0) {
+  if (capabilities.firewallEnabled && (state.gateways && state.gateways.length > 0 || state.gatewayGroups && state.gatewayGroups.length > 0)) {
     files.push({
       path: "/etc/axonwall/managed/sdwan_config.json",
       content: JSON.stringify({
+        enabled: true,
         gateways: state.gateways || [],
         gatewayGroups: state.gatewayGroups || []
       }, null, 2),
@@ -38014,14 +41053,41 @@ function compileNftables(state) {
       fileMode: 384
     });
   }
-  if (state.vigilante) {
+  if (state.vigilante || capabilities.vigilanteEnabled) {
+    const vigilanteCompiled = compileVigilanteBundle(state);
     files.push({
       path: "/etc/axonwall/managed/vigilante_config.json",
-      content: JSON.stringify(state.vigilante, null, 2),
+      content: JSON.stringify({
+        ...state.vigilante ?? { enabled: capabilities.vigilanteEnabled },
+        k3sEnabled: capabilities.k3sEnabled,
+        compiledBundle: vigilanteCompiled
+      }, null, 2),
       fileMode: 384
     });
+    if (capabilities.firewallEnabled && state.dns?.enabled && state.vigilante?.enabled) {
+      files.push({
+        path: "/etc/unbound/unbound.conf.d/vigilante.conf",
+        content: vigilanteCompiled.unboundOverrides,
+        fileMode: 420
+      });
+    }
   }
-  if (state.dhcp?.enabled && state.dhcp.subnets && state.dhcp.subnets.length > 0) {
+  if (state.vow?.enabled || state.plugins?.some((p) => p.id === "vigilant-octo-waffle" && p.enabled)) {
+    const vowCompiled = compileVowBundle(state);
+    files.push({
+      path: "/etc/axonwall/managed/vow_config.json",
+      content: JSON.stringify(vowCompiled, null, 2),
+      fileMode: 384
+    });
+    if (capabilities.firewallEnabled && state.dns?.enabled && vowCompiled.enabled && state.vow?.syncUnboundDns !== false) {
+      files.push({
+        path: "/etc/unbound/unbound.conf.d/vow.conf",
+        content: vowCompiled.unboundOverrides,
+        fileMode: 420
+      });
+    }
+  }
+  if (capabilities.firewallEnabled && state.dhcp) {
     const kea = compileKeaDhcp4(state.dhcp, state.interfaces);
     files.push({
       path: "/etc/kea/kea-dhcp4.conf",
@@ -38030,7 +41096,16 @@ function compileNftables(state) {
     });
     reloadServices.push("kea-dhcp4-server");
   }
-  if (state.frr?.enabled) {
+  if (capabilities.firewallEnabled && state.dns?.enabled) {
+    const unbound = compileUnbound(state.dns, state.headscale);
+    files.push({
+      path: "/etc/unbound/unbound.conf.d/axonwall.conf",
+      content: unbound.unboundConfig,
+      fileMode: 420
+    });
+    reloadServices.push("unbound");
+  }
+  if (capabilities.firewallEnabled && state.frr?.enabled) {
     const frr = compileFrr(state.frr);
     files.push({
       path: "/etc/frr/frr.conf",
@@ -38044,14 +41119,79 @@ function compileNftables(state) {
     });
     reloadServices.push("frr");
   }
+  if (state.wireguard?.enabled) {
+    const wgCompiled = compileWireGuard(state.wireguard, state.rosenpass);
+    files.push({
+      path: "/etc/wireguard/wg0.conf",
+      content: wgCompiled.wgConfig,
+      fileMode: 384
+    });
+    reloadServices.push("wg-quick@wg0");
+  }
+  if (state.rosenpass?.enabled) {
+    const rpCompiled = compileRosenpass(state.rosenpass);
+    files.push({
+      path: "/etc/rosenpass/config.toml",
+      content: rpCompiled.configToml,
+      fileMode: 384
+    });
+    reloadServices.push("rosenpass");
+  }
+  if (state.haproxy?.enabled) {
+    files.push({
+      path: "/etc/haproxy/haproxy.cfg",
+      content: compileHaProxy(state.haproxy),
+      fileMode: 420
+    });
+    reloadServices.push("haproxy");
+  }
+  if (state.freeradius?.enabled) {
+    files.push({
+      path: "/etc/freeradius/3.0/clients.conf",
+      content: compileFreeRadiusClients(state.freeradius),
+      fileMode: 416
+    });
+    reloadServices.push("freeradius");
+  }
+  if (state.snmp?.enabled) {
+    files.push({
+      path: "/etc/snmp/snmpd.conf",
+      content: compileSnmpd(state.snmp),
+      fileMode: 416
+    });
+    reloadServices.push("snmpd");
+  }
+  if (state.ups?.enabled) {
+    const nutCompiled = compileNutUps(state.ups);
+    files.push({
+      path: "/etc/nut/ups.conf",
+      content: nutCompiled.upsConf,
+      fileMode: 416
+    });
+    files.push({
+      path: "/etc/nut/nut.conf",
+      content: nutCompiled.nutConf,
+      fileMode: 416
+    });
+    reloadServices.push("nut-server");
+    reloadServices.push("nut-client");
+  }
   const ifDeviceMap = /* @__PURE__ */ new Map();
+  const ifRoleMap = /* @__PURE__ */ new Map();
   for (const iface of state.interfaces) {
     ifDeviceMap.set(iface.name, iface.device);
+    ifRoleMap.set(iface.name, inferInterfaceRole(iface));
   }
+  const isWanInterfaceName = (ifaceName) => {
+    const mapped = ifRoleMap.get(ifaceName);
+    if (mapped)
+      return mapped === "wan";
+    return inferInterfaceRole({ name: ifaceName }) === "wan";
+  };
   if (!capabilities.firewallEnabled) {
     lines.push("#!/usr/sbin/nft -f");
     lines.push("# Axonwall Host-Mode Appliance Ruleset (core-firewall plugin disabled)");
-    lines.push(`# Active Roles: NAS=${capabilities.nasEnabled} | K3s=${capabilities.k3sEnabled}`);
+    lines.push(`# Active Roles: NAS=${capabilities.nasEnabled} | K3s=${capabilities.k3sEnabled} | Virt=${capabilities.virtEnabled}`);
     lines.push(`# Version: ${state.version} | Generated: ${(/* @__PURE__ */ new Date()).toISOString()}`);
     lines.push("");
     lines.push("table inet axonwall {}");
@@ -38067,29 +41207,59 @@ function compileNftables(state) {
     if (state.system.antiLockout?.enabled) {
       const ifaceList = normalizeAntiLockoutInterfaces(state.system.antiLockout);
       const ports = state.system.antiLockout.ports.join(", ");
-      for (const ifaceName of ifaceList) {
-        if (ifaceName !== "wan") {
-          const dev = ifDeviceMap.get(ifaceName) || ifaceName;
-          if (isValidDevice(dev)) {
-            const comment = ifaceName === "lan" ? "anti-lockout" : `anti-lockout-${ifaceName}`;
-            lines.push(`    iifname "${dev}" tcp dport { ${ports} } accept comment "${comment}"`);
-          }
+      const seenDevs = /* @__PURE__ */ new Set();
+      const hostCandidates = [
+        ...ifaceList,
+        ...state.interfaces.filter((i) => i.enabled).map((i) => i.name)
+      ];
+      for (const ifaceName of hostCandidates) {
+        const dev = ifDeviceMap.get(ifaceName) || ifaceName;
+        if (isValidDevice(dev) && !seenDevs.has(dev)) {
+          seenDevs.add(dev);
+          const comment = ifaceName === "lan" ? "anti-lockout" : `anti-lockout-${ifaceName}`;
+          lines.push(`    iifname "${dev}" tcp dport { ${ports} } accept comment "${comment}"`);
         }
       }
     }
-    lines.push(...buildNasAndK3sInputRules(state, ifDeviceMap, capabilities.nasEnabled, capabilities.k3sEnabled));
+    lines.push(...buildNasAndK3sInputRules(state, ifDeviceMap, capabilities.nasEnabled, capabilities.k3sEnabled, false));
+    if (state.wireguard?.enabled) {
+      lines.push(`    udp dport ${state.wireguard.listenPort} accept comment "wireguard-service"`);
+      lines.push('    iifname "wg*" accept comment "wireguard-tunnel-input"');
+    }
+    if (state.rosenpass?.enabled) {
+      const rpPort = typeof state.rosenpass.listenPort === "number" && Number.isInteger(state.rosenpass.listenPort) && state.rosenpass.listenPort >= 1 && state.rosenpass.listenPort <= 65535 ? state.rosenpass.listenPort : 9999;
+      lines.push(`    udp dport ${rpPort} accept comment "rosenpass-pq-kem"`);
+    }
+    if (state.headscale?.enabled) {
+      lines.push('    udp dport 41641 accept comment "headscale-mesh"');
+      lines.push('    iifname "tailscale0" accept comment "tailscale-mesh-input"');
+    }
+    if (capabilities.virtEnabled) {
+      lines.push('    iifname "vmbr*" accept comment "virt-bridge-input"');
+    }
     lines.push("  }");
     lines.push("");
     lines.push("  chain forward {");
+    lines.push("    type filter hook forward priority filter; policy drop;");
+    lines.push("    ct state established,related accept");
+    lines.push("    ct state invalid drop");
     if (capabilities.k3sEnabled) {
-      lines.push("    type filter hook forward priority filter; policy drop;");
-      lines.push("    ct state established,related accept");
       lines.push('    iifname "cni0" accept comment "k3s-pod-forward"');
       lines.push('    oifname "cni0" accept comment "k3s-pod-forward"');
       lines.push('    iifname "flannel*" accept comment "k3s-flannel-forward"');
       lines.push('    oifname "flannel*" accept comment "k3s-flannel-forward"');
-    } else {
-      lines.push("    type filter hook forward priority filter; policy drop;");
+    }
+    if (capabilities.virtEnabled) {
+      lines.push('    iifname "vmbr*" accept comment "virt-bridge-forward"');
+      lines.push('    oifname "vmbr*" accept comment "virt-bridge-forward"');
+    }
+    if (state.wireguard?.enabled) {
+      lines.push('    iifname "wg*" accept comment "wireguard-forward"');
+      lines.push('    oifname "wg*" accept comment "wireguard-forward"');
+    }
+    if (state.headscale?.enabled) {
+      lines.push('    iifname "tailscale0" accept comment "tailscale-forward"');
+      lines.push('    oifname "tailscale0" accept comment "tailscale-forward"');
     }
     lines.push("  }");
     lines.push("");
@@ -38158,28 +41328,52 @@ function compileNftables(state) {
     lines.push(...geoipCompiled.nftSetDefinitions);
     lines.push("");
   }
+  const emittedSets = /* @__PURE__ */ new Map();
   if (state.aliases.length > 0) {
     lines.push("  # Aliases & Dynamic Sets");
     for (const alias of state.aliases) {
       if (!alias.enabled || alias.entries.length === 0)
         continue;
       const setName = `set_${sanitizeIdentifier(alias.name)}`;
+      const rawExpanded = [];
+      for (const rawEntry of alias.entries) {
+        const trimmed = rawEntry.trim();
+        if (!trimmed)
+          continue;
+        if (alias.type === "geoip" && COUNTRY_CIDR_TABLE[trimmed.toUpperCase()]) {
+          rawExpanded.push(...COUNTRY_CIDR_TABLE[trimmed.toUpperCase()]);
+        } else {
+          rawExpanded.push(trimmed);
+        }
+      }
       let setType = "ipv4_addr";
+      let validEntries = [];
       if (alias.type === "port") {
         setType = "inet_service";
+        validEntries = rawExpanded.filter((e) => isValidPortRange(e));
       } else if (alias.type === "mac") {
         setType = "ether_addr";
-      } else if (alias.type === "network" || alias.type === "host") {
-        setType = alias.entries.some((e) => e.includes(":")) ? "ipv6_addr" : "ipv4_addr";
+        validEntries = rawExpanded.filter((e) => isValidMAC(e));
+      } else {
+        const hasV6 = rawExpanded.some((e) => e.includes(":") && (isValidIPv62(e) || isValidCIDR(e)));
+        setType = hasV6 ? "ipv6_addr" : "ipv4_addr";
+        if (hasV6) {
+          validEntries = rawExpanded.filter((e) => e.includes(":") && (isValidIPv62(e) || isValidCIDR(e)));
+        } else {
+          validEntries = rawExpanded.filter((e) => !e.includes(":") && (isValidIPv4(e) || isValidCIDR(e)));
+        }
       }
-      const elements = alias.entries.join(", ");
+      if (validEntries.length === 0)
+        continue;
+      const elements = validEntries.join(", ");
       lines.push(`  set ${setName} {`);
       lines.push(`    type ${setType};`);
-      if (alias.type === "network" || alias.type === "host" || alias.type === "port") {
+      if (alias.type === "network" || alias.type === "host" || alias.type === "port" || alias.type === "urltable" || alias.type === "geoip" || alias.type === "asn") {
         lines.push("    flags interval;");
       }
       lines.push(`    elements = { ${elements} };`);
       lines.push("  }");
+      emittedSets.set(setName, { setType, isV6: setType === "ipv6_addr" });
     }
     lines.push("");
   }
@@ -38192,37 +41386,74 @@ function compileNftables(state) {
     lines.push("  }");
     lines.push("");
   }
+  const sortedNat = [...state.nat].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
   lines.push("  chain prerouting {");
   lines.push("    type nat hook prerouting priority dstnat - 10; policy accept;");
-  if (state.suricata?.tlsDecryption?.enabled) {
-    const tlsConfig = state.suricata.tlsDecryption;
+  const tlsDecryption = state.tlsDecryption?.enabled ? state.tlsDecryption : state.suricata?.tlsDecryption;
+  if (tlsDecryption?.enabled) {
+    const tlsConfig = tlsDecryption;
     lines.push(`    # TLS Decryption Interception`);
     for (const iface of state.interfaces) {
-      if (iface.enabled && iface.name !== "wan" && isValidDevice(iface.device)) {
+      if (iface.enabled && inferInterfaceRole(iface) !== "wan" && isValidDevice(iface.device)) {
         const dev = iface.device;
         lines.push(`    iifname "${dev}" tcp dport 443 redirect to :${tlsConfig.transparentProxyPort} comment "tls-decryption-intercept"`);
       }
     }
   }
-  for (const nat of state.nat) {
+  for (const nat of sortedNat) {
     if (!nat.enabled || nat.type !== "dnat" || !nat.targetIp)
+      continue;
+    if (/[;\r\n#{}'"]/.test(nat.targetIp))
       continue;
     const ifaceDev = ifDeviceMap.get(nat.interface) || nat.interface;
     if (!isValidDevice(ifaceDev))
       continue;
+    if (nat.sourcePort?.startsWith("$") && !emittedSets.has(`set_${sanitizeIdentifier(nat.sourcePort.slice(1))}`))
+      continue;
+    if (nat.destinationPort?.startsWith("$") && !emittedSets.has(`set_${sanitizeIdentifier(nat.destinationPort.slice(1))}`))
+      continue;
+    const addrClauses = [];
+    if (nat.source && nat.source !== "any") {
+      const srcClause = resolveEndpointClause(nat.source, "saddr", state.interfaces, state.aliases, emittedSets);
+      if (srcClause === null)
+        continue;
+      if (srcClause)
+        addrClauses.push(srcClause);
+    }
+    if (nat.destination && nat.destination !== "any" && nat.destination !== "wan_ip") {
+      const dstClause = resolveEndpointClause(nat.destination, "daddr", state.interfaces, state.aliases, emittedSets);
+      if (dstClause === null)
+        continue;
+      if (dstClause)
+        addrClauses.push(dstClause);
+    }
+    const hasDport = Boolean(nat.destinationPort && nat.destinationPort !== "any");
+    const hasSport = Boolean(nat.sourcePort && nat.sourcePort !== "any");
     let protoMatch = "";
     if (nat.protocol === "any" || nat.protocol === "tcp_udp") {
-      protoMatch = nat.destinationPort ? `meta l4proto { tcp, udp } th dport ${formatPort(nat.destinationPort)}` : "meta l4proto { tcp, udp }";
+      const portClauses = [];
+      if (hasSport)
+        portClauses.push(`th sport ${formatPort(nat.sourcePort)}`);
+      if (hasDport)
+        portClauses.push(`th dport ${formatPort(nat.destinationPort)}`);
+      protoMatch = portClauses.length > 0 ? `meta l4proto { tcp, udp } ${portClauses.join(" ")}` : "meta l4proto { tcp, udp }";
     } else if (nat.protocol === "tcp" || nat.protocol === "udp") {
-      protoMatch = nat.destinationPort ? `${nat.protocol} dport ${formatPort(nat.destinationPort)}` : `meta l4proto ${nat.protocol}`;
+      const portClauses = [];
+      if (hasSport)
+        portClauses.push(`${nat.protocol} sport ${formatPort(nat.sourcePort)}`);
+      if (hasDport)
+        portClauses.push(`${nat.protocol} dport ${formatPort(nat.destinationPort)}`);
+      protoMatch = portClauses.length > 0 ? portClauses.join(" ") : `meta l4proto ${nat.protocol}`;
     } else {
       protoMatch = `meta l4proto ${nat.protocol}`;
     }
+    const hasTargetPort = Boolean(nat.targetPort && nat.targetPort !== "any");
     const isV6 = nat.targetIp.includes(":");
     const family = isV6 ? "ip6" : "ip";
-    const formattedIp = isV6 && nat.targetPort ? `[${nat.targetIp}]` : nat.targetIp;
-    const dnatTarget = nat.targetPort ? `${formattedIp}:${nat.targetPort}` : formattedIp;
-    lines.push(`    iifname "${ifaceDev}" ${protoMatch} dnat ${family} to ${dnatTarget}`);
+    const formattedIp = isV6 && hasTargetPort ? `[${nat.targetIp}]` : nat.targetIp;
+    const dnatTarget = hasTargetPort ? `${formattedIp}:${nat.targetPort}` : formattedIp;
+    const prefixMatch = [`iifname "${ifaceDev}"`, ...addrClauses, protoMatch].filter(Boolean).join(" ");
+    lines.push(`    ${prefixMatch} dnat ${family} to ${dnatTarget}`);
   }
   lines.push("  }");
   lines.push("");
@@ -38237,7 +41468,7 @@ function compileNftables(state) {
     const ifaceList = normalizeAntiLockoutInterfaces(state.system.antiLockout);
     const ports = state.system.antiLockout.ports.join(", ");
     for (const ifaceName of ifaceList) {
-      if (ifaceName !== "wan") {
+      if (!isWanInterfaceName(ifaceName)) {
         const dev = ifDeviceMap.get(ifaceName) || ifaceName;
         if (isValidDevice(dev)) {
           lines.push(`    # Anti-Lockout: Allow management access from ${ifaceName}`);
@@ -38264,6 +41495,10 @@ function compileNftables(state) {
   if (state.wireguard?.enabled) {
     lines.push(`    udp dport ${state.wireguard.listenPort} accept comment "wireguard-service"`);
   }
+  if (state.rosenpass?.enabled) {
+    const rpPort = typeof state.rosenpass.listenPort === "number" && Number.isInteger(state.rosenpass.listenPort) && state.rosenpass.listenPort >= 1 && state.rosenpass.listenPort <= 65535 ? state.rosenpass.listenPort : 9999;
+    lines.push(`    udp dport ${rpPort} accept comment "rosenpass-pq-kem"`);
+  }
   if (state.headscale?.enabled) {
     lines.push(`    udp dport 41641 accept comment "headscale-mesh"`);
   }
@@ -38271,7 +41506,8 @@ function compileNftables(state) {
     if (!iface.enabled || !isValidDevice(iface.device))
       continue;
     const dev = iface.device;
-    lines.push(`    iifname "${dev}" jump input_${iface.name}`);
+    const safeChainName = sanitizeIdentifier(iface.name);
+    lines.push(`    iifname "${dev}" jump input_${safeChainName}`);
   }
   if (state.headscale?.enabled) {
     lines.push(`    iifname "tailscale0" jump input_tailscale`);
@@ -38300,7 +41536,8 @@ function compileNftables(state) {
     if (!iface.enabled || !isValidDevice(iface.device))
       continue;
     const dev = iface.device;
-    lines.push(`    iifname "${dev}" jump forward_${iface.name}`);
+    const safeChainName = sanitizeIdentifier(iface.name);
+    lines.push(`    iifname "${dev}" jump forward_${safeChainName}`);
   }
   if (state.headscale?.enabled) {
     lines.push(`    iifname "tailscale0" jump forward_tailscale`);
@@ -38313,21 +41550,50 @@ function compileNftables(state) {
   lines.push("");
   lines.push("  chain postrouting {");
   lines.push("    type nat hook postrouting priority srcnat; policy accept;");
-  for (const nat of state.nat) {
+  for (const nat of sortedNat) {
     if (!nat.enabled)
       continue;
     const ifaceDev = ifDeviceMap.get(nat.interface) || nat.interface;
     if (!isValidDevice(ifaceDev))
       continue;
+    if (nat.type !== "masquerade" && !(nat.type === "snat" && nat.targetIp))
+      continue;
+    const matchClauses = [`oifname "${ifaceDev}"`];
+    if (nat.source && nat.source !== "any") {
+      const srcClause = resolveEndpointClause(nat.source, "saddr", state.interfaces, state.aliases, emittedSets);
+      if (srcClause === null)
+        continue;
+      if (srcClause)
+        matchClauses.push(srcClause);
+    }
+    if (nat.destination && nat.destination !== "any" && nat.destination !== "wan_ip") {
+      const dstClause = resolveEndpointClause(nat.destination, "daddr", state.interfaces, state.aliases, emittedSets);
+      if (dstClause === null)
+        continue;
+      if (dstClause)
+        matchClauses.push(dstClause);
+    }
     if (nat.type === "masquerade") {
-      lines.push(`    oifname "${ifaceDev}" masquerade comment "outbound-nat"`);
+      lines.push(`    ${matchClauses.join(" ")} masquerade comment "outbound-nat"`);
     } else if (nat.type === "snat" && nat.targetIp) {
-      const family = nat.targetIp.includes(":") ? "ip6" : "ip";
-      lines.push(`    oifname "${ifaceDev}" snat ${family} to ${nat.targetIp} comment "outbound-snat"`);
+      let resolvedTarget = nat.targetIp;
+      if (resolvedTarget === "wan_ip") {
+        const wanIface = state.interfaces.find((i) => i.enabled && (i.name === nat.interface || inferInterfaceRole(i) === "wan") && i.ipv4Address);
+        resolvedTarget = wanIface?.ipv4Address?.split("/")[0] || "";
+      }
+      if (!resolvedTarget || /[;\r\n#{}'"]/.test(resolvedTarget))
+        continue;
+      const family = resolvedTarget.includes(":") ? "ip6" : "ip";
+      lines.push(`    ${matchClauses.join(" ")} snat ${family} to ${resolvedTarget} comment "outbound-snat"`);
     }
   }
-  if (!state.nat.some((n) => n.type === "masquerade" || n.type === "snat")) {
+  if (!state.nat.some((n) => n.enabled && (n.type === "masquerade" || n.type === "snat"))) {
     const gatewayIfaces = new Set((state.gateways || []).filter((g) => g.enabled).map((g) => g.interface));
+    for (const iface of state.interfaces) {
+      if (iface.enabled && inferInterfaceRole(iface) === "wan") {
+        gatewayIfaces.add(iface.name);
+      }
+    }
     if (gatewayIfaces.size === 0) {
       gatewayIfaces.add("wan");
     }
@@ -38344,21 +41610,23 @@ function compileNftables(state) {
   for (const iface of state.interfaces) {
     if (!iface.enabled)
       continue;
-    const inputRules = state.rules.filter((r) => r.enabled && (r.interface === iface.name || iface.name !== "wan" && isFloating(r.interface))).sort((a, b) => a.sortOrder - b.sortOrder);
+    const isWan = inferInterfaceRole(iface) === "wan";
+    const safeChainName = sanitizeIdentifier(iface.name);
+    const inputRules = state.rules.filter((r) => r.enabled && (r.interface === iface.name || !isWan && isFloating(r.interface))).sort((a, b) => a.sortOrder - b.sortOrder);
     const forwardRules = state.rules.filter((r) => r.enabled && (r.interface === iface.name || isFloating(r.interface))).sort((a, b) => a.sortOrder - b.sortOrder);
-    lines.push(`  chain input_${iface.name} {`);
+    lines.push(`  chain input_${safeChainName} {`);
     for (const rule of inputRules) {
       if (rule.direction === "in") {
-        const stmt = formatRuleStatement(rule, state.aliases);
+        const stmt = formatRuleStatement(rule, state.aliases, state.interfaces, emittedSets);
         if (stmt)
           lines.push(`    ${stmt}`);
       }
     }
     lines.push("  }");
     lines.push("");
-    lines.push(`  chain forward_${iface.name} {`);
+    lines.push(`  chain forward_${safeChainName} {`);
     for (const rule of forwardRules) {
-      const stmt = formatRuleStatement(rule, state.aliases);
+      const stmt = formatRuleStatement(rule, state.aliases, state.interfaces, emittedSets);
       if (stmt)
         lines.push(`    ${stmt}`);
     }
@@ -38370,7 +41638,7 @@ function compileNftables(state) {
     lines.push(`  chain input_tailscale {`);
     for (const rule of tsRules) {
       if (rule.direction === "in") {
-        const stmt = formatRuleStatement(rule, state.aliases);
+        const stmt = formatRuleStatement(rule, state.aliases, state.interfaces, emittedSets);
         if (stmt)
           lines.push(`    ${stmt}`);
       }
@@ -38379,7 +41647,7 @@ function compileNftables(state) {
     lines.push("");
     lines.push(`  chain forward_tailscale {`);
     for (const rule of tsRules) {
-      const stmt = formatRuleStatement(rule, state.aliases);
+      const stmt = formatRuleStatement(rule, state.aliases, state.interfaces, emittedSets);
       if (stmt)
         lines.push(`    ${stmt}`);
     }
@@ -38400,9 +41668,38 @@ function compileSatelliteNftables(node2) {
   const warnings = [];
   const files = [];
   const reloadServices = [];
+  const isEdgeNgfw = node2?.role === "edge-ngfw";
+  const wanDev = isValidDevice(node2?.wanInterface || "eth0") ? node2?.wanInterface || "eth0" : "eth0";
+  const lanDev = isValidDevice(node2?.lanInterface || "eth1") ? node2?.lanInterface || "eth1" : "eth1";
+  const fastpathOffload = isEdgeNgfw ? node2?.fastpathOffload !== false : Boolean(node2?.fastpathOffload);
+  const hwOffload = Boolean(node2?.hardwareOffload || node2?.skuProfile === "sku-x86-enterprise-10g-25g");
+  const disabledV6Set = /* @__PURE__ */ new Set();
+  if (Array.isArray(node2?.disabledIpv6Interfaces)) {
+    for (const dev of node2.disabledIpv6Interfaces) {
+      if (typeof dev === "string" && isValidDevice(dev)) {
+        disabledV6Set.add(dev);
+      }
+    }
+  }
+  if (node2?.ipv6Mode === "disabled") {
+    disabledV6Set.add(wanDev);
+    disabledV6Set.add(lanDev);
+  }
+  const zones = Array.isArray(node2?.zones) ? node2.zones : [];
+  for (const zone of zones) {
+    if (zone && typeof zone.vlanId === "number" && zone.vlanId >= 1 && zone.vlanId <= 4094) {
+      const zDev = `${lanDev}.${zone.vlanId}`;
+      if (zone.ipv6Mode === "disabled" && isValidDevice(zDev)) {
+        disabledV6Set.add(zDev);
+      }
+    }
+  }
+  const disabledV6Devs = Array.from(disabledV6Set);
+  const portForwards = Array.isArray(node2?.portForwards) ? node2.portForwards : [];
+  const ipv6Allow = Array.isArray(node2?.ipv6Allow) ? node2.ipv6Allow : [];
   lines.push("#!/usr/sbin/nft -f");
-  lines.push("# Axonwall Auto-Generated Satellite nftables configuration");
-  lines.push(`# Node: ${node2.id} | Generated: ${(/* @__PURE__ */ new Date()).toISOString()}`);
+  lines.push(isEdgeNgfw ? `# Axonwall Auto-Generated Super-Slim Edge NGFW (PID 1 UKI) nftables configuration` : "# Axonwall Auto-Generated Satellite nftables configuration");
+  lines.push(`# Node: ${node2.id} | Role: ${isEdgeNgfw ? "edge-ngfw" : "satellite"} | SKU: ${node2.skuProfile || "generic"} | Generated: ${(/* @__PURE__ */ new Date()).toISOString()}`);
   lines.push("");
   lines.push("flush ruleset");
   lines.push("table inet axonwall {");
@@ -38418,16 +41715,54 @@ function compileSatelliteNftables(node2) {
   lines.push("    type ether_addr;");
   lines.push("  }");
   lines.push("");
+  if (fastpathOffload && wanDev !== lanDev) {
+    lines.push("  flowtable fastpath {");
+    lines.push("    hook ingress priority 0;");
+    lines.push(`    devices = { "${wanDev}", "${lanDev}" };`);
+    if (hwOffload) {
+      lines.push("    flags offload;");
+    }
+    lines.push("  }");
+    lines.push("");
+  }
+  if (isEdgeNgfw && portForwards.length > 0) {
+    lines.push("  chain prerouting {");
+    lines.push("    type nat hook prerouting priority dstnat; policy accept;");
+    for (const pf of portForwards) {
+      if (!pf || pf.proto !== "tcp" && pf.proto !== "udp")
+        continue;
+      if (!Number.isInteger(pf.wanPort) || pf.wanPort < 1 || pf.wanPort > 65535)
+        continue;
+      if (!Number.isInteger(pf.targetPort) || pf.targetPort < 1 || pf.targetPort > 65535)
+        continue;
+      if (!pf.targetIp || /[;\r\n#{}'"]/.test(pf.targetIp))
+        continue;
+      const safeComment = pf.comment ? pf.comment.replace(/[\r\n]+/g, " ").replace(/[\\"]/g, "'").trim() : `port-forward-${pf.wanPort}`;
+      lines.push(`    iifname "${wanDev}" ${pf.proto} dport ${pf.wanPort} dnat ip to ${pf.targetIp}:${pf.targetPort} comment "${safeComment}"`);
+    }
+    lines.push("  }");
+    lines.push("");
+  }
   lines.push("  chain input {");
   lines.push("    type filter hook input priority filter; policy drop;");
+  for (const dev of disabledV6Devs) {
+    lines.push(`    iifname "${dev}" meta nfproto ipv6 drop comment "ipv6-disabled-on-interface"`);
+  }
   lines.push('    ip saddr @blocked_ips drop comment "ai-micro-segmentation"');
   lines.push('    ip6 saddr @blocked_ips6 drop comment "ai-micro-segmentation"');
   lines.push('    ether saddr @blocked_macs drop comment "ai-micro-segmentation"');
   lines.push("    ct state established,related accept");
   lines.push("    ct state invalid drop");
   lines.push('    iif "lo" accept');
-  lines.push("    # Allow management protocols");
-  lines.push('    tcp dport 22 accept comment "allow-ssh"');
+  if (!isEdgeNgfw) {
+    lines.push("    # Allow management protocols");
+    lines.push('    tcp dport 22 accept comment "allow-ssh"');
+  } else {
+    lines.push("    # Zero-Shell Edge NGFW UKI: no SSH daemon; permit RFC 4890 ICMPv6, DHCPv6 client & LAN control-plane");
+    lines.push('    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment "rfc4890-icmpv6"');
+    lines.push(`    iifname "${wanDev}" meta l4proto udp udp sport 547 udp dport 546 accept comment "allow-dhcpv6-client"`);
+    lines.push(`    iifname "${lanDev}" accept comment "allow-lan-control-plane"`);
+  }
   const wgTunnelIp = node2.wireguard?.tunnelIp || node2.tunnelIp;
   if (wgTunnelIp) {
     lines.push('    udp dport 51820 accept comment "allow-wireguard"');
@@ -38435,22 +41770,85 @@ function compileSatelliteNftables(node2) {
   }
   lines.push('    udp dport 41641 accept comment "headscale-mesh"');
   lines.push('    iifname "tailscale0" accept comment "allow-tailscale-mesh-traffic"');
+  if (isEdgeNgfw) {
+    lines.push(`    iifname "${wanDev}" limit rate 10/second log prefix "axonwall-rule:wan-drop: " drop comment "log-and-drop-wan-input"`);
+  }
   lines.push("  }");
   lines.push("");
   lines.push("  chain forward {");
   lines.push("    type filter hook forward priority filter; policy drop;");
+  for (const dev of disabledV6Devs) {
+    lines.push(`    iifname "${dev}" meta nfproto ipv6 drop comment "ipv6-disabled-on-interface"`);
+    lines.push(`    oifname "${dev}" meta nfproto ipv6 drop comment "ipv6-disabled-on-interface"`);
+  }
   lines.push('    ip saddr @blocked_ips drop comment "ai-micro-segmentation"');
   lines.push('    ip daddr @blocked_ips drop comment "ai-micro-segmentation"');
+  lines.push('    ip6 saddr @blocked_ips6 drop comment "ai-micro-segmentation"');
+  lines.push('    ip6 daddr @blocked_ips6 drop comment "ai-micro-segmentation"');
   lines.push('    ether saddr @blocked_macs drop comment "ai-micro-segmentation"');
+  if (fastpathOffload && wanDev !== lanDev) {
+    lines.push('    meta l4proto { tcp, udp } ct state established flow add @fastpath comment "wire-speed-flowtable-offload"');
+  }
   lines.push("    ct state established,related accept");
   lines.push("    ct state invalid drop");
+  if (isEdgeNgfw) {
+    lines.push('    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply } accept comment "rfc4890-icmpv6-forward"');
+    lines.push(`    iifname "${lanDev}" oifname "${wanDev}" accept comment "allow-lan-to-wan"`);
+    for (const zone of zones) {
+      if (!zone || typeof zone.vlanId !== "number" || zone.vlanId < 1 || zone.vlanId > 4094)
+        continue;
+      const zDev = `${lanDev}.${zone.vlanId}`;
+      if (!isValidDevice(zDev))
+        continue;
+      const zName = sanitizeIdentifier(zone.name || `vlan${zone.vlanId}`);
+      const isIsolated = Boolean(zone.isolateClients) || zName.toLowerCase() === "iot" || zName.toLowerCase() === "guest";
+      if (zone.allowInternet !== false) {
+        lines.push(`    iifname "${zDev}" oifname "${wanDev}" accept comment "zone-${zName}-to-wan"`);
+      }
+      if (isIsolated) {
+        lines.push(`    iifname "${zDev}" oifname != "${wanDev}" drop comment "zone-${zName}-east-west-drop"`);
+      }
+    }
+    for (const pf of portForwards) {
+      if (!pf || pf.proto !== "tcp" && pf.proto !== "udp")
+        continue;
+      if (!Number.isInteger(pf.targetPort) || pf.targetPort < 1 || pf.targetPort > 65535)
+        continue;
+      if (!pf.targetIp || /[;\r\n#{}'"]/.test(pf.targetIp))
+        continue;
+      const safeComment = pf.comment ? pf.comment.replace(/[\r\n]+/g, " ").replace(/[\\"]/g, "'").trim() : `allow-dnat-${pf.wanPort}`;
+      lines.push(`    iifname "${wanDev}" ip daddr ${pf.targetIp} ${pf.proto} dport ${pf.targetPort} accept comment "${safeComment}"`);
+    }
+    for (const rule of ipv6Allow) {
+      if (!rule || !rule.dstIp6 || /[;\r\n#{}'"]/.test(rule.dstIp6))
+        continue;
+      const safeComment = rule.comment ? rule.comment.replace(/[\r\n]+/g, " ").replace(/[\\"]/g, "'").trim() : "ipv6-pinhole";
+      if (rule.proto === "ipv6-icmp") {
+        lines.push(`    ip6 daddr ${rule.dstIp6} meta l4proto ipv6-icmp accept comment "${safeComment}"`);
+      } else if ((rule.proto === "tcp" || rule.proto === "udp") && rule.dstPort) {
+        lines.push(`    ip6 daddr ${rule.dstIp6} ${rule.proto} dport ${rule.dstPort} accept comment "${safeComment}"`);
+      } else if (rule.proto === "tcp" || rule.proto === "udp") {
+        lines.push(`    ip6 daddr ${rule.dstIp6} meta l4proto ${rule.proto} accept comment "${safeComment}"`);
+      }
+    }
+  }
   lines.push('    iifname "wg-axon0" accept');
   lines.push('    iifname "tailscale0" accept');
   lines.push("  }");
   lines.push("");
   lines.push("  chain output {");
   lines.push("    type filter hook output priority filter; policy accept;");
+  for (const dev of disabledV6Devs) {
+    lines.push(`    oifname "${dev}" meta nfproto ipv6 drop comment "ipv6-disabled-on-interface"`);
+  }
   lines.push("  }");
+  if (isEdgeNgfw) {
+    lines.push("");
+    lines.push("  chain postrouting {");
+    lines.push("    type nat hook postrouting priority srcnat; policy accept;");
+    lines.push(`    oifname "${wanDev}" masquerade comment "edge-ngfw-wan-masquerade"`);
+    lines.push("  }");
+  }
   lines.push("}");
   lines.push("");
   return {
@@ -38460,6 +41858,66 @@ function compileSatelliteNftables(node2) {
     warnings
   };
 }
+function ipv4ToNetworkCidr(addrOrCidr) {
+  const parts = addrOrCidr.trim().split("/");
+  const ip = parts[0];
+  const parsedPrefix = Number.parseInt(parts[1] ?? "", 10);
+  const prefix = Number.isNaN(parsedPrefix) ? 24 : Math.max(0, Math.min(32, parsedPrefix));
+  if (!isValidIPv4(ip))
+    return "192.168.1.0/24";
+  const octets = ip.split(".").map((o) => Number.parseInt(o, 10));
+  const num = (octets[0] << 24 | octets[1] << 16 | octets[2] << 8 | octets[3]) >>> 0;
+  const mask = prefix === 0 ? 0 : ~0 << 32 - prefix >>> 0;
+  const net2 = (num & mask) >>> 0;
+  const netIp = `${net2 >>> 24 & 255}.${net2 >>> 16 & 255}.${net2 >>> 8 & 255}.${net2 & 255}`;
+  return `${netIp}/${prefix}`;
+}
+function resolveEndpointClause(endpoint, dir, interfaces, aliases, emittedSets) {
+  if (!endpoint || endpoint === "any")
+    return "";
+  if (endpoint.startsWith("$")) {
+    const rawName = endpoint.slice(1);
+    const aliasName = sanitizeIdentifier(rawName);
+    const setName = `set_${aliasName}`;
+    if (emittedSets) {
+      const setInfo = emittedSets.get(setName);
+      if (!setInfo)
+        return null;
+      if (setInfo.setType === "ether_addr") {
+        return `ether ${dir} @${setName}`;
+      }
+      return `${setInfo.isV6 ? "ip6" : "ip"} ${dir} @${setName}`;
+    }
+    const matchedAlias = aliases.find((a) => a.name.toLowerCase() === rawName.toLowerCase());
+    if (!matchedAlias || !matchedAlias.enabled || matchedAlias.entries.length === 0)
+      return null;
+    if (matchedAlias.type === "mac") {
+      return `ether ${dir} @${setName}`;
+    }
+    const isV6 = matchedAlias.entries.some((e) => e.includes(":"));
+    return `${isV6 ? "ip6" : "ip"} ${dir} @${setName}`;
+  }
+  if (endpoint === "wan_ip") {
+    const wanIface = interfaces.find((i) => i.enabled && inferInterfaceRole(i) === "wan" && i.ipv4Address) || interfaces.find((i) => inferInterfaceRole(i) === "wan" && i.ipv4Address);
+    const wanIp = wanIface?.ipv4Address?.split("/")[0]?.trim();
+    if (wanIp && isValidIPv4(wanIp)) {
+      return `ip ${dir} ${wanIp}`;
+    }
+    return `fib ${dir} type local`;
+  }
+  if (endpoint === "self") {
+    return `fib ${dir} type local`;
+  }
+  if (endpoint === "lan_net") {
+    const lanIface = interfaces.find((i) => i.enabled && i.name === "lan" && i.ipv4Address) || interfaces.find((i) => i.enabled && inferInterfaceRole(i) === "lan" && i.ipv4Address) || interfaces.find((i) => inferInterfaceRole(i) === "lan" && i.ipv4Address);
+    const lanCidr = lanIface?.ipv4Address ? ipv4ToNetworkCidr(lanIface.ipv4Address) : "192.168.1.0/24";
+    return `ip ${dir} ${lanCidr}`;
+  }
+  if (endpoint.includes(":")) {
+    return `ip6 ${dir} ${endpoint}`;
+  }
+  return `ip ${dir} ${endpoint}`;
+}
 function formatPort(val) {
   if (val.startsWith("$"))
     return `@set_${sanitizeIdentifier(val.slice(1))}`;
@@ -38467,33 +41925,34 @@ function formatPort(val) {
     return `{ ${val} }`;
   return val;
 }
-function formatRuleStatement(rule, aliases) {
+function formatRuleStatement(rule, aliases, interfaces = [], emittedSets) {
   const parts = [];
+  if (rule.source && (!isValidFirewallEndpoint(rule.source) || /[;\r\n#{}'"]/.test(rule.source)) || rule.destination && (!isValidFirewallEndpoint(rule.destination) || /[;\r\n#{}'"]/.test(rule.destination)) || rule.sourcePort && /[;\r\n#{}'"]/.test(rule.sourcePort) || rule.destinationPort && /[;\r\n#{}'"]/.test(rule.destinationPort)) {
+    return "";
+  }
+  if (rule.sourcePort?.startsWith("$")) {
+    const setName = `set_${sanitizeIdentifier(rule.sourcePort.slice(1))}`;
+    if (emittedSets && !emittedSets.has(setName))
+      return "";
+  }
+  if (rule.destinationPort?.startsWith("$")) {
+    const setName = `set_${sanitizeIdentifier(rule.destinationPort.slice(1))}`;
+    if (emittedSets && !emittedSets.has(setName))
+      return "";
+  }
   if (rule.source && rule.source !== "any") {
-    if (rule.source.startsWith("$")) {
-      const rawName = rule.source.slice(1);
-      const aliasName = sanitizeIdentifier(rawName);
-      const matchedAlias = aliases.find((a) => a.name.toLowerCase() === rawName.toLowerCase());
-      const isV6 = matchedAlias?.entries.some((e) => e.includes(":"));
-      parts.push(`${isV6 ? "ip6" : "ip"} saddr @set_${aliasName}`);
-    } else if (rule.source.includes(":")) {
-      parts.push(`ip6 saddr ${rule.source}`);
-    } else {
-      parts.push(`ip saddr ${rule.source}`);
-    }
+    const srcClause = resolveEndpointClause(rule.source, "saddr", interfaces, aliases, emittedSets);
+    if (srcClause === null)
+      return "";
+    if (srcClause)
+      parts.push(srcClause);
   }
   if (rule.destination && rule.destination !== "any") {
-    if (rule.destination.startsWith("$")) {
-      const rawName = rule.destination.slice(1);
-      const aliasName = sanitizeIdentifier(rawName);
-      const matchedAlias = aliases.find((a) => a.name.toLowerCase() === rawName.toLowerCase());
-      const isV6 = matchedAlias?.entries.some((e) => e.includes(":"));
-      parts.push(`${isV6 ? "ip6" : "ip"} daddr @set_${aliasName}`);
-    } else if (rule.destination.includes(":")) {
-      parts.push(`ip6 daddr ${rule.destination}`);
-    } else {
-      parts.push(`ip daddr ${rule.destination}`);
-    }
+    const dstClause = resolveEndpointClause(rule.destination, "daddr", interfaces, aliases, emittedSets);
+    if (dstClause === null)
+      return "";
+    if (dstClause)
+      parts.push(dstClause);
   }
   const hasSport = Boolean(rule.sourcePort && rule.sourcePort !== "any");
   const hasDport = Boolean(rule.destinationPort && rule.destinationPort !== "any");
@@ -38518,7 +41977,8 @@ function formatRuleStatement(rule, aliases) {
     parts.push(`meta l4proto ${rule.protocol}`);
   }
   if (rule.log) {
-    parts.push(`log prefix "axonwall-rule:${rule.id?.slice(0, 8) || "log"}: " group 0`);
+    const safeRuleId = (rule.id || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "log";
+    parts.push(`log prefix "axonwall-rule:${safeRuleId}: " group 0`);
   }
   if (rule.action === "pass") {
     if (rule.gatewayGroup) {
@@ -38534,7 +41994,7 @@ function formatRuleStatement(rule, aliases) {
     block: "drop",
     reject: "reject"
   };
-  parts.push(actionMap[rule.action] || "accept");
+  parts.push(actionMap[rule.action] || "drop");
   if (rule.description) {
     const safeDesc = rule.description.replace(/[\r\n]+/g, " ").replace(/[\\"]/g, "'").trim();
     parts.push(`comment "${safeDesc}"`);
@@ -38639,13 +42099,16 @@ function lintRuleset(state) {
       }
     }
   }
+  const wanIfaces = new Set(state.interfaces.filter((i) => inferInterfaceRole(i) === "wan").map((i) => i.name));
+  wanIfaces.add("wan");
   if (state.system?.antiLockout?.enabled) {
     const antiLockoutIfaces = normalizeAntiLockoutInterfaces(state.system.antiLockout);
-    if (antiLockoutIfaces.includes("wan")) {
+    const badWan = antiLockoutIfaces.find((n) => wanIfaces.has(n));
+    if (badWan) {
       issues.push({
         type: "anti_lockout_on_wan",
         severity: "error",
-        message: "Anti-Lockout rule cannot be bound to the 'wan' interface. Management services must be isolated to LAN/internal networks."
+        message: `Anti-Lockout rule cannot be bound to WAN interface '${badWan}'. Management services must be isolated to LAN/internal networks.`
       });
     }
   }
@@ -38654,7 +42117,7 @@ function lintRuleset(state) {
   for (const rule of state.rules) {
     if (!rule.enabled || rule.action !== "pass" || rule.direction !== "in")
       continue;
-    if (rule.interface !== "wan")
+    if (!wanIfaces.has(rule.interface))
       continue;
     if (rule.protocol !== "tcp" && rule.protocol !== "tcp_udp" && rule.protocol !== "any")
       continue;
@@ -38711,9 +42174,11 @@ var import_websocket_server = __toESM(require_websocket_server(), 1);
 // src/index.ts
 import * as http2 from "node:http";
 import * as https from "node:https";
-import * as fs6 from "node:fs";
+import * as fs7 from "node:fs";
 import * as net from "node:net";
-import * as path4 from "node:path";
+import * as path5 from "node:path";
+import * as os from "node:os";
+import * as child_process from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 // src/headscale.ts
@@ -38785,17 +42250,14 @@ var utfDecoder = new TextDecoder("utf8", { fatal: true });
 var MAX_MESSAGE_ID = 2 ** 31 - 1;
 var logDebug = debuglog("ldapts");
 
-// ../../packages/axonwall_lib/dist/compile/vigilante/index.js
-var import_yaml = __toESM(require_dist(), 1);
-
 // ../../packages/axonwall_lib/dist/yaml/index.js
-var import_yaml2 = __toESM(require_dist(), 1);
+var import_yaml3 = __toESM(require_dist(), 1);
 var AXONWALL_YAML_DOMAINS = [
   {
     filename: "system.yaml",
     title: "Axonwall System & Appliance Configuration",
-    description: "Controls appliance hostname, DNS, management ports, hardware capabilities, plugins, AI copilot, observability, SNMP, NUT UPS, and ACME certificates.",
-    keys: ["version", "capabilities", "system", "plugins", "ai", "observability", "snmp", "ups", "acme"]
+    description: "Controls appliance hostname, DNS, management ports, hardware capabilities, plugins, AI copilot, Eluvix Sovereign AI Router, observability, SNMP, NUT UPS, and ACME certificates.",
+    keys: ["version", "capabilities", "system", "plugins", "ai", "eluvix", "observability", "snmp", "ups", "acme"]
   },
   {
     filename: "interfaces.yaml",
@@ -38823,15 +42285,15 @@ var AXONWALL_YAML_DOMAINS = [
   },
   {
     filename: "vpn.yaml",
-    title: "Axonwall Virtual Private Networks (WireGuard, IPsec, OpenVPN, Mesh)",
-    description: "Controls WireGuard kernel tunnels & peers, route/policy-based IPsec (strongSwan IKEv2), OpenVPN DCO servers, and Headscale Zero-Config Mesh VPN.",
-    keys: ["wireguard", "ipsec", "openvpn", "headscale"]
+    title: "Axonwall Virtual Private Networks (WireGuard, Rosenpass PQ-KEM, IPsec, OpenVPN, Mesh)",
+    description: "Controls WireGuard kernel tunnels & peers, Rosenpass Hybrid Post-Quantum Dual-KEM (Classic McEliece + ML-KEM), route/policy-based IPsec (strongSwan IKEv2), OpenVPN DCO servers, and Headscale Zero-Config Mesh VPN.",
+    keys: ["wireguard", "rosenpass", "ipsec", "openvpn", "headscale"]
   },
   {
     filename: "security.yaml",
     title: "Axonwall Threat Defense & Zero-Trust Security",
-    description: "Controls Suricata IDS/IPS, CrowdSec Threat Intelligence, GeoIP filtering, Zero-Trust Identity-Aware Proxy (IAP), Enterprise SSO (OIDC/SAML/LDAP), and TLS Decryption.",
-    keys: ["suricata", "crowdsec", "geoip", "zeroTrust", "sso", "tlsDecryption"]
+    description: "Controls Suricata IDS/IPS, CrowdSec Threat Intelligence, GeoIP filtering, Zero-Trust Identity-Aware Proxy (IAP), Enterprise SSO (OIDC/SAML/LDAP), TLS Decryption, and Host Malware / Rootkit / Ghost-in-the-Ring Kernel Defense.",
+    keys: ["suricata", "crowdsec", "geoip", "zeroTrust", "sso", "tlsDecryption", "hostDefense"]
   },
   {
     filename: "ha.yaml",
@@ -38847,15 +42309,15 @@ var AXONWALL_YAML_DOMAINS = [
   },
   {
     filename: "k3s.yaml",
-    title: "Axonwall Embedded K3s Kubernetes & OpenEBS CSI Storage",
-    description: "Controls the embedded K3s Kubernetes cluster, WireGuard flannel CNI, OpenEBS ZFS-LocalPV & Replicated StorageClasses, and container workloads.",
-    keys: ["k3s"]
+    title: "Axonwall Embedded K3s Kubernetes, OpenEBS CSI & Vigilant Octo Waffle GitOps",
+    description: "Controls the embedded K3s Kubernetes cluster, WireGuard flannel CNI, OpenEBS ZFS-LocalPV & Replicated StorageClasses, container workloads, and Vigilant Octo Waffle (VOW) GitOps platform.",
+    keys: ["k3s", "vow"]
   },
   {
     filename: "virt.yaml",
     title: "Axonwall Hypervisor, Virtual Machines (KVM/QEMU) & LXC Containers",
-    description: "Controls KVM virtual machines, Cloud-Init, LXC system containers, ISO images, PCIe VFIO / SR-IOV passthrough, VXLAN SDN zones, and deduplicated backup schedules.",
-    keys: ["virt"]
+    description: "Controls KVM virtual machines, Hosted Edge NGFW UKI, Cloud-Init, LXC system containers, ISO images, PCIe VFIO / SR-IOV passthrough, VXLAN SDN zones, and deduplicated backup schedules.",
+    keys: ["virt", "hostedEdge"]
   },
   {
     filename: "vigilante.yaml",
@@ -38865,9 +42327,49 @@ var AXONWALL_YAML_DOMAINS = [
   }
 ];
 var AXONWALL_YAML_FILENAMES = AXONWALL_YAML_DOMAINS.map((d) => d.filename);
+function buildHeaderComment(domain2) {
+  return [
+    `# =============================================================================`,
+    `# ${domain2.title}`,
+    `# File: /etc/axonwall/${domain2.filename}`,
+    `# =============================================================================`,
+    `# ${domain2.description}`,
+    `#`,
+    `# CLI Workflow:`,
+    `#   1. Edit this file by hand (e.g., vim /etc/axonwall/${domain2.filename})`,
+    `#   2. Validate syntax & schema:  axonwallctl validate`,
+    `#   3. View pending changes:      axonwallctl diff`,
+    `#   4. Apply to live system:      axonwallctl apply`,
+    `#`,
+    `# Bidirectional Sync: Any edits saved here automatically appear in the Web GUI,`,
+    `# and any changes saved in the Web GUI are written back to /etc/axonwall/*.yaml.`,
+    `# =============================================================================`,
+    ``
+  ].join("\n");
+}
+function serializeDesiredStateToYamlFiles(inputState) {
+  const state = DesiredStateSchema.parse(inputState);
+  const result = {};
+  for (const domain2 of AXONWALL_YAML_DOMAINS) {
+    const partialObj = {};
+    for (const key of domain2.keys) {
+      const value = state[key];
+      if (value !== void 0) {
+        partialObj[key] = value;
+      }
+    }
+    const yamlBody = (0, import_yaml3.stringify)(partialObj, {
+      indent: 2,
+      lineWidth: 120,
+      nullStr: "~"
+    });
+    result[domain2.filename] = `${buildHeaderComment(domain2)}${yamlBody}`;
+  }
+  return result;
+}
 
 // ../../packages/axonwall_lib/dist/cloudinit/index.js
-var import_yaml3 = __toESM(require_dist(), 1);
+var import_yaml4 = __toESM(require_dist(), 1);
 var FilesystemTypeSchema = external_exports.enum(["ext4", "xfs", "btrfs"]).default("ext4");
 var PartitionSlotSchema = external_exports.object({
   size_gb: external_exports.number().min(4).default(16),
@@ -38915,18 +42417,19 @@ var CloudInitZfsDatasetSchema = external_exports.object({
   compression: external_exports.string().default("lz4"),
   properties: external_exports.record(external_exports.string(), external_exports.string()).optional()
 });
+var SAFE_DEV_DISK_PATH = /^\/dev\/[a-zA-Z0-9/_-]+$/;
 var CloudInitZfsStorageSchema = external_exports.object({
   enabled: external_exports.boolean().default(false),
   pool_name: external_exports.string().default("tank"),
   allocate_system_disk_remainder: external_exports.boolean().default(true),
   system_disk_size_gb: external_exports.number().min(0).default(0),
-  extra_disks: external_exports.array(external_exports.string()).default([]),
+  extra_disks: external_exports.array(external_exports.string().regex(SAFE_DEV_DISK_PATH, "Invalid device disk path").refine((s) => !s.includes(".."), "Disk path cannot contain ..")).default([]),
   topology: external_exports.enum(["auto", "stripe", "mirror", "raidz1", "raidz2", "raidz3", "draid1", "draid2"]).default("auto"),
   datasets: external_exports.array(CloudInitZfsDatasetSchema).default([])
 });
 var CloudInitStorageSchema = external_exports.object({
   layout_mode: external_exports.enum(["standard_ab", "compact_ab", "single_root", "custom"]).default("standard_ab"),
-  target_disks: external_exports.array(external_exports.string()).min(1).default(["/dev/sda"]),
+  target_disks: external_exports.array(external_exports.string().regex(SAFE_DEV_DISK_PATH, "Invalid target disk device path").refine((s) => !s.includes(".."), "Disk path cannot contain ..")).min(1).default(["/dev/sda"]),
   system_raid: SystemRaidSchema.default(() => ({ enabled: false, level: "raid1" })),
   encryption: EncryptionSchema.default(() => ({
     enabled: false,
@@ -38985,9 +42488,13 @@ var AxonwallCloudConfigSchema = external_exports.object({
 var CloudInitUserSchema = external_exports.object({
   name: external_exports.string().regex(LINUX_USERNAME, "Invalid Linux username format"),
   gecos: external_exports.string().optional(),
-  sudo: external_exports.string().optional(),
+  sudo: external_exports.union([external_exports.string(), external_exports.boolean(), external_exports.array(external_exports.string())]).transform((v) => Array.isArray(v) ? v.join(", ") : typeof v === "boolean" ? v ? "ALL=(ALL) NOPASSWD:ALL" : void 0 : v).optional(),
+  groups: external_exports.union([external_exports.string(), external_exports.array(external_exports.string())]).optional(),
+  primary_group: external_exports.string().optional(),
   shell: external_exports.string().default("/usr/bin/zsh"),
   lock_passwd: external_exports.boolean().default(false),
+  plain_text_passwd: external_exports.string().optional(),
+  passwd: external_exports.string().optional(),
   ssh_authorized_keys: external_exports.array(external_exports.string().regex(OPENSSH_PUBKEY, "Invalid OpenSSH public key format")).default([])
 });
 var FullCloudInitSchema = external_exports.object({
@@ -38995,7 +42502,16 @@ var FullCloudInitSchema = external_exports.object({
   fqdn: external_exports.string().optional(),
   manage_etc_hosts: external_exports.boolean().optional(),
   timezone: external_exports.string().optional(),
-  users: external_exports.array(CloudInitUserSchema).optional(),
+  user: external_exports.string().optional(),
+  password: external_exports.string().optional(),
+  ssh_pwauth: external_exports.boolean().optional(),
+  ssh_authorized_keys: external_exports.array(external_exports.string()).optional(),
+  package_upgrade: external_exports.boolean().optional(),
+  chpasswd: external_exports.object({
+    expire: external_exports.boolean().optional(),
+    list: external_exports.union([external_exports.string(), external_exports.array(external_exports.string())]).optional()
+  }).optional(),
+  users: external_exports.preprocess((val) => Array.isArray(val) ? val.filter((item) => typeof item === "object" && item !== null) : val, external_exports.array(CloudInitUserSchema).optional()).optional(),
   packages: external_exports.array(external_exports.string()).optional(),
   runcmd: external_exports.array(external_exports.string()).optional(),
   growpart: external_exports.object({
@@ -39021,13 +42537,13 @@ var MCP_SCOPES = [
 ];
 var McpScopeSchema = external_exports.enum(MCP_SCOPES);
 var McpSettingsSchema = external_exports.object({
-  enabled: external_exports.boolean().default(true),
+  enabled: external_exports.boolean().default(false),
   disabledReason: external_exports.string().optional(),
   disabledAt: external_exports.string().optional(),
   disabledBy: external_exports.string().optional()
 });
 var McpConfigSchema = external_exports.object({
-  enabled: external_exports.boolean().default(true),
+  enabled: external_exports.boolean().default(false),
   disabledReason: external_exports.string().optional()
 });
 var McpPolicyLimitsSchema = external_exports.object({
@@ -39210,6 +42726,29 @@ function parseIpOrCidr(input2) {
   const slashIdx = raw.indexOf("/");
   const addrPart = slashIdx === -1 ? raw : raw.slice(0, slashIdx);
   const prefixPart = slashIdx === -1 ? null : raw.slice(slashIdx + 1);
+  const mappedDottedMatch = addrPart.match(/^(?:(?:0{1,4}:){0,5}:ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
+  if (mappedDottedMatch) {
+    const v4Addr = mappedDottedMatch[1];
+    const v4Val2 = parseIpv4ToUint32(v4Addr);
+    if (v4Val2 === null)
+      return null;
+    let v4Prefix = 32;
+    if (prefixPart !== null) {
+      if (!/^\d{1,3}$/.test(prefixPart))
+        return null;
+      const rawPrefix = Number(prefixPart);
+      if (rawPrefix < 0 || rawPrefix > 128)
+        return null;
+      v4Prefix = rawPrefix >= 96 ? rawPrefix - 96 : rawPrefix <= 32 ? rawPrefix : 0;
+    }
+    return {
+      family: 4,
+      address: v4Addr,
+      prefixLen: v4Prefix,
+      normalizedCidr: `${v4Addr}/${v4Prefix}`,
+      isSingleHost: v4Prefix === 32
+    };
+  }
   if (addrPart.includes(":")) {
     const v6Val = parseIpv6ToBigInt(addrPart);
     if (v6Val === null)
@@ -39221,6 +42760,18 @@ function parseIpOrCidr(input2) {
       prefixLen2 = Number(prefixPart);
       if (prefixLen2 < 0 || prefixLen2 > 128)
         return null;
+    }
+    if (v6Val >> 32n === 0xffffn) {
+      const v4Uint = Number(v6Val & 0xffffffffn) >>> 0;
+      const v4Addr = `${v4Uint >>> 24 & 255}.${v4Uint >>> 16 & 255}.${v4Uint >>> 8 & 255}.${v4Uint & 255}`;
+      const v4Prefix = prefixPart === null ? 32 : prefixLen2 >= 96 ? prefixLen2 - 96 : 0;
+      return {
+        family: 4,
+        address: v4Addr,
+        prefixLen: v4Prefix,
+        normalizedCidr: `${v4Addr}/${v4Prefix}`,
+        isSingleHost: v4Prefix === 32
+      };
     }
     return {
       family: 6,
@@ -39265,26 +42816,43 @@ function ipv4CidrOverlaps(cidrA, cidrB) {
   return (valA & mask) >>> 0 === (valB & mask) >>> 0;
 }
 function ipv6CidrOverlaps(cidrA, cidrB) {
-  const a = parseIpOrCidr(cidrA);
-  const b = parseIpOrCidr(cidrB);
-  if (!a || !b || a.family !== 6 || b.family !== 6)
-    return false;
-  const valA = parseIpv6ToBigInt(a.address);
-  const valB = parseIpv6ToBigInt(b.address);
-  if (valA === null || valB === null)
+  const parseRawV6 = (c) => {
+    const raw = c.trim();
+    const slashIdx = raw.indexOf("/");
+    const addrPart = slashIdx === -1 ? raw : raw.slice(0, slashIdx);
+    const prefixPart = slashIdx === -1 ? null : raw.slice(slashIdx + 1);
+    const val = parseIpv6ToBigInt(addrPart);
+    if (val === null)
+      return null;
+    let prefixLen = 128;
+    if (prefixPart !== null) {
+      if (!/^\d{1,3}$/.test(prefixPart))
+        return null;
+      prefixLen = Number(prefixPart);
+      if (prefixLen < 0 || prefixLen > 128)
+        return null;
+    }
+    return { val, prefixLen };
+  };
+  const a = parseRawV6(cidrA);
+  const b = parseRawV6(cidrB);
+  if (!a || !b)
     return false;
   const minPrefix = Math.min(a.prefixLen, b.prefixLen);
   if (minPrefix === 0)
     return true;
   const shift = BigInt(128 - minPrefix);
-  return valA >> shift === valB >> shift;
+  return a.val >> shift === b.val >> shift;
 }
 function cidrOverlaps(cidrA, cidrB) {
+  if (cidrA.includes(":") && cidrB.includes(":") && (cidrA.toLowerCase().includes("::ffff:0:0") || cidrB.toLowerCase().includes("::ffff:0:0"))) {
+    return ipv6CidrOverlaps(cidrA, cidrB);
+  }
   const a = parseIpOrCidr(cidrA);
   const b = parseIpOrCidr(cidrB);
   if (!a || !b || a.family !== b.family)
     return false;
-  return a.family === 4 ? ipv4CidrOverlaps(cidrA, cidrB) : ipv6CidrOverlaps(cidrA, cidrB);
+  return a.family === 4 ? ipv4CidrOverlaps(a.normalizedCidr, b.normalizedCidr) : ipv6CidrOverlaps(a.normalizedCidr, b.normalizedCidr);
 }
 function isIpInCidr(ip, cidr) {
   const cleanIp = ip.replace(/^::ffff:/i, "").trim();
@@ -39307,6 +42875,8 @@ var IMMUTABLE_PROTECTED_CIDRS_V6 = [
   // Unspecified
   "::1/128",
   // Loopback
+  "::ffff:0:0/96",
+  // IPv4-mapped IPv6 space
   "fe80::/10",
   // Link-local
   "ff00::/8"
@@ -39407,15 +42977,41 @@ function validateRedirectTargetAllowlist(targetDestination, allowedRedirectTarge
     };
   }
   const trimmed = targetDestination.trim();
+  if (!trimmed || /[;\r\n\s"'`$&|<>]/.test(trimmed)) {
+    return {
+      valid: false,
+      reason: `Malformed redirect target destination: '${targetDestination}'`
+    };
+  }
   let ipPart = trimmed;
+  let targetPort = null;
   if (trimmed.startsWith("[")) {
     const closeIdx = trimmed.indexOf("]");
     if (closeIdx === -1) {
       return { valid: false, reason: `Malformed IPv6 redirect target: '${trimmed}'` };
     }
     ipPart = trimmed.slice(1, closeIdx);
-  } else if (trimmed.split(":").length === 2) {
-    ipPart = trimmed.split(":")[0];
+    const suffix = trimmed.slice(closeIdx + 1);
+    if (suffix !== "") {
+      const m = suffix.match(/^:(\d{1,5})$/);
+      if (!m) {
+        return { valid: false, reason: `Invalid redirect target port suffix in '${trimmed}'` };
+      }
+      targetPort = Number(m[1]);
+      if (targetPort < 1 || targetPort > 65535) {
+        return { valid: false, reason: `Redirect target port ${targetPort} out of range (1-65535)` };
+      }
+    }
+  } else if (trimmed.includes(":") && !trimmed.includes("::") && trimmed.split(":").length === 2) {
+    const [hostStr, portStr] = trimmed.split(":");
+    ipPart = hostStr;
+    if (!/^\d{1,5}$/.test(portStr)) {
+      return { valid: false, reason: `Invalid redirect target port '${portStr}' in '${trimmed}'` };
+    }
+    targetPort = Number(portStr);
+    if (targetPort < 1 || targetPort > 65535) {
+      return { valid: false, reason: `Redirect target port ${targetPort} out of range (1-65535)` };
+    }
   }
   const parsedDest = parseIpOrCidr(ipPart);
   if (!parsedDest || !parsedDest.isSingleHost) {
@@ -39426,10 +43022,30 @@ function validateRedirectTargetAllowlist(targetDestination, allowedRedirectTarge
   }
   for (const allowed of allowedRedirectTargets) {
     const trimmedAllowed = allowed.trim();
+    if (!trimmedAllowed)
+      continue;
     if (trimmedAllowed === trimmed) {
       return { valid: true, normalizedTarget: trimmed };
     }
-    const allowedIpPart = trimmedAllowed.includes(":") && !trimmedAllowed.includes("::") ? trimmedAllowed.split(":")[0] : trimmedAllowed;
+    let allowedIpPart = trimmedAllowed;
+    let allowedPort = null;
+    if (trimmedAllowed.startsWith("[")) {
+      const closeIdx = trimmedAllowed.indexOf("]");
+      if (closeIdx === -1)
+        continue;
+      allowedIpPart = trimmedAllowed.slice(1, closeIdx);
+      const suffix = trimmedAllowed.slice(closeIdx + 1);
+      if (suffix.startsWith(":")) {
+        allowedPort = Number(suffix.slice(1));
+      }
+    } else if (trimmedAllowed.includes(":") && !trimmedAllowed.includes("::") && trimmedAllowed.split(":").length === 2) {
+      const [h, p] = trimmedAllowed.split(":");
+      allowedIpPart = h;
+      allowedPort = Number(p);
+    }
+    if (allowedPort !== null && targetPort !== allowedPort) {
+      continue;
+    }
     if (cidrOverlaps(parsedDest.address, allowedIpPart)) {
       return { valid: true, normalizedTarget: trimmed };
     }
@@ -39444,14 +43060,22 @@ function resolveMcpSettingsPath() {
     return process.env.AXONWALL_MCP_SETTINGS_PATH;
   }
   const primaryDir = "/var/lib/axonwall";
+  const primaryFile = path.join(primaryDir, "mcp-settings.json");
   try {
-    fs.mkdirSync(primaryDir, { recursive: true, mode: 448 });
+    if (fs.existsSync(primaryFile)) {
+      fs.accessSync(primaryFile, fs.constants.R_OK);
+      return primaryFile;
+    }
+    fs.mkdirSync(primaryDir, { recursive: true, mode: 509 });
     fs.accessSync(primaryDir, fs.constants.W_OK);
-    return path.join(primaryDir, "mcp-settings.json");
+    return primaryFile;
   } catch {
-    const fallbackDir = "/tmp/axonwall";
-    fs.mkdirSync(fallbackDir, { recursive: true, mode: 448 });
-    return path.join(fallbackDir, "mcp-settings.json");
+    for (const candidate of ["/var/lib/axonwall/etc-axonwall/mcp-settings.json", "/etc/axonwall/mcp-settings.json"]) {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    return primaryFile;
   }
 }
 function getMcpServerStatus(settingsPath) {
@@ -39466,7 +43090,12 @@ function getMcpServerStatus(settingsPath) {
   }
   if (envEnabled !== void 0) {
     const isEn = envEnabled.toLowerCase() === "true" || envEnabled === "1";
-    if (!isEn) {
+    if (isEn) {
+      return {
+        enabled: true,
+        source: "env"
+      };
+    } else {
       return {
         enabled: false,
         disabledReason: "Disabled unconditionally via AXONWALL_MCP_ENABLED=false environment variable",
@@ -39474,8 +43103,15 @@ function getMcpServerStatus(settingsPath) {
       };
     }
   }
-  const filePath = settingsPath || resolveMcpSettingsPath();
-  if (fs.existsSync(filePath)) {
+  const candidatePaths = settingsPath ? [settingsPath] : Array.from(/* @__PURE__ */ new Set([
+    resolveMcpSettingsPath(),
+    "/var/lib/axonwall/mcp-settings.json",
+    "/var/lib/axonwall/etc-axonwall/mcp-settings.json",
+    "/etc/axonwall/mcp-settings.json"
+  ]));
+  for (const filePath of candidatePaths) {
+    if (!fs.existsSync(filePath))
+      continue;
     try {
       const raw = fs.readFileSync(filePath, "utf8");
       const parsed = JSON.parse(raw);
@@ -39499,7 +43135,8 @@ function getMcpServerStatus(settingsPath) {
     }
   }
   return {
-    enabled: true,
+    enabled: false,
+    disabledReason: "Disabled by default; must be explicitly enabled via Web Console or AXONWALL_MCP_ENABLED=true",
     source: "default"
   };
 }
@@ -39524,6 +43161,35 @@ function assertSafeIdentifier(val, paramName) {
 var HEADSCALE_SOCKET_PATH = process.env.HEADSCALE_SOCKET_PATH || "/run/headscale/headscale.sock";
 var HEADSCALE_CONFIG_PATH = process.env.HEADSCALE_CONFIG_PATH || "/etc/headscale/config.yaml";
 var HEADSCALE_BIN = process.env.HEADSCALE_BIN || "/usr/sbin/headscale";
+function parseHeadscaleTimestamp(value) {
+  if (value === null || value === void 0) return void 0;
+  if (typeof value === "string") {
+    const ms = Date.parse(value);
+    return Number.isNaN(ms) ? void 0 : new Date(ms).toISOString();
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const ms = value > 1e12 ? value : value * 1e3;
+    return new Date(ms).toISOString();
+  }
+  if (typeof value === "object") {
+    const obj = value;
+    if (typeof obj.seconds === "number") {
+      return new Date(obj.seconds * 1e3).toISOString();
+    }
+    if (typeof obj.seconds === "string" && obj.seconds !== "") {
+      const s = Number(obj.seconds);
+      if (Number.isFinite(s)) return new Date(s * 1e3).toISOString();
+    }
+  }
+  return void 0;
+}
+function headscaleTimestamp(record2, ...keys) {
+  for (const key of keys) {
+    const parsed = parseHeadscaleTimestamp(record2?.[key]);
+    if (parsed !== void 0) return parsed;
+  }
+  return void 0;
+}
 function getHeadscaleBin() {
   if (fs2.existsSync(HEADSCALE_BIN)) return HEADSCALE_BIN;
   if (fs2.existsSync("/usr/local/bin/headscale")) return "/usr/local/bin/headscale";
@@ -39560,7 +43226,7 @@ async function listUsers() {
   return data.map((u) => ({
     id: u.id,
     name: u.name,
-    createdAt: u.created_at ? new Date((u.created_at.seconds || 0) * 1e3).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+    createdAt: headscaleTimestamp(u, "createdAt", "created_at") ?? (/* @__PURE__ */ new Date()).toISOString()
   }));
 }
 async function createUser(name) {
@@ -39569,12 +43235,12 @@ async function createUser(name) {
   return {
     id: data?.id,
     name: data?.name || safeName,
-    createdAt: data?.created_at ? new Date((data.created_at.seconds || 0) * 1e3).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+    createdAt: headscaleTimestamp(data, "createdAt", "created_at") ?? (/* @__PURE__ */ new Date()).toISOString()
   };
 }
 async function createPreAuthKey(user, reusable, ephemeral, expiration) {
   let userId = user;
-  if (typeof user === "string" && isNaN(Number(user))) {
+  if (typeof user === "string" && !/^\d+$/.test(user.trim())) {
     const safeUserName = assertSafeIdentifier(user, "User name");
     const users = await listUsers();
     const found = users.find((u) => u.name === safeUserName);
@@ -39589,12 +43255,17 @@ async function createPreAuthKey(user, reusable, ephemeral, expiration) {
   const args = ["preauthkeys", "create", "--user", String(safeUserId), "-o", "json"];
   if (reusable) args.push("--reusable");
   if (ephemeral) args.push("--ephemeral");
-  if (expiration) {
-    const ms = new Date(expiration).getTime() - Date.now();
-    if (ms > 0) {
-      const hours = Math.max(1, Math.round(ms / (1e3 * 60 * 60)));
-      args.push("--expiration", `${hours}h`);
+  if (expiration !== void 0 && expiration !== "") {
+    const parsedTime = new Date(expiration).getTime();
+    if (Number.isNaN(parsedTime)) {
+      throw new Error("Invalid expiration timestamp");
     }
+    const ms = parsedTime - Date.now();
+    if (ms <= 0) {
+      throw new Error("Expiration timestamp must be in the future");
+    }
+    const hours = Math.max(1, Math.round(ms / (1e3 * 60 * 60)));
+    args.push("--expiration", `${hours}h`);
   }
   const data = await runHeadscale(args);
   return {
@@ -39602,61 +43273,195 @@ async function createPreAuthKey(user, reusable, ephemeral, expiration) {
     key: data?.key,
     reusable: data?.reusable,
     ephemeral: data?.ephemeral,
-    expiration: data?.expiration ? new Date((data.expiration.seconds || 0) * 1e3).toISOString() : void 0,
+    expiration: headscaleTimestamp(data, "expiration"),
     user: data?.user || { id: safeUserId, name: String(user) }
   };
 }
 
 // src/mcp/authz.ts
 import * as crypto2 from "node:crypto";
+import * as fs4 from "node:fs";
+import * as path3 from "node:path";
+
+// src/mcp/lockfile.ts
 import * as fs3 from "node:fs";
 import * as path2 from "node:path";
+function acquireMcpLockFile(lockPath, timeoutMs = 1e4) {
+  const deadline = Date.now() + timeoutMs;
+  const staleThresholdMs = Math.min(Math.max(1e3, timeoutMs - 500), 1e4);
+  const waiter = new Int32Array(new SharedArrayBuffer(4));
+  const lockDir = path2.dirname(lockPath);
+  if (!fs3.existsSync(lockDir)) {
+    fs3.mkdirSync(lockDir, { recursive: true, mode: 509 });
+  }
+  for (; ; ) {
+    try {
+      const fd = fs3.openSync(lockPath, "wx", 432);
+      try {
+        fs3.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: (/* @__PURE__ */ new Date()).toISOString() }));
+      } catch {
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try {
+          fs3.closeSync(fd);
+        } catch {
+        }
+        try {
+          fs3.unlinkSync(lockPath);
+        } catch {
+        }
+      };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      let stale = false;
+      try {
+        const stat = fs3.statSync(lockPath);
+        stale = Date.now() - stat.mtimeMs > staleThresholdMs;
+        if (!stale && stat.size > 0) {
+          const raw = fs3.readFileSync(lockPath, "utf8");
+          const parsed = JSON.parse(raw);
+          if (typeof parsed?.pid === "number" && parsed.pid > 0 && parsed.pid !== process.pid) {
+            try {
+              process.kill(parsed.pid, 0);
+            } catch (killErr) {
+              if (killErr?.code === "ESRCH") {
+                stale = true;
+              }
+            }
+          }
+        }
+      } catch {
+      }
+      if (stale) {
+        try {
+          fs3.unlinkSync(lockPath);
+        } catch {
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`timed out waiting for lock ${lockPath} after ${timeoutMs}ms`);
+      }
+      Atomics.wait(waiter, 0, 0, 5);
+    }
+  }
+}
+
+// src/mcp/authz.ts
 var rateLimitBuckets = /* @__PURE__ */ new Map();
 function resolveMcpKeysPath() {
   if (process.env.AXONWALL_MCP_KEYS_PATH) {
     return process.env.AXONWALL_MCP_KEYS_PATH;
   }
   const primaryDir = "/var/lib/axonwall";
+  const primaryFile = path3.join(primaryDir, "mcp-keys.json");
   try {
-    fs3.mkdirSync(primaryDir, { recursive: true, mode: 448 });
-    fs3.accessSync(primaryDir, fs3.constants.W_OK);
-    return path2.join(primaryDir, "mcp-keys.json");
+    if (fs4.existsSync(primaryFile)) {
+      fs4.accessSync(primaryFile, fs4.constants.R_OK);
+      return primaryFile;
+    }
+    fs4.mkdirSync(primaryDir, { recursive: true, mode: 509 });
+    fs4.accessSync(primaryDir, fs4.constants.W_OK);
+    return primaryFile;
   } catch {
-    const fallbackDir = "/tmp/axonwall";
-    fs3.mkdirSync(fallbackDir, { recursive: true, mode: 448 });
-    return path2.join(fallbackDir, "mcp-keys.json");
+    for (const candidate of ["/var/lib/axonwall/etc-axonwall/mcp-keys.json", "/etc/axonwall/mcp-keys.json"]) {
+      if (fs4.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    return primaryFile;
   }
 }
 function loadMcpKeysInternal() {
-  const keysPath = resolveMcpKeysPath();
-  if (!fs3.existsSync(keysPath)) {
-    return [];
-  }
-  try {
-    const raw = fs3.readFileSync(keysPath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const valid = [];
-    for (const item of parsed) {
-      const res = McpApiKeySchema.safeParse(item);
-      if (res.success) {
-        valid.push(res.data);
+  const candidatePaths = process.env.AXONWALL_MCP_KEYS_PATH ? [process.env.AXONWALL_MCP_KEYS_PATH] : Array.from(
+    /* @__PURE__ */ new Set([
+      resolveMcpKeysPath(),
+      "/var/lib/axonwall/mcp-keys.json",
+      "/var/lib/axonwall/etc-axonwall/mcp-keys.json",
+      "/etc/axonwall/mcp-keys.json"
+    ])
+  );
+  for (const keysPath of candidatePaths) {
+    if (!fs4.existsSync(keysPath)) continue;
+    try {
+      const raw = fs4.readFileSync(keysPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) continue;
+      const valid = [];
+      for (const item of parsed) {
+        const res = McpApiKeySchema.safeParse(item);
+        if (res.success) {
+          valid.push(res.data);
+        }
       }
+      return valid;
+    } catch {
     }
-    return valid;
-  } catch {
-    return [];
   }
+  return [];
 }
 function saveMcpKeysInternal(keys) {
-  const keysPath = resolveMcpKeysPath();
-  fs3.mkdirSync(path2.dirname(keysPath), { recursive: true, mode: 448 });
-  const tmpPath = `${keysPath}.tmp.${process.pid}`;
-  fs3.writeFileSync(tmpPath, JSON.stringify(keys, null, 2), { mode: 384 });
-  fs3.renameSync(tmpPath, keysPath);
+  const serialized = JSON.stringify(keys, null, 2);
+  const targetPaths = process.env.AXONWALL_MCP_KEYS_PATH ? [process.env.AXONWALL_MCP_KEYS_PATH] : [
+    resolveMcpKeysPath(),
+    "/var/lib/axonwall/etc-axonwall/mcp-keys.json",
+    "/etc/axonwall/mcp-keys.json"
+  ];
+  for (const keysPath of Array.from(new Set(targetPaths))) {
+    try {
+      fs4.mkdirSync(path3.dirname(keysPath), { recursive: true, mode: 509 });
+      const tmpPath = `${keysPath}.tmp.${process.pid}.${crypto2.randomUUID()}`;
+      fs4.writeFileSync(tmpPath, serialized, { mode: 432 });
+      try {
+        fs4.chmodSync(tmpPath, 432);
+      } catch {
+      }
+      fs4.renameSync(tmpPath, keysPath);
+    } catch {
+      try {
+        fs4.writeFileSync(keysPath, serialized, { mode: 432 });
+        fs4.chmodSync(keysPath, 432);
+      } catch {
+      }
+    }
+  }
 }
 function hashMcpToken(rawToken) {
   return crypto2.createHash("sha256").update(rawToken.trim()).digest("hex");
+}
+function readLastUsedSidecar(keysPath) {
+  try {
+    const raw = fs4.readFileSync(`${keysPath}.lastused.json`, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+  }
+  return {};
+}
+function writeLastUsedSidecar(keysPath, keyId, entry) {
+  try {
+    const sidecarPath = `${keysPath}.lastused.json`;
+    const all = readLastUsedSidecar(keysPath);
+    all[keyId] = entry;
+    fs4.mkdirSync(path3.dirname(sidecarPath), { recursive: true, mode: 509 });
+    const tmpPath = `${sidecarPath}.tmp.${process.pid}.${crypto2.randomUUID()}`;
+    fs4.writeFileSync(tmpPath, JSON.stringify(all, null, 2), { mode: 432 });
+    fs4.renameSync(tmpPath, sidecarPath);
+  } catch {
+  }
+}
+function withMcpKeysLock(fn) {
+  const release = acquireMcpLockFile(`${resolveMcpKeysPath()}.lock`);
+  try {
+    return fn();
+  } finally {
+    release();
+  }
 }
 function createMcpApiKeyRecord(input2) {
   const shortId = crypto2.randomBytes(4).toString("hex");
@@ -39685,9 +43490,11 @@ function createMcpApiKeyRecord(input2) {
     expiresAt,
     createdBy: input2.createdBy ?? "admin"
   });
-  const existing = loadMcpKeysInternal();
-  existing.unshift(record2);
-  saveMcpKeysInternal(existing);
+  withMcpKeysLock(() => {
+    const existing = loadMcpKeysInternal();
+    existing.unshift(record2);
+    saveMcpKeysInternal(existing);
+  });
   const { secretHashSha256: _omitted, ...publicRecord } = record2;
   return {
     rawToken,
@@ -39695,16 +43502,26 @@ function createMcpApiKeyRecord(input2) {
   };
 }
 function listMcpApiKeys() {
-  return loadMcpKeysInternal().map(({ secretHashSha256: _omitted, ...pub }) => pub);
+  const sidecar = readLastUsedSidecar(resolveMcpKeysPath());
+  return loadMcpKeysInternal().map(({ secretHashSha256: _omitted, ...pub }) => {
+    const entry = sidecar[pub.id];
+    if (entry) {
+      return { ...pub, lastUsedAt: entry.lastUsedAt, lastUsedIp: entry.lastUsedIp };
+    }
+    return pub;
+  });
 }
 function revokeMcpApiKeyRecord(keyId) {
-  const keys = loadMcpKeysInternal();
-  const idx = keys.findIndex((k) => k.id === keyId);
-  if (idx === -1) return false;
-  keys.splice(idx, 1);
-  saveMcpKeysInternal(keys);
-  rateLimitBuckets.delete(keyId);
-  return true;
+  const revoked = withMcpKeysLock(() => {
+    const keys = loadMcpKeysInternal();
+    const idx = keys.findIndex((k) => k.id === keyId);
+    if (idx === -1) return false;
+    keys.splice(idx, 1);
+    saveMcpKeysInternal(keys);
+    return true;
+  });
+  if (revoked) rateLimitBuckets.delete(keyId);
+  return revoked;
 }
 function extractClientCertificateFingerprint(req) {
   if (!req) return null;
@@ -39827,9 +43644,10 @@ function authenticateMcpToken(rawToken, clientIp, req) {
     };
   }
   try {
-    matchedKey.lastUsedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    matchedKey.lastUsedAt = now;
     matchedKey.lastUsedIp = cleanIp;
-    saveMcpKeysInternal(keys);
+    writeLastUsedSidecar(resolveMcpKeysPath(), matchedKey.id, { lastUsedAt: now, lastUsedIp: cleanIp });
   } catch {
   }
   return {
@@ -39843,29 +43661,35 @@ function hasMcpScope(key, requiredScope) {
 }
 
 // src/mcp/server.ts
-import * as fs5 from "node:fs";
+import * as fs6 from "node:fs";
 import * as http from "node:http";
 import * as crypto4 from "node:crypto";
 
 // src/mcp/audit.ts
 import * as crypto3 from "node:crypto";
-import * as fs4 from "node:fs";
-import * as path3 from "node:path";
+import * as fs5 from "node:fs";
+import * as path4 from "node:path";
 var GENESIS_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
 function resolveMcpAuditPath() {
   if (process.env.AXONWALL_MCP_AUDIT_PATH) {
     return process.env.AXONWALL_MCP_AUDIT_PATH;
   }
-  const primaryDir = "/var/log/axonwall";
-  try {
-    fs4.mkdirSync(primaryDir, { recursive: true, mode: 448 });
-    fs4.accessSync(primaryDir, fs4.constants.W_OK);
-    return path3.join(primaryDir, "mcp-audit.jsonl");
-  } catch {
-    const fallbackDir = "/tmp/axonwall";
-    fs4.mkdirSync(fallbackDir, { recursive: true, mode: 448 });
-    return path3.join(fallbackDir, "mcp-audit.jsonl");
+  for (const dir of ["/var/lib/axonwall", "/var/log/axonwall"]) {
+    const file2 = path4.join(dir, "mcp-audit.jsonl");
+    try {
+      if (fs5.existsSync(file2)) {
+        fs5.accessSync(file2, fs5.constants.W_OK);
+        return file2;
+      }
+      fs5.mkdirSync(dir, { recursive: true, mode: 509 });
+      fs5.accessSync(dir, fs5.constants.W_OK);
+      return file2;
+    } catch {
+    }
   }
+  const fallbackDir = "/tmp/axonwall";
+  fs5.mkdirSync(fallbackDir, { recursive: true, mode: 509 });
+  return path4.join(fallbackDir, "mcp-audit.jsonl");
 }
 function computeEntryHash(entryWithoutHash) {
   const canonical = JSON.stringify({
@@ -39888,8 +43712,8 @@ function computeEntryHash(entryWithoutHash) {
 }
 function getLastHash(auditPath) {
   try {
-    if (!fs4.existsSync(auditPath)) return GENESIS_HASH;
-    const content = fs4.readFileSync(auditPath, "utf8").trim();
+    if (!fs5.existsSync(auditPath)) return GENESIS_HASH;
+    const content = fs5.readFileSync(auditPath, "utf8").trim();
     if (!content) return GENESIS_HASH;
     const lines = content.split("\n");
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -39902,9 +43726,7 @@ function getLastHash(auditPath) {
   }
   return GENESIS_HASH;
 }
-function recordMcpAuditEntry(input2) {
-  const auditPath = resolveMcpAuditPath();
-  const prevHash = getLastHash(auditPath);
+function buildAuditEntry(input2, prevHash) {
   const partial2 = {
     id: `mcp_aud_${crypto3.randomBytes(6).toString("hex")}`,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -39922,24 +43744,43 @@ function recordMcpAuditEntry(input2) {
     prevHash
   };
   const entryHash = computeEntryHash(partial2);
-  const fullEntry = {
+  return {
     ...partial2,
     entryHash
   };
+}
+function recordMcpAuditEntry(input2) {
+  const auditPath = resolveMcpAuditPath();
+  let release = null;
   try {
-    fs4.mkdirSync(path3.dirname(auditPath), { recursive: true, mode: 448 });
-    fs4.appendFileSync(auditPath, JSON.stringify(fullEntry) + "\n", { mode: 384 });
+    release = acquireMcpLockFile(`${auditPath}.lock`);
   } catch (err) {
-    console.error("[MCP Audit] Failed to append audit entry:", err);
+    console.error("[MCP Audit] Failed to acquire audit lock; entry not recorded:", err);
+    return buildAuditEntry(input2, getLastHash(auditPath));
   }
-  return fullEntry;
+  try {
+    const fullEntry = buildAuditEntry(input2, getLastHash(auditPath));
+    try {
+      fs5.mkdirSync(path4.dirname(auditPath), { recursive: true, mode: 509 });
+      fs5.appendFileSync(auditPath, JSON.stringify(fullEntry) + "\n", { mode: 432 });
+      try {
+        fs5.chmodSync(auditPath, 432);
+      } catch {
+      }
+    } catch (err) {
+      console.error("[MCP Audit] Failed to append audit entry:", err);
+    }
+    return fullEntry;
+  } finally {
+    release();
+  }
 }
 function verifyMcpAuditChain() {
   const auditPath = resolveMcpAuditPath();
-  if (!fs4.existsSync(auditPath)) {
+  if (!fs5.existsSync(auditPath)) {
     return { valid: true, totalEntries: 0, headHash: GENESIS_HASH };
   }
-  const raw = fs4.readFileSync(auditPath, "utf8").trim();
+  const raw = fs5.readFileSync(auditPath, "utf8").trim();
   if (!raw) {
     return { valid: true, totalEntries: 0, headHash: GENESIS_HASH };
   }
@@ -39986,10 +43827,10 @@ function verifyMcpAuditChain() {
 function queryMcpAuditEntries(limit = 100) {
   const auditPath = resolveMcpAuditPath();
   const integrity = verifyMcpAuditChain();
-  if (!fs4.existsSync(auditPath)) {
+  if (!fs5.existsSync(auditPath)) {
     return { entries: [], integrity };
   }
-  const raw = fs4.readFileSync(auditPath, "utf8").trim();
+  const raw = fs5.readFileSync(auditPath, "utf8").trim();
   if (!raw) {
     return { entries: [], integrity };
   }
@@ -40018,8 +43859,8 @@ function readAgentToken() {
   }
   for (const p of AGENT_TOKEN_PATHS) {
     try {
-      if (fs5.existsSync(p)) {
-        const tok = fs5.readFileSync(p, "utf8").trim();
+      if (fs6.existsSync(p)) {
+        const tok = fs6.readFileSync(p, "utf8").trim();
         if (tok) return tok;
       }
     } catch {
@@ -40028,7 +43869,7 @@ function readAgentToken() {
   return "";
 }
 async function callAxonwalldApi(method, pathUrl, body, timeoutMs = 15e3) {
-  if (!fs5.existsSync(AGENT_SOCKET_PATH)) {
+  if (!fs6.existsSync(AGENT_SOCKET_PATH)) {
     return {
       ok: false,
       status: 503,
@@ -40095,11 +43936,10 @@ function loadLocalDesiredState() {
   const candidates = ["/etc/axonwall/state.json", "/var/lib/axonwall/state.json"];
   for (const p of candidates) {
     try {
-      if (fs5.existsSync(p)) {
-        const raw = JSON.parse(fs5.readFileSync(p, "utf8"));
+      if (fs6.existsSync(p)) {
+        const raw = JSON.parse(fs6.readFileSync(p, "utf8"));
         const parsed = DesiredStateSchema.safeParse(raw);
         if (parsed.success) return parsed.data;
-        return raw;
       }
     } catch {
     }
@@ -40475,8 +44315,8 @@ async function handleMcpReadResource(uri, env) {
     case "axonwall://telemetry/alerts/suricata": {
       const alerts = [];
       try {
-        if (fs5.existsSync("/var/log/suricata/eve.json")) {
-          const lines = fs5.readFileSync("/var/log/suricata/eve.json", "utf8").trim().split("\n");
+        if (fs6.existsSync("/var/log/suricata/eve.json")) {
+          const lines = fs6.readFileSync("/var/log/suricata/eve.json", "utf8").trim().split("\n");
           for (const line of lines.slice(-50).reverse()) {
             try {
               alerts.push(JSON.parse(line));
@@ -40535,6 +44375,16 @@ async function handleMcpReadResource(uri, env) {
     default:
       throw new Error(`Unknown MCP resource URI: ${uri}`);
   }
+  recordMcpAuditEntry({
+    keyId: env.key.id,
+    keyName: env.key.name,
+    agentType: env.key.agentType,
+    clientIp: env.clientIp,
+    toolName: `resource:${uri}`,
+    requiredScope: "mcp:telemetry:read",
+    decision: "allowed",
+    paramsSummary: { uri }
+  });
   return {
     contents: [
       {
@@ -40612,8 +44462,8 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
       const sigFilter = typeof args.signatureContains === "string" ? args.signatureContains.toLowerCase() : "";
       const matchingAlerts = [];
       try {
-        if (fs5.existsSync("/var/log/suricata/eve.json")) {
-          const lines = fs5.readFileSync("/var/log/suricata/eve.json", "utf8").trim().split("\n");
+        if (fs6.existsSync("/var/log/suricata/eve.json")) {
+          const lines = fs6.readFileSync("/var/log/suricata/eve.json", "utf8").trim().split("\n");
           for (let i = lines.length - 1; i >= 0 && matchingAlerts.length < limit; i--) {
             const line = lines[i];
             if (!line) continue;
@@ -40740,21 +44590,10 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
         keyId: env.key.id,
         keyName: env.key.name
       });
-      if (!daemonRes.ok && daemonRes.status !== 503) {
+      if (!daemonRes.ok || !daemonRes.data?.lease?.id) {
         return deny("mcp:traffic:blackhole", daemonRes.data?.error || "Daemon rejected blackhole request", req.audit);
       }
-      const lease = daemonRes.ok ? daemonRes.data.lease : {
-        id: `mcp_lease_${crypto4.randomBytes(6).toString("hex")}`,
-        kind: "blackhole",
-        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-        expiresAt: new Date(Date.now() + boundedTtl * 1e3).toISOString(),
-        ttlSeconds: boundedTtl,
-        createdByKeyId: env.key.id,
-        createdByKeyName: env.key.name,
-        targetSummary: `Blackhole ${targetCheck.normalizedTarget} (${req.mode}, ${req.direction})`,
-        parameters: { ...req, target: targetCheck.normalizedTarget, ttlSeconds: boundedTtl },
-        audit: req.audit
-      };
+      const lease = daemonRes.data.lease;
       let fleetPropagatedCount = 0;
       if (req.propagateToFleet && env.onFleetBroadcastBlock && targetCheck.normalizedTarget) {
         fleetPropagatedCount = env.onFleetBroadcastBlock(
@@ -40831,21 +44670,10 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
         keyId: env.key.id,
         keyName: env.key.name
       });
-      if (!daemonRes.ok && daemonRes.status !== 503) {
+      if (!daemonRes.ok || !daemonRes.data?.lease?.id) {
         return deny("mcp:traffic:shape", daemonRes.data?.error || "Daemon rejected traffic shaping request", req.audit);
       }
-      const lease = daemonRes.ok ? daemonRes.data.lease : {
-        id: `mcp_lease_${crypto4.randomBytes(6).toString("hex")}`,
-        kind: "shape",
-        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-        expiresAt: new Date(Date.now() + boundedTtl * 1e3).toISOString(),
-        ttlSeconds: boundedTtl,
-        createdByKeyId: env.key.id,
-        createdByKeyName: env.key.name,
-        targetSummary: `Throttle ${targetCheck.normalizedTarget} to ${req.rateKbps} kbps`,
-        parameters: { ...req, target: targetCheck.normalizedTarget, ttlSeconds: boundedTtl },
-        audit: req.audit
-      };
+      const lease = daemonRes.data.lease;
       const auditEntry = recordMcpAuditEntry({
         keyId: env.key.id,
         keyName: env.key.name,
@@ -40893,12 +44721,23 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
       if (!sourceCheck.valid) {
         return deny("mcp:traffic:redirect", sourceCheck.reason || "Source rejected by safety guard", req.audit);
       }
+      if (req.originalDstIp) {
+        const origDstCheck = validateMcpTarget(req.originalDstIp, ctx, { port: req.originalDstPort });
+        if (!origDstCheck.valid) {
+          return deny("mcp:traffic:redirect", origDstCheck.reason || "originalDstIp rejected by safety guard", req.audit);
+        }
+      }
       const destCheck = validateRedirectTargetAllowlist(
         req.targetDestination,
         env.key.policyLimits.allowedRedirectTargets
       );
       if (!destCheck.valid) {
         return deny("mcp:traffic:redirect", destCheck.reason || "Redirect destination not in allowlist", req.audit);
+      }
+      const rawRedirectHost = (destCheck.normalizedTarget || req.targetDestination).replace(/^\[([^\]]+)\](?::\d+)?$/, "$1").replace(/:\d+$/, "");
+      const redirectSafetyCheck = validateMcpTarget(rawRedirectHost, ctx);
+      if (!redirectSafetyCheck.valid) {
+        return deny("mcp:traffic:redirect", redirectSafetyCheck.reason || "Redirect target rejected by safety guard", req.audit);
       }
       const boundedTtl = Math.min(req.ttlSeconds, env.key.policyLimits.maxTtlSeconds);
       const daemonRes = await callAxonwalldApi("POST", "/v1/mcp/redirect", {
@@ -40912,21 +44751,10 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
         keyId: env.key.id,
         keyName: env.key.name
       });
-      if (!daemonRes.ok && daemonRes.status !== 503) {
+      if (!daemonRes.ok || !daemonRes.data?.lease?.id) {
         return deny("mcp:traffic:redirect", daemonRes.data?.error || "Daemon rejected redirect request", req.audit);
       }
-      const lease = daemonRes.ok ? daemonRes.data.lease : {
-        id: `mcp_lease_${crypto4.randomBytes(6).toString("hex")}`,
-        kind: "redirect",
-        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-        expiresAt: new Date(Date.now() + boundedTtl * 1e3).toISOString(),
-        ttlSeconds: boundedTtl,
-        createdByKeyId: env.key.id,
-        createdByKeyName: env.key.name,
-        targetSummary: `Redirect ${sourceCheck.normalizedTarget} -> ${destCheck.normalizedTarget} (${req.redirectType})`,
-        parameters: { ...req, source: sourceCheck.normalizedTarget, ttlSeconds: boundedTtl },
-        audit: req.audit
-      };
+      const lease = daemonRes.data.lease;
       const auditEntry = recordMcpAuditEntry({
         keyId: env.key.id,
         keyName: env.key.name,
@@ -40961,31 +44789,52 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
       const req = parsed.data;
       const scopeErr = requireScope("mcp:traffic:redirect", req.audit);
       if (scopeErr) return scopeErr;
-      if (req.domain.endsWith(".axonwall.local") || req.domain === "localhost") {
+      const { ctx, activeLeasesCount } = await buildGuardContext(env.key, env.clientIp);
+      if (activeLeasesCount >= env.key.policyLimits.maxActiveLeases) {
+        return deny(
+          "mcp:traffic:redirect",
+          `Maximum active tactical leases (${env.key.policyLimits.maxActiveLeases}) reached for key '${env.key.name}'`,
+          req.audit
+        );
+      }
+      const normDomain = req.domain.trim().toLowerCase().replace(/\.+$/, "");
+      const localState = loadLocalDesiredState();
+      const sysDomain = localState?.system?.domain?.trim().toLowerCase().replace(/\.+$/, "");
+      if (normDomain === "localhost" || normDomain.endsWith(".localhost") || normDomain === "axonwall.local" || normDomain.endsWith(".axonwall.local") || normDomain === "home.arpa" || normDomain.endsWith(".home.arpa") || sysDomain && (normDomain === sysDomain || normDomain.endsWith(`.${sysDomain}`))) {
         return deny("mcp:traffic:redirect", `Cannot sinkhole internal appliance domain '${req.domain}'`, req.audit);
+      }
+      const cleanSinkholeIp = req.sinkholeIp.trim();
+      const isNullSinkhole = cleanSinkholeIp === "0.0.0.0" || cleanSinkholeIp === "::" || cleanSinkholeIp === "127.0.0.1";
+      if (!isNullSinkhole) {
+        const allowCheck = validateRedirectTargetAllowlist(
+          cleanSinkholeIp,
+          env.key.policyLimits.allowedRedirectTargets
+        );
+        if (!allowCheck.valid) {
+          return deny(
+            "mcp:traffic:redirect",
+            allowCheck.reason || `Custom sinkholeIp '${cleanSinkholeIp}' must be in allowedRedirectTargets`,
+            req.audit
+          );
+        }
+        const targetCheck = validateMcpTarget(cleanSinkholeIp, ctx);
+        if (!targetCheck.valid) {
+          return deny("mcp:traffic:redirect", targetCheck.reason || "Sinkhole IP rejected by safety guard", req.audit);
+        }
       }
       const boundedTtl = Math.min(req.ttlSeconds, env.key.policyLimits.maxTtlSeconds);
       const daemonRes = await callAxonwalldApi("POST", "/v1/mcp/sinkhole-dns", {
         ...req,
+        domain: normDomain,
+        sinkholeIp: cleanSinkholeIp,
         ttlSeconds: boundedTtl,
         keyId: env.key.id,
         keyName: env.key.name
       });
-      if (!daemonRes.ok && daemonRes.status !== 503) {
+      if (!daemonRes.ok || !daemonRes.data?.lease?.id) {
         return deny("mcp:traffic:redirect", daemonRes.data?.error || "Daemon rejected DNS sinkhole request", req.audit);
       }
-      const lease = daemonRes.ok ? daemonRes.data.lease : {
-        id: `mcp_lease_${crypto4.randomBytes(6).toString("hex")}`,
-        kind: "dns_sinkhole",
-        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-        expiresAt: new Date(Date.now() + boundedTtl * 1e3).toISOString(),
-        ttlSeconds: boundedTtl,
-        createdByKeyId: env.key.id,
-        createdByKeyName: env.key.name,
-        targetSummary: `DNS Sinkhole ${req.domain} -> ${req.sinkholeIp}`,
-        parameters: { ...req, ttlSeconds: boundedTtl },
-        audit: req.audit
-      };
+      const lease = daemonRes.data.lease;
       const auditEntry = recordMcpAuditEntry({
         keyId: env.key.id,
         keyName: env.key.name,
@@ -40995,8 +44844,8 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
         requiredScope: "mcp:traffic:redirect",
         decision: "allowed",
         paramsSummary: {
-          domain: req.domain,
-          sinkholeIp: req.sinkholeIp,
+          domain: normDomain,
+          sinkholeIp: cleanSinkholeIp,
           ttlSeconds: boundedTtl
         },
         auditMetadata: req.audit,
@@ -41021,7 +44870,20 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
       if (!leaseId) {
         return deny("mcp:traffic:*", "leaseId is required");
       }
+      const leasesRes = await callAxonwalldApi("GET", "/v1/mcp/leases");
+      if (leasesRes.ok && Array.isArray(leasesRes.data?.leases)) {
+        const targetLease = leasesRes.data.leases.find((l) => l.id === leaseId);
+        if (targetLease?.kind && !hasMcpScope(env.key, "mcp:firewall:write")) {
+          const requiredForKind = targetLease.kind === "blackhole" ? "mcp:traffic:blackhole" : targetLease.kind === "shape" ? "mcp:traffic:shape" : targetLease.kind === "redirect" || targetLease.kind === "dns_sinkhole" ? "mcp:traffic:redirect" : null;
+          if (requiredForKind && !hasMcpScope(env.key, requiredForKind)) {
+            return deny(requiredForKind, `MCP key lacks required scope '${requiredForKind}' to revert ${targetLease.kind} lease '${leaseId}'`);
+          }
+        }
+      }
       const daemonRes = await callAxonwalldApi("POST", "/v1/mcp/revert", { leaseId });
+      if (!daemonRes.ok) {
+        return deny("mcp:traffic:*", daemonRes.data?.error || `Failed to revert lease '${leaseId}'`);
+      }
       recordMcpAuditEntry({
         keyId: env.key.id,
         keyName: env.key.name,
@@ -41038,7 +44900,7 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
           {
             type: "text",
             text: JSON.stringify(
-              daemonRes.ok ? daemonRes.data : { success: true, leaseId, note: daemonRes.data?.error },
+              daemonRes.data,
               null,
               2
             )
@@ -41047,19 +44909,24 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
       };
     }
     case "mcp_emergency_clear_all": {
-      const hasAnyWriteScope = hasMcpScope(env.key, "mcp:traffic:blackhole") || hasMcpScope(env.key, "mcp:traffic:shape") || hasMcpScope(env.key, "mcp:traffic:redirect") || hasMcpScope(env.key, "mcp:firewall:write");
-      if (!hasAnyWriteScope) {
-        return deny("mcp:traffic:*", "MCP key lacks any traffic control write scope to flush leases");
+      if (!hasMcpScope(env.key, "mcp:firewall:apply")) {
+        return deny("mcp:firewall:apply", "Authorization denied: 'mcp_emergency_clear_all' requires scope 'mcp:firewall:apply'");
       }
       const reason = typeof args.reason === "string" ? args.reason.trim() : "Emergency flush via MCP";
       const daemonRes = await callAxonwalldApi("POST", "/v1/mcp/flush", {});
+      if (!daemonRes.ok) {
+        return deny(
+          "mcp:firewall:apply",
+          daemonRes.data?.error || "Daemon unavailable: emergency clear-all was not applied; tactical leases are still active"
+        );
+      }
       recordMcpAuditEntry({
         keyId: env.key.id,
         keyName: env.key.name,
         agentType: env.key.agentType,
         clientIp: env.clientIp,
         toolName,
-        requiredScope: "mcp:traffic:*",
+        requiredScope: "mcp:firewall:apply",
         decision: "allowed",
         paramsSummary: { reason }
       });
@@ -41070,7 +44937,7 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
             text: JSON.stringify(
               {
                 success: true,
-                clearedCount: daemonRes.ok ? daemonRes.data?.clearedCount ?? 0 : 0,
+                clearedCount: daemonRes.data?.clearedCount ?? 0,
                 reason
               },
               null,
@@ -41092,46 +44959,206 @@ async function handleMcpCallTool(toolName, rawArgs, env) {
         const applyErr = requireScope("mcp:firewall:apply", req.audit);
         if (applyErr) return applyErr;
       }
-      const { ctx } = await buildGuardContext(env.key, env.clientIp);
-      if (req.rule.action === "block" || req.rule.action === "reject") {
-        if (req.rule.source && req.rule.source !== "any" && !req.rule.source.startsWith("$")) {
-          const srcCheck = validateMcpTarget(req.rule.source, ctx);
-          if (!srcCheck.valid) {
-            return deny("mcp:firewall:write", `Rule source rejected by guard: ${srcCheck.reason}`, req.audit);
-          }
-        }
-        if (req.rule.destinationPort && /^\d+$/.test(req.rule.destinationPort)) {
-          const portNum = Number(req.rule.destinationPort);
-          if ((ctx.antiLockoutPorts ?? [2966, 22, 9876]).includes(portNum)) {
-            return deny(
-              "mcp:firewall:write",
-              `Blocking anti-lockout port ${portNum} is prohibited`,
-              req.audit
-            );
-          }
-        }
-      }
       const state = loadLocalDesiredState();
       if (!state) {
         return deny("mcp:firewall:write", "DesiredState file (/etc/axonwall/state.json) not found on appliance", req.audit);
       }
-      state.rules.push(req.rule);
-      try {
-        fs5.writeFileSync("/etc/axonwall/state.json", JSON.stringify(state, null, 2), { mode: 384 });
-      } catch {
+      const { ctx } = await buildGuardContext(env.key, env.clientIp);
+      const checkEndpoint = (endpointVal, label, disallowWildcard) => {
+        if (!endpointVal || endpointVal === "any") {
+          if (disallowWildcard) {
+            return `Wildcard '${endpointVal || "any"}' ${label} on ${req.rule.action} rule exceeds blast-radius policy and is prohibited via MCP`;
+          }
+          return null;
+        }
+        if (endpointVal === "self" || endpointVal === "wan_ip") {
+          if (req.rule.action === "block" || req.rule.action === "reject") {
+            return `Targeting appliance endpoint '${endpointVal}' in ${label} on ${req.rule.action} rule is prohibited by anti-lockout guard`;
+          }
+          return null;
+        }
+        if (endpointVal === "lan_net") {
+          if (req.rule.action === "block" || req.rule.action === "reject") {
+            return `Targeting entire '${endpointVal}' in ${label} on ${req.rule.action} rule is prohibited by anti-lockout guard`;
+          }
+          return null;
+        }
+        if (endpointVal.startsWith("$")) {
+          const aliasName = endpointVal.slice(1);
+          const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName);
+          if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
+            return `Referenced alias '${endpointVal}' in ${label} does not exist or has no entries`;
+          }
+          for (const entry of aliasObj.entries) {
+            if (req.rule.action === "block" || req.rule.action === "reject") {
+              const entryCheck = validateMcpTarget(entry, ctx);
+              if (!entryCheck.valid) {
+                return `Alias '${endpointVal}' entry '${entry}' in ${label} rejected by guard: ${entryCheck.reason}`;
+              }
+            }
+          }
+          return null;
+        }
+        if (req.rule.action === "block" || req.rule.action === "reject") {
+          const directCheck = validateMcpTarget(endpointVal, ctx);
+          if (!directCheck.valid) {
+            return `Rule ${label} rejected by guard: ${directCheck.reason}`;
+          }
+        }
+        return null;
+      };
+      const isBlockOrReject = req.rule.action === "block" || req.rule.action === "reject";
+      if (!isBlockOrReject) {
+        const srcErr = checkEndpoint(req.rule.source, "source", false);
+        if (srcErr) return deny("mcp:firewall:write", srcErr, req.audit);
+        const dstErr = checkEndpoint(req.rule.destination, "destination", false);
+        if (dstErr) return deny("mcp:firewall:write", dstErr, req.audit);
+        const ruleIface = (req.rule.interface || "any").toLowerCase();
+        const isWanOrAny = ruleIface === "wan" || ruleIface === "any";
+        const rawPassDport = (req.rule.destinationPort || "").trim();
+        if (isWanOrAny && (!req.rule.source || req.rule.source === "any") && (!req.rule.destination || req.rule.destination === "any" || req.rule.destination === "self" || req.rule.destination === "wan_ip") && (!rawPassDport || rawPassDport === "any")) {
+          return deny(
+            "mcp:firewall:write",
+            `Unscoped wildcard pass rule on '${ruleIface}' is prohibited via MCP`,
+            req.audit
+          );
+        }
       }
+      if (isBlockOrReject) {
+        const srcErr = checkEndpoint(req.rule.source, "source", true);
+        if (srcErr) return deny("mcp:firewall:write", srcErr, req.audit);
+        if (req.rule.destination && req.rule.destination !== "any") {
+          const dstErr = checkEndpoint(req.rule.destination, "destination", false);
+          if (dstErr) return deny("mcp:firewall:write", dstErr, req.audit);
+        }
+        const protectedTcpPorts = ctx.antiLockoutPorts ?? [2966, 22, 9876];
+        const protectedUdpPorts = [53, 67, 68, 51820];
+        const rawDport = (req.rule.destinationPort || "").trim();
+        const affectsTcp = req.rule.protocol === "any" || req.rule.protocol === "tcp" || req.rule.protocol === "tcp_udp";
+        const affectsUdp = req.rule.protocol === "any" || req.rule.protocol === "udp" || req.rule.protocol === "tcp_udp";
+        const protectedPorts = Array.from(
+          /* @__PURE__ */ new Set([
+            ...affectsTcp ? protectedTcpPorts : [],
+            ...affectsUdp ? protectedUdpPorts : []
+          ])
+        );
+        if ((affectsTcp || affectsUdp) && (!rawDport || rawDport === "any")) {
+          return deny(
+            "mcp:firewall:write",
+            `Wildcard/empty destinationPort on ${req.rule.action} rule covers protected ports (${protectedPorts.join(", ")})`,
+            req.audit
+          );
+        }
+        const validatePortToken = (part) => {
+          if (/^\d+$/.test(part)) {
+            const portNum = Number(part);
+            if (portNum < 1 || portNum > 65535) {
+              return `Invalid destinationPort '${part}'`;
+            }
+            if (protectedPorts.includes(portNum)) {
+              return `Blocking protected port ${portNum} is prohibited`;
+            }
+            return null;
+          }
+          const rangeMatch = part.match(/^(\d+)\s*[-:]\s*(\d+)$/);
+          if (rangeMatch) {
+            const start = Math.min(Number(rangeMatch[1]), Number(rangeMatch[2]));
+            const end = Math.max(Number(rangeMatch[1]), Number(rangeMatch[2]));
+            if (start < 1 || end > 65535) {
+              return `Invalid port range '${part}'`;
+            }
+            const hit = protectedPorts.find((p) => p >= start && p <= end);
+            if (hit !== void 0) {
+              return `Port range ${part} overlaps protected port ${hit}`;
+            }
+            return null;
+          }
+          return `Invalid or unresolvable destinationPort token '${part}'`;
+        };
+        if (rawDport && rawDport !== "any") {
+          if (rawDport.startsWith("$")) {
+            const aliasName = rawDport.slice(1);
+            const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName && a.type === "port");
+            if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
+              return deny(
+                "mcp:firewall:write",
+                `Referenced port alias '${rawDport}' in destinationPort does not exist or has no entries`,
+                req.audit
+              );
+            }
+            for (const entry of aliasObj.entries) {
+              const portErr = validatePortToken(entry.trim());
+              if (portErr) return deny("mcp:firewall:write", portErr, req.audit);
+            }
+          } else {
+            for (const part of rawDport.split(",").map((s) => s.trim()).filter(Boolean)) {
+              const portErr = validatePortToken(part);
+              if (portErr) return deny("mcp:firewall:write", portErr, req.audit);
+            }
+          }
+        }
+      }
+      const previousRules = [...state.rules];
+      if (isBlockOrReject) {
+        const firstPassIdx = state.rules.findIndex((r) => r.action === "pass");
+        if (firstPassIdx !== -1) {
+          state.rules.splice(firstPassIdx, 0, req.rule);
+        } else {
+          state.rules.push(req.rule);
+        }
+      } else {
+        state.rules.push(req.rule);
+      }
+      const persistDesiredState = (targetState) => {
+        try {
+          fs6.writeFileSync("/etc/axonwall/state.json", JSON.stringify(targetState, null, 2), { mode: 384 });
+        } catch {
+        }
+        try {
+          fs6.writeFileSync("/var/lib/axonwall/state.json", JSON.stringify(targetState, null, 2), { mode: 384 });
+        } catch {
+        }
+        try {
+          const yamlFiles = serializeDesiredStateToYamlFiles(targetState);
+          for (const dir of ["/etc/axonwall", "/var/lib/axonwall/etc-axonwall"]) {
+            if (fs6.existsSync(dir)) {
+              for (const [fn, content] of Object.entries(yamlFiles)) {
+                fs6.writeFileSync(`${dir}/${fn}`, content, { mode: 432 });
+              }
+            }
+          }
+        } catch {
+        }
+      };
+      persistDesiredState(state);
       let applyStatus = "staged_only";
       if (req.applyImmediately) {
         const compiled = compileNftables(state);
+        const hashInput = JSON.stringify({
+          nftScript: compiled.nftScript,
+          files: [...compiled.files].sort((a, b) => a.path.localeCompare(b.path)).map((f) => ({ path: f.path, content: f.content, fileMode: f.fileMode })),
+          reloadServices: [...compiled.reloadServices].sort()
+        });
         const applyRes = await callAxonwalldApi("POST", "/v1/apply", {
-          jobId: `mcp_apply_${Date.now()}`,
-          bundleHash: crypto4.createHash("sha256").update(compiled.nftScript).digest("hex"),
-          nftablesRuleset: compiled.nftScript,
+          nftScript: compiled.nftScript,
+          confirmTimeoutSeconds: req.confirmTimeoutSeconds,
           files: compiled.files,
+          jobId: `mcp_apply_${Date.now()}`,
+          bundleHash: crypto4.createHash("sha256").update(hashInput).digest("hex"),
+          nftablesRuleset: compiled.nftScript,
           reloadServices: compiled.reloadServices,
           commitConfirmTimeoutSec: req.confirmTimeoutSeconds
         });
-        applyStatus = applyRes.ok ? `applied_with_commit_confirm_${req.confirmTimeoutSeconds}s` : `apply_error: ${applyRes.data?.error}`;
+        if (!applyRes.ok) {
+          state.rules = previousRules;
+          persistDesiredState(state);
+          return deny(
+            "mcp:firewall:apply",
+            applyRes.data?.error || "Daemon rejected ruleset apply; rolled back staged rule",
+            req.audit
+          );
+        }
+        applyStatus = `applied_with_commit_confirm_${req.confirmTimeoutSeconds}s`;
       }
       const auditEntry = recordMcpAuditEntry({
         keyId: env.key.id,
@@ -41281,7 +45308,12 @@ function buildArtifactBundle(jobId, state) {
   const issues = lintRuleset(state);
   const warnings = issues.map((i) => `[${i.severity.toUpperCase()}] ${i.message}`);
   const { nftScript, files, reloadServices } = compileNftables(state);
-  const hash2 = crypto5.createHash("sha256").update(nftScript).digest("hex");
+  const hashInput = JSON.stringify({
+    nftScript,
+    files: [...files].sort((a, b) => a.path.localeCompare(b.path)).map((f) => ({ path: f.path, content: f.content, fileMode: f.fileMode })),
+    reloadServices: [...reloadServices].sort()
+  });
+  const hash2 = crypto5.createHash("sha256").update(hashInput).digest("hex");
   return {
     jobId,
     bundleHash: hash2,
@@ -41291,6 +45323,318 @@ function buildArtifactBundle(jobId, state) {
     warnings,
     generatedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
+}
+function leafChainsToCa(certPath, caPath) {
+  try {
+    child_process.execFileSync("openssl", ["verify", "-CAfile", caPath, certPath], { timeout: 15e3, stdio: "ignore" });
+    return true;
+  } catch (err) {
+    if (err && typeof err.status === "number") return false;
+    return null;
+  }
+}
+function assertNotOperatorCaWithoutKey(caPath, caKeyPath) {
+  if (fs7.existsSync(caPath) && !fs7.existsSync(caKeyPath)) {
+    throw new Error(
+      "[Axonwall Controller] Refusing to mint a self-signed hub certificate: ca.crt exists but no matching on-box CA key was found (operator-CA mode). Install an operator-issued hub.crt/hub.key pair that chains to ca.crt, or remove ca.crt to use appliance-CA provisioning."
+    );
+  }
+}
+function ensureControllerTls(certPath = "/etc/axonwall/certs/hub.crt", keyPath = "/etc/axonwall/certs/hub.key", caPath = "/etc/axonwall/certs/ca.crt", caKeyPath = path5.join(path5.dirname(caPath), "ca.key")) {
+  if (process.env.AXONWALL_INSECURE_HTTP === "1") {
+    console.warn("[Axonwall Controller] AXONWALL_INSECURE_HTTP=1 is set: running in plaintext mode (DEV/TEST ONLY)");
+    return null;
+  }
+  if (fs7.existsSync(certPath) && fs7.existsSync(keyPath)) {
+    try {
+      const certStat = fs7.statSync(certPath);
+      const keyStat = fs7.statSync(keyPath);
+      if (certStat.size > 0 && keyStat.size > 0) {
+        const cert = fs7.readFileSync(certPath);
+        const key = fs7.readFileSync(keyPath);
+        const ca = fs7.existsSync(caPath) ? fs7.readFileSync(caPath) : void 0;
+        if (ca && leafChainsToCa(certPath, caPath) === false) {
+          console.warn("[Axonwall Controller] Existing hub certificate does not chain to the on-disk CA; ignoring it so it can be re-provisioned instead of served.");
+        } else {
+          return { cert, key, ca };
+        }
+      }
+    } catch (err) {
+      console.warn("[Axonwall Controller] Existing cert files could not be read:", err);
+    }
+  }
+  const rotateCandidates = ["/usr/local/bin/axonwall-rotate-hub-cert", "/usr/bin/axonwall-rotate-hub-cert"];
+  const rotateBin = rotateCandidates.find((p) => fs7.existsSync(p));
+  if (rotateBin) {
+    try {
+      console.log(`[Axonwall Controller] Running ${rotateBin} --ensure to provision hub TLS certificate...`);
+      child_process.execFileSync(rotateBin, ["--ensure"], { timeout: 15e3, stdio: "ignore" });
+      if (fs7.existsSync(certPath) && fs7.existsSync(keyPath)) {
+        const cert = fs7.readFileSync(certPath);
+        const key = fs7.readFileSync(keyPath);
+        if (cert.length > 0 && key.length > 0) {
+          const ca = fs7.existsSync(caPath) ? fs7.readFileSync(caPath) : void 0;
+          if (ca && leafChainsToCa(certPath, caPath) === false) {
+            console.warn("[Axonwall Controller] Rotated hub certificate does not chain to the on-disk CA; ignoring it so it can be re-provisioned instead of served.");
+          } else {
+            return { cert, key, ca };
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[Axonwall Controller] axonwall-rotate-hub-cert execution failed:", err);
+    }
+  }
+  assertNotOperatorCaWithoutKey(caPath, caKeyPath);
+  const generateSignedOrSelfSignedCert = (targetKeyPath, targetCertPath, days) => {
+    const san = "DNS:localhost,DNS:axonwall.local,IP:127.0.0.1";
+    if (fs7.existsSync(caPath) && fs7.existsSync(caKeyPath)) {
+      const csrPath = `${targetCertPath}.csr`;
+      const extPath = `${targetCertPath}.ext`;
+      try {
+        child_process.execFileSync(
+          "openssl",
+          [
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            targetKeyPath,
+            "-out",
+            csrPath,
+            "-subj",
+            "/O=Axonwall/OU=Appliance/CN=axonwall"
+          ],
+          { timeout: 15e3, stdio: "ignore" }
+        );
+        fs7.writeFileSync(
+          extPath,
+          `basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=${san}
+`,
+          { mode: 384 }
+        );
+        child_process.execFileSync(
+          "openssl",
+          [
+            "x509",
+            "-req",
+            "-in",
+            csrPath,
+            "-CA",
+            caPath,
+            "-CAkey",
+            caKeyPath,
+            "-CAcreateserial",
+            "-out",
+            targetCertPath,
+            "-days",
+            days,
+            "-sha256",
+            "-extfile",
+            extPath
+          ],
+          { timeout: 15e3, stdio: "ignore" }
+        );
+      } finally {
+        try {
+          fs7.unlinkSync(csrPath);
+        } catch {
+        }
+        try {
+          fs7.unlinkSync(extPath);
+        } catch {
+        }
+      }
+    } else {
+      child_process.execFileSync(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-keyout",
+          targetKeyPath,
+          "-out",
+          targetCertPath,
+          "-days",
+          days,
+          "-subj",
+          "/O=Axonwall/OU=Appliance/CN=axonwall",
+          "-addext",
+          `subjectAltName=${san}`
+        ],
+        { timeout: 15e3, stdio: "ignore" }
+      );
+    }
+  };
+  try {
+    const certDir = path5.dirname(certPath);
+    if (!fs7.existsSync(certDir)) {
+      fs7.mkdirSync(certDir, { recursive: true, mode: 488 });
+    }
+    generateSignedOrSelfSignedCert(keyPath, certPath, "3650");
+    if (fs7.existsSync(certPath) && fs7.existsSync(keyPath)) {
+      const cert = fs7.readFileSync(certPath);
+      const key = fs7.readFileSync(keyPath);
+      try {
+        fs7.chmodSync(keyPath, 384);
+        fs7.chmodSync(certPath, 420);
+      } catch {
+      }
+      if (cert.length > 0 && key.length > 0) {
+        console.log("[Axonwall Controller] Successfully generated local hub certificate via openssl");
+        const ca = fs7.existsSync(caPath) ? fs7.readFileSync(caPath) : void 0;
+        return { cert, key, ca };
+      }
+    }
+  } catch (err) {
+    console.warn("[Axonwall Controller] Generating certificate in target directory failed:", err);
+  }
+  assertNotOperatorCaWithoutKey(caPath, caKeyPath);
+  try {
+    const tmpDir = fs7.mkdtempSync(path5.join(os.tmpdir(), "axonwall-tls-"));
+    const tmpKey = path5.join(tmpDir, "hub.key");
+    const tmpCert = path5.join(tmpDir, "hub.crt");
+    generateSignedOrSelfSignedCert(tmpKey, tmpCert, "30");
+    const cert = fs7.readFileSync(tmpCert);
+    const key = fs7.readFileSync(tmpKey);
+    try {
+      fs7.unlinkSync(tmpKey);
+      fs7.unlinkSync(tmpCert);
+      fs7.rmdirSync(tmpDir);
+    } catch {
+    }
+    if (cert.length > 0 && key.length > 0) {
+      console.warn(
+        "[Axonwall Controller] Using emergency temporary self-signed TLS certificate to ensure port 2966 stays encrypted"
+      );
+      const ca = fs7.existsSync(caPath) ? fs7.readFileSync(caPath) : void 0;
+      return { cert, key, ca, isFallback: true };
+    }
+  } catch (err) {
+    console.error("[Axonwall Controller] Critical error generating emergency TLS certificate:", err);
+  }
+  return null;
+}
+var HA_PROMOTE_ROLES = /* @__PURE__ */ new Set(["master", "active", "promote"]);
+var HA_DEMOTE_ROLES = /* @__PURE__ */ new Set(["standby", "demote", "backup"]);
+function isValidMacAddress(value) {
+  return typeof value === "string" && /^([0-9a-fA-F]{2}[:-]){5}([0-9a-fA-F]{2})$/.test(value.trim());
+}
+function normalizeMacAddress(value) {
+  return value.trim().toLowerCase().replace(/-/g, ":");
+}
+function isValidCidr(value) {
+  if (typeof value !== "string") return false;
+  const parts = value.trim().split("/");
+  if (parts.length !== 2) return false;
+  const family = net.isIP(parts[0]);
+  if (family !== 4 && family !== 6) return false;
+  if (!/^\d{1,3}$/.test(parts[1])) return false;
+  const prefix = Number(parts[1]);
+  return prefix >= 0 && prefix <= (family === 4 ? 32 : 128);
+}
+function parseFleetSyncBody(body) {
+  if (!body.trim()) {
+    return { ok: true, desired: void 0 };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(body);
+  } catch {
+    return { ok: false, status: 400, error: "Invalid JSON" };
+  }
+  const parsed = DesiredStateSchema.safeParse(raw);
+  if (!parsed.success) {
+    const first = parsed.error.issues[0];
+    const detail = first ? ` (${first.path.join(".") || "body"}: ${first.message})` : "";
+    return { ok: false, status: 400, error: `Invalid DesiredState body${detail}` };
+  }
+  return { ok: true, desired: parsed.data };
+}
+function validateHaTransition(payload, fleetLanVip) {
+  const rawRole = String(payload.role ?? payload.state ?? payload.type ?? "").toLowerCase();
+  if (!rawRole) {
+    return { ok: false, status: 400, error: "Missing HA role: expected one of master/active/promote (PROMOTE) or standby/demote/backup (DEMOTE)" };
+  }
+  let transition;
+  if (HA_PROMOTE_ROLES.has(rawRole)) transition = "PROMOTE";
+  else if (HA_DEMOTE_ROLES.has(rawRole)) transition = "DEMOTE";
+  else {
+    return { ok: false, status: 400, error: `Unknown HA role "${rawRole}": expected one of master/active/promote (PROMOTE) or standby/demote/backup (DEMOTE)` };
+  }
+  const satelliteId = typeof payload.satelliteId === "string" ? payload.satelliteId.trim() : "";
+  if (transition === "PROMOTE" && !satelliteId) {
+    return { ok: false, status: 400, error: "satelliteId is required for PROMOTE: promoting without an explicit target would activate every edge at once" };
+  }
+  let sharedWanMac;
+  if (payload.sharedWanMac !== void 0) {
+    if (!isValidMacAddress(payload.sharedWanMac)) {
+      return { ok: false, status: 400, error: "Invalid sharedWanMac: expected a MAC address (e.g. 02:00:00:00:00:01)" };
+    }
+    sharedWanMac = normalizeMacAddress(payload.sharedWanMac);
+  }
+  let lanVip;
+  if (typeof payload.lanVip === "string" && payload.lanVip.trim() !== "") {
+    if (!isValidCidr(payload.lanVip)) {
+      return { ok: false, status: 400, error: "Invalid lanVip: expected an IP/CIDR (e.g. 10.0.0.1/24)" };
+    }
+    lanVip = payload.lanVip.trim();
+  } else if (transition === "PROMOTE") {
+    if (fleetLanVip && isValidCidr(fleetLanVip)) lanVip = fleetLanVip.trim();
+    else {
+      return { ok: false, status: 400, error: "lanVip is required for PROMOTE: supply it explicitly or configure the fleet LAN address; no default VIP is assumed" };
+    }
+  }
+  return {
+    ok: true,
+    transition,
+    role: transition === "PROMOTE" ? "active" : "standby",
+    satelliteId: satelliteId || void 0,
+    sharedWanMac,
+    lanVip
+  };
+}
+var MESH_DISCONNECTED_GRACE_MS = 24 * 60 * 60 * 1e3;
+function shouldPruneDisconnectedSatellite(disconnectedAt, nowMs, graceMs = MESH_DISCONNECTED_GRACE_MS) {
+  if (!disconnectedAt) return false;
+  const t = Date.parse(disconnectedAt);
+  if (Number.isNaN(t)) return false;
+  return nowMs - t >= graceMs;
+}
+function headscaleRetryDelaysMs() {
+  return [0, 5e3, 15e3, 3e4, 6e4];
+}
+async function provisionHeadscaleWithRetry(deps) {
+  const sleep = deps.sleep ?? ((ms) => new Promise((resolve2) => setTimeout(resolve2, ms)));
+  const delays = deps.delaysMs ?? headscaleRetryDelaysMs();
+  for (const delay of delays) {
+    if (delay > 0) await sleep(delay);
+    if (!deps.isOpen()) return false;
+    try {
+      const users = await deps.listUsers();
+      let satelliteUser = users.find((u) => u.name === "satellites");
+      if (!satelliteUser) satelliteUser = await deps.createUser("satellites");
+      void satelliteUser;
+      const expiration = new Date(Date.now() + 60 * 60 * 1e3).toISOString();
+      const preAuthKey = await deps.createPreAuthKey("satellites", false, true, expiration);
+      if (!deps.isOpen()) return false;
+      deps.send({
+        type: "SYNC_HEADSCALE",
+        payload: { serverUrl: deps.serverUrl, authKey: preAuthKey.key }
+      });
+      return true;
+    } catch (err) {
+      console.error(`[Fleet Manager] Headscale provisioning attempt failed: ${err?.message || err}`);
+    }
+  }
+  return false;
 }
 function getSafeRedirectUrl(req, targetPort) {
   const rawHostHeader = (req.headers.host || "").trim();
@@ -41315,6 +45659,24 @@ function getSafeRedirectUrl(req, targetPort) {
   const escapedUrl = targetUrl.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   const scriptSafeUrl = JSON.stringify(targetUrl).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
   return { targetUrl, escapedUrl, scriptSafeUrl };
+}
+function deriveSatelliteRole(input2) {
+  if (input2.configuredRole) {
+    return input2.configuredRole;
+  }
+  if (input2.pid1ModeReported === true) {
+    return "edge-ngfw";
+  }
+  if (input2.pid1ModeReported === false) {
+    if (input2.currentRole === "edge-ngfw" && !input2.satelliteId.startsWith("edge-") && input2.satelliteId !== "edge") {
+      return "satellite";
+    }
+    return input2.currentRole || "satellite";
+  }
+  if (input2.currentRole === "edge-ngfw" || input2.satelliteId.startsWith("edge-") || input2.satelliteId === "edge") {
+    return "edge-ngfw";
+  }
+  return input2.currentRole || "satellite";
 }
 function createHttpRedirectServer(targetPort) {
   const redirectServer = http2.createServer((req, res) => {
@@ -41360,9 +45722,37 @@ Redirecting to HTTPS\r
   });
   return redirectServer;
 }
-function createPortMultiplexer(httpsServer, redirectServer) {
+function createPortMultiplexer(httpsServer, redirectServer, opts) {
+  const handshakeTimeoutMs = opts?.handshakeTimeoutMs ?? 1e4;
+  const pendingTls = /* @__PURE__ */ new Map();
+  const pendingRedirect = /* @__PURE__ */ new Map();
+  const tlsKey = (socket) => `${socket.remoteAddress}:${socket.remotePort}`;
+  const clearTlsDeadlineByKey = (key) => {
+    const timer = pendingTls.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      pendingTls.delete(key);
+    }
+  };
+  const clearTlsDeadline = (socket) => {
+    clearTlsDeadlineByKey(tlsKey(socket));
+  };
+  const clearRedirectDeadline = (socket) => {
+    const timer = pendingRedirect.get(socket);
+    if (timer) {
+      clearTimeout(timer);
+      pendingRedirect.delete(socket);
+    }
+  };
+  httpsServer.on("secureConnection", (tlsSocket) => {
+    clearTlsDeadline(tlsSocket);
+  });
+  redirectServer.on("request", (req) => {
+    if (req.socket) clearRedirectDeadline(req.socket);
+  });
   const tcpMultiplexer = net.createServer((socket) => {
     let handled = false;
+    const connKey = tlsKey(socket);
     socket.setTimeout(5e3, () => {
       if (!handled) {
         handled = true;
@@ -41379,8 +45769,22 @@ function createPortMultiplexer(httpsServer, redirectServer) {
       socket.removeListener("close", onClose);
       socket.unshift(buf);
       if (buf[0] === 22) {
+        const timer = setTimeout(() => {
+          pendingTls.delete(connKey);
+          socket.destroy();
+        }, handshakeTimeoutMs);
+        pendingTls.set(connKey, timer);
+        socket.once("close", () => clearTlsDeadlineByKey(connKey));
+        socket.once("error", () => clearTlsDeadlineByKey(connKey));
         httpsServer.emit("connection", socket);
       } else {
+        const timer = setTimeout(() => {
+          pendingRedirect.delete(socket);
+          socket.destroy();
+        }, handshakeTimeoutMs);
+        pendingRedirect.set(socket, timer);
+        socket.once("close", () => clearRedirectDeadline(socket));
+        socket.once("error", () => clearRedirectDeadline(socket));
         redirectServer.emit("connection", socket);
       }
     };
@@ -41416,6 +45820,114 @@ async function main() {
   console.log("[Axonwall Controller] Starting Axonwall Control Plane Worker...");
   console.log("[Axonwall Controller] Monitoring config changes and apply pipeline.");
   const activeSatellites = /* @__PURE__ */ new Map();
+  let activeHaEdgeId = null;
+  function loadLocalDesiredState2() {
+    const candidates = ["/etc/axonwall/state.json", "/var/lib/axonwall/state.json"];
+    for (const p of candidates) {
+      try {
+        if (fs7.existsSync(p)) {
+          const raw = JSON.parse(fs7.readFileSync(p, "utf8"));
+          const parsed = DesiredStateSchema.safeParse(raw);
+          if (parsed.success) return parsed.data;
+        }
+      } catch {
+      }
+    }
+    return null;
+  }
+  function syncSatelliteDesiredState(sat, desiredState) {
+    if (!sat.ws || sat.ws.readyState !== import_websocket.default.OPEN) return;
+    const localState = desiredState !== void 0 ? desiredState : loadLocalDesiredState2();
+    const fleetNode = localState?.fleet?.nodes?.find((n) => n.id === sat.id);
+    const hostedEdge = localState?.hostedEdge;
+    sat.role = deriveSatelliteRole({ configuredRole: fleetNode?.role, currentRole: sat.role, satelliteId: sat.id });
+    const isEdge = sat.role === "edge-ngfw";
+    const resolvedWanInterface = fleetNode?.wanInterface || sat.wanInterface || "eth0";
+    const resolvedLanInterface = fleetNode?.lanInterface || sat.lanInterface || "eth1";
+    const wanIpv6Mode = hostedEdge?.wan?.ipv6Mode || fleetNode?.ipv6Mode || "auto";
+    const lanIpv6Mode = hostedEdge?.lan?.ipv6Mode || fleetNode?.ipv6Mode || "delegated";
+    const mergedNode = {
+      ...fleetNode,
+      ...sat,
+      role: sat.role,
+      skuProfile: fleetNode?.skuProfile || sat.skuProfile || hostedEdge?.skuProfile || "sku-vm-virtio",
+      wanInterface: resolvedWanInterface,
+      lanInterface: resolvedLanInterface,
+      portForwards: fleetNode?.portForwards || hostedEdge?.portForwards || [],
+      ipv6Allow: fleetNode?.ipv6Allow || hostedEdge?.ipv6Allow || [],
+      zones: fleetNode?.zones || [],
+      disabledIpv6Interfaces: fleetNode?.disabledIpv6Interfaces || [
+        ...wanIpv6Mode === "disabled" ? [resolvedWanInterface] : [],
+        ...lanIpv6Mode === "disabled" ? [resolvedLanInterface] : []
+      ]
+    };
+    const { nftScript } = compileSatelliteNftables(mergedNode);
+    sat.ws.send(
+      JSON.stringify({
+        type: "SYNC_NFTABLES",
+        payload: {
+          script: nftScript
+        }
+      })
+    );
+    if (isEdge) {
+      const wanDev = resolvedWanInterface;
+      const lanDev = resolvedLanInterface;
+      const wanAddress = fleetNode?.wanAddress || (hostedEdge?.wan?.ipv4Mode === "static" && hostedEdge.wan.ipv4Address ? hostedEdge.wan.ipv4Address : "dhcp");
+      const wanGateway = hostedEdge?.wan?.ipv4Mode === "static" ? hostedEdge.wan.ipv4Gateway : void 0;
+      const lanAddress = fleetNode?.lanAddress || hostedEdge?.lan?.edgeAddress || "10.0.0.1/24";
+      const interfaces = [
+        {
+          name: "wan",
+          device: wanDev,
+          address: wanAddress,
+          ...wanGateway ? { gateway: wanGateway } : {},
+          ipv6Mode: wanIpv6Mode,
+          mtu: 1500,
+          enabled: true
+        },
+        {
+          name: "lan",
+          device: lanDev,
+          address: lanAddress,
+          ipv6Mode: lanIpv6Mode,
+          mtu: 1500,
+          enabled: true
+        }
+      ];
+      if (Array.isArray(mergedNode.zones)) {
+        for (const z2 of mergedNode.zones) {
+          if (z2 && typeof z2.vlanId === "number" && z2.ipv4Cidr) {
+            interfaces.push({
+              name: z2.name,
+              device: `${lanDev}.${z2.vlanId}`,
+              address: z2.ipv4Cidr,
+              ipv6Mode: z2.ipv6Mode || "delegated",
+              mtu: 1500,
+              enabled: true
+            });
+          }
+        }
+      }
+      sat.ws.send(
+        JSON.stringify({
+          type: "SYNC_INTERFACES",
+          payload: { interfaces }
+        })
+      );
+      const enabledRoutes = (localState?.routes ?? []).filter((r) => r.enabled).map((r) => ({
+        destination: r.network,
+        gateway: r.gateway,
+        ...r.interface ? { device: r.interface } : {}
+      }));
+      sat.ws.send(
+        JSON.stringify({
+          type: "SYNC_ROUTES",
+          payload: { routes: enabledRoutes }
+        })
+      );
+    }
+  }
   const prometheusRegistry = new import_prom_client.default.Registry();
   import_prom_client.default.collectDefaultMetrics({ register: prometheusRegistry });
   const satUptimeGauge = new import_prom_client.default.Gauge({
@@ -41454,6 +45966,12 @@ async function main() {
     labelNames: ["satellite_id"],
     registers: [prometheusRegistry]
   });
+  const satFlowsCounter = new import_prom_client.default.Counter({
+    name: "axonwall_satellite_flow_events_total",
+    help: "Total stateless conntrack flow and firewall log records streamed from Edge NGFWs",
+    labelNames: ["satellite_id"],
+    registers: [prometheusRegistry]
+  });
   const lastRxTxBytes = /* @__PURE__ */ new Map();
   const certPath = "/etc/axonwall/certs/hub.crt";
   const keyPath = "/etc/axonwall/certs/hub.key";
@@ -41472,7 +45990,7 @@ async function main() {
       return;
     }
     const verifyFleetAuth = (req2, res2) => {
-      if (fs6.existsSync(caPath)) {
+      if (fs7.existsSync(caPath)) {
         const tlsSocket = req2.socket;
         let peerCert = null;
         try {
@@ -41515,17 +46033,37 @@ async function main() {
       });
       return;
     }
+    if (pathname === "/api/v1/fleet/flows" && req.method === "GET") {
+      if (!verifyFleetAuth(req, res)) return;
+      const nodesData = {};
+      for (const [id, sat] of activeSatellites.entries()) {
+        nodesData[id] = {
+          flows: sat.edgeFlows || [],
+          firewallLogs: sat.edgeFirewallLogs || [],
+          lastSeen: sat.lastSeen
+        };
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ nodes: nodesData }));
+      return;
+    }
     if (pathname === "/api/v1/fleet/block" && req.method === "POST") {
       if (!verifyFleetAuth(req, res)) return;
       let body = "";
+      let aborted2 = false;
       req.on("data", (chunk) => {
+        if (aborted2) return;
         body += chunk.toString();
         if (body.length > 65536) {
+          aborted2 = true;
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Payload too large" }));
           req.destroy();
           return;
         }
       });
       req.on("end", () => {
+        if (aborted2) return;
         try {
           const payload = JSON.parse(body);
           const rawTarget = typeof payload.target === "string" ? payload.target.trim() : "";
@@ -41543,11 +46081,29 @@ async function main() {
             }
             target = rawTarget.toLowerCase().replace(/-/g, ":");
           } else {
-            const ipv4Regex = /^(\d{1,3}\.){3}\d{1,3}(\/([0-9]|[12][0-9]|3[0-2]))?$/;
-            const ipv6Regex = /^[0-9a-fA-F:]+(\/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$/;
-            if (!ipv4Regex.test(rawTarget) && !ipv6Regex.test(rawTarget)) {
+            const slashParts = rawTarget.split("/");
+            if (slashParts.length > 2) {
               res.writeHead(400, { "Content-Type": "application/json" });
               return res.end(JSON.stringify({ error: "Invalid IP address or CIDR target" }));
+            }
+            const ipPart = slashParts[0] || "";
+            const prefixStr = slashParts[1];
+            const ipFamily = net.isIP(ipPart);
+            if (ipFamily !== 4 && ipFamily !== 6) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              return res.end(JSON.stringify({ error: "Invalid IP address or CIDR target" }));
+            }
+            if (prefixStr !== void 0) {
+              if (!/^\d{1,3}$/.test(prefixStr)) {
+                res.writeHead(400, { "Content-Type": "application/json" });
+                return res.end(JSON.stringify({ error: "Invalid CIDR prefix length" }));
+              }
+              const prefixNum = Number(prefixStr);
+              const maxPrefix = ipFamily === 4 ? 32 : 128;
+              if (prefixNum < 0 || prefixNum > maxPrefix) {
+                res.writeHead(400, { "Content-Type": "application/json" });
+                return res.end(JSON.stringify({ error: "Invalid CIDR prefix length" }));
+              }
             }
           }
           console.log(`[Fleet Manager] AI Copilot requested global block for: ${target} (isMac: ${isMac})`);
@@ -41582,6 +46138,122 @@ async function main() {
         totalEnrolled: activeSatellites.size,
         satellites: satellitesData
       }));
+      return;
+    }
+    if (pathname === "/api/v1/fleet/ha-transition" && req.method === "POST") {
+      if (!verifyFleetAuth(req, res)) return;
+      let body = "";
+      let aborted2 = false;
+      req.on("data", (chunk) => {
+        if (aborted2) return;
+        body += chunk.toString();
+        if (body.length > 65536) {
+          aborted2 = true;
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Payload too large" }));
+          req.destroy();
+          return;
+        }
+      });
+      req.on("end", () => {
+        if (aborted2) return;
+        try {
+          const payload = body ? JSON.parse(body) : {};
+          const fleetLanVip = loadLocalDesiredState2()?.hostedEdge?.lan?.edgeAddress;
+          const validation = validateHaTransition(payload, fleetLanVip);
+          if (!validation.ok) {
+            res.writeHead(validation.status || 400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ success: false, error: validation.error }));
+            return;
+          }
+          const msgType = validation.transition;
+          const normalizedRole = validation.role;
+          const sharedWanMac = validation.sharedWanMac;
+          const lanVip = validation.lanVip;
+          const targetId = validation.satelliteId || "";
+          const sendTransition = (sat, type, role) => {
+            if (!sat.ws || sat.ws.readyState !== import_websocket.default.OPEN) return false;
+            sat.ws.send(
+              JSON.stringify({
+                type,
+                payload: {
+                  role,
+                  sharedWanMac,
+                  lanVip,
+                  lanVipV4: lanVip
+                }
+              })
+            );
+            return true;
+          };
+          if (targetId) {
+            const target = activeSatellites.get(targetId);
+            if (!target || !target.ws || target.ws.readyState !== import_websocket.default.OPEN) {
+              res.writeHead(404, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ success: false, error: `No connected satellite matches satelliteId "${targetId}"`, notifiedEdges: 0 }));
+              return;
+            }
+            let demoted = 0;
+            if (msgType === "PROMOTE" && activeHaEdgeId && activeHaEdgeId !== targetId) {
+              const previous = activeSatellites.get(activeHaEdgeId);
+              if (previous && sendTransition(previous, "DEMOTE", "standby")) demoted++;
+            }
+            const notified2 = sendTransition(target, msgType, normalizedRole) ? 1 : 0;
+            if (msgType === "PROMOTE" && notified2 === 1) activeHaEdgeId = targetId;
+            if (msgType === "DEMOTE" && activeHaEdgeId === targetId) activeHaEdgeId = null;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ success: true, transition: msgType, role: normalizedRole, notifiedEdges: notified2, demotedEdges: demoted }));
+            return;
+          }
+          let notified = 0;
+          for (const sat of activeSatellites.values()) {
+            const isTarget = sat.role === "edge-ngfw" || sat.id.startsWith("edge-") || sat.id === "edge";
+            if (isTarget && sendTransition(sat, msgType, normalizedRole)) notified++;
+          }
+          if (msgType === "DEMOTE") activeHaEdgeId = null;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ success: true, transition: msgType, role: normalizedRole, notifiedEdges: notified }));
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Invalid JSON" }));
+        }
+      });
+      return;
+    }
+    if (pathname === "/api/v1/fleet/sync" && req.method === "POST") {
+      if (!verifyFleetAuth(req, res)) return;
+      let body = "";
+      let aborted2 = false;
+      req.on("data", (chunk) => {
+        if (aborted2) return;
+        body += chunk.toString();
+        if (body.length > 524288) {
+          aborted2 = true;
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Payload too large" }));
+          req.destroy();
+          return;
+        }
+      });
+      req.on("end", () => {
+        if (aborted2) return;
+        const validation = parseFleetSyncBody(body);
+        if (!validation.ok) {
+          res.writeHead(validation.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: validation.error }));
+          return;
+        }
+        const desired = validation.desired;
+        let synced = 0;
+        for (const sat of activeSatellites.values()) {
+          if (sat.ws && sat.ws.readyState === import_websocket.default.OPEN) {
+            syncSatelliteDesiredState(sat, desired);
+            synced++;
+          }
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ success: true, syncedSatellites: synced }));
+      });
       return;
     }
     if (pathname === "/api/v1/mcp" || pathname === "/api/v1/mcp/sse") {
@@ -41647,6 +46319,7 @@ data: /api/v1/mcp
         let body = "";
         let aborted2 = false;
         req.on("data", (chunk) => {
+          if (aborted2) return;
           body += chunk.toString();
           if (body.length > 262144) {
             aborted2 = true;
@@ -41699,6 +46372,18 @@ data: /api/v1/mcp
       return;
     }
     const forwardedHost = req.headers.host || req.headers["x-forwarded-host"] || "localhost";
+    let upstreamRes = null;
+    let proxyTimedOut = false;
+    const destroyUpstream = () => {
+      try {
+        uiReq.destroy();
+      } catch {
+      }
+      try {
+        upstreamRes?.destroy();
+      } catch {
+      }
+    };
     const uiReq = http2.request({
       hostname: "127.0.0.1",
       port: uiPort,
@@ -41711,11 +46396,28 @@ data: /api/v1/mcp
         "x-forwarded-for": req.socket?.remoteAddress || "127.0.0.1"
       }
     }, (uiRes) => {
+      upstreamRes = uiRes;
       res.writeHead(uiRes.statusCode || 200, uiRes.headers);
       uiRes.pipe(res);
     });
-    req.on("aborted", () => uiReq.destroy());
+    uiReq.setTimeout(3e4, () => {
+      proxyTimedOut = true;
+      destroyUpstream();
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      try {
+        res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Bad Gateway: web console upstream timed out");
+      } catch {
+        res.destroy();
+      }
+    });
+    req.on("aborted", destroyUpstream);
+    res.on("close", destroyUpstream);
     uiReq.on("error", () => {
+      if (proxyTimedOut) return;
       if (res.headersSent) {
         res.destroy();
         return;
@@ -41745,17 +46447,19 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
     });
     req.pipe(uiReq);
   };
-  if (fs6.existsSync(certPath) && fs6.existsSync(keyPath)) {
+  const tlsConfig = ensureControllerTls(certPath, keyPath, caPath);
+  if (tlsConfig) {
     console.log(`[Axonwall Controller] Starting in SECURE mTLS mode (HTTP auto-upgrade enabled on port ${port})`);
     const httpsServer = https.createServer({
-      cert: fs6.readFileSync(certPath),
-      key: fs6.readFileSync(keyPath),
-      ca: fs6.existsSync(caPath) ? fs6.readFileSync(caPath) : void 0,
-      requestCert: fs6.existsSync(caPath),
+      cert: tlsConfig.cert,
+      key: tlsConfig.key,
+      ca: tlsConfig.ca ? tlsConfig.ca : void 0,
+      requestCert: true,
       // Client certificates are enforced per-path, not at the TLS layer:
       // this listener is shared by the web console (browsers have no
       // client cert) and by satellites that only receive their cert
-      // during ZTP provisioning. Fleet paths verify instead: /ws/satellite
+      // during ZTP provisioning, as well as MCP clients using mTLS
+      // fingerprint pinning. Fleet paths verify instead: /ws/satellite
       // requires socket.authorized when a CA exists, and the fleet HTTP
       // API rejects presented-but-invalid certificates (verifyFleetAuth).
       rejectUnauthorized: false
@@ -41765,7 +46469,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
     mainServer = httpsServer;
     server = tcpMultiplexer;
   } else {
-    console.log("[Axonwall Controller] Starting in INSECURE HTTP mode");
+    console.warn("[Axonwall Controller] WARNING: Starting in INSECURE HTTP mode (Plaintext HTTP enabled)");
     mainServer = http2.createServer(requestHandler);
     server = mainServer;
   }
@@ -41794,6 +46498,29 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         socket.destroy();
         return;
       }
+      const expectedToken = process.env.AXONWALL_ZTP_TOKEN;
+      if (!expectedToken) {
+        console.log(`[Fleet Manager] Rejected connection: AXONWALL_ZTP_TOKEN not configured`);
+        socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      const isTokenValid = token.length === expectedToken.length && crypto5.timingSafeEqual(Buffer.from(token), Buffer.from(expectedToken));
+      if (!isTokenValid) {
+        console.log(`[Fleet Manager] Rejected connection: invalid ZTP token for ${satId}`);
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      if (fs7.existsSync(caPath)) {
+        const tlsSocket = socket;
+        if (!tlsSocket.authorized) {
+          console.log(`[Fleet Manager] Rejected connection: unauthorized client TLS certificate for ${satId}`);
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+      }
       if (!activeSatellites.has(satId) && activeSatellites.size >= 500) {
         let oldestDisconnectedId = null;
         let oldestTime = Infinity;
@@ -41812,6 +46539,9 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
             satCpuGauge.remove({ satellite_id: oldestDisconnectedId });
             satMemGauge.remove({ satellite_id: oldestDisconnectedId });
             satConnsGauge.remove({ satellite_id: oldestDisconnectedId });
+            satRxBytesGauge.remove({ satellite_id: oldestDisconnectedId });
+            satTxBytesGauge.remove({ satellite_id: oldestDisconnectedId });
+            satFlowsCounter.remove({ satellite_id: oldestDisconnectedId });
           } catch {
           }
           lastRxTxBytes.delete(oldestDisconnectedId);
@@ -41820,29 +46550,6 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         } else {
           console.log(`[Fleet Manager] Rejected connection: fleet size limit reached (500 active satellites)`);
           socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-          socket.destroy();
-          return;
-        }
-      }
-      const expectedToken = process.env.AXONWALL_ZTP_TOKEN;
-      if (!expectedToken) {
-        console.log(`[Fleet Manager] Rejected connection: AXONWALL_ZTP_TOKEN not configured`);
-        socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      const isTokenValid = token.length === expectedToken.length && crypto5.timingSafeEqual(Buffer.from(token), Buffer.from(expectedToken));
-      if (!isTokenValid) {
-        console.log(`[Fleet Manager] Rejected connection: invalid ZTP token for ${satId}`);
-        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      if (fs6.existsSync(caPath)) {
-        const tlsSocket = socket;
-        if (!tlsSocket.authorized) {
-          console.log(`[Fleet Manager] Rejected connection: unauthorized client TLS certificate for ${satId}`);
-          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
           socket.destroy();
           return;
         }
@@ -41893,7 +46600,7 @@ ${headerLines.join("\r\n")}\r
     const allSats = Array.from(activeSatellites.values());
     for (const sat of allSats) {
       if (!sat.ws || sat.ws.readyState !== import_websocket.default.OPEN) continue;
-      const peers = allSats.filter((p) => p.id !== sat.id).map((p) => {
+      const peers = allSats.filter((p) => p.id !== sat.id && p.ws && p.ws.readyState === import_websocket.default.OPEN).map((p) => {
         const formattedIp = p.ip && p.ip.includes(":") && !p.ip.startsWith("[") ? `[${p.ip}]` : p.ip;
         return {
           publicKey: p.wgPublicKey,
@@ -41916,6 +46623,16 @@ ${headerLines.join("\r\n")}\r
       }));
     }
   }
+  const meshPruneTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [id, sat] of activeSatellites.entries()) {
+      if (!sat.ws && shouldPruneDisconnectedSatellite(sat.disconnectedAt, now)) {
+        activeSatellites.delete(id);
+        console.log(`[Fleet Manager] Pruned disconnected satellite ${id} after the mesh grace period`);
+      }
+    }
+  }, 60 * 1e3);
+  meshPruneTimer.unref?.();
   wss.on("connection", async (ws, request3, satId) => {
     const remoteIp = request3.socket.remoteAddress || "127.0.0.1";
     console.log(`[Fleet Manager] Satellite Enrolled & Connected: ${satId} from ${remoteIp}`);
@@ -41925,6 +46642,7 @@ ${headerLines.join("\r\n")}\r
         existing.ws.terminate();
       } catch {
       }
+      lastRxTxBytes.delete(satId);
     }
     let wgPrivateKey = existing?.wgPrivateKey;
     let wgPublicKey = existing?.wgPublicKey;
@@ -41938,21 +46656,31 @@ ${headerLines.join("\r\n")}\r
     let tunnelIp = existing?.tunnelIp;
     if (!tunnelIp) {
       const usedIps = new Set(Array.from(activeSatellites.values()).map((s) => s.tunnelIp?.split("/")[0]).filter(Boolean));
-      for (let i = 2; i <= 254; i++) {
-        const candidate = `10.99.0.${i}`;
-        if (!usedIps.has(candidate)) {
-          tunnelIp = `${candidate}/24`;
-          break;
+      for (let thirdOctet = 0; thirdOctet <= 255 && !tunnelIp; thirdOctet++) {
+        for (let fourthOctet = thirdOctet === 0 ? 2 : 1; fourthOctet <= 254; fourthOctet++) {
+          const candidate = `10.99.${thirdOctet}.${fourthOctet}`;
+          if (!usedIps.has(candidate)) {
+            tunnelIp = `${candidate}/16`;
+            break;
+          }
         }
       }
       if (!tunnelIp) {
-        tunnelIp = `10.99.0.${ipCounter++ % 250 + 2}/24`;
+        const idx = ipCounter++;
+        const thirdOctet = Math.floor(idx / 250) % 256;
+        const fourthOctet = idx % 250 + 2;
+        tunnelIp = `10.99.${thirdOctet}.${fourthOctet}/16`;
       }
     }
     const state = {
       id: satId,
       connectedAt: (/* @__PURE__ */ new Date()).toISOString(),
       lastSeen: (/* @__PURE__ */ new Date()).toISOString(),
+      role: existing?.role || (satId.startsWith("edge-") || satId === "edge" ? "edge-ngfw" : "satellite"),
+      skuProfile: existing?.skuProfile,
+      wanInterface: existing?.wanInterface,
+      lanInterface: existing?.lanInterface,
+      fastpathOffload: existing?.fastpathOffload,
       ip: remoteIp.replace(/^::ffff:/, ""),
       arch: request3.headers["user-agent"]?.includes("arm") ? "arm64" : "amd64",
       wgPrivateKey,
@@ -41968,27 +46696,61 @@ ${headerLines.join("\r\n")}\r
       try {
         const text = message.toString();
         const parsed = JSON.parse(text);
-        if (parsed.type === "TELEMETRY_REPORT") {
+        if (parsed.type === "REQUEST_HEADSCALE") {
+          void requestHeadscaleProvision();
+        } else if (parsed.type === "TELEMETRY_REPORT") {
           let report;
           if (typeof parsed.payload === "string") {
             report = JSON.parse(parsed.payload);
           } else {
             report = parsed.payload;
           }
-          state.metrics = report.metrics;
-          console.log(`[Fleet Manager] Telemetry from ${satId}: CPU ${report.metrics.cpuUsagePercent?.toFixed(1)}% | RAM ${report.metrics.memUsagePercent?.toFixed(1)}% | Active Conns: ${report.metrics.activeConns}`);
-          satUptimeGauge.set({ satellite_id: satId }, report.metrics.uptimeSeconds || 0);
-          satCpuGauge.set({ satellite_id: satId }, report.metrics.cpuUsagePercent || 0);
-          satMemGauge.set({ satellite_id: satId }, report.metrics.memUsagePercent || 0);
-          satConnsGauge.set({ satellite_id: satId }, report.metrics.activeConns || 0);
-          const currentRx = report.metrics.rxBytesTotal || 0;
-          const currentTx = report.metrics.txBytesTotal || 0;
-          const last = lastRxTxBytes.get(satId) || { rx: 0, tx: 0 };
-          if (currentRx >= last.rx) satRxBytesGauge.inc({ satellite_id: satId }, currentRx - last.rx);
-          if (currentTx >= last.tx) satTxBytesGauge.inc({ satellite_id: satId }, currentTx - last.tx);
-          lastRxTxBytes.set(satId, { rx: currentRx, tx: currentTx });
+          if (!report || typeof report !== "object") {
+            return;
+          }
+          if (report.metrics) {
+            state.metrics = report.metrics;
+            const fleetNode = loadLocalDesiredState2()?.fleet?.nodes?.find((n) => n.id === satId);
+            state.role = deriveSatelliteRole({
+              configuredRole: fleetNode?.role,
+              currentRole: state.role,
+              satelliteId: satId,
+              pid1ModeReported: Boolean(report.metrics.pid1Mode)
+            });
+            if (report.metrics?.skuProfile) {
+              state.skuProfile = report.metrics.skuProfile;
+            }
+            console.log(
+              `[Fleet Manager] Telemetry from ${satId}: CPU ${Number(report.metrics?.cpuUsagePercent ?? 0).toFixed(1)}% | RAM ${Number(report.metrics?.memUsagePercent ?? 0).toFixed(1)}% | Active Conns: ${report.metrics?.activeConns}`
+            );
+            satUptimeGauge.set({ satellite_id: satId }, Number(report.metrics.uptimeSeconds) || 0);
+            satCpuGauge.set({ satellite_id: satId }, Number(report.metrics.cpuUsagePercent) || 0);
+            satMemGauge.set({ satellite_id: satId }, Number(report.metrics.memUsagePercent) || 0);
+            satConnsGauge.set({ satellite_id: satId }, Number(report.metrics.activeConns) || 0);
+            const currentRx = Number(report.metrics.rxBytesTotal) || 0;
+            const currentTx = Number(report.metrics.txBytesTotal) || 0;
+            const last = lastRxTxBytes.get(satId) || { rx: 0, tx: 0 };
+            const rxDelta = currentRx >= last.rx ? currentRx - last.rx : currentRx;
+            const txDelta = currentTx >= last.tx ? currentTx - last.tx : currentTx;
+            if (rxDelta > 0) satRxBytesGauge.inc({ satellite_id: satId }, rxDelta);
+            if (txDelta > 0) satTxBytesGauge.inc({ satellite_id: satId }, txDelta);
+            lastRxTxBytes.set(satId, { rx: currentRx, tx: currentTx });
+          } else {
+            console.log(`[Fleet Manager] Telemetry from ${satId} without metrics; keeping last-known metrics.`);
+          }
           if (ws.readyState === import_websocket.default.OPEN) {
             ws.send(JSON.stringify({ type: "PING", payload: {} }));
+          }
+        } else if (parsed.type === "EDGE_FLOW_BATCH") {
+          const batch = typeof parsed.payload === "string" ? JSON.parse(parsed.payload) : parsed.payload;
+          if (Array.isArray(batch?.flows)) {
+            state.edgeFlows = batch.flows.slice(0, 100);
+            satFlowsCounter.inc({ satellite_id: satId }, batch.flows.length);
+          }
+          if (Array.isArray(batch?.firewallLogs) && batch.firewallLogs.length > 0) {
+            const existingLogs = state.edgeFirewallLogs || [];
+            state.edgeFirewallLogs = [...batch.firewallLogs, ...existingLogs].slice(0, 100);
+            satFlowsCounter.inc({ satellite_id: satId }, batch.firewallLogs.length);
           }
         }
       } catch {
@@ -42002,44 +46764,44 @@ ${headerLines.join("\r\n")}\r
         satCpuGauge.remove({ satellite_id: satId });
         satMemGauge.remove({ satellite_id: satId });
         satConnsGauge.remove({ satellite_id: satId });
+        satRxBytesGauge.remove({ satellite_id: satId });
+        satTxBytesGauge.remove({ satellite_id: satId });
+        satFlowsCounter.remove({ satellite_id: satId });
         lastRxTxBytes.delete(satId);
         current.ws = void 0;
+        current.disconnectedAt = (/* @__PURE__ */ new Date()).toISOString();
+        if (activeHaEdgeId === satId) activeHaEdgeId = null;
         broadcastMeshTopology();
       }
     });
+    const provisionHeadscale = () => provisionHeadscaleWithRetry({
+      listUsers,
+      createUser,
+      createPreAuthKey,
+      serverUrl: process.env.HEADSCALE_EXTERNAL_URL || "https://hub.axonwall.local",
+      send: (msg) => {
+        if (ws.readyState !== import_websocket.default.OPEN) throw new Error("satellite socket closed before SYNC_HEADSCALE could be sent");
+        ws.send(JSON.stringify(msg));
+      },
+      isOpen: () => ws.readyState === import_websocket.default.OPEN
+    });
+    let headscaleProvisioning = null;
+    const requestHeadscaleProvision = () => {
+      if (headscaleProvisioning) return headscaleProvisioning;
+      headscaleProvisioning = provisionHeadscale().then((ok) => {
+        state.headscaleEnrolled = ok;
+        headscaleProvisioning = null;
+        if (ok) console.log(`[Fleet Manager] Dispatched Headscale ZTP credentials to ${satId}`);
+        else console.error(`[Fleet Manager] Headscale provisioning for ${satId} exhausted its retries; it will retry on reconnect or on a REQUEST_HEADSCALE message`);
+        return ok;
+      });
+      return headscaleProvisioning;
+    };
     if (!state.headscaleEnrolled) {
-      try {
-        console.log(`[Fleet Manager] Provisioning Headscale PreAuthKey for ${satId}...`);
-        let users = await listUsers();
-        let satelliteUser = users.find((u) => u.name === "satellites");
-        if (!satelliteUser) {
-          satelliteUser = await createUser("satellites");
-        }
-        const expiration = new Date(Date.now() + 60 * 60 * 1e3).toISOString();
-        const preAuthKey = await createPreAuthKey("satellites", false, true, expiration);
-        if (ws.readyState === import_websocket.default.OPEN) {
-          ws.send(JSON.stringify({
-            type: "SYNC_HEADSCALE",
-            payload: {
-              serverUrl: process.env.HEADSCALE_EXTERNAL_URL || "https://hub.axonwall.local",
-              authKey: preAuthKey.key
-            }
-          }));
-          state.headscaleEnrolled = true;
-          console.log(`[Fleet Manager] Dispatched Headscale ZTP credentials to ${satId}`);
-        }
-      } catch (err) {
-        console.error(`[Fleet Manager] Failed to provision Headscale key for ${satId}: ${err.message}`);
-      }
+      void requestHeadscaleProvision();
     }
     if (ws.readyState === import_websocket.default.OPEN) {
-      const { nftScript } = compileSatelliteNftables(state);
-      ws.send(JSON.stringify({
-        type: "SYNC_NFTABLES",
-        payload: {
-          script: nftScript
-        }
-      }));
+      syncSatelliteDesiredState(state);
     }
     broadcastMeshTopology();
   });
@@ -42050,7 +46812,7 @@ ${headerLines.join("\r\n")}\r
 var isDirectExecution = () => {
   if (process.env.NODE_ENV === "test") return false;
   try {
-    return !!process.argv[1] && fileURLToPath(import.meta.url) === path4.resolve(process.argv[1]);
+    return !!process.argv[1] && fileURLToPath(import.meta.url) === path5.resolve(process.argv[1]);
   } catch {
     return false;
   }
@@ -42064,17 +46826,28 @@ if (isDirectExecution()) {
 export {
   MCP_RESOURCES_CATALOG,
   MCP_TOOLS_CATALOG,
+  MESH_DISCONNECTED_GRACE_MS,
   authenticateMcpToken,
   buildArtifactBundle,
   createHttpRedirectServer,
   createMcpApiKeyRecord,
   createPortMultiplexer,
+  deriveSatelliteRole,
+  ensureControllerTls,
   getMcpServerStatus,
+  headscaleRetryDelaysMs,
   isMcpServerEnabled,
+  isValidCidr,
+  isValidMacAddress,
   listMcpApiKeys,
+  normalizeMacAddress,
+  parseFleetSyncBody,
   processMcpJsonRpcMessage,
+  provisionHeadscaleWithRetry,
   queryMcpAuditEntries,
   recordMcpAuditEntry,
   revokeMcpApiKeyRecord,
+  shouldPruneDisconnectedSatellite,
+  validateHaTransition,
   verifyMcpAuditChain
 };

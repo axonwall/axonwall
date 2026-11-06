@@ -51,7 +51,7 @@ if [[ "$IN_CONTAINER" -eq 0 ]] && [[ ! -f /etc/alpine-release ]]; then
     -v "${REPO_ROOT}:/repo" \
     -w /repo \
     alpine:3.21 \
-    /bin/sh -c "apk add --no-cache bash >/dev/null && exec /bin/bash /repo/packaging/alpine/build-alpine-iso.sh --in-container ${ARGS[*]}"
+    /bin/sh -c 'apk add --no-cache bash >/dev/null && exec /bin/bash /repo/packaging/alpine/build-alpine-iso.sh --in-container "$@"' -- "${ARGS[@]}"
 fi
 
 case "$FLAVOR" in
@@ -105,6 +105,16 @@ echo "[+] Fetching Alpine ${ALPINE_BRANCH} (${PROFILE}) kernel, initramfs & modl
 ALPINE_FLAVOR="${PROFILE}"
 if [[ "$PROFILE" == "lts" || "$PROFILE" == "standard" ]]; then
   ALPINE_FLAVOR="standard"
+fi
+# ISO flavor name != kernel flavor name: the standard ISO ships the lts
+# kernel (vmlinuz-lts / initramfs-lts); only virt matches its kernel
+# name. Bootloader entries must use the kernel flavor, or BIOS boot
+# fails to find its kernel (the stock efi.img config is untouched, so
+# UEFI boot masked this). Verified against the real 3.21.9 standard
+# ISO, whose /boot holds vmlinuz-lts, not vmlinuz-standard.
+ALPINE_KERNEL_FLAVOR="${ALPINE_FLAVOR}"
+if [[ "$ALPINE_FLAVOR" == "standard" ]]; then
+  ALPINE_KERNEL_FLAVOR="lts"
 fi
 RELEASE_YAML="$(curl -fsSL "${ALPINE_MIRROR}/releases/x86_64/latest-releases.yaml")"
 ISO_FILE="$(echo "$RELEASE_YAML" | awk -v flv="alpine-${ALPINE_FLAVOR}-" '$1 == "file:" && $2 ~ flv && $2 ~ "-x86_64.iso" {print $2; exit}')"
@@ -176,6 +186,11 @@ CORE_PKGS=(
   sgdisk
   e2fsprogs
   dosfstools
+  cryptsetup
+  rsync
+  bash
+  syslinux
+  efibootmgr
   grub
   grub-bios
   grub-efi
@@ -259,9 +274,19 @@ if [[ "$MINIMAL" -eq 0 && "$FLAVOR" == "axonwall" ]]; then
     iftop
     sysstat
     vim
+    neovim
     zsh
+    python3
+    kubectl
+    helm
     starship
     tmux
+    less
+    binutils
+    zstd
+    bzip2
+    xz
+    unzip
   )
 fi
 
@@ -374,6 +399,31 @@ mkdir -p \
   "${OVL}/var/lib/openldap/run" \
   "${OVL}/var/log/axonwall"
 
+# Deterministic modes for the state directories created above. Without this
+# they inherit the build container's umask: a umask-007 build shipped them
+# 0770 root:root, which locked slapd (running as ldap) out of its config
+# tree under /var/lib/axonwall and supervise-daemon out of the service log
+# directory /var/log/axonwall. Runtime (firstboot / checkpath) re-asserts
+# the tighter service modes; the shipped modes only need to guarantee
+# traversal until then.
+chmod 0755 \
+  "${OVL}/var" \
+  "${OVL}/var/lib" \
+  "${OVL}/var/log" \
+  "${OVL}/var/lib/axonwall" \
+  "${OVL}/var/lib/axonwall/home" \
+  "${OVL}/var/lib/axonwall/ldap" \
+  "${OVL}/var/lib/axonwall/ldap/config" \
+  "${OVL}/var/lib/axonwall/ldap/data" \
+  "${OVL}/var/lib/axonwall/ldap/accesslog" \
+  "${OVL}/var/lib/axonwall/ldap/backups" \
+  "${OVL}/var/lib/openldap/run" \
+  "${OVL}/var/log/axonwall"
+chmod 0750 \
+  "${OVL}/var/lib/axonwall/secrets" \
+  "${OVL}/var/lib/axonwall/secrets/ldap" \
+  "${OVL}/var/lib/axonwall/secrets/ha-pki"
+
 # Ensure basic /bin/busybox and /sbin/init symlink exist in overlay as fail-safe
 if [[ -f /bin/busybox ]]; then
   cp /bin/busybox "${OVL}/bin/busybox"
@@ -449,7 +499,7 @@ else
 fi
 
 if [[ "$MINIMAL" -eq 0 && "$FLAVOR" == "axonwall" ]]; then
-  mkdir -p "${OVL}/etc/zsh" "${OVL}/etc/skel" "${OVL}/etc/vim"
+  mkdir -p "${OVL}/etc/zsh" "${OVL}/etc/skel" "${OVL}/etc/vim" "${OVL}/usr/share/oh-my-zsh"
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/starship.toml" "${OVL}/etc/axonwall/starship.toml"
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zsh/axonwall.zsh" "${OVL}/etc/zsh/axonwall.zsh"
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zsh/zshenv" "${OVL}/etc/zsh/zshenv"
@@ -457,6 +507,13 @@ if [[ "$MINIMAL" -eq 0 && "$FLAVOR" == "axonwall" ]]; then
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/skel/.zshrc" "${OVL}/root/.zshrc"
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/vim/vimrc.local" "${OVL}/etc/vim/vimrc.local"
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/tmux.conf" "${OVL}/etc/tmux.conf"
+  if [[ -d "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/share/oh-my-zsh" ]]; then
+    cp -a "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/share/oh-my-zsh/." "${OVL}/usr/share/oh-my-zsh/"
+  fi
+  if [[ -d "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/nvim" ]]; then
+    mkdir -p "${OVL}/etc/axonwall/nvim"
+    cp -a "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/nvim/." "${OVL}/etc/axonwall/nvim/"
+  fi
 elif [[ "$FLAVOR" == "axonwall" ]]; then
   # On minimal Alpine (no zsh installed), symlink /usr/bin/zsh -> /bin/ash so SSO users
   # replicated with loginShell=/usr/bin/zsh can SSH into minimal Alpine seamlessly.
@@ -472,6 +529,9 @@ if [[ "$FLAVOR" == "axonwall" ]]; then
   fi
   if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-opshell" ]]; then
     cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-opshell" "${OVL}/usr/local/bin/"
+  fi
+  if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-config" ]]; then
+    cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-config" "${OVL}/usr/local/bin/"
   fi
 fi
 cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-update" "${OVL}/usr/local/bin/"
@@ -511,16 +571,25 @@ fi
 
 if [[ "$FLAVOR" == "axonwall" ]]; then
 # Copy compiled Go daemons (axonwalld, axonwall-console, axonwall-satellite)
+# Core payloads are fail-closed, mirroring the console-binary guard in
+# build-iso.sh: an image built without its daemon, UI, or controller
+# boots "successfully" and is only discovered broken at service start.
 if [[ -f "${REPO_ROOT}/apps/axonwalld/bin/axonwalld" ]]; then
   cp "${REPO_ROOT}/apps/axonwalld/bin/axonwalld" "${OVL}/usr/sbin/axonwalld"
   strip "${OVL}/usr/sbin/axonwalld" 2>/dev/null || true
   chmod +x "${OVL}/usr/sbin/axonwalld"
+else
+  echo "[!] ERROR: apps/axonwalld/bin/axonwalld is missing; cannot build Alpine ISO without the daemon." >&2
+  exit 1
 fi
 
 if [[ -f "${REPO_ROOT}/apps/axonwall-console/bin/axonwall-console" ]]; then
   cp "${REPO_ROOT}/apps/axonwall-console/bin/axonwall-console" "${OVL}/usr/sbin/axonwall-console"
   strip "${OVL}/usr/sbin/axonwall-console" 2>/dev/null || true
   chmod +x "${OVL}/usr/sbin/axonwall-console"
+else
+  echo "[!] ERROR: apps/axonwall-console/bin/axonwall-console is missing; cannot build Alpine ISO without the console TUI." >&2
+  exit 1
 fi
 
 if [[ -f "${REPO_ROOT}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" ]]; then
@@ -528,6 +597,9 @@ if [[ -f "${REPO_ROOT}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" ]];
   strip "${OVL}/usr/sbin/axonwall-satellite" 2>/dev/null || true
   chmod +x "${OVL}/usr/sbin/axonwall-satellite"
   ln -sf /usr/sbin/axonwall-satellite "${OVL}/usr/share/axonwall/satellites/axonwall-satellite-amd64"
+else
+  echo "[!] ERROR: apps/axonwall-satellite/bin/axonwall-satellite-amd64 is missing; cannot build Alpine ISO without the satellite binary." >&2
+  exit 1
 fi
 
 HEADSCALE_VERSION="0.29.4"
@@ -535,13 +607,79 @@ HEADSCALE_SHA256="212ed0a884c0d3541e094c4bebbe94397df6f4e01bd3d7f059c520cb55e0d7
 if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/sbin/headscale" ]]; then
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/sbin/headscale" "${OVL}/usr/sbin/headscale"
   strip "${OVL}/usr/sbin/headscale" 2>/dev/null || true
-  chmod +x "${OVL}/usr/sbin/headscale"
+  # headscale serves as the dedicated axonwall-headscale user, so the
+  # binary must be world-executable: chmod +x alone preserves whatever
+  # mode the source file had (0750 under a restrictive build umask),
+  # which supervise-daemon then cannot exec as that user.
+  chmod 0755 "${OVL}/usr/sbin/headscale"
 elif [[ ! -f "${OVL}/usr/sbin/headscale" ]]; then
   echo "[+] Fetching Headscale v${HEADSCALE_VERSION} for Alpine overlay..."
   curl -fsSL -o "${OVL}/usr/sbin/headscale" "https://github.com/juanfont/headscale/releases/download/v${HEADSCALE_VERSION}/headscale_${HEADSCALE_VERSION}_linux_amd64"
   echo "${HEADSCALE_SHA256}  ${OVL}/usr/sbin/headscale" | sha256sum -c -
   strip "${OVL}/usr/sbin/headscale" 2>/dev/null || true
-  chmod +x "${OVL}/usr/sbin/headscale"
+  chmod 0755 "${OVL}/usr/sbin/headscale"
+fi
+
+# Fetch ZFSBootMenu v3.1.0 Unified Kernel Image (UKI) for Root-on-ZFS installations
+ZBM_VERSION="3.1.0"
+ZBM_KVER="linux6.12"
+ZBM_SHA256="131d55c7b385df8cd319d267b6aa15d97f8c32c94f5149bd906556715fadf4e7"
+ZBM_CACHE="${REPO_ROOT}/packaging/iso/build/cache/zfsbootmenu-release-x86_64-v${ZBM_VERSION}-${ZBM_KVER}.EFI"
+mkdir -p "${OVL}/usr/lib/zfsbootmenu" "${OVL}/usr/lib/axonwall" "${OVL}/etc/zfsbootmenu/hooks/early-setup.d" "${OVL}/etc/zfsbootmenu/hooks/setup.d" "${OVL}/etc/zfsbootmenu/dracut.conf.d"
+RAW_ZBM="/tmp/zbm-raw-${ZBM_VERSION}.efi"
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/lib/zfsbootmenu/vmlinuz.efi" ]]; then
+  cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/lib/zfsbootmenu/vmlinuz.efi" "${OVL}/usr/lib/zfsbootmenu/vmlinuz.efi"
+elif [[ -f "${ZBM_CACHE}" ]]; then
+  echo "${ZBM_SHA256}  ${ZBM_CACHE}" | sha256sum -c -
+  cp -f "${ZBM_CACHE}" "$RAW_ZBM"
+else
+  echo "[+] Fetching ZFSBootMenu v${ZBM_VERSION} (${ZBM_KVER}) UKI for Alpine overlay..."
+  curl -fsSL -o "$RAW_ZBM" "https://github.com/zbm-dev/zfsbootmenu/releases/download/v${ZBM_VERSION}/zfsbootmenu-release-x86_64-v${ZBM_VERSION}-${ZBM_KVER}.EFI"
+  echo "${ZBM_SHA256}  $RAW_ZBM" | sha256sum -c -
+fi
+
+if [[ ! -f "${OVL}/usr/lib/zfsbootmenu/vmlinuz.efi" && -f "$RAW_ZBM" ]]; then
+  if command -v python3 &>/dev/null && command -v objcopy &>/dev/null && [[ -f "${REPO_ROOT}/packaging/iso/branding/theme-zbm-uki.py" && -f "${REPO_ROOT}/packaging/iso/branding/splash.bmp" ]]; then
+    echo "[+] Theming ZFSBootMenu UKI for Alpine overlay..."
+    python3 "${REPO_ROOT}/packaging/iso/branding/theme-zbm-uki.py" \
+      "$RAW_ZBM" \
+      -o "${OVL}/usr/lib/zfsbootmenu/vmlinuz.efi" \
+      -s "${REPO_ROOT}/packaging/iso/branding/splash.bmp" \
+      --hooks-dir "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/hooks"
+  else
+    cp -f "$RAW_ZBM" "${OVL}/usr/lib/zfsbootmenu/vmlinuz.efi"
+  fi
+  rm -f "$RAW_ZBM"
+fi
+chmod 0644 "${OVL}/usr/lib/zfsbootmenu/vmlinuz.efi"
+
+if [[ -f "${REPO_ROOT}/packaging/iso/branding/theme-zbm-uki.py" ]]; then
+  cp -f "${REPO_ROOT}/packaging/iso/branding/theme-zbm-uki.py" "${OVL}/usr/lib/axonwall/theme-zbm-uki.py"
+  chmod +x "${OVL}/usr/lib/axonwall/theme-zbm-uki.py"
+fi
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-zbm-theme" ]]; then
+  cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-zbm-theme" "${OVL}/usr/local/bin/axonwall-zbm-theme"
+  chmod +x "${OVL}/usr/local/bin/axonwall-zbm-theme"
+  ln -sf axonwall-zbm-theme "${OVL}/usr/local/bin/generate-zbm"
+  ln -sf axonwall-zbm-theme "${OVL}/usr/local/bin/zbm-kcl"
+fi
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/splash.bmp" ]]; then
+  cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/splash.bmp" "${OVL}/etc/zfsbootmenu/splash.bmp"
+fi
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/config.yaml" ]]; then
+  cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/config.yaml" "${OVL}/etc/zfsbootmenu/config.yaml"
+fi
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/dracut.conf.d/colors.conf" ]]; then
+  cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/dracut.conf.d/colors.conf" "${OVL}/etc/zfsbootmenu/dracut.conf.d/colors.conf"
+fi
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh" ]]; then
+  cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh" "${OVL}/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh"
+  cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh" "${OVL}/etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh"
+  chmod 0755 "${OVL}/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh" "${OVL}/etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh"
+fi
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh" ]]; then
+  cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh" "${OVL}/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh"
+  chmod 0755 "${OVL}/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh"
 fi
 
 # Copy Next.js standalone UI & Controller
@@ -556,10 +694,24 @@ if [[ -d "${REPO_ROOT}/apps/axonwall/.next/standalone" ]]; then
     "${OVL}/opt/axonwall/node_modules/.pnpm/"postcss* \
     "${OVL}/opt/axonwall/node_modules/.pnpm/"next*/node_modules/next/dist/compiled/@vercel/og \
     "${OVL}/opt/axonwall/node_modules/.pnpm/"next*/node_modules/next/dist/compiled/webpack \
-    "${OVL}/opt/axonwall/node_modules/.pnpm/"next*/node_modules/next/dist/compiled/babel* \
-    "${OVL}/opt/axonwall/node_modules/.pnpm/"next*/node_modules/next/dist/next-devtools \
     2>/dev/null || true
   find "${OVL}/opt/axonwall" \( -name "*.map" -o -name "*.d.ts" -o -name "*.md" -o -name "LICENSE*" \) -delete 2>/dev/null || true
+  # Next's production server loads dist/next-devtools/server/shared.js at
+  # startup (via dist/server/patch-error-inspect.js), and shared.js in
+  # turn requires dist/compiled/babel/code-frame. The strip list above
+  # previously removed both dist/next-devtools and dist/compiled/babel*,
+  # which crashed axonwall-ui on boot with "Cannot find module
+  # '../next-devtools/server/shared'" (and, once that was restored,
+  # "Cannot find module 'next/dist/compiled/babel/code-frame'").
+  # Fail the build if the runtime files are missing from the payload.
+  for next_dir in "${OVL}/opt/axonwall/node_modules/.pnpm/"next*/node_modules/next; do
+    for req in dist/next-devtools/server/shared.js dist/server/patch-error-inspect.js dist/compiled/babel/code-frame.js; do
+      if [[ ! -f "${next_dir}/${req}" ]]; then
+        echo "[!] ERROR: Next.js runtime file missing from UI payload: ${next_dir}/${req}" >&2
+        exit 1
+      fi
+    done
+  done
   mkdir -p "${OVL}/opt/axonwall/apps/axonwall/.next" "${OVL}/opt/axonwall/.next"
   if [[ -d "${REPO_ROOT}/apps/axonwall/.next/static" ]]; then
     cp -a "${REPO_ROOT}/apps/axonwall/.next/static" "${OVL}/opt/axonwall/apps/axonwall/.next/"
@@ -567,11 +719,17 @@ if [[ -d "${REPO_ROOT}/apps/axonwall/.next/standalone" ]]; then
   if [[ -d "${REPO_ROOT}/apps/axonwall/public" ]]; then
     cp -a "${REPO_ROOT}/apps/axonwall/public" "${OVL}/opt/axonwall/apps/axonwall/"
   fi
+else
+  echo "[!] ERROR: apps/axonwall/.next/standalone is missing (run the Next.js production build first); cannot build Alpine ISO without the web console." >&2
+  exit 1
 fi
 
 if [[ -f "${REPO_ROOT}/apps/axonwall-controller/dist/index.js" ]]; then
   cp "${REPO_ROOT}/apps/axonwall-controller/dist/index.js" "${OVL}/opt/axonwall/apps/axonwall-controller/dist/"
   cp "${REPO_ROOT}/apps/axonwall-controller/package.json" "${OVL}/opt/axonwall/apps/axonwall-controller/"
+else
+  echo "[!] ERROR: apps/axonwall-controller/dist/index.js is missing (run the controller build first); cannot build Alpine ISO without the controller." >&2
+  exit 1
 fi
 if [[ -f "${REPO_ROOT}/apps/axonwall-controller/dist/axonwallctl.js" ]]; then
   cp "${REPO_ROOT}/apps/axonwall-controller/dist/axonwallctl.js" "${OVL}/opt/axonwall/apps/axonwall-controller/dist/"
@@ -600,7 +758,7 @@ if [[ "$FLAVOR" == "vault" ]]; then
     ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/default/${svc}"
   done
 else
-  for svc in chronyd crond slapd sshd headscale axonwall-firstboot axonwalld axonwall-controller axonwall-ui local; do
+  for svc in chronyd crond sshd headscale axonwall-firstboot axonwalld axonwall-controller axonwall-ui local; do
     ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/default/${svc}"
   done
 fi
@@ -608,12 +766,36 @@ for svc in mount-ro killprocs savecache; do
   ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/shutdown/${svc}"
 done
 
+# Normalize directory modes across the assembled overlay before packing:
+# every directory must stay traversable by the unprivileged service users
+# (ldap, the axonwall-api group members, ...). Payload copied with cp -a
+# otherwise carries whatever modes the build host produced, which is how
+# /var, /var/lib and /usr/lib shipped as 0770 in the v0.11.13 build.
+# /root and the secrets tree keep their restrictive modes and are
+# re-asserted explicitly after the sweep.
+find "${OVL}" -type d \
+  ! -path "${OVL}/root" ! -path "${OVL}/root/*" \
+  ! -path "${OVL}/var/lib/axonwall/secrets" ! -path "${OVL}/var/lib/axonwall/secrets/*" \
+  -exec chmod a+rx {} +
+chmod 0700 "${OVL}/root"
+chmod 0750 \
+  "${OVL}/var/lib/axonwall/secrets" \
+  "${OVL}/var/lib/axonwall/secrets/ldap" \
+  "${OVL}/var/lib/axonwall/secrets/ha-pki"
+
+# Stage branded splash artwork into overlay before packing apkovl
+if [[ -f "${REPO_ROOT}/packaging/iso/branding/splash.png" ]]; then
+  mkdir -p "${OVL}/etc/axonwall/branding"
+  cp "${REPO_ROOT}/packaging/iso/branding/splash.png" "${OVL}/etc/axonwall/branding/splash.png"
+fi
+
 if [[ "$FLAVOR" == "vault" ]]; then
   # Never let a build-host umask leak into the image (this packaging
   # once shipped /var, /var/lib and /var/log/axonwall at 0770
   # root:root on the firewall flavor): pin the skeleton modes the
   # vault services rely on. The service additionally re-asserts its
-  # data-dir ownership in start_pre.
+  # data-dir ownership in start_pre. (Exact 0755 here, after the
+  # a+rx sweep above, so group-write cannot survive on these dirs.)
   chmod 0755 "${OVL}/var" "${OVL}/var/lib" "${OVL}/var/log" "${OVL}/usr/lib" "${OVL}/var/lib/axonwall"
   chmod 0750 "${OVL}/var/lib/axonwall/vault"
 fi
@@ -621,10 +803,28 @@ fi
 # Pack axonwall.apkovl.tar.gz into ISO root with maximum compression
 (cd "${OVL}" && tar -cf - . | gzip -9 > "${WORK_DIR}/iso/axonwall.apkovl.tar.gz")
 
-# 5. Update bootloader configs (SYSLINUX & GRUB EFI) with comprehensive storage drivers, live & install options
+# 5. Update bootloader configs (SYSLINUX & GRUB EFI) with Axonwall branding, Next-Gen TUI Installer & Live modes
 STORAGE_MODULES="loop,squashfs,sd-mod,usb-storage,sr_mod,cdrom,isofs,virtio_blk,virtio_scsi,virtio_pci,nvme,ata_piix,ahci"
 
-mkdir -p "${WORK_DIR}/iso/boot/syslinux" "${WORK_DIR}/iso/boot/grub"
+mkdir -p "${WORK_DIR}/iso/boot/syslinux" "${WORK_DIR}/iso/boot/grub/themes/axonwall"
+if [[ -f "${REPO_ROOT}/packaging/iso/branding/splash.png" ]]; then
+  cp "${REPO_ROOT}/packaging/iso/branding/splash.png" "${WORK_DIR}/iso/boot/syslinux/splash.png"
+  cp "${REPO_ROOT}/packaging/iso/branding/splash.png" "${WORK_DIR}/iso/boot/grub/splash.png"
+  cp "${REPO_ROOT}/packaging/iso/branding/splash.png" "${WORK_DIR}/iso/boot/grub/themes/axonwall/splash.png"
+fi
+if [[ -f "${REPO_ROOT}/packaging/iso/config/bootloaders/grub-pc/live-theme/theme.txt" ]]; then
+  cp "${REPO_ROOT}/packaging/iso/config/bootloaders/grub-pc/live-theme/theme.txt" "${WORK_DIR}/iso/boot/grub/themes/axonwall/theme.txt"
+fi
+
+# Fail closed if the mapped kernel/initramfs are not in the extracted
+# base ISO (e.g. Alpine renames a kernel flavor): a bootloader entry
+# pointing at a missing file is a BIOS-boot brick, not a warning.
+for _boot_file in "vmlinuz-${ALPINE_KERNEL_FLAVOR}" "initramfs-${ALPINE_KERNEL_FLAVOR}"; do
+  if [[ ! -f "${WORK_DIR}/iso/boot/${_boot_file}" ]]; then
+    echo "[!] ERROR: base ISO '${ISO_FILE}' has no /boot/${_boot_file}; refusing to write bootloader entries that point at a missing kernel." >&2
+    exit 1
+  fi
+done
 
 if [[ "$FLAVOR" == "vault" ]]; then
   MENU_LIVE="Axonwall Vault (Live Mode)"
@@ -635,35 +835,73 @@ else
 fi
 
 cat << SYSLINUX_EOF > "${WORK_DIR}/iso/boot/syslinux/syslinux.cfg"
+UI vesamenu.c32
 TIMEOUT 50
-PROMPT 1
-DEFAULT live
+PROMPT 0
+DEFAULT install
 
-LABEL live
-  MENU LABEL ${MENU_LIVE}
-  KERNEL /boot/vmlinuz-${ALPINE_FLAVOR}
-  INITRD /boot/initramfs-${ALPINE_FLAVOR}
-  APPEND modules=${STORAGE_MODULES} quiet console=tty0 console=ttyS0,115200
+MENU BACKGROUND splash.png
+MENU TITLE Axonwall Next-Gen Appliance Boot Menu (Alpine Linux)
+MENU COLOR screen       37;40      #80ffffff #00000000 std
+MENU COLOR border       30;44      #4010b981 #00000000 std
+MENU COLOR title        1;36;44    #ff34d399 #00000000 std
+MENU COLOR sel          7;37;40    #ff06101e #ff10b981 all
+MENU COLOR unsel        37;44      #ffe2e8f0 #00000000 std
 
 LABEL install
   MENU LABEL ${MENU_INSTALL}
-  KERNEL /boot/vmlinuz-${ALPINE_FLAVOR}
-  INITRD /boot/initramfs-${ALPINE_FLAVOR}
+  MENU DEFAULT
+  KERNEL /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR}
+  INITRD /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
   APPEND modules=${STORAGE_MODULES} axonwall_install=1 quiet console=tty0 console=ttyS0,115200
+
+LABEL live
+  MENU LABEL ${MENU_LIVE}
+  KERNEL /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR}
+  INITRD /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
+  APPEND modules=${STORAGE_MODULES} quiet console=tty0 console=ttyS0,115200
+
+LABEL unattended
+  MENU LABEL ^Zero-Touch Unattended Install (Cloud-Init / NoCloud Seed)
+  KERNEL /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR}
+  INITRD /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
+  APPEND modules=${STORAGE_MODULES} axonwall.unattended=1 quiet console=tty0 console=ttyS0,115200
 SYSLINUX_EOF
 
 cat << GRUB_EOF > "${WORK_DIR}/iso/boot/grub/grub.cfg"
 set default=0
 set timeout=5
 
-menuentry "${MENU_LIVE}" {
-  linux /boot/vmlinuz-${ALPINE_FLAVOR} modules=${STORAGE_MODULES} quiet console=tty0 console=ttyS0,115200
-  initrd /boot/initramfs-${ALPINE_FLAVOR}
-}
+insmod all_video
+insmod gfxterm
+insmod png
+insmod gfxmenu
+set gfxmode=640x480,800x600,auto
+
+if [ -f /boot/grub/themes/axonwall/theme.txt ]; then
+  set theme=/boot/grub/themes/axonwall/theme.txt
+  export theme
+elif [ -f /boot/grub/splash.png ]; then
+  background_image /boot/grub/splash.png
+fi
+
+set color_normal=light-gray/black
+set color_highlight=light-green/dark-gray
+terminal_output gfxterm
 
 menuentry "${MENU_INSTALL}" {
-  linux /boot/vmlinuz-${ALPINE_FLAVOR} modules=${STORAGE_MODULES} axonwall_install=1 quiet console=tty0 console=ttyS0,115200
-  initrd /boot/initramfs-${ALPINE_FLAVOR}
+  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} axonwall_install=1 quiet console=tty0 console=ttyS0,115200
+  initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
+}
+
+menuentry "${MENU_LIVE}" {
+  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} quiet console=tty0 console=ttyS0,115200
+  initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
+}
+
+menuentry "Zero-Touch Unattended Install (Cloud-Init / NoCloud Seed)" {
+  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} axonwall.unattended=1 quiet console=tty0 console=ttyS0,115200
+  initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
 }
 GRUB_EOF
 

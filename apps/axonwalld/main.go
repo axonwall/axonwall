@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -14,39 +15,43 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/axonwall/monorepo/apps/axonwalld/engine"
-	pb "github.com/axonwall/monorepo/apps/axonwalld/gen/agent/v1"
+	"github.com/axonwall/axonwall/apps/axonwalld/engine"
+	pb "github.com/axonwall/axonwall/apps/axonwalld/gen/agent/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"gopkg.in/yaml.v3"
 )
 
 type AgentServer struct {
 	pb.UnimplementedAgentServiceServer
-	mu              sync.Mutex
-	bundleDir       string
-	activeHash      string
-	lastGoodHash    string
-	lastGoodScript  string
-	candidateScript string
-	pendingConfirm  bool
-	confirmDeadline time.Time
-	rollbackTimer   *time.Timer
-	nodeId          string
-	startTime       time.Time
-	iapManager      *engine.IAPManager
-	haEngine        *HAEngine
-	sdwanProber     *SDWanProber
-	pcapManager     *engine.PacketCaptureManager
-	watchdog        *engine.WatchdogEngine
+	mu               sync.Mutex
+	bundleDir        string
+	activeHash       string
+	lastGoodHash     string
+	lastGoodScript   string
+	candidateScript  string
+	pendingConfirm   bool
+	pendingJobID     string
+	confirmDeadline  time.Time
+	rollbackTimer    *time.Timer
+	nodeId           string
+	startTime        time.Time
+	iapManager       *engine.IAPManager
+	haEngine         *HAEngine
+	sdwanProber      *SDWanProber
+	pcapManager      *engine.PacketCaptureManager
+	watchdog         *engine.WatchdogEngine
 	nasManager       *engine.NasManager
 	k3sManager       *engine.K3sManager
 	vigilanteManager *engine.VigilanteManager
@@ -60,7 +65,8 @@ func snapshotLkgConfig(bundleDir string) {
 		return
 	}
 
-	srcDirs := []string{"/etc/axonwall", "/var/lib/axonwall/etc-axonwall"}
+	// Read fallback dir first so live /etc/axonwall files take precedence
+	srcDirs := []string{"/var/lib/axonwall/etc-axonwall", "/etc/axonwall"}
 	for _, srcDir := range srcDirs {
 		entries, err := os.ReadDir(srcDir)
 		if err != nil {
@@ -82,6 +88,100 @@ func snapshotLkgConfig(bundleDir string) {
 	}
 }
 
+func resolveAxonwallApiGid() int {
+	if grp, err := user.LookupGroup("axonwall-api"); err == nil {
+		if gid, err := strconv.Atoi(grp.Gid); err == nil {
+			return gid
+		}
+	}
+	return -1
+}
+
+func ensureSharedConfigPerm(path string, mode os.FileMode) {
+	fi, err := os.Lstat(path)
+	if err != nil || (fi.Mode()&os.ModeSymlink) != 0 {
+		return
+	}
+	_ = os.Chmod(path, mode)
+	if gid := resolveAxonwallApiGid(); gid >= 0 {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			_ = os.Lchown(path, int(st.Uid), gid)
+		} else {
+			_ = os.Lchown(path, -1, gid)
+		}
+	}
+}
+
+func normalizeConfigTreePermissions() {
+	gid := resolveAxonwallApiGid()
+	dirs := []string{
+		"/etc/axonwall",
+		"/etc/axonwall/conf.d",
+		"/etc/axonwall/managed",
+		"/var/lib/axonwall",
+		"/var/lib/axonwall/etc-axonwall",
+		"/var/lib/axonwall/etc-axonwall/conf.d",
+		"/var/lib/axonwall/etc-axonwall/managed",
+		"/var/lib/axonwall/captures",
+		"/var/lib/axonwall/backups",
+		"/var/lib/axonwall/gitops",
+	}
+	for _, d := range dirs {
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+			if gid >= 0 {
+				_ = os.Chown(d, -1, gid)
+			}
+			_ = os.Chmod(d, 0775|os.ModeSetgid)
+		}
+	}
+
+	for _, dir := range []string{"/etc/axonwall", "/var/lib/axonwall/etc-axonwall"} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			fullPath := filepath.Join(dir, name)
+			if strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml") ||
+				name == "state.json" || name == "admin.env" || name == "mfa.env" ||
+				name == "mcp-keys.json" || name == "mcp-settings.json" {
+				ensureSharedConfigPerm(fullPath, 0660)
+			} else if name == "controller.env" {
+				ensureSharedConfigPerm(fullPath, 0640)
+			} else if name == "interfaces.conf" || name == "slot_versions.json" {
+				ensureSharedConfigPerm(fullPath, 0664)
+			}
+		}
+	}
+
+	for _, sharedVarFile := range []string{
+		"/var/lib/axonwall/state.json",
+		"/var/lib/axonwall/mcp-keys.json",
+		"/var/lib/axonwall/mcp-settings.json",
+		"/var/lib/axonwall/mcp-audit.jsonl",
+		"/var/lib/axonwall/session-epoch",
+		"/var/lib/axonwall/revoked-jtis",
+		"/var/lib/axonwall/users.json",
+		"/var/lib/axonwall/backups.json",
+	} {
+		if _, err := os.Stat(sharedVarFile); err == nil {
+			ensureSharedConfigPerm(sharedVarFile, 0660)
+		}
+	}
+	for _, readableVarFile := range []string{
+		"/var/lib/axonwall/slot_versions.json",
+		"/var/lib/axonwall/.password_changed",
+	} {
+		if _, err := os.Stat(readableVarFile); err == nil {
+			ensureSharedConfigPerm(readableVarFile, 0664)
+		}
+	}
+}
+
 func restoreLkgConfig(bundleDir string) {
 	lkgConfigDir := filepath.Join(bundleDir, "lkg-config")
 	entries, err := os.ReadDir(lkgConfigDir)
@@ -94,16 +194,38 @@ func restoreLkgConfig(bundleDir string) {
 			continue
 		}
 		name := e.Name()
+		if name == "admin.env" || name == "axonwall.env" || name == "agent.token" || name == "controller.env" || name == "mfa.env" || name == "slapd.seed" {
+			continue
+		}
 		srcPath := filepath.Join(lkgConfigDir, name)
+		if fi, lerr := os.Lstat(srcPath); lerr != nil || (fi.Mode()&os.ModeSymlink) != 0 {
+			continue
+		}
 		data, err := os.ReadFile(srcPath)
 		if err != nil || len(data) == 0 {
 			continue
 		}
 
+		mode := os.FileMode(0660)
+		if name == "interfaces.conf" {
+			mode = 0664
+		}
+
 		targetDirs := []string{"/etc/axonwall", "/var/lib/axonwall/etc-axonwall"}
 		for _, dir := range targetDirs {
-			_ = os.MkdirAll(dir, 0700)
-			_ = os.WriteFile(filepath.Join(dir, name), data, 0600)
+			_ = os.MkdirAll(dir, 0775)
+			dst := filepath.Join(dir, name)
+			if fi, lerr := os.Lstat(dst); lerr == nil && (fi.Mode()&os.ModeSymlink) != 0 {
+				continue
+			}
+			_ = os.WriteFile(dst, data, mode)
+			ensureSharedConfigPerm(dst, mode)
+		}
+		if name == "state.json" {
+			if fi, lerr := os.Lstat("/var/lib/axonwall/state.json"); lerr != nil || (fi.Mode()&os.ModeSymlink) == 0 {
+				_ = os.WriteFile("/var/lib/axonwall/state.json", data, 0660)
+				ensureSharedConfigPerm("/var/lib/axonwall/state.json", 0660)
+			}
 		}
 	}
 }
@@ -123,11 +245,16 @@ func NewAgentServer(bundleDir string, iapManager *engine.IAPManager, haEngine *H
 	}
 	if lastGoodScript == "" {
 		if out, err := exec.Command("nft", "list", "ruleset").CombinedOutput(); err == nil && len(out) > 0 {
-			h := sha256.Sum256(out)
+			scriptStr := string(out)
+			if !strings.HasPrefix(strings.TrimSpace(scriptStr), "flush ruleset") {
+				scriptStr = "flush ruleset\n" + scriptStr
+			}
+			scriptBytes := []byte(scriptStr)
+			h := sha256.Sum256(scriptBytes)
 			initHash = hex.EncodeToString(h[:])
-			lastGoodScript = string(out)
+			lastGoodScript = scriptStr
 			if err := os.MkdirAll(bundleDir, 0700); err == nil {
-				_ = os.WriteFile(filepath.Join(bundleDir, "last-known-good.nft"), out, 0600)
+				_ = os.WriteFile(filepath.Join(bundleDir, "last-known-good.nft"), scriptBytes, 0600)
 			}
 		}
 	}
@@ -154,44 +281,31 @@ func NewAgentServer(bundleDir string, iapManager *engine.IAPManager, haEngine *H
 	}
 }
 
-func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleRequest) (*pb.ApplyBundleResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// Timeouts bounding the slow external commands ApplyBundle runs (A-M2).
+// A hung nftables load or service reload must delay an apply, never
+// wedge the agent API forever. Package variables so tests can shorten
+// them; production values are deliberately generous because nft -f on
+// a large ruleset and a slow unit reload are legitimate slow paths.
+var nftValidateTimeout = 60 * time.Second
+var nftApplyTimeout = 120 * time.Second
 
-	log.Printf("[Agent] Received ApplyBundle request (hash: %s, timeout: %ds)", req.BundleHash, req.ConfirmTimeoutSeconds)
+// validatedBundleFile is one bundle file after all path, symlink, and
+// mode checks have passed, before anything is written (A-H2).
+type validatedBundleFile struct {
+	file                *pb.BundleFile
+	cleanPath           string
+	mode                os.FileMode
+	isSharedAxonwallCfg bool
+}
 
-	if req.NftScript == "" {
-		return nil, status.Error(codes.InvalidArgument, "nft_script cannot be empty")
-	}
-
-	// 1. Dry run syntax check using `nft -c -f`
-	tmpFile, err := os.CreateTemp("", "axonwall-candidate-*.nft")
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to create temp candidate file: %v", err)
-	}
-	defer os.Remove(tmpFile.Name())
-
-	if _, err := tmpFile.WriteString(req.NftScript); err != nil {
-		_ = tmpFile.Close()
-		return nil, status.Errorf(codes.Internal, "failed to write candidate script: %v", err)
-	}
-	_ = tmpFile.Close()
-
-	validateCmd := exec.Command("nft", "-c", "-f", tmpFile.Name())
-	if out, err := validateCmd.CombinedOutput(); err != nil {
-		log.Printf("[Agent] nft validation error: %s", string(out))
-		return &pb.ApplyBundleResponse{
-			Success: false,
-			Message: fmt.Sprintf("nftables syntax validation failed: %s", string(out)),
-		}, nil
-	}
-
-	// Snapshot verified configuration before writing candidate changes
-	if !s.pendingConfirm {
-		snapshotLkgConfig(s.bundleDir)
-	}
-
-	// 2. Write optional bundle configuration files (e.g. kea, unbound, suricata, crowdsec)
+// validateBundleFiles checks every file in a bundle — allowed prefix,
+// protected credential/PKI paths, leaf and intermediate symlinks, and
+// the sanitized mode — without writing anything. ApplyBundle runs
+// this before the write loop so a bundle that fails validation leaves
+// no half-written files behind (A-H2: the old loop validated and
+// wrote file by file, so a disallowed later file left earlier files
+// and their subsystem side effects live).
+func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) {
 	allowedPrefixes := []string{
 		"/etc/axonwall/",
 		"/tmp/",
@@ -202,12 +316,15 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		"/etc/unbound/",
 		"/etc/frr/",
 		"/etc/wireguard/",
+		"/etc/rosenpass/",
 		"/etc/swanctl/",
 		"/etc/haproxy/",
 		"/etc/freeradius/",
+		"/etc/snmp/",
+		"/etc/nut/",
 	}
-	for _, f := range req.Files {
-		// Enforce safety: paths must reside within allowed system config locations or /tmp/
+	out := make([]validatedBundleFile, 0, len(files))
+	for _, f := range files {
 		cleanPath := filepath.Clean(f.Path)
 		allowed := false
 		for _, prefix := range allowedPrefixes {
@@ -218,6 +335,19 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		}
 		if !allowed {
 			return nil, status.Errorf(codes.PermissionDenied, "disallowed destination file path: %s", cleanPath)
+		}
+		if cleanPath == "/etc/axonwall/admin.env" ||
+			cleanPath == "/etc/axonwall/axonwall.env" ||
+			cleanPath == "/etc/axonwall/agent.token" ||
+			cleanPath == "/etc/axonwall/controller.env" ||
+			cleanPath == "/etc/axonwall/mfa.env" ||
+			cleanPath == "/etc/axonwall/slapd.seed" ||
+			cleanPath == "/etc/axonwall/pki" ||
+			strings.HasPrefix(cleanPath, "/etc/axonwall/pki/") {
+			return nil, status.Errorf(codes.PermissionDenied, "protected credential or PKI file cannot be overwritten via bundle: %s", cleanPath)
+		}
+		if fi, lerr := os.Lstat(cleanPath); lerr == nil && (fi.Mode()&os.ModeSymlink) != 0 {
+			return nil, status.Errorf(codes.PermissionDenied, "destination path is a symlink: %s", cleanPath)
 		}
 		// Reject symlinked intermediate directories (audit D-S02): the
 		// prefix check and O_NOFOLLOW leaf open do not stop a planted
@@ -242,83 +372,266 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 				}
 			}
 		}
+		// Sanitize the caller-chosen mode (audit D-S02): plain permission
+		// bits only (drops setuid/setgid/sticky), and never world-writable.
+		// Shared config files under /etc/axonwall (*.yaml, *.yml, state.json, interfaces.conf)
+		// must remain group-readable and group-writable (0660 / 0664) for group axonwall-api
+		// so axonwall-ui and axonwall-controller can read and update them across reboots.
+		isSharedAxonwallCfg := strings.HasPrefix(cleanPath, "/etc/axonwall/") &&
+			(strings.HasSuffix(cleanPath, ".yaml") || strings.HasSuffix(cleanPath, ".yml") || filepath.Base(cleanPath) == "state.json" || filepath.Base(cleanPath) == "interfaces.conf")
+		mode := os.FileMode(f.FileMode).Perm()
+		if isSharedAxonwallCfg {
+			if filepath.Base(cleanPath) == "interfaces.conf" {
+				mode = 0664
+			} else {
+				mode = 0660
+			}
+			mode &^= 0o002
+		} else {
+			if mode == 0 {
+				if strings.HasPrefix(cleanPath, "/etc/axonwall/") && strings.HasSuffix(cleanPath, ".json") {
+					mode = 0600
+				} else {
+					mode = 0644
+				}
+			}
+			mode &^= 0o022
+		}
+		out = append(out, validatedBundleFile{file: f, cleanPath: cleanPath, mode: mode, isSharedAxonwallCfg: isSharedAxonwallCfg})
+	}
+	return out, nil
+}
+
+// reloadBundleServices reloads the requested units. It touches no
+// AgentServer state, so ApplyBundle calls it without holding s.mu
+// (A-M2): a hung unit reload must not wedge GetStatus, Confirm, or
+// the auto-rollback timer behind the agent lock. A Confirm arriving
+// in this window is premature — ApplyBundle has not returned success
+// yet — and the commit-confirm timer is not armed until after the
+// reloads, so releasing the lock here changes no committed state.
+func reloadBundleServices(services []string) {
+	for _, svc := range services {
+		// Validate service name to prevent loading arbitrary unit files via path (e.g., /tmp/pwn.service)
+		if strings.Contains(svc, "/") || strings.Contains(svc, "\\") || strings.HasPrefix(svc, ".") {
+			log.Printf("[Agent] Rejected malformed/malicious service reload request: %s", svc)
+			continue
+		}
+		log.Printf("[Agent] Reloading system service: %s", svc)
+		_, _ = reloadOrRestartService(svc)
+	}
+}
+
+func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleRequest) (*pb.ApplyBundleResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	log.Printf("[Agent] Received ApplyBundle request (hash: %s, timeout: %ds)", req.BundleHash, req.ConfirmTimeoutSeconds)
+
+	if req.NftScript == "" {
+		return nil, status.Error(codes.InvalidArgument, "nft_script cannot be empty")
+	}
+
+	// 1. Dry run syntax check using `nft -c -f`
+	tmpFile, err := os.CreateTemp("", "axonwall-candidate-*.nft")
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to create temp candidate file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	if _, err := tmpFile.WriteString(req.NftScript); err != nil {
+		_ = tmpFile.Close()
+		return nil, status.Errorf(codes.Internal, "failed to write candidate script: %v", err)
+	}
+	_ = tmpFile.Close()
+
+	// A-M2: bound the validation exec; an nft binary that hangs must
+	// not wedge the agent API behind s.mu forever.
+	validateCtx, validateCancel := context.WithTimeout(context.Background(), nftValidateTimeout)
+	defer validateCancel()
+	validateCmd := exec.CommandContext(validateCtx, "nft", "-c", "-f", tmpFile.Name())
+	if out, err := validateCmd.CombinedOutput(); err != nil {
+		log.Printf("[Agent] nft validation error: %s", string(out))
+		return &pb.ApplyBundleResponse{
+			Success: false,
+			Message: fmt.Sprintf("nftables syntax validation failed: %s", string(out)),
+		}, nil
+	}
+
+	// A-H2: validate every file before writing any of them.
+	validatedFiles, err := validateBundleFiles(req.Files)
+	if err != nil {
+		return nil, err
+	}
+
+	// Snapshot verified configuration before writing candidate changes
+	if !s.pendingConfirm {
+		snapshotLkgConfig(s.bundleDir)
+	}
+
+	// 2. Write the already-validated bundle configuration files (e.g.
+	// kea, unbound, suricata, crowdsec). Paths, symlinks, and modes
+	// were checked for every file up front by validateBundleFiles, so
+	// a failure here can only come from the writes themselves — and
+	// any such failure rolls back instead of leaving a half-applied
+	// bundle behind (A-H2).
+	var subsystemErr error
+	for _, vf := range validatedFiles {
+		f := vf.file
+		cleanPath := vf.cleanPath
+		mode := vf.mode
+		isSharedAxonwallCfg := vf.isSharedAxonwallCfg
 		if err := os.MkdirAll(filepath.Dir(cleanPath), 0755); err != nil {
+			log.Printf("[Agent] Failed to create directories for %s: %v; rolling back", cleanPath, err)
+			_ = s.executeRollback("bundle file write failed")
 			return nil, status.Errorf(codes.Internal, "failed to create directories for %s: %v", cleanPath, err)
 		}
-		// Sanitize the caller-chosen mode (audit D-S02): plain permission
-		// bits only (drops setuid/setgid/sticky), and never group- or
-		// world-writable under the config tree.
-		mode := os.FileMode(f.FileMode).Perm()
-		if mode == 0 {
-			if strings.HasPrefix(cleanPath, "/etc/axonwall/") && (strings.HasSuffix(cleanPath, ".json") || strings.HasSuffix(cleanPath, ".yaml") || strings.HasSuffix(cleanPath, ".yml")) {
-				mode = 0600
-			} else {
-				mode = 0644
-			}
-		}
-		mode &^= 0o022
 
 		// Use syscall.O_NOFOLLOW to prevent symlink TOCTOU attacks
 		file, err := os.OpenFile(cleanPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
 		if err != nil {
+			log.Printf("[Agent] Failed to open file %s: %v; rolling back", cleanPath, err)
+			_ = s.executeRollback("bundle file write failed")
 			return nil, status.Errorf(codes.Internal, "failed to open file %s: %v", cleanPath, err)
 		}
 		if _, err := file.Write([]byte(f.Content)); err != nil {
 			file.Close()
+			log.Printf("[Agent] Failed to write file %s: %v; rolling back", cleanPath, err)
+			_ = s.executeRollback("bundle file write failed")
 			return nil, status.Errorf(codes.Internal, "failed to write file %s: %v", cleanPath, err)
 		}
 		_ = file.Chmod(mode)
 		file.Close()
-
-		// Mirror /etc/axonwall/*.yaml (and conf.d/*.yaml) to /var/lib/axonwall/etc-axonwall/ for A/B rootfs persistence
-		if strings.HasPrefix(cleanPath, "/etc/axonwall/") && (strings.HasSuffix(cleanPath, ".yaml") || strings.HasSuffix(cleanPath, ".yml")) {
-			relPath := strings.TrimPrefix(cleanPath, "/etc/axonwall/")
-			persistPath := filepath.Join("/var/lib/axonwall/etc-axonwall", relPath)
-			_ = os.MkdirAll(filepath.Dir(persistPath), 0755)
-			_ = os.WriteFile(persistPath, []byte(f.Content), mode)
+		if isSharedAxonwallCfg {
+			ensureSharedConfigPerm(cleanPath, mode)
 		}
 
+		// Mirror /etc/axonwall/*.yaml, *.json, and interfaces.conf to /var/lib/axonwall/etc-axonwall/ for A/B rootfs persistence
+		if strings.HasPrefix(cleanPath, "/etc/axonwall/") &&
+			(strings.HasSuffix(cleanPath, ".yaml") || strings.HasSuffix(cleanPath, ".yml") || strings.HasSuffix(cleanPath, ".json") || filepath.Base(cleanPath) == "interfaces.conf") {
+			relPath := strings.TrimPrefix(cleanPath, "/etc/axonwall/")
+			persistPath := filepath.Join("/var/lib/axonwall/etc-axonwall", relPath)
+			_ = os.MkdirAll(filepath.Dir(persistPath), 0775)
+			if fi, lerr := os.Lstat(persistPath); lerr != nil || (fi.Mode()&os.ModeSymlink) == 0 {
+				if pf, perr := os.OpenFile(persistPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode); perr == nil {
+					_, _ = pf.Write([]byte(f.Content))
+					_ = pf.Chmod(mode)
+					_ = pf.Close()
+				}
+				if isSharedAxonwallCfg {
+					ensureSharedConfigPerm(persistPath, mode)
+				}
+			}
+			if filepath.Base(cleanPath) == "state.json" {
+				varStatePath := "/var/lib/axonwall/state.json"
+				if fi, lerr := os.Lstat(varStatePath); lerr != nil || (fi.Mode()&os.ModeSymlink) == 0 {
+					if sf, serr := os.OpenFile(varStatePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0660); serr == nil {
+						_, _ = sf.Write([]byte(f.Content))
+						_ = sf.Chmod(0660)
+						_ = sf.Close()
+					}
+					ensureSharedConfigPerm(varStatePath, 0660)
+				}
+			}
+		}
+
+		if filepath.Base(cleanPath) == "firewall_config.json" {
+			var fwCfg struct {
+				Enabled bool `json:"enabled"`
+			}
+			if err := json.Unmarshal([]byte(f.Content), &fwCfg); err == nil && !fwCfg.Enabled {
+				log.Printf("[Agent] Core-Firewall plugin is disabled (Host Mode); stopping NGFW-only daemons")
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
+				_ = exec.CommandContext(stopCtx, "systemctl", "stop", "kea-dhcp4-server", "suricata", "frr", "conntrackd", "crowdsec-firewall-bouncer").Run()
+				stopCancel()
+			}
+		}
+
+		// A-M3: a subsystem apply failure fails the bundle instead of
+		// being logged and then confirmed into last-known-good. The
+		// first failure stops the loop (fewer half-applied side
+		// effects) and the bundle is rolled back below.
 		if filepath.Base(cleanPath) == "zero_trust_apps.json" {
 			log.Printf("[Agent] Applying Zero Trust IAP configuration")
 			if err := s.iapManager.ApplyConfig([]byte(f.Content)); err != nil {
-				log.Printf("[Agent] Warning: Failed to apply IAP config: %v", err)
+				subsystemErr = fmt.Errorf("IAP config: %w", err)
+				break
 			}
 		}
 
 		if filepath.Base(cleanPath) == "sdwan_config.json" {
 			log.Printf("[Agent] Applying SD-WAN Gateway routing configuration")
 			if err := s.sdwanProber.ReloadConfig(cleanPath); err != nil {
-				log.Printf("[Agent] Warning: Failed to apply SD-WAN config: %v", err)
+				subsystemErr = fmt.Errorf("SD-WAN config: %w", err)
+				break
 			}
 		}
 
 		if filepath.Base(cleanPath) == "ha_config.json" {
 			log.Printf("[Agent] Applying High Availability & SQLite Sync configuration")
 			if err := s.haEngine.ApplyFromJSON([]byte(f.Content)); err != nil {
-				log.Printf("[Agent] Warning: Failed to apply HA config: %v", err)
+				subsystemErr = fmt.Errorf("HA config: %w", err)
+				break
 			}
 		}
 
 		if filepath.Base(cleanPath) == "nas_config.json" && s.nasManager != nil {
 			log.Printf("[Agent] Applying OpenZFS Storage & NAS Share configuration")
 			if err := s.nasManager.ApplyConfig([]byte(f.Content)); err != nil {
-				log.Printf("[Agent] Warning: Failed to apply NAS config: %v", err)
+				subsystemErr = fmt.Errorf("NAS config: %w", err)
+				break
 			}
 		}
 
 		if filepath.Base(cleanPath) == "k3s_config.json" && s.k3sManager != nil {
 			log.Printf("[Agent] Applying K3s & OpenEBS cluster configuration")
 			if err := s.k3sManager.ApplyConfig([]byte(f.Content)); err != nil {
-				log.Printf("[Agent] Warning: Failed to apply K3s config: %v", err)
+				subsystemErr = fmt.Errorf("K3s config: %w", err)
+				break
 			}
 		}
 
 		if filepath.Base(cleanPath) == "vigilante_config.json" && s.vigilanteManager != nil {
-			log.Printf("[Agent] Applying Vigilante Cyber Defense configuration")
+			log.Printf("[Agent] Applying Vigilante Cyber Defense configuration & K3s manifests")
+			if err := s.vigilanteManager.ApplyConfig([]byte(f.Content)); err != nil {
+				subsystemErr = fmt.Errorf("Vigilante config: %w", err)
+				break
+			}
+		}
+
+		if filepath.Base(cleanPath) == "vow_config.json" && s.k3sManager != nil {
+			log.Printf("[Agent] Applying Vigilant Octo Waffle (VOW) K3s GitOps configuration")
+			if err := s.k3sManager.ApplyVowConfig([]byte(f.Content)); err != nil {
+				subsystemErr = fmt.Errorf("VOW config: %w", err)
+				break
+			}
 		}
 	}
 
-	// Reconcile static routes whenever a bundle is applied
+	// A-M3: report the subsystem failure and roll back instead of
+	// entering pending-confirm with a half-applied bundle.
+	if subsystemErr != nil {
+		log.Printf("[Agent] Subsystem apply failed (%v); rolling back", subsystemErr)
+		if rbErr := s.executeRollback("subsystem apply failed"); rbErr != nil {
+			log.Printf("[Agent] Rollback after subsystem failure also failed: %v", rbErr)
+		}
+		return &pb.ApplyBundleResponse{
+			Success: false,
+			Message: fmt.Sprintf("subsystem apply failed: %v", subsystemErr),
+		}, nil
+	}
+
+	// Reconcile physical/logical interfaces and static routes whenever a bundle is applied
+	// A-M16: a failed static address assignment fails the apply (with
+	// rollback, like the nft failure below) instead of being logged
+	// while the WAN is left address-less.
+	if err := applyBootInterfaces(); err != nil {
+		log.Printf("[Agent] Failed to apply boot interfaces: %v; rolling back", err)
+		_ = s.executeRollback("interface apply failed")
+		return &pb.ApplyBundleResponse{
+			Success: false,
+			Message: fmt.Sprintf("failed to apply interfaces: %v", err),
+		}, nil
+	}
 	if err := ReconcileStaticRoutes(); err != nil {
 		log.Printf("[Agent] Warning: Static routes reconciliation: %v", err)
 	}
@@ -331,10 +644,15 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 	// 3. Backup current script for rollback
 	s.candidateScript = req.NftScript
 
-	// 4. Apply ruleset atomically
-	applyCmd := exec.Command("nft", "-f", tmpFile.Name())
+	// 4. Apply ruleset atomically (bounded by A-M2's timeout).
+	applyCtx, applyCancel := context.WithTimeout(context.Background(), nftApplyTimeout)
+	defer applyCancel()
+	applyCmd := exec.CommandContext(applyCtx, "nft", "-f", tmpFile.Name())
 	if out, err := applyCmd.CombinedOutput(); err != nil {
-		log.Printf("[Agent] Failed to apply nftables ruleset: %s", string(out))
+		log.Printf("[Agent] Failed to apply nftables ruleset: %s; rolling back config files and services", string(out))
+		if rbErr := s.executeRollback("nftables apply failed"); rbErr != nil {
+			log.Printf("[Agent] Rollback after nftables apply failure also failed: %v", rbErr)
+		}
 		return &pb.ApplyBundleResponse{
 			Success: false,
 			Message: fmt.Sprintf("failed to execute atomic nft application: %s", string(out)),
@@ -348,21 +666,29 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		s.activeHash = hex.EncodeToString(h[:])
 	}
 
-	// 5. Reload any changed systemd units requested
-	for _, svc := range req.ReloadServices {
-		// Validate service name to prevent loading arbitrary unit files via path (e.g., /tmp/pwn.service)
-		if strings.Contains(svc, "/") || strings.Contains(svc, "\\") || strings.HasPrefix(svc, ".") {
-			log.Printf("[Agent] Rejected malformed/malicious service reload request: %s", svc)
-			continue
-		}
-		log.Printf("[Agent] Reloading system service: %s", svc)
-		_, _ = reloadOrRestartService(svc)
-	}
+	// 5. Reload any changed systemd units requested. A-M2: this runs
+	// without holding s.mu (see reloadBundleServices); the deferred
+	// unlock at the top of ApplyBundle releases the re-acquired lock.
+	s.mu.Unlock()
+	reloadBundleServices(req.ReloadServices)
+	s.mu.Lock()
 
 	// 6. Setup Commit-Confirm deadline
+	// C26 (daemon side): the UI now validates/clamps this value, but
+	// the daemon must not trust it. Out-of-range values previously
+	// passed through verbatim: a negative timeout armed a deadline
+	// in the past (immediate auto-rollback racing the confirm), and
+	// a huge timeout left a ruleset effectively unconfirmed forever.
+	// Clamp to 10-3600s, defaulting an absent value to 120s.
 	timeoutSec := req.ConfirmTimeoutSeconds
 	if timeoutSec == 0 {
 		timeoutSec = 120
+	}
+	if timeoutSec < 10 {
+		timeoutSec = 10
+	}
+	if timeoutSec > 3600 {
+		timeoutSec = 3600
 	}
 
 	if s.rollbackTimer != nil {
@@ -370,6 +696,7 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 	}
 
 	s.pendingConfirm = true
+	s.pendingJobID = req.JobId
 	s.confirmDeadline = time.Now().Add(time.Duration(timeoutSec) * time.Second)
 	_ = os.MkdirAll("/run/axonwall", 0755)
 	_ = os.WriteFile("/run/axonwall/commit-confirm.pending", []byte(fmt.Sprintf("COMMIT-CONFIRM (%ds)", timeoutSec)), 0644)
@@ -387,12 +714,32 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 	}, nil
 }
 
+// clearPendingLocked drops the pending-confirm state. Callers hold
+// s.mu. It is used on every rollback path, success or failure: a
+// failed rollback must never leave a failed candidate confirmable
+// (A-M1 — the old code returned before clearing on rollback failure,
+// so a later Confirm for the previous job's ID promoted the failed
+// candidate script to last-known-good).
+func (s *AgentServer) clearPendingLocked() {
+	if s.rollbackTimer != nil {
+		s.rollbackTimer.Stop()
+		s.rollbackTimer = nil
+	}
+	s.pendingConfirm = false
+	s.pendingJobID = ""
+	s.candidateScript = ""
+	_ = os.Remove("/run/axonwall/commit-confirm.pending")
+}
+
 func (s *AgentServer) executeRollback(reason string) error {
 	if s.lastGoodScript == "" {
 		lkgPath := filepath.Join(s.bundleDir, "last-known-good.nft")
 		if data, err := os.ReadFile(lkgPath); err == nil && len(data) > 0 {
 			s.lastGoodScript = string(data)
 		} else {
+			// A-M1: no rollback target means the pending candidate
+			// must die here, not linger for a later Confirm.
+			s.clearPendingLocked()
 			return fmt.Errorf("no previous last-known-good configuration available for rollback")
 		}
 	}
@@ -400,18 +747,24 @@ func (s *AgentServer) executeRollback(reason string) error {
 	if s.lastGoodScript != "" {
 		tmpFile, err := os.CreateTemp("", "axonwall-rollback-*.nft")
 		if err != nil {
+			s.clearPendingLocked()
 			return fmt.Errorf("failed to create rollback temp file: %w", err)
 		}
 		_ = tmpFile.Close()
 		defer os.Remove(tmpFile.Name())
 
 		if err := os.WriteFile(tmpFile.Name(), []byte(s.lastGoodScript), 0644); err != nil {
+			s.clearPendingLocked()
 			return fmt.Errorf("failed to write rollback script: %w", err)
 		}
 
-		cmd := exec.Command("nft", "-f", tmpFile.Name())
+		// A-M2: bound the rollback exec like the apply exec.
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), nftApplyTimeout)
+		defer rbCancel()
+		cmd := exec.CommandContext(rbCtx, "nft", "-f", tmpFile.Name())
 		if out, err := cmd.CombinedOutput(); err != nil {
 			log.Printf("[Agent] ERROR applying rollback ruleset: %s", string(out))
+			s.clearPendingLocked()
 			return fmt.Errorf("failed to execute rollback nftables application: %s", string(out))
 		}
 
@@ -426,14 +779,17 @@ func (s *AgentServer) executeRollback(reason string) error {
 	// Restore LKG configuration files & state
 	restoreLkgConfig(s.bundleDir)
 
-	// Reconcile static routes with the restored configuration
+	// Re-apply restored physical/logical interfaces and reconcile static routes
+	// A-M16: a rollback must not itself fail because one interface
+	// re-apply failed; log and continue restoring the rest.
+	if err := applyBootInterfaces(); err != nil {
+		log.Printf("[Agent] Rollback: boot interfaces re-apply failed: %v", err)
+	}
 	if err := ReconcileStaticRoutes(); err != nil {
 		log.Printf("[Agent] Rollback: static routes reconciliation: %v", err)
 	}
 
-	s.pendingConfirm = false
-	s.candidateScript = ""
-	_ = os.Remove("/run/axonwall/commit-confirm.pending")
+	s.clearPendingLocked()
 	log.Printf("[Agent] Successfully rolled back to last known good configuration (reason: %s).", reason)
 	return nil
 }
@@ -458,12 +814,35 @@ func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.
 
 	log.Printf("[Agent] Received Confirm request for job %s", req.JobId)
 
+	if !s.pendingConfirm {
+		return &pb.ConfirmResponse{
+			Success: false,
+			Message: "No pending configuration to confirm (already confirmed or rolled back).",
+		}, nil
+	}
+	// C10/C11 (daemon side): the literal job id "confirm" used to be
+	// exempt from the mismatch check, so a stale confirm — sent for
+	// a job that is no longer pending, or with no job known at all —
+	// confirmed whatever bundle happened to be pending, promoting a
+	// ruleset the operator never reviewed. The UI now sends real job
+	// ids, and axonwallctl resolves the pending id before confirming,
+	// so the daemon requires an exact match: the confirm must name
+	// the pending job (including both sides being empty for applies
+	// submitted without a job id). Anything else is a mismatch.
+	if req.JobId != s.pendingJobID {
+		return &pb.ConfirmResponse{
+			Success: false,
+			Message: fmt.Sprintf("Job ID mismatch for pending confirmation: expected %s, got %s", s.pendingJobID, req.JobId),
+		}, nil
+	}
+
 	if s.rollbackTimer != nil {
 		s.rollbackTimer.Stop()
 		s.rollbackTimer = nil
 	}
 
 	s.pendingConfirm = false
+	s.pendingJobID = ""
 	_ = os.Remove("/run/axonwall/commit-confirm.pending")
 	if s.candidateScript != "" {
 		s.lastGoodScript = s.candidateScript
@@ -668,29 +1047,50 @@ func (s *AgentServer) ExecuteDiagnostic(ctx context.Context, req *pb.DiagnosticR
 	}, nil
 }
 
-func applyBootInterfaces() {
-	confPath := "/etc/axonwall/interfaces.conf"
-	data, err := os.ReadFile(confPath)
+func sanitizeEtcNetworkInterfaces() {
+	_ = os.Remove("/etc/network/interfaces.d/axonwall")
+	ifData, err := os.ReadFile("/etc/network/interfaces")
 	if err != nil {
 		return
 	}
-
-	config := make(map[string]string)
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
+	content := string(ifData)
+	if !strings.Contains(content, "auto none") && !strings.Contains(content, "iface none") {
+		return
+	}
+	var cleaned []string
+	skipStanza := false
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "auto none" {
 			continue
 		}
-		parts := strings.SplitN(line, "=", 2)
-		config[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		if strings.HasPrefix(trimmed, "iface none ") {
+			skipStanza = true
+			continue
+		}
+		if skipStanza {
+			if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+				continue
+			}
+			skipStanza = false
+		}
+		cleaned = append(cleaned, line)
 	}
+	_ = os.WriteFile("/etc/network/interfaces", []byte(strings.Join(cleaned, "\n")), 0644)
+}
 
-	// Validate the file's values before they reach `ip` argv or
-	// /etc/resolv.conf (audit D-S10): interface names follow the same
-	// shape the packet-capture path enforces, DNS servers and the
-	// gateway must be real IPs, static addresses must parse.
+type bootIfaceSpec struct {
+	Name    string
+	Role    string // "wan" or "lan"
+	Device  string
+	Mode    string // "dhcp" or "static"
+	IPv4    string
+	Gateway string
+}
+
+func loadAllBootInterfaces(config map[string]string) []bootIfaceSpec {
 	validDev := func(dev string) string {
-		if dev == "" || strings.HasPrefix(dev, "-") {
+		if dev == "" || strings.HasPrefix(dev, "-") || isPlaceholderNetdev(dev) {
 			return ""
 		}
 		for _, r := range dev {
@@ -707,52 +1107,400 @@ func applyBootInterfaces() {
 		return ip
 	}
 	validCIDR := func(cidr string) string {
-		if _, _, err := net.ParseCIDR(cidr); err != nil {
-			if net.ParseIP(cidr) == nil {
-				return ""
-			}
+		cidr = strings.TrimSpace(cidr)
+		if cidr == "" {
+			return ""
 		}
-		return cidr
+		if _, _, err := net.ParseCIDR(cidr); err == nil {
+			return cidr
+		}
+		if ip := net.ParseIP(cidr); ip != nil {
+			if ip.To4() != nil {
+				return cidr + "/24"
+			}
+			return cidr + "/64"
+		}
+		return ""
 	}
 
-	wanDev := validDev(config["WAN_INTERFACE"])
-	wanMode := config["WAN_MODE"]
-	wanIP := validCIDR(config["WAN_IPV4_ADDRESS"])
-	wanGw := validIP(config["WAN_IPV4_GATEWAY"])
+	byName := make(map[string]bootIfaceSpec)
+	var order []string
+	upsert := func(s bootIfaceSpec) {
+		if s.Name == "" || s.Device == "" {
+			return
+		}
+		s.Name = strings.ToLower(s.Name)
+		s.Role = strings.ToLower(strings.TrimSpace(s.Role))
+		if s.Role != "wan" && s.Role != "lan" && s.Role != "wan-delegated" {
+			if strings.HasPrefix(s.Name, "wan") {
+				s.Role = "wan"
+			} else {
+				s.Role = "lan"
+			}
+		}
+		if s.Mode != "static" && s.Mode != "dhcp" {
+			if s.Name == "lan" {
+				s.Mode = "static"
+			} else {
+				s.Mode = "dhcp"
+			}
+		}
+		if _, exists := byName[s.Name]; !exists {
+			order = append(order, s.Name)
+		}
+		byName[s.Name] = s
+	}
+	remove := func(name string) {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			return
+		}
+		delete(byName, name)
+	}
+
+	// 1. Legacy 4-slot keys in interfaces.conf
+	if d := validDev(config["WAN_INTERFACE"]); d != "" {
+		wanRole := strings.ToLower(strings.TrimSpace(config["WAN_ROLE"]))
+		if wanRole == "" {
+			wanRole = "wan"
+		}
+		upsert(bootIfaceSpec{
+			Name:    "wan",
+			Role:    wanRole,
+			Device:  d,
+			Mode:    config["WAN_MODE"],
+			IPv4:    validCIDR(config["WAN_IPV4_ADDRESS"]),
+			Gateway: validIP(config["WAN_IPV4_GATEWAY"]),
+		})
+	}
+	if d := validDev(config["LAN_INTERFACE"]); d != "" {
+		lanMode := config["LAN_MODE"]
+		if lanMode == "" {
+			lanMode = "static"
+		}
+		lanIP := validCIDR(config["LAN_IPV4_ADDRESS"])
+		if lanIP == "" && lanMode == "static" {
+			lanIP = "192.168.1.1/24"
+		}
+		upsert(bootIfaceSpec{
+			Name:   "lan",
+			Role:   "lan",
+			Device: d,
+			Mode:   lanMode,
+			IPv4:   lanIP,
+		})
+	}
+	if d := validDev(config["OPT1_INTERFACE"]); d != "" {
+		upsert(bootIfaceSpec{
+			Name:   "opt1",
+			Role:   "lan",
+			Device: d,
+			Mode:   config["OPT1_MODE"],
+			IPv4:   validCIDR(config["OPT1_IPV4_ADDRESS"]),
+		})
+	}
+	if d := validDev(config["OPT2_INTERFACE"]); d != "" {
+		upsert(bootIfaceSpec{
+			Name:   "opt2",
+			Role:   "lan",
+			Device: d,
+			Mode:   config["OPT2_MODE"],
+			IPv4:   validCIDR(config["OPT2_IPV4_ADDRESS"]),
+		})
+	}
+
+	// 2. N-interface keys (IFACE_<NAME>_DEVICE, etc.) in interfaces.conf (sorted for deterministic order)
+	var confKeys []string
+	for k := range config {
+		confKeys = append(confKeys, k)
+	}
+	sort.Strings(confKeys)
+	for _, k := range confKeys {
+		v := config[k]
+		if strings.HasPrefix(k, "IFACE_") && strings.HasSuffix(k, "_DEVICE") {
+			rawName := strings.TrimSuffix(strings.TrimPrefix(k, "IFACE_"), "_DEVICE")
+			if rawName == "" {
+				continue
+			}
+			prefix := "IFACE_" + rawName
+			logicalName := strings.TrimSpace(config[prefix+"_NAME"])
+			if logicalName == "" {
+				logicalName = strings.ToLower(rawName)
+			}
+			dev := validDev(v)
+			if dev == "" {
+				remove(logicalName)
+				continue
+			}
+			upsert(bootIfaceSpec{
+				Name:    logicalName,
+				Role:    strings.ToLower(config[prefix+"_ROLE"]),
+				Device:  dev,
+				Mode:    strings.ToLower(config[prefix+"_MODE"]),
+				IPv4:    validCIDR(config[prefix+"_IPV4_ADDRESS"]),
+				Gateway: validIP(config[prefix+"_IPV4_GATEWAY"]),
+			})
+		}
+	}
+
+	// 3. Merge interfaces from /etc/axonwall/interfaces.yaml or /var/lib/axonwall/etc-axonwall/interfaces.yaml
+	confStat, errConfStat := os.Stat("/etc/axonwall/interfaces.conf")
+	for _, yamlPath := range []string{"/etc/axonwall/interfaces.yaml", "/var/lib/axonwall/etc-axonwall/interfaces.yaml"} {
+		yamlStat, errYamlStat := os.Stat(yamlPath)
+		raw, err := os.ReadFile(yamlPath)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var parsed struct {
+			Interfaces []struct {
+				Name        string `yaml:"name"`
+				Role        string `yaml:"role"`
+				Device      string `yaml:"device"`
+				Type        string `yaml:"type"`
+				IPv4Mode    string `yaml:"ipv4Mode"`
+				Enabled     *bool  `yaml:"enabled"`
+				IPv4Address string `yaml:"ipv4Address"`
+				IPv4Gateway string `yaml:"ipv4Gateway"`
+			} `yaml:"interfaces"`
+		}
+		if yaml.Unmarshal(raw, &parsed) == nil && len(parsed.Interfaces) > 0 {
+			// If interfaces.yaml was modified more recently than interfaces.conf, treat interfaces.yaml
+			// as authoritative and prune any stale interfaces from interfaces.conf that were deleted.
+			if errYamlStat == nil && (errConfStat != nil || yamlStat.ModTime().After(confStat.ModTime().Add(2*time.Second))) {
+				presentInYaml := make(map[string]bool)
+				for _, yIface := range parsed.Interfaces {
+					presentInYaml[strings.ToLower(strings.TrimSpace(yIface.Name))] = true
+				}
+				for existingName := range byName {
+					if !presentInYaml[existingName] {
+						remove(existingName)
+					}
+				}
+			}
+			for _, yIface := range parsed.Interfaces {
+				if yIface.Enabled != nil && !*yIface.Enabled {
+					remove(yIface.Name)
+					continue
+				}
+				dev := validDev(yIface.Device)
+				if dev == "" {
+					remove(yIface.Name)
+					continue
+				}
+				mode := yIface.Type
+				if mode == "" {
+					mode = yIface.IPv4Mode
+				}
+				upsert(bootIfaceSpec{
+					Name:    yIface.Name,
+					Role:    yIface.Role,
+					Device:  dev,
+					Mode:    mode,
+					IPv4:    validCIDR(yIface.IPv4Address),
+					Gateway: validIP(yIface.IPv4Gateway),
+				})
+			}
+			break
+		}
+	}
+
+	// 4. Also merge interfaces from /etc/axonwall/state.json or /var/lib/axonwall/state.json
+	for _, statePath := range []string{"/etc/axonwall/state.json", "/var/lib/axonwall/state.json"} {
+		raw, err := os.ReadFile(statePath)
+		if err != nil {
+			continue
+		}
+		var parsed struct {
+			Interfaces []struct {
+				Name        string `json:"name"`
+				Role        string `json:"role"`
+				Device      string `json:"device"`
+				Type        string `json:"type"`
+				Enabled     *bool  `json:"enabled"`
+				IPv4Address string `json:"ipv4Address"`
+				IPv4Gateway string `json:"ipv4Gateway"`
+			} `json:"interfaces"`
+		}
+		if json.Unmarshal(raw, &parsed) == nil && len(parsed.Interfaces) > 0 {
+			for _, stIface := range parsed.Interfaces {
+				if stIface.Enabled != nil && !*stIface.Enabled {
+					remove(stIface.Name)
+					continue
+				}
+				dev := validDev(stIface.Device)
+				if dev == "" {
+					remove(stIface.Name)
+					continue
+				}
+				upsert(bootIfaceSpec{
+					Name:    stIface.Name,
+					Role:    stIface.Role,
+					Device:  dev,
+					Mode:    stIface.Type,
+					IPv4:    validCIDR(stIface.IPv4Address),
+					Gateway: validIP(stIface.IPv4Gateway),
+				})
+			}
+			break
+		}
+	}
+
+	seenDev := make(map[string]bool)
+	var specs []bootIfaceSpec
+	for _, name := range order {
+		s, ok := byName[name]
+		if !ok || seenDev[s.Device] {
+			continue
+		}
+		seenDev[s.Device] = true
+		specs = append(specs, s)
+	}
+	return specs
+}
+
+// staleStaticAddrs parses `ip -4 addr show dev <device>` output and
+// returns the global (non-secondary, non-link-local) addresses that are
+// not the target address. A-M16: the old code ran `ip addr flush` on
+// every WAN bundle apply, deleting keepalived VRRP VIPs (which live on
+// the device as secondary addresses) along with the stale static
+// address it meant to remove. Secondary addresses are therefore never
+// returned here, so a VIP survives an unrelated bundle apply.
+func staleStaticAddrs(addrShowOut string, targetCIDR string) []string {
+	targetIP := strings.Split(targetCIDR, "/")[0]
+	var stale []string
+	for _, line := range strings.Split(addrShowOut, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "inet ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		addr := fields[1]
+		ip := strings.Split(addr, "/")[0]
+		if addr == targetCIDR || ip == targetIP {
+			continue
+		}
+		// Keepalived VIPs are secondary addresses; link-local
+		// addresses are not stale statics either.
+		if strings.Contains(line, " secondary") || strings.Contains(line, " scope link") {
+			continue
+		}
+		if net.ParseIP(ip) == nil {
+			continue
+		}
+		stale = append(stale, addr)
+	}
+	return stale
+}
+
+func applyBootInterfaces() error {
+	sanitizeEtcNetworkInterfaces()
+
+	config := make(map[string]string)
+	if data, err := os.ReadFile("/etc/axonwall/interfaces.conf"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
+				continue
+			}
+			parts := strings.SplitN(line, "=", 2)
+			config[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		}
+	}
+
+	specs := loadAllBootInterfaces(config)
+	if len(specs) == 0 {
+		return nil
+	}
+
+	validIP := func(ip string) string {
+		if net.ParseIP(ip) == nil {
+			return ""
+		}
+		return ip
+	}
 	wanDNS1 := validIP(config["WAN_DNS1"])
 	wanDNS2 := validIP(config["WAN_DNS2"])
 
-	lanDev := validDev(config["LAN_INTERFACE"])
-	lanIP := validCIDR(config["LAN_IPV4_ADDRESS"])
+	// Ensure fast DNS failover (1s timeout instead of 5s glibc default) and fallback resolvers
+	_ = os.WriteFile("/etc/resolv.conf.head", []byte("options timeout:1 attempts:2\n"), 0644)
+	{
+		var tail strings.Builder
+		if wanDNS1 != "" {
+			tail.WriteString(fmt.Sprintf("nameserver %s\n", wanDNS1))
+		} else {
+			tail.WriteString("nameserver 1.1.1.1\n")
+		}
+		if wanDNS2 != "" {
+			tail.WriteString(fmt.Sprintf("nameserver %s\n", wanDNS2))
+		} else {
+			tail.WriteString("nameserver 8.8.8.8\n")
+		}
+		_ = os.WriteFile("/etc/resolv.conf.tail", []byte(tail.String()), 0644)
+	}
+	if rData, rErr := os.ReadFile("/etc/resolv.conf"); rErr == nil && len(rData) > 0 && !strings.Contains(string(rData), "options timeout:") {
+		_ = os.WriteFile("/etc/resolv.conf", []byte("options timeout:1 attempts:2\n"+string(rData)), 0644)
+	}
 
-	opt1Dev := validDev(config["OPT1_INTERFACE"])
-	opt1Mode := config["OPT1_MODE"]
-	opt1IP := validCIDR(config["OPT1_IPV4_ADDRESS"])
+	var dhcpSpecs []bootIfaceSpec
+	defaultRouteSet := false
+	// A-M16: the first static-WAN address failure is returned to the
+	// caller (ApplyBundle fails the apply) instead of being logged
+	// while the WAN is left address-less after a flush.
+	var firstIfaceErr error
 
-	opt2Dev := validDev(config["OPT2_INTERFACE"])
-	opt2Mode := config["OPT2_MODE"]
-	opt2IP := validCIDR(config["OPT2_IPV4_ADDRESS"])
+	for _, spec := range specs {
+		if spec.Role == "wan-delegated" {
+			log.Printf("[Agent] Boot-apply: delegating WAN device %s (%s) to br-wan (host L3 disabled)", spec.Device, spec.Name)
+			if err := engine.HardenDelegatedWAN(spec.Device, "br-wan"); err != nil {
+				log.Printf("[Agent] Boot-apply: warning hardening delegated WAN %s: %v", spec.Device, err)
+			}
+			if err := engine.EnsureBridge(engine.BridgeSpec{
+				Name:             "br-wan",
+				Members:          []string{spec.Device},
+				DisableNetfilter: true,
+				IsolateHostStack: true,
+			}); err != nil {
+				log.Printf("[Agent] Boot-apply: warning ensuring br-wan for %s: %v", spec.Device, err)
+			}
+			continue
+		}
 
-	// 1. WAN configuration
-	if wanDev != "" {
-		_ = exec.Command("ip", "link", "set", wanDev, "up").Run()
-		if wanMode == "static" && wanIP != "" {
-			log.Printf("[Agent] Boot-apply: configuring static IP %s on WAN (%s)", wanIP, wanDev)
-			// Check if IP is already configured
-			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", wanDev).CombinedOutput()
-			if !strings.Contains(string(out), strings.Split(wanIP, "/")[0]) {
-				_ = exec.Command("ip", "addr", "flush", "dev", wanDev).Run()
-				if addOut, err := exec.Command("ip", "addr", "add", wanIP, "dev", wanDev).CombinedOutput(); err != nil {
-					log.Printf("[Agent] Boot-apply: failed to assign WAN IP %s: %s", wanIP, string(addOut))
+		_ = exec.Command("ip", "link", "set", spec.Device, "up").Run()
+		if spec.Mode == "static" && spec.IPv4 != "" {
+			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", spec.Device).CombinedOutput()
+			ipOnly := strings.Split(spec.IPv4, "/")[0]
+			if !strings.Contains(string(out), "inet "+spec.IPv4) && !strings.Contains(string(out), "inet "+ipOnly+"/") {
+				log.Printf("[Agent] Boot-apply: configuring static IP %s on %s (%s, role=%s)", spec.IPv4, spec.Name, spec.Device, spec.Role)
+				if spec.Role == "wan" {
+					// A-M16: never flush the device — that deletes
+					// HA VIPs and secondary addresses. Delete only
+					// the specific stale global addresses, then use
+					// `ip addr replace` (add-or-replace just this
+					// address) for the target.
+					for _, stale := range staleStaticAddrs(string(out), spec.IPv4) {
+						if delOut, err := exec.Command("ip", "addr", "del", stale, "dev", spec.Device).CombinedOutput(); err != nil {
+							log.Printf("[Agent] Boot-apply: warning: failed to remove stale address %s on %s: %s", stale, spec.Device, string(delOut))
+						}
+					}
+				}
+				if addOut, err := exec.Command("ip", "addr", "replace", spec.IPv4, "dev", spec.Device).CombinedOutput(); err != nil {
+					log.Printf("[Agent] Boot-apply: failed to assign IP %s on %s: %s", spec.IPv4, spec.Device, string(addOut))
+					if firstIfaceErr == nil {
+						firstIfaceErr = fmt.Errorf("failed to assign IP %s on %s: %s", spec.IPv4, spec.Device, string(addOut))
+					}
 				}
 			}
-			if wanGw != "" {
-				_ = exec.Command("ip", "route", "replace", "default", "via", wanGw, "dev", wanDev).Run()
+			if spec.Gateway != "" && spec.Role == "wan" && !defaultRouteSet {
+				_ = exec.Command("ip", "route", "replace", "default", "via", spec.Gateway, "dev", spec.Device).Run()
+				defaultRouteSet = true
 			}
-			if wanDNS1 != "" || wanDNS2 != "" {
+			if spec.Role == "wan" && (wanDNS1 != "" || wanDNS2 != "") {
 				if rData, rErr := os.ReadFile("/etc/resolv.conf"); rErr != nil || len(strings.TrimSpace(string(rData))) == 0 {
 					var resolv strings.Builder
-					resolv.WriteString("# Generated by Axonwall\n")
+					resolv.WriteString("# Generated by Axonwall\noptions timeout:1 attempts:2\n")
 					if wanDNS1 != "" {
 						resolv.WriteString(fmt.Sprintf("nameserver %s\n", wanDNS1))
 					}
@@ -762,120 +1510,138 @@ func applyBootInterfaces() {
 					_ = os.WriteFile("/etc/resolv.conf", []byte(resolv.String()), 0644)
 				}
 			}
-		} else if wanMode == "dhcp" {
-			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", wanDev).CombinedOutput()
+		} else if spec.Mode == "dhcp" {
+			dhcpSpecs = append(dhcpSpecs, spec)
+			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", spec.Device).CombinedOutput()
 			if !strings.Contains(string(out), "inet ") {
-				log.Printf("[Agent] Boot-apply: starting DHCP client on WAN (%s)", wanDev)
-				triggerDhcpClient(wanDev)
+				log.Printf("[Agent] Boot-apply: starting DHCP client on %s (%s, role=%s)", spec.Name, spec.Device, spec.Role)
+				triggerDhcpClient(spec.Device, spec.Role)
 			}
 		}
 	}
 
-	// 2. LAN configuration
-	if lanDev != "" {
-		_ = exec.Command("ip", "link", "set", lanDev, "up").Run()
-		targetLanIP := lanIP
-		if targetLanIP == "" {
-			targetLanIP = "192.168.1.1/24"
-		}
-		out, _ := exec.Command("ip", "-4", "addr", "show", "dev", lanDev).CombinedOutput()
-		if !strings.Contains(string(out), strings.Split(targetLanIP, "/")[0]) {
-			log.Printf("[Agent] Boot-apply: assigning static IP %s to LAN (%s)", targetLanIP, lanDev)
-			_ = exec.Command("ip", "addr", "add", targetLanIP, "dev", lanDev).Run()
-		}
-	}
-
-	// 3. OPT1 configuration
-	if opt1Dev != "" {
-		_ = exec.Command("ip", "link", "set", opt1Dev, "up").Run()
-		if opt1Mode == "static" && opt1IP != "" {
-			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", opt1Dev).CombinedOutput()
-			if !strings.Contains(string(out), strings.Split(opt1IP, "/")[0]) {
-				_ = exec.Command("ip", "addr", "add", opt1IP, "dev", opt1Dev).Run()
-			}
-		} else if opt1Mode == "dhcp" {
-			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", opt1Dev).CombinedOutput()
-			if !strings.Contains(string(out), "inet ") {
-				log.Printf("[Agent] Boot-apply: starting DHCP client on OPT1 (%s)", opt1Dev)
-				triggerDhcpClient(opt1Dev)
-			}
-		}
-	}
-
-	// 4. OPT2 configuration
-	if opt2Dev != "" {
-		_ = exec.Command("ip", "link", "set", opt2Dev, "up").Run()
-		if opt2Mode == "static" && opt2IP != "" {
-			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", opt2Dev).CombinedOutput()
-			if !strings.Contains(string(out), strings.Split(opt2IP, "/")[0]) {
-				_ = exec.Command("ip", "addr", "add", opt2IP, "dev", opt2Dev).Run()
-			}
-		} else if opt2Mode == "dhcp" {
-			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", opt2Dev).CombinedOutput()
-			if !strings.Contains(string(out), "inet ") {
-				log.Printf("[Agent] Boot-apply: starting DHCP client on OPT2 (%s)", opt2Dev)
-				triggerDhcpClient(opt2Dev)
-			}
-		}
-	}
-
-	// 5. Static routes configuration
+	// Static routes configuration
 	if err := ReconcileStaticRoutes(); err != nil {
 		log.Printf("[Agent] Boot-apply: static routes reconciliation: %v", err)
+	}
+
+	// Post-boot DHCP & static route verification once networking.service settles
+	if len(dhcpSpecs) > 0 {
+		schedulePostBootVerification(dhcpSpecs)
+	}
+
+	return firstIfaceErr
+}
+
+// postBootVerificationDelays are the waits before each post-boot DHCP /
+// static-route verification round. A variable (not constants) so tests
+// can shrink them; production values are unchanged (8s, 20s).
+var postBootVerificationDelays = []time.Duration{8 * time.Second, 20 * time.Second}
+
+// postBootReconcileStaticRoutes is the reconcile step run by the
+// post-boot verifier. A variable so tests can observe invocations
+// without touching kernel routes; production always calls
+// ReconcileStaticRoutes.
+var postBootReconcileStaticRoutes = ReconcileStaticRoutes
+
+var postBootVerificationMu sync.Mutex
+var postBootVerificationCancel context.CancelFunc
+
+// schedulePostBootVerification starts the post-boot DHCP/static-route
+// verification goroutine, cancelling any previous one (A-M12). Every
+// bundle apply that touches a DHCP interface used to spawn another
+// goroutine, so an earlier goroutine's prune phase could delete a
+// route the newer config just installed; now at most one verifier
+// runs, and it is cancelled by the next apply.
+func schedulePostBootVerification(ifSpecs []bootIfaceSpec) {
+	postBootVerificationMu.Lock()
+	if postBootVerificationCancel != nil {
+		postBootVerificationCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	postBootVerificationCancel = cancel
+	postBootVerificationMu.Unlock()
+	go runPostBootVerification(ctx, ifSpecs)
+}
+
+func runPostBootVerification(ctx context.Context, ifSpecs []bootIfaceSpec) {
+	for _, delay := range postBootVerificationDelays {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		for _, sp := range ifSpecs {
+			if ctx.Err() != nil {
+				return
+			}
+			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", sp.Device).CombinedOutput()
+			if !dhcpClientRunning(sp.Device) || !strings.Contains(string(out), "inet ") {
+				log.Printf("[Agent] Post-boot check: ensuring DHCP client is active on %s", sp.Device)
+				triggerDhcpClient(sp.Device, sp.Role)
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		_ = postBootReconcileStaticRoutes()
 	}
 }
 
 func reconcileBootAntiLockoutNft(hasLkgBundle bool) {
-	data, err := os.ReadFile("/etc/axonwall/interfaces.conf")
-	if err != nil {
+	config := make(map[string]string)
+	if data, err := os.ReadFile("/etc/axonwall/interfaces.conf"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
+				continue
+			}
+			parts := strings.SplitN(line, "=", 2)
+			config[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		}
+	}
+
+	specs := loadAllBootInterfaces(config)
+	if len(specs) == 0 {
 		return
 	}
-	config := make(map[string]string)
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
+
+	var wanDevs []string
+	wanDevSet := make(map[string]bool)
+	var lanSpecs []bootIfaceSpec
+	internalHasLink := false
+
+	for _, s := range specs {
+		if s.Role == "wan-delegated" {
+			wanDevSet[s.Device] = true
 			continue
 		}
-		parts := strings.SplitN(line, "=", 2)
-		config[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
-	}
-
-	validDev := func(dev string) string {
-		if dev == "" || strings.HasPrefix(dev, "-") {
-			return ""
-		}
-		for _, r := range dev {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-') {
-				return ""
+		if s.Role == "wan" {
+			wanDevs = append(wanDevs, s.Device)
+			wanDevSet[s.Device] = true
+		} else {
+			lanSpecs = append(lanSpecs, s)
+			if cData, cErr := os.ReadFile(filepath.Join("/sys/class/net", s.Device, "carrier")); cErr == nil && strings.TrimSpace(string(cData)) == "1" {
+				internalHasLink = true
 			}
 		}
-		return dev
 	}
 
-	wanDev := validDev(config["WAN_INTERFACE"])
-	lanDev := validDev(config["LAN_INTERFACE"])
-	opt1Dev := validDev(config["OPT1_INTERFACE"])
-	opt2Dev := validDev(config["OPT2_INTERFACE"])
-
-	internalHasLink := false
-	for _, dev := range []string{lanDev, opt1Dev, opt2Dev} {
-		if dev == "" {
-			continue
-		}
-		if cData, cErr := os.ReadFile(filepath.Join("/sys/class/net", dev, "carrier")); cErr == nil && strings.TrimSpace(string(cData)) == "1" {
-			internalHasLink = true
-			break
-		}
-	}
-
-	// Update /usr/share/axonwall/lockdown.nft so wan_interfaces matches actual topology
+	// Update /usr/share/axonwall/lockdown.nft so wan_interfaces matches actual multi-WAN topology
 	lockdownPath := "/usr/share/axonwall/lockdown.nft"
 	if lData, lErr := os.ReadFile(lockdownPath); lErr == nil {
 		content := string(lData)
-		newElements := `elements = { "wan0" }`
-		if internalHasLink && wanDev != "" && wanDev != "wan0" && wanDev != lanDev && wanDev != opt1Dev && wanDev != opt2Dev {
-			newElements = fmt.Sprintf(`elements = { "wan0", %q }`, wanDev)
+		elems := []string{`"wan0"`}
+		if internalHasLink {
+			for _, wd := range wanDevs {
+				if wd != "" && wd != "wan0" {
+					elems = append(elems, fmt.Sprintf("%q", wd))
+				}
+			}
 		}
+		newElements := fmt.Sprintf("elements = { %s }", strings.Join(elems, ", "))
 		var updatedLines []string
 		for _, line := range strings.Split(content, "\n") {
 			if strings.Contains(line, "elements = {") {
@@ -891,40 +1657,47 @@ func reconcileBootAntiLockoutNft(hasLkgBundle bool) {
 		}
 	}
 
-	// Ensure configured internal interfaces (LAN, OPT1, OPT2) are permitted for anti-lockout in inet axonwall input
+	// Ensure all configured LAN interfaces are permitted for anti-lockout in inet axonwall input
 	currentRulesOut, _ := exec.Command("nft", "list", "chain", "inet", "axonwall", "input").CombinedOutput()
 	currentRules := string(currentRulesOut)
-	for _, entry := range []struct {
-		role string
-		dev  string
-	}{
-		{"lan", lanDev},
-		{"opt1", opt1Dev},
-		{"opt2", opt2Dev},
-	} {
-		if entry.dev == "" || entry.dev == wanDev {
+	for _, entry := range lanSpecs {
+		if entry.Device == "" || wanDevSet[entry.Device] {
 			continue
 		}
-		if !strings.Contains(currentRules, fmt.Sprintf(`iifname %q tcp dport`, entry.dev)) {
+		if !strings.Contains(currentRules, fmt.Sprintf(`iifname %q tcp dport`, entry.Device)) {
 			_ = exec.Command(
 				"nft", "insert", "rule", "inet", "axonwall", "input",
-				"iifname", entry.dev,
+				"iifname", entry.Device,
 				"tcp", "dport", "{ 22, 80, 443, 2966, 3000 }",
-				"accept", "comment", fmt.Sprintf("\"anti-lockout-%s\"", entry.role),
+				"accept", "comment", fmt.Sprintf("\"anti-lockout-%s\"", entry.Name),
 			).Run()
 		}
 	}
 }
 
 func syncFile(srcPath, dstPath string, perm os.FileMode) {
-	srcInfo, err1 := os.Stat(srcPath)
-	if err1 != nil {
+	base := filepath.Base(srcPath)
+	if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "mfa.env" || base == "slapd.seed" {
 		return
 	}
-	dstInfo, err2 := os.Stat(dstPath)
+	srcInfo, err1 := os.Lstat(srcPath)
+	if err1 != nil || (srcInfo.Mode()&os.ModeSymlink) != 0 {
+		return
+	}
+	dstInfo, err2 := os.Lstat(dstPath)
+	if err2 == nil && (dstInfo.Mode()&os.ModeSymlink) != 0 {
+		return
+	}
 	if err2 != nil || srcInfo.ModTime().After(dstInfo.ModTime()) {
 		if data, err := os.ReadFile(srcPath); err == nil {
 			_ = os.WriteFile(dstPath, data, perm)
+			ensureSharedConfigPerm(dstPath, perm)
+		}
+	} else if dstInfo.ModTime().After(srcInfo.ModTime()) {
+		// Also sync newer /etc/axonwall edits back to /var/lib/axonwall/etc-axonwall
+		if data, err := os.ReadFile(dstPath); err == nil {
+			_ = os.WriteFile(srcPath, data, perm)
+			ensureSharedConfigPerm(srcPath, perm)
 		}
 	}
 }
@@ -932,12 +1705,14 @@ func syncFile(srcPath, dstPath string, perm os.FileMode) {
 func syncPersistentYamlConfigs() {
 	srcDir := "/var/lib/axonwall/etc-axonwall"
 	dstDir := "/etc/axonwall"
+	_ = os.MkdirAll(srcDir, 0775)
+	_ = os.MkdirAll(dstDir, 0775)
+	_ = os.MkdirAll(filepath.Join(dstDir, "conf.d"), 0775)
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
+		normalizeConfigTreePermissions()
 		return
 	}
-	_ = os.MkdirAll(dstDir, 0755)
-	_ = os.MkdirAll(filepath.Join(dstDir, "conf.d"), 0755)
 
 	for _, entry := range entries {
 		name := entry.Name()
@@ -951,7 +1726,7 @@ func syncPersistentYamlConfigs() {
 						}
 						cName := ce.Name()
 						if strings.HasSuffix(cName, ".yaml") || strings.HasSuffix(cName, ".yml") {
-							syncFile(filepath.Join(srcDir, "conf.d", cName), filepath.Join(dstDir, "conf.d", cName), 0600)
+							syncFile(filepath.Join(srcDir, "conf.d", cName), filepath.Join(dstDir, "conf.d", cName), 0660)
 						}
 					}
 				}
@@ -959,17 +1734,40 @@ func syncPersistentYamlConfigs() {
 			continue
 		}
 
-		if strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml") {
-			syncFile(filepath.Join(srcDir, name), filepath.Join(dstDir, name), 0600)
+		if strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml") || name == "state.json" {
+			syncFile(filepath.Join(srcDir, name), filepath.Join(dstDir, name), 0660)
 		}
 	}
 
-	// Also ensure administrative credentials and controller configs are synced
-	syncFile(filepath.Join(srcDir, "admin.env"), filepath.Join(dstDir, "admin.env"), 0600)
-	syncFile(filepath.Join(srcDir, "controller.env"), filepath.Join(dstDir, "controller.env"), 0600)
+	// Also ensure administrative credentials, MFA secrets, MCP configs, controller configs, and interface assignments are synced
+	syncFile(filepath.Join(srcDir, "admin.env"), filepath.Join(dstDir, "admin.env"), 0660)
+	syncFile(filepath.Join(srcDir, "mfa.env"), filepath.Join(dstDir, "mfa.env"), 0660)
+	syncFile(filepath.Join(srcDir, "mcp-keys.json"), filepath.Join(dstDir, "mcp-keys.json"), 0660)
+	syncFile(filepath.Join(srcDir, "mcp-settings.json"), filepath.Join(dstDir, "mcp-settings.json"), 0660)
+	syncFile(filepath.Join(srcDir, "controller.env"), filepath.Join(dstDir, "controller.env"), 0640)
+	syncFile(filepath.Join(srcDir, "interfaces.conf"), filepath.Join(dstDir, "interfaces.conf"), 0664)
+	normalizeConfigTreePermissions()
+}
+
+func ensureStandardPath() {
+	required := []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
+	current := filepath.SplitList(os.Getenv("PATH"))
+	seen := make(map[string]bool, len(current))
+	for _, p := range current {
+		if p != "" {
+			seen[p] = true
+		}
+	}
+	for _, req := range required {
+		if !seen[req] {
+			current = append(current, req)
+		}
+	}
+	_ = os.Setenv("PATH", strings.Join(current, string(os.PathListSeparator)))
 }
 
 func main() {
+	ensureStandardPath()
 	notifyState := flag.String("notify", "", "Send state change notification to running axonwalld HA engine (MASTER/BACKUP/FAULT)")
 	socketPath := flag.String("socket", "/run/axonwall/agent.sock", "Path to agent Unix socket")
 	bundleDir := flag.String("bundle-dir", "/var/lib/axonwall/bundles", "Directory for storing last-known-good bundles")
@@ -989,7 +1787,12 @@ func main() {
 
 	// If boot-apply is requested, load last-known-good configuration and ensure network interfaces are configured
 	if *bootApply {
-		applyBootInterfaces()
+		// A-M16: log a failed interface apply at boot; boot itself
+		// must not abort on one interface (the post-boot checks and
+		// later bundle applies still run).
+		if err := applyBootInterfaces(); err != nil {
+			log.Printf("[Agent] Boot-apply: boot interfaces failed: %v", err)
+		}
 
 		lkgPath := filepath.Join(*bundleDir, "last-known-good.nft")
 		hasLkg := false
@@ -1006,6 +1809,9 @@ func main() {
 		reconcileBootAntiLockoutNft(hasLkg)
 		if err := ReconcileStaticRoutes(); err != nil {
 			log.Printf("[Agent] Early-boot: static routes reconciliation: %v", err)
+		}
+		if keaHasActiveInterfaces() {
+			_, _ = reloadOrRestartService("kea-dhcp4-server")
 		}
 	}
 
@@ -1052,6 +1858,7 @@ func main() {
 	terminalMgr := engine.NewTerminalManager()
 	taskManager := engine.NewTaskManager()
 	virtManager := engine.NewVirtManager(taskManager, nasManager)
+	go virtManager.AutostartAll()
 	vfioManager := engine.NewVFIOManager()
 	consoleProxy := engine.NewConsoleProxy()
 	watchdog := engine.NewWatchdogEngine()
@@ -1064,6 +1871,7 @@ func main() {
 	userManager := engine.NewUserManager(etckeeperManager)
 	directoryManager := engine.NewDirectoryManager(userManager, etckeeperManager)
 	pluginManager := engine.NewPluginManager("/var/lib/axonwall")
+	pluginManager.SetDirectoryManager(directoryManager)
 	mcpTrafficManager := engine.NewMcpTrafficManager()
 	haEngine.SetDirectoryManager(directoryManager)
 
@@ -1078,7 +1886,7 @@ func main() {
 
 	// Start eBPF Manager
 	ebpfManager := engine.NewEBPFManager()
-	if err := ebpfManager.Start([]string{"eth0", "lo"}); err != nil {
+	if err := ebpfManager.Start([]string{"eth0"}); err != nil {
 		log.Printf("[Agent] Warning: Failed to start eBPF manager: %v", err)
 	}
 
@@ -1099,7 +1907,23 @@ func main() {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(resp)
+			agentServer.mu.Lock()
+			currentPendingJobID := agentServer.pendingJobID
+			agentServer.mu.Unlock()
+			statusMap := map[string]interface{}{
+				"node_id":               resp.NodeId,
+				"version":               resp.Version,
+				"uptime_seconds":        resp.UptimeSeconds,
+				"active_bundle_hash":    resp.ActiveBundleHash,
+				"pending_confirm":       resp.PendingConfirm,
+				"pendingConfirm":        resp.PendingConfirm,
+				"confirm_deadline_unix": resp.ConfirmDeadlineUnix,
+				"confirmDeadlineUnix":   resp.ConfirmDeadlineUnix,
+				"pending_job_id":        currentPendingJobID,
+				"pendingJobId":          currentPendingJobID,
+				"interfaces":            resp.Interfaces,
+			}
+			_ = json.NewEncoder(w).Encode(statusMap)
 		})
 		mux.HandleFunc("/v1/apply", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
@@ -1204,6 +2028,143 @@ func main() {
 			status := watchdog.GetStatus()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(status)
+		})
+		mux.HandleFunc("/v1/system/zbm", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				bes, err := watchdog.ListBootEnvironments()
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":          true,
+					"bootEnvironments": bes,
+					"status":           watchdog.GetStatus(),
+				})
+				return
+			}
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Action    string `json:"action"` // "list", "snapshot", "clone", "activate", "delete"
+				BeName    string `json:"beName,omitempty"`
+				Label     string `json:"label,omitempty"`
+				Snapshot  string `json:"snapshot,omitempty"`
+				NewBeName string `json:"newBeName,omitempty"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			action := strings.ToLower(strings.TrimSpace(req.Action))
+			switch action {
+			case "list":
+				bes, err := watchdog.ListBootEnvironments()
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":          true,
+					"bootEnvironments": bes,
+				})
+			case "snapshot":
+				snap, err := watchdog.CreateBootEnvironmentSnapshot(req.BeName, req.Label)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				var clonedDataset string
+				if strings.TrimSpace(req.NewBeName) != "" {
+					target, cloneErr := watchdog.CloneSnapshotToBootEnvironment(snap, req.NewBeName)
+					if cloneErr != nil {
+						http.Error(w, fmt.Sprintf("Created snapshot %s, but cloning to BE failed: %v", snap, cloneErr), http.StatusBadRequest)
+						return
+					}
+					clonedDataset = target
+				}
+				bes, _ := watchdog.ListBootEnvironments()
+				w.Header().Set("Content-Type", "application/json")
+				msg := fmt.Sprintf("Created snapshot %s", snap)
+				if clonedDataset != "" {
+					msg = fmt.Sprintf("Created snapshot %s and cloned to Boot Environment %s", snap, clonedDataset)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":          true,
+					"message":          msg,
+					"snapshot":         snap,
+					"dataset":          clonedDataset,
+					"bootEnvironments": bes,
+				})
+			case "delete-snapshot":
+				if err := watchdog.DeleteBootEnvironmentSnapshot(req.Snapshot); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				bes, _ := watchdog.ListBootEnvironments()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":          true,
+					"message":          fmt.Sprintf("Deleted snapshot %s", req.Snapshot),
+					"bootEnvironments": bes,
+				})
+			case "rollback-snapshot":
+				if err := watchdog.RollbackBootEnvironmentSnapshot(req.Snapshot); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				bes, _ := watchdog.ListBootEnvironments()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":          true,
+					"message":          fmt.Sprintf("Rolled back to snapshot %s", req.Snapshot),
+					"bootEnvironments": bes,
+				})
+			case "clone":
+				target, err := watchdog.CloneSnapshotToBootEnvironment(req.Snapshot, req.NewBeName)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				bes, _ := watchdog.ListBootEnvironments()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":          true,
+					"message":          fmt.Sprintf("Cloned snapshot %s to Boot Environment %s", req.Snapshot, target),
+					"dataset":          target,
+					"bootEnvironments": bes,
+				})
+			case "activate":
+				if err := watchdog.ActivateBootEnvironment(req.BeName); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				bes, _ := watchdog.ListBootEnvironments()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":          true,
+					"message":          fmt.Sprintf("Boot Environment %s armed for next boot", req.BeName),
+					"bootEnvironments": bes,
+				})
+			case "delete":
+				if err := watchdog.DeleteBootEnvironment(req.BeName); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				bes, _ := watchdog.ListBootEnvironments()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":          true,
+					"message":          fmt.Sprintf("Boot Environment %s deleted", req.BeName),
+					"bootEnvironments": bes,
+				})
+			default:
+				http.Error(w, fmt.Sprintf("unknown action: %s", action), http.StatusBadRequest)
+			}
 		})
 		mux.HandleFunc("/v1/system/slot/activate", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
@@ -1465,6 +2426,12 @@ func main() {
 					_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
 					return
 				}
+				if req.Action == "unregister" {
+					virtManager.UnregisterVMSpec(req.VMID)
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+					return
+				}
 				user := "root@axonwall"
 				switch req.Action {
 				case "start":
@@ -1629,6 +2596,28 @@ func main() {
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "upid": upid})
+				return
+			}
+			if r.Method == http.MethodDelete {
+				pool := r.URL.Query().Get("pool")
+				filename := r.URL.Query().Get("filename")
+				if filename == "" {
+					var req struct {
+						Pool     string `json:"pool"`
+						Filename string `json:"filename"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					if pool == "" {
+						pool = req.Pool
+					}
+					filename = req.Filename
+				}
+				if err := virtManager.DeleteISO(pool, filename); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
 				return
 			}
 			pool := r.URL.Query().Get("pool")
@@ -2047,6 +3036,10 @@ func main() {
 				resp = pluginManager.UninstallPlugin(req.PluginID)
 			case "reconfigure", "re-sync":
 				resp = pluginManager.ReconfigurePlugin(req.PluginID)
+			case "enable":
+				resp = pluginManager.EnablePlugin(req.PluginID)
+			case "disable":
+				resp = pluginManager.DisablePlugin(req.PluginID)
 			default:
 				resp = engine.PluginActionResponse{
 					Success: false,
@@ -2224,7 +3217,11 @@ func main() {
 			if !checkMcpEnabled(w) {
 				return
 			}
-			cleared := mcpTrafficManager.FlushAllLeases()
+			cleared, flushErr := mcpTrafficManager.FlushAllLeases()
+			if flushErr != nil {
+				writeMcpJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": flushErr.Error(), "clearedCount": cleared})
+				return
+			}
 			writeMcpJSON(w, http.StatusOK, map[string]any{"success": true, "clearedCount": cleared})
 		})
 
@@ -2304,6 +3301,143 @@ func main() {
 				return
 			}
 			writeMcpJSON(w, http.StatusOK, map[string]any{"success": true, "packets": packets})
+		})
+
+		// =====================================================================
+		// Rosenpass Post-Quantum Hybrid Dual-KEM (Classic McEliece + ML-KEM) APIs
+		// =====================================================================
+		mux.HandleFunc("/v1/vpn/rosenpass/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			wgDev := r.URL.Query().Get("wgDevice")
+			if wgDev == "" {
+				wgDev = "wg0"
+			}
+			st := engine.GetRosenpassStatus(engine.DefaultRosenpassDir, wgDev)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(st)
+		})
+
+		mux.HandleFunc("/v1/vpn/rosenpass/keygen", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Force bool `json:"force"`
+			}
+			_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+			if err := engine.ProvisionRosenpassEnvironment(engine.DefaultRosenpassDir); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			shaHex, sizeBytes, err := engine.GenerateRosenpassKeypair(engine.DefaultRosenpassDir, req.Force)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":       true,
+				"publicKeyPath": "/etc/rosenpass/pq.pk",
+				"sizeBytes":     sizeBytes,
+				"sha256":        shaHex,
+			})
+		})
+
+		mux.HandleFunc("/v1/vpn/rosenpass/pubkey", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			pkPath := filepath.Join(engine.DefaultRosenpassDir, "pq.pk")
+			data, err := os.ReadFile(pkPath)
+			if err != nil || len(data) == 0 {
+				// Auto-provision if missing
+				if _, _, genErr := engine.GenerateRosenpassKeypair(engine.DefaultRosenpassDir, false); genErr == nil {
+					data, err = os.ReadFile(pkPath)
+				}
+			}
+			if err != nil {
+				http.Error(w, fmt.Sprintf("public key not found: %v", err), http.StatusNotFound)
+				return
+			}
+			sum := sha256.Sum256(data)
+			shaHex := hex.EncodeToString(sum[:])
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":         true,
+				"publicKeyBase64": base64.StdEncoding.EncodeToString(data),
+				"sizeBytes":       len(data),
+				"sha256":          shaHex,
+			})
+		})
+
+		mux.HandleFunc("/v1/vpn/rosenpass/peer-pubkey", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				PeerName        string `json:"peerName"`
+				PublicKeyBase64 string `json:"publicKeyBase64"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&req); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": fmt.Sprintf("invalid json: %v", err)})
+				return
+			}
+			rawKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.PublicKeyBase64))
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": "invalid base64 publicKeyBase64 payload"})
+				return
+			}
+			savedPath, shaHex, sizeBytes, err := engine.SaveRosenpassPeerPublicKey(engine.DefaultRosenpassDir, req.PeerName, rawKey)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":   true,
+				"path":      savedPath,
+				"sha256":    shaHex,
+				"sizeBytes": sizeBytes,
+			})
+		})
+
+		// =====================================================================
+		// Host Malware, Rootkit & Ghost-in-the-Ring Kernel Telemetry APIs
+		// =====================================================================
+		mux.HandleFunc("/v1/security/rootkit/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			audit := engine.RunHostRootkitAudit()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(audit)
+		})
+
+		mux.HandleFunc("/v1/security/rootkit/scan", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			audit := engine.RunHostRootkitAudit()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(audit)
 		})
 
 		apiServer = &http.Server{Handler: agentTokenHTTPMiddleware(agentToken, mux)}

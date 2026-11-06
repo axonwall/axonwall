@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { Logo } from './Logo';
-import { getCurrentDesiredState } from '@/server/agent';
+import { getCurrentDesiredState, getSystemInstallMode } from '@/server/agent';
 import { isPluginEnabled } from '@axonwall/lib/plugins';
 import type { DesiredState } from '@axonwall/lib/schemas';
 import {
@@ -132,6 +132,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { name: 'DNS Sinkhole (RPZ)', href: '/security/dns-blocklist', icon: Ban },
       { name: 'TLS Decryption', href: '/security/tls-decryption', icon: Eye },
       { name: 'Identity-Aware Proxy', href: '/security/iap', icon: Lock },
+      { name: 'Rootkit & Kernel Hunter', href: '/security/rootkit-hunter', icon: ShieldAlert, badge: 'Ring-0', pluginId: 'host-malware-rootkit' },
     ],
   },
   {
@@ -163,6 +164,7 @@ export const NAV_SECTIONS: NavSection[] = [
     capability: 'firewall',
     items: [
       { name: 'WireGuard VPN', href: '/vpn/wireguard', icon: KeyRound },
+      { name: 'Post-Quantum (Rosenpass)', href: '/vpn/rosenpass', icon: ShieldCheck, badge: 'PQ-KEM', pluginId: 'rosenpass' },
       { name: 'Mesh VPN (Headscale)', href: '/vpn/mesh', icon: Network, pluginId: 'headscale' },
       { name: 'IPsec (strongSwan)', href: '/vpn/ipsec', icon: ShieldCheck },
       { name: 'OpenVPN (DCO)', href: '/vpn/openvpn', icon: KeyRound },
@@ -190,6 +192,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { name: 'Cluster & HA Join', href: '/k3s/cluster', icon: Cpu, badge: 'HA' },
       { name: 'OpenEBS Storage', href: '/k3s/storage', icon: Database },
       { name: 'Workloads & Apps', href: '/k3s/workloads', icon: Boxes },
+      { name: 'Vigilant Octo Waffle', href: '/k3s/vow', icon: Layers, badge: 'GitOps', pluginId: 'vigilant-octo-waffle' },
     ],
   },
   {
@@ -246,6 +249,7 @@ export const NAV_SECTIONS: NavSection[] = [
     icon: Sparkles,
     items: [
       { name: 'AI Copilot', href: '/ai', icon: Sparkles },
+      { name: 'Eluvix AI Router & DLP', href: '/ai/eluvix', icon: Sparkles, badge: 'Tokenomics', pluginId: 'eluvix' },
       { name: 'Fleet & Satellites', href: '/fleet', icon: Wifi },
     ],
   },
@@ -261,6 +265,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { name: 'K3s & OpenEBS', href: '/docs/k3s-kubernetes', icon: Layers },
       { name: 'High Availability (HA)', href: '/docs/high-availability', icon: ArrowRightLeft },
       { name: 'Threat Defense & RPZ', href: '/docs/threat-defense', icon: ShieldAlert },
+      { name: 'Ghost in the Ring (Rootkits)', href: '/docs/ghost-in-the-ring-rootkits', icon: ShieldAlert, badge: 'Ring-0' },
       { name: 'Migration Studio', href: '/docs/migration', icon: FileText },
       { name: 'Observability & eBPF', href: '/docs/observability', icon: Activity },
       { name: 'Hardware & Web Shell', href: '/docs/hardware-telemetry', icon: Terminal },
@@ -275,6 +280,7 @@ export function ConsoleSidebar() {
   const [search, setSearch] = useState('');
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
   const [desiredState, setDesiredState] = useState<DesiredState | null>(null);
+  const [installMode, setInstallMode] = useState<'ab' | 'rolling' | 'zbm'>('ab');
   // Defaults mirror CoreCapabilitiesSchema (firewall on, NAS/K3s opt-in)
   // and the pre-fetch state must not advertise menus for roles that are
   // not enabled.
@@ -294,6 +300,11 @@ export function ConsoleSidebar() {
 
   useEffect(() => {
     let mounted = true;
+    getSystemInstallMode()
+      .then((mode) => {
+        if (mounted && mode) setInstallMode(mode);
+      })
+      .catch(() => {});
     const loadCaps = () => {
       getCurrentDesiredState()
         .then((st) => {
@@ -333,17 +344,30 @@ export function ConsoleSidebar() {
     })
       .map((sec) => {
         if (!sec.items) return sec;
-        const filteredItems = sec.items.filter((item) => {
-          if (!item.pluginId) return true;
-          return isPluginEnabled(item.pluginId, desiredState);
-        });
+        const filteredItems = sec.items
+          .filter((item) => {
+            if (!item.pluginId) return true;
+            return isPluginEnabled(item.pluginId, desiredState);
+          })
+          .map((item) => {
+            if (item.href === '/system/updates') {
+              const dynamicName =
+                installMode === 'zbm'
+                  ? 'ZFS Boot Environments'
+                  : installMode === 'rolling'
+                    ? 'Rolling System Updates'
+                    : 'A/B System Updates';
+              return { ...item, name: dynamicName };
+            }
+            return item;
+          });
         return {
           ...sec,
           items: filteredItems,
         };
       })
       .filter((sec) => sec.href || (sec.items && sec.items.length > 0));
-  }, [capabilities, desiredState]);
+  }, [capabilities, desiredState, installMode]);
 
   // Auto-expand the section containing the active pathname
   useEffect(() => {
@@ -421,7 +445,7 @@ export function ConsoleSidebar() {
         </div>
       </div>
 
-      {/* OPNsense-Style Real-time Search Box */}
+      {/* Real-time Menu Search Box */}
       <div className="p-3 border-b border-slate-800/80 shrink-0">
         <div className="relative">
           <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -560,7 +584,7 @@ export function ConsoleSidebar() {
 
       {/* Footer Info */}
       <div className="p-3 border-t border-slate-800 text-[11px] text-slate-500 flex items-center justify-between shrink-0">
-        <span className="font-mono">Axonwall v0.11.15</span>
+        <span className="font-mono">Axonwall v0.11.59</span>
         <span className="flex items-center gap-1.5 text-emerald-400 font-medium">
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
           Active

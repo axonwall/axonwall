@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -65,7 +66,24 @@ func (p *ConsoleProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify WebSocket upgrade request
+	// Verify WebSocket upgrade request and Origin header
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" {
+			http.Error(w, "Invalid Origin header", http.StatusForbidden)
+			return
+		}
+		reqHostOnly := r.Host
+		if h, _, splitErr := net.SplitHostPort(r.Host); splitErr == nil {
+			reqHostOnly = h
+		} else {
+			reqHostOnly = strings.Trim(r.Host, "[]")
+		}
+		if r.Host != "" && !strings.EqualFold(u.Host, r.Host) && !strings.EqualFold(u.Hostname(), reqHostOnly) {
+			http.Error(w, "Cross-origin WebSocket connection rejected", http.StatusForbidden)
+			return
+		}
+	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		http.Error(w, "Upgrade header must be websocket", http.StatusBadRequest)
 		return
@@ -122,6 +140,12 @@ func (p *ConsoleProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	errChan := make(chan error, 2)
+	var writeMu sync.Mutex
+	safeWriteFrame := func(payload []byte, opcode byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeWSFrame(clientConn, payload, opcode)
+	}
 
 	// Goroutine 1: Backend -> WebSocket Client (pack into binary frames)
 	go func() {
@@ -129,7 +153,7 @@ func (p *ConsoleProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for {
 			n, err := backendConn.Read(buf)
 			if n > 0 {
-				if err := writeWSFrame(clientConn, buf[:n], 0x2); err != nil {
+				if err := safeWriteFrame(buf[:n], 0x2); err != nil {
 					errChan <- err
 					return
 				}
@@ -142,67 +166,117 @@ func (p *ConsoleProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Goroutine 2: WebSocket Client -> Backend (decode WS frames, write to unix socket)
-	go func() {
-		for {
-			payload, opcode, err := readWSFrame(clientBuf)
-			if err != nil {
-				errChan <- err
-				return
-			}
-			if opcode == 0x8 { // Close frame
-				_ = writeWSFrame(clientConn, nil, 0x8)
-				errChan <- io.EOF
-				return
-			}
-			if opcode == 0x9 { // Ping
-				_ = writeWSFrame(clientConn, payload, 0xA) // Pong
-				continue
-			}
-			if len(payload) > 0 {
-				if _, err := backendConn.Write(payload); err != nil {
-					errChan <- err
-					return
-				}
-			}
-		}
-	}()
+	go forwardClientFrames(clientBuf, backendConn, safeWriteFrame, errChan)
 
 	<-errChan
 }
 
+// forwardClientFrames decodes client WebSocket frames and writes the
+// resulting RFB bytes to the backend. It owns the client -> backend
+// direction of the proxy loop (A-L6): fragmented binary messages are
+// reassembled (continuation frames buffered until FIN) and delivered
+// as one write, text frames are rejected instead of being forwarded
+// as if they were RFB bytes, and pong frames are ignored instead of
+// being forwarded to the backend. Pre-fix, every non-control frame —
+// fragment, text, or pong — was written to the backend raw, which
+// corrupts the RFB stream for the session.
+func forwardClientFrames(clientBuf io.Reader, backendConn net.Conn, safeWriteFrame func([]byte, byte) error, errChan chan<- error) {
+	const maxReassembledMessage = 10 * 1024 * 1024
+	var fragBuf []byte
+	inFragment := false
+	for {
+		payload, opcode, fin, err := readWSFrame(clientBuf)
+		if err != nil {
+			errChan <- err
+			return
+		}
+		switch opcode {
+		case 0x8: // Close frame
+			_ = safeWriteFrame(nil, 0x8)
+			errChan <- io.EOF
+			return
+		case 0x9: // Ping
+			_ = safeWriteFrame(payload, 0xA) // Pong
+			continue
+		case 0xA: // Pong: ignore, never forward to the backend.
+			continue
+		case 0x1: // Text frame: RFB is binary; forwarding UTF-8
+			// text as RFB bytes would corrupt the session.
+			errChan <- fmt.Errorf("websocket text frame rejected: console transport is binary-only")
+			return
+		case 0x2: // Binary frame: start of a (possibly fragmented) message.
+			if inFragment {
+				errChan <- fmt.Errorf("websocket protocol violation: new binary frame while a fragmented message is incomplete")
+				return
+			}
+			if fin {
+				if len(payload) > 0 {
+					if _, err := backendConn.Write(payload); err != nil {
+						errChan <- err
+						return
+					}
+				}
+				continue
+			}
+			fragBuf = append(fragBuf[:0], payload...)
+			inFragment = true
+		case 0x0: // Continuation frame.
+			if !inFragment {
+				errChan <- fmt.Errorf("websocket protocol violation: continuation frame with no fragmented message in progress")
+				return
+			}
+			if len(fragBuf)+len(payload) > maxReassembledMessage {
+				errChan <- fmt.Errorf("websocket reassembled message exceeds 10MB limit")
+				return
+			}
+			fragBuf = append(fragBuf, payload...)
+			if !fin {
+				continue
+			}
+			if len(fragBuf) > 0 {
+				if _, err := backendConn.Write(fragBuf); err != nil {
+					errChan <- err
+					return
+				}
+			}
+			fragBuf = fragBuf[:0]
+			inFragment = false
+		default:
+			errChan <- fmt.Errorf("websocket protocol violation: unsupported opcode 0x%x", opcode)
+			return
+		}
+	}
+}
+
 func writeWSFrame(w io.Writer, payload []byte, opcode byte) error {
 	length := len(payload)
-	header := make([]byte, 10)
-	header[0] = 0x80 | (opcode & 0x0F) // FIN + opcode
+	frame := make([]byte, 10+length)
+	frame[0] = 0x80 | (opcode & 0x0F) // FIN + opcode
 
 	headerLen := 2
 	if length <= 125 {
-		header[1] = byte(length)
+		frame[1] = byte(length)
 	} else if length <= 65535 {
-		header[1] = 126
-		binary.BigEndian.PutUint16(header[2:4], uint16(length))
+		frame[1] = 126
+		binary.BigEndian.PutUint16(frame[2:4], uint16(length))
 		headerLen = 4
 	} else {
-		header[1] = 127
-		binary.BigEndian.PutUint64(header[2:10], uint64(length))
+		frame[1] = 127
+		binary.BigEndian.PutUint64(frame[2:10], uint64(length))
 		headerLen = 10
 	}
 
-	if _, err := w.Write(header[:headerLen]); err != nil {
-		return err
-	}
 	if length > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return err
-		}
+		copy(frame[headerLen:headerLen+length], payload)
 	}
-	return nil
+	_, err := w.Write(frame[:headerLen+length])
+	return err
 }
 
-func readWSFrame(r io.Reader) ([]byte, byte, error) {
+func readWSFrame(r io.Reader) ([]byte, byte, bool, error) {
 	head := make([]byte, 2)
 	if _, err := io.ReadFull(r, head); err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 
 	opcode := head[0] & 0x0F
@@ -212,13 +286,16 @@ func readWSFrame(r io.Reader) ([]byte, byte, error) {
 	if payloadLen == 126 {
 		var extLen uint16
 		if err := binary.Read(r, binary.BigEndian, &extLen); err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		payloadLen = int64(extLen)
 	} else if payloadLen == 127 {
 		var extLen uint64
 		if err := binary.Read(r, binary.BigEndian, &extLen); err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
+		}
+		if extLen > 10*1024*1024 {
+			return nil, 0, false, fmt.Errorf("websocket frame payload exceeds 10MB limit")
 		}
 		payloadLen = int64(extLen)
 	}
@@ -226,17 +303,17 @@ func readWSFrame(r io.Reader) ([]byte, byte, error) {
 	var maskKey [4]byte
 	if masked {
 		if _, err := io.ReadFull(r, maskKey[:]); err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 	}
 
 	if payloadLen > 10*1024*1024 {
-		return nil, 0, fmt.Errorf("websocket frame payload exceeds 10MB limit")
+		return nil, 0, false, fmt.Errorf("websocket frame payload exceeds 10MB limit")
 	}
 
 	data := make([]byte, payloadLen)
 	if _, err := io.ReadFull(r, data); err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 
 	if masked {
@@ -245,5 +322,5 @@ func readWSFrame(r io.Reader) ([]byte, byte, error) {
 		}
 	}
 
-	return data, opcode, nil
+	return data, opcode, (head[0] & 0x80) != 0, nil
 }

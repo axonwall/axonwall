@@ -4,6 +4,16 @@
 # ==============================================================================
 set -euo pipefail
 
+# Elevate via sudo if running as a non-root admin user without direct access to /etc/axonwall
+if [[ "${EUID:-$(id -u)}" -ne 0 ]] && [[ -z "${AXONWALL_NO_SUDO_ELEVATE:-}" ]]; then
+  if [[ ! -r "/etc/axonwall/system.yaml" ]] || [[ ! -w "/etc/axonwall/system.yaml" && "$*" != *"--readonly"* && "$*" != *"-r"* ]]; then
+    if command -v sudo >/dev/null 2>&1 && (sudo -n true 2>/dev/null || id -Gn 2>/dev/null | grep -qw sudo); then
+      export AXONWALL_NO_SUDO_ELEVATE=1
+      exec sudo -E "$0" "$@"
+    fi
+  fi
+fi
+
 # Locate bundled axonwall-tui.js
 if [[ -f "/opt/axonwall/apps/axonwall-controller/dist/axonwall-tui.js" ]]; then
   exec node "/opt/axonwall/apps/axonwall-controller/dist/axonwall-tui.js" "$@"

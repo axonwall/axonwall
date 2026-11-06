@@ -3,12 +3,19 @@ set -e
 
 . /usr/share/debconf/confmodule
 
+INSTALL_LOG="/var/log/axonwall-install.log"
+mkdir -p /var/log
+exec >>"$INSTALL_LOG" 2>&1
+
+swapoff -a 2>/dev/null || true
+
 echo "================================================================================"
 echo "[Axonwall Installer] Finalizing A/B Dual-Root, System RAID & ZFS Setup..."
 echo "================================================================================"
 
 # Load installer choices recorded by 10initial_auto
 PARTITION_MODE="auto"
+INSTALL_MODE="ab"
 ZFS_MB=0
 ZFS_GB=0
 ZFS_ALLOC_MODE="none"
@@ -35,9 +42,29 @@ if [ -f /var/lib/partman/axonwall-choices ]; then
   . /var/lib/partman/axonwall-choices
 fi
 
+if [ "$PARTITION_MODE" = "rolling" ]; then
+  INSTALL_MODE="rolling"
+elif [ "$PARTITION_MODE" = "zbm" ]; then
+  INSTALL_MODE="zbm"
+fi
+
+# Clean SYSTEM_RAID_DISKS of any commas or extra whitespace
+if [ -n "$SYSTEM_RAID_DISKS" ]; then
+  SYSTEM_RAID_DISKS="$(echo "$SYSTEM_RAID_DISKS" | tr ',' ' ' | tr -s ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+fi
+
 if [ -f /var/lib/partman/axonwall-luks.pass ]; then
   LUKS_PASSPHRASE="$(cat /var/lib/partman/axonwall-luks.pass 2>/dev/null || true)"
 fi
+
+is_mounted() {
+  grep -qE "[[:space:]]${1%/}[[:space:]]" /proc/mounts 2>/dev/null
+}
+
+mount_dev() {
+  mnt_path="${1%/}"
+  awk -v mp="$mnt_path" '$2 == mp {print $1}' /proc/mounts 2>/dev/null | tail -n1
+}
 
 part_dev() {
   disk_dev="$1"
@@ -49,94 +76,131 @@ part_dev() {
   fi
 }
 
-# 1. Identify installed block devices on primary disk
-ROOT_A_DEV=$(df /target | tail -n1 | awk '{print $1}')
-ROOT_B_DEV=$(df /target/mnt/standby 2>/dev/null | tail -n1 | awk '{print $1}')
-DATA_DEV=$(df /target/var/lib/axonwall 2>/dev/null | tail -n1 | awk '{print $1}')
-LOGS_DEV=$(df /target/var/log 2>/dev/null | tail -n1 | awk '{print $1}')
+# 1. Identify installed block devices on primary disk using exact mountpoint lookups
+ROOT_A_DEV=$(mount_dev /target)
+if [ -z "$ROOT_A_DEV" ]; then
+  ROOT_A_DEV=$(df /target 2>/dev/null | tail -n1 | awk '{print $1}')
+fi
+ROOT_B_DEV=$(mount_dev /target/mnt/standby)
+DATA_DEV=$(mount_dev /target/var/lib/axonwall)
+LOGS_DEV=$(mount_dev /target/var/log)
+ZFS_DEV=$(mount_dev /target/mnt/tank)
+
+# If partman mounted the staging ZFS partition at /target/mnt/tank, unmount it immediately so it can be wiped for OpenZFS
+if [ -n "$ZFS_DEV" ] && is_mounted /target/mnt/tank; then
+  umount /target/mnt/tank 2>/dev/null || umount -l /target/mnt/tank 2>/dev/null || true
+fi
+rmdir /target/mnt/tank 2>/dev/null || true
 
 if [ -z "$TARGET_DISK" ]; then
   TARGET_DISK=$(echo "$ROOT_A_DEV" | sed -E 's/p?[0-9]+$//')
 fi
 
-# Fallback detection for Slot B device if not mounted at /target/mnt/standby
-if [ -z "$ROOT_B_DEV" ] || [ "$ROOT_B_DEV" = "$ROOT_A_DEV" ]; then
-  if [ "$PARTITION_MODE" = "manual" ]; then
-    # In manual mode, only use candidate if specifically mounted or labeled
-    CANDIDATE_B=$(blkid -L axon_root_b 2>/dev/null || true)
-    if [ -n "$CANDIDATE_B" ] && [ -b "$CANDIDATE_B" ]; then
-      ROOT_B_DEV="$CANDIDATE_B"
-    else
-      ROOT_B_DEV=""
-    fi
-  else
-    PART_NUM=$(echo "$ROOT_A_DEV" | grep -oE '[0-9]+$')
-    NEXT_NUM=$(( PART_NUM + 1 ))
-    ROOT_B_DEV=$(part_dev "$TARGET_DISK" "$NEXT_NUM")
-  fi
-fi
-
-# Fallback detection for Logs, Data and Optional ZFS partition
+# Fallback detection for Logs, Data, Slot B, and Optional ZFS partition
 ALL_PARTS=$(ls "${TARGET_DISK}"* 2>/dev/null | grep -E "${TARGET_DISK}(p?[0-9]+)$" | sort -V || true)
 LAST_PART=$(echo "$ALL_PARTS" | tail -n1)
 SECOND_LAST_PART=$(echo "$ALL_PARTS" | tail -n2 | head -n1)
 THIRD_LAST_PART=$(echo "$ALL_PARTS" | tail -n3 | head -n1)
 
-ZFS_DEV=""
-if [ "${ZFS_MB:-0}" -gt 0 ]; then
-  ZFS_DEV="$LAST_PART"
-  if [ -z "$DATA_DEV" ] || [ "$DATA_DEV" = "$ROOT_A_DEV" ]; then
-    DATA_DEV="$SECOND_LAST_PART"
-  fi
-  if [ "$LOGS_ENABLED" = "1" ] && [ -z "$LOGS_DEV" ]; then
-    LOGS_DEV="$THIRD_LAST_PART"
+if [ "$INSTALL_MODE" = "rolling" ] || [ "$INSTALL_MODE" = "zbm" ]; then
+  ROOT_B_DEV=""
+  DATA_DEV=""
+  if [ -z "$ZFS_DEV" ] && { [ "${ZFS_MB:-0}" -gt 0 ] || [ "$INSTALL_MODE" = "zbm" ]; }; then
+    if [ -n "$LAST_PART" ] && [ "$LAST_PART" != "$ROOT_A_DEV" ] && [ "$LAST_PART" != "$LOGS_DEV" ]; then
+      ZFS_DEV="$LAST_PART"
+    fi
   fi
 else
-  if [ -z "$DATA_DEV" ] || [ "$DATA_DEV" = "$ROOT_A_DEV" ]; then
-    DATA_DEV="$LAST_PART"
+  # A/B Dual-Root Mode
+  if [ -z "$ROOT_B_DEV" ] || [ "$ROOT_B_DEV" = "$ROOT_A_DEV" ]; then
+    if [ "$PARTITION_MODE" = "manual" ]; then
+      CANDIDATE_B=$(blkid -L axon_root_b 2>/dev/null || true)
+      if [ -n "$CANDIDATE_B" ] && [ -b "$CANDIDATE_B" ]; then
+        ROOT_B_DEV="$CANDIDATE_B"
+      else
+        ROOT_B_DEV=""
+      fi
+    else
+      PART_NUM=$(echo "$ROOT_A_DEV" | grep -oE '[0-9]+$')
+      NEXT_NUM=$(( PART_NUM + 1 ))
+      ROOT_B_DEV=$(part_dev "$TARGET_DISK" "$NEXT_NUM")
+    fi
   fi
-  if [ "$LOGS_ENABLED" = "1" ] && [ -z "$LOGS_DEV" ]; then
-    LOGS_DEV="$SECOND_LAST_PART"
+
+  if [ "${ZFS_MB:-0}" -gt 0 ]; then
+    [ -z "$ZFS_DEV" ] && ZFS_DEV="$LAST_PART"
+    if [ -z "$DATA_DEV" ] || [ "$DATA_DEV" = "$ROOT_A_DEV" ]; then
+      DATA_DEV="$SECOND_LAST_PART"
+    fi
+    if [ "$LOGS_ENABLED" = "1" ] && [ -z "$LOGS_DEV" ]; then
+      LOGS_DEV="$THIRD_LAST_PART"
+    fi
+  else
+    if [ -z "$DATA_DEV" ] || [ "$DATA_DEV" = "$ROOT_A_DEV" ]; then
+      DATA_DEV="$LAST_PART"
+    fi
+    if [ "$LOGS_ENABLED" = "1" ] && [ -z "$LOGS_DEV" ]; then
+      LOGS_DEV="$SECOND_LAST_PART"
+    fi
   fi
 fi
 
+echo "[+] Install Mode      : ${INSTALL_MODE}"
 echo "[+] Target Disk       : ${TARGET_DISK}"
 echo "[+] System RAID Mode  : ${SYSTEM_RAID_MODE} (${SYSTEM_RAID_DISKS:-$TARGET_DISK})"
-echo "[+] Slot A (Primary)  : ${ROOT_A_DEV} (${ROOT_FSTYPE})"
-echo "[+] Slot B (Standby)  : ${ROOT_B_DEV} (${ROOT_FSTYPE})"
-echo "[+] Persistent Data   : ${DATA_DEV:-<embedded>} (${DATA_FSTYPE}, LUKS2=${LUKS_ENABLED})"
+echo "[+] Root Partition    : ${ROOT_A_DEV} (${ROOT_FSTYPE})"
+echo "[+] Slot B (Standby)  : ${ROOT_B_DEV:-<none (${INSTALL_MODE})>} (${ROOT_FSTYPE})"
+echo "[+] Persistent Data   : ${DATA_DEV:-<unified on />} (${DATA_FSTYPE}, LUKS2=${LUKS_ENABLED})"
 echo "[+] Dedicated Logs    : ${LOGS_DEV:-<none>} (${LOGS_FSTYPE})"
 echo "[+] ZFS Partition     : ${ZFS_DEV:-<none>} (${ZFS_GB:-0} GB)"
 
 # 2. Label filesystems and configure LUKS2 Encryption
 if [ -b "$ROOT_A_DEV" ]; then
-  echo "[+] Setting filesystem label: ${ROOT_A_DEV} -> axon_root_a"
+  ROOT_LABEL="axon_root_a"
+  if [ "$INSTALL_MODE" = "rolling" ] || [ "$INSTALL_MODE" = "zbm" ]; then
+    ROOT_LABEL="axon_root"
+  fi
+  echo "[+] Setting filesystem label: ${ROOT_A_DEV} -> ${ROOT_LABEL}"
   if [ "$ROOT_FSTYPE" = "xfs" ] && command -v xfs_admin >/dev/null 2>&1; then
-    xfs_admin -L axon_root_a "$ROOT_A_DEV" 2>/dev/null || true
+    xfs_admin -L "$ROOT_LABEL" "$ROOT_A_DEV" 2>/dev/null || true
   else
-    e2label "$ROOT_A_DEV" axon_root_a 2>/dev/null || tune2fs -L axon_root_a "$ROOT_A_DEV" 2>/dev/null || true
+    e2label "$ROOT_A_DEV" "$ROOT_LABEL" 2>/dev/null || tune2fs -L "$ROOT_LABEL" "$ROOT_A_DEV" 2>/dev/null || true
   fi
 fi
 
-if [ -b "$ROOT_B_DEV" ]; then
+if [ "$INSTALL_MODE" = "ab" ] && [ -b "$ROOT_B_DEV" ]; then
   udevadm settle 2>/dev/null || true
-  sleep 1
-  echo "[+] Formatting Slot B standby partition: ${ROOT_B_DEV} as ${ROOT_FSTYPE}..."
-  if [ "$ROOT_FSTYPE" = "xfs" ]; then
-    mkfs.xfs -f -L axon_root_b "$ROOT_B_DEV" 2>/dev/null || true
+  if is_mounted /target/mnt/standby; then
+    echo "[+] Labeling mounted Slot B standby partition: ${ROOT_B_DEV} -> axon_root_b"
+    if [ "$ROOT_FSTYPE" != "xfs" ]; then
+      e2label "$ROOT_B_DEV" axon_root_b 2>/dev/null || tune2fs -L axon_root_b "$ROOT_B_DEV" 2>/dev/null || true
+    fi
   else
-    mkfs.ext4 -F -L axon_root_b "$ROOT_B_DEV" 2>/dev/null || true
-    e2label "$ROOT_B_DEV" axon_root_b 2>/dev/null || tune2fs -L axon_root_b "$ROOT_B_DEV" 2>/dev/null || true
+    sleep 1
+    echo "[+] Formatting Slot B standby partition: ${ROOT_B_DEV} as ${ROOT_FSTYPE}..."
+    if [ "$ROOT_FSTYPE" = "xfs" ]; then
+      mkfs.xfs -f -L axon_root_b "$ROOT_B_DEV" 2>/dev/null || true
+    else
+      mkfs.ext4 -F -L axon_root_b "$ROOT_B_DEV" 2>/dev/null || true
+      e2label "$ROOT_B_DEV" axon_root_b 2>/dev/null || tune2fs -L axon_root_b "$ROOT_B_DEV" 2>/dev/null || true
+    fi
   fi
 fi
 
 # Configure dedicated /var/log partition if enabled
 if [ "$LOGS_ENABLED" = "1" ] && [ -b "$LOGS_DEV" ] && [ "$LOGS_DEV" != "$ROOT_A_DEV" ]; then
-  echo "[+] Formatting dedicated logs partition: ${LOGS_DEV} as ${LOGS_FSTYPE}..."
-  if [ "$LOGS_FSTYPE" = "xfs" ]; then
-    mkfs.xfs -f -L axon_logs "$LOGS_DEV" 2>/dev/null || true
+  if is_mounted /target/var/log; then
+    echo "[+] Labeling dedicated logs partition: ${LOGS_DEV} -> axon_logs"
+    if [ "$LOGS_FSTYPE" != "xfs" ]; then
+      e2label "$LOGS_DEV" axon_logs 2>/dev/null || tune2fs -L axon_logs "$LOGS_DEV" 2>/dev/null || true
+    fi
   else
-    mkfs.ext4 -F -L axon_logs "$LOGS_DEV" 2>/dev/null || true
+    echo "[+] Formatting dedicated logs partition: ${LOGS_DEV} as ${LOGS_FSTYPE}..."
+    if [ "$LOGS_FSTYPE" = "xfs" ]; then
+      mkfs.xfs -f -L axon_logs "$LOGS_DEV" 2>/dev/null || true
+    else
+      mkfs.ext4 -F -L axon_logs "$LOGS_DEV" 2>/dev/null || true
+    fi
   fi
 fi
 
@@ -149,7 +213,7 @@ if [ "$LUKS_ENABLED" = "1" ] && [ -b "$DATA_DEV" ] && command -v cryptsetup >/de
   STAGE_DATA="/tmp/target_axonwall_staged"
   rm -rf "$STAGE_DATA"
   mkdir -p "$STAGE_DATA"
-  if mountpoint -q /target/var/lib/axonwall 2>/dev/null; then
+  if is_mounted /target/var/lib/axonwall; then
     echo "[+] Staging existing files from /target/var/lib/axonwall before LUKS formatting..."
     cp -a /target/var/lib/axonwall/. "$STAGE_DATA/" 2>/dev/null || true
     umount /target/var/lib/axonwall 2>/dev/null || true
@@ -203,13 +267,32 @@ if [ "$LUKS_ENABLED" = "1" ] && [ -b "$DATA_DEV" ] && command -v cryptsetup >/de
 
       if [ "$TPM2_SUCCESS" = "1" ]; then
         echo "axon_crypt_data UUID=${DATA_UUID} none luks,discard,tpm2-device=auto" >> /target/etc/crypttab
+      elif [ -z "$LUKS_PASSPHRASE" ]; then
+        echo "[+] Persisting root-only LUKS keyfile (/etc/axonwall/luks-data.key) since no passphrase was specified and TPM 2.0 is unavailable..."
+        mkdir -p /target/etc/axonwall
+        ( umask 077 && cp "$TEMP_KEY" /target/etc/axonwall/luks-data.key )
+        chown 0:0 /target/etc/axonwall/luks-data.key 2>/dev/null || true
+        chmod 0400 /target/etc/axonwall/luks-data.key
+        echo "axon_crypt_data UUID=${DATA_UUID} /etc/axonwall/luks-data.key luks,discard" >> /target/etc/crypttab
       else
         echo "axon_crypt_data UUID=${DATA_UUID} none luks,discard" >> /target/etc/crypttab
       fi
     fi
   else
-    echo "[-] Error: cryptsetup luksFormat failed on ${DATA_DEV}"
+    echo "[-] ERROR: cryptsetup luksFormat failed on ${DATA_DEV}; the requested LUKS encryption is NOT in place."
+    echo "[-] ERROR: aborting the install rather than silently continuing without encryption and with data unmounted."
+    # Best effort: restore the plain mount and the staged files, so no
+    # later step writes into slot A's root directory over the data
+    # mountpoint (a partially formatted device simply will not mount,
+    # in which case this no-ops and the abort below still holds).
+    mkdir -p /target/var/lib/axonwall
+    if mount "$DATA_DEV" /target/var/lib/axonwall 2>/dev/null; then
+      if [ -d "$STAGE_DATA" ] && [ -n "$(ls -A "$STAGE_DATA" 2>/dev/null || true)" ]; then
+        cp -a "$STAGE_DATA/." /target/var/lib/axonwall/ 2>/dev/null || true
+      fi
+    fi
     rm -rf "$STAGE_DATA"
+    exit 1
   fi
 
   shred -u "$TEMP_KEY" 2>/dev/null || rm -f "$TEMP_KEY"
@@ -225,8 +308,10 @@ fi
 # Seed Cloud-Init configuration into target if present from install media
 if [ -f /var/lib/partman/cloud-config.yaml ]; then
   echo "[+] Copying Cloud-Init seed configuration into /target/var/lib/cloud/seed/nocloud-net/..."
-  mkdir -p /target/var/lib/cloud/seed/nocloud-net
+  mkdir -p /target/var/lib/cloud/seed/nocloud-net /target/etc/axonwall
   cp /var/lib/partman/cloud-config.yaml /target/var/lib/cloud/seed/nocloud-net/user-data
+  cp /var/lib/partman/cloud-config.yaml /target/etc/axonwall/cloud-config.yaml
+  chmod 0600 /target/etc/axonwall/cloud-config.yaml 2>/dev/null || true
   if [ -f /var/lib/partman/meta-data ]; then
     cp /var/lib/partman/meta-data /target/var/lib/cloud/seed/nocloud-net/meta-data
   else
@@ -236,9 +321,72 @@ if [ -f /var/lib/partman/cloud-config.yaml ]; then
     cp /var/lib/partman/network-config /target/var/lib/cloud/seed/nocloud-net/network-config
   fi
   chmod 0600 /target/var/lib/cloud/seed/nocloud-net/*
+
+  # Inject SSH authorized keys for root if specified in cloud-config
+  mkdir -p /target/root/.ssh
+  chmod 0700 /target/root/.ssh
+
+  # Extract top-level or users: ssh_authorized_keys
+  grep -A 20 -E '^\s*ssh_authorized_keys:' /var/lib/partman/cloud-config.yaml 2>/dev/null | \
+    grep -E '^\s*-\s*(ssh-|ecdsa-sha2-nistp|sk-)' | sed -e 's/^[[:space:]]*-[[:space:]]*//' -e 's/^["'\'']//' -e 's/["'\'']$//' >> /target/root/.ssh/authorized_keys || true
+
+  # Also check if user admin or root has ssh_authorized_keys
+  awk '/^\s*-\s*name:\s*(root|admin)/,/^\s*-\s*name:|[a-z_]:/' /var/lib/partman/cloud-config.yaml 2>/dev/null | \
+    grep -E '^\s*-\s*(ssh-|ecdsa-sha2-nistp|sk-)' | sed -e 's/^[[:space:]]*-[[:space:]]*//' -e 's/^["'\'']//' -e 's/["'\'']$//' >> /target/root/.ssh/authorized_keys || true
+
+  if [ -s /target/root/.ssh/authorized_keys ]; then
+    # Deduplicate keys and set strict 0600 permissions
+    sort -u /target/root/.ssh/authorized_keys > /target/root/.ssh/authorized_keys.tmp
+    mv /target/root/.ssh/authorized_keys.tmp /target/root/.ssh/authorized_keys
+    chmod 0600 /target/root/.ssh/authorized_keys
+    echo "[+] Injected Cloud-Init SSH authorized keys into /target/root/.ssh/authorized_keys"
+  fi
+
+  # Apply admin password hash to /target/etc/shadow if provided
+  ci_hash="$(grep -A 10 "auth:" /var/lib/partman/cloud-config.yaml 2>/dev/null | grep "admin_password_hash:" | head -n1 | sed -e 's/.*admin_password_hash:[[:space:]]*//' -e 's/^["'\'']//' -e 's/["'\'']$//' || true)"
+  if [ -z "$ci_hash" ]; then
+    ci_top_pw="$(grep -E '^password:[[:space:]]*' /var/lib/partman/cloud-config.yaml 2>/dev/null | head -n1 | sed -e 's/^password:[[:space:]]*//' -e 's/^["'\'']//' -e 's/["'\'']$//' || true)"
+    case "$ci_top_pw" in
+      \$1\$*|\$5\$*|\$6\$*|\$y\$*|\$2a\$*|\$2b\$*|\$2y\$*)
+        ci_hash="$ci_top_pw"
+        ;;
+    esac
+  fi
+  if [ -n "$ci_hash" ] && [ -f /target/etc/shadow ]; then
+    in-target usermod -p "$ci_hash" root 2>/dev/null || true
+  fi
+fi
+
+# Provision appliance TLS certificate pair early so Web Console (port 2966) is always secure from first boot
+mkdir -p /target/etc/axonwall/certs
+if [ ! -s /target/etc/axonwall/certs/hub.crt ] || [ ! -s /target/etc/axonwall/certs/hub.key ]; then
+  if in-target /usr/local/bin/axonwall-rotate-hub-cert --ensure 2>/dev/null; then
+    echo "[+] Generated appliance hub TLS certificate via axonwall-rotate-hub-cert"
+  elif in-target openssl req -x509 -newkey rsa:2048 -nodes \
+      -keyout /etc/axonwall/certs/hub.key \
+      -out /etc/axonwall/certs/hub.crt \
+      -days 3650 \
+      -subj "/O=Axonwall/OU=Appliance/CN=axonwall" \
+      -addext "subjectAltName=DNS:axonwall.local,DNS:localhost,IP:127.0.0.1" 2>/dev/null; then
+    echo "[+] Generated fallback self-signed appliance hub TLS certificate via openssl"
+  fi
+  in-target chown axonwall-controller:axonwall-controller /etc/axonwall/certs/hub.key /etc/axonwall/certs/hub.crt 2>/dev/null || true
+  in-target chmod 0600 /etc/axonwall/certs/hub.key 2>/dev/null || true
+  in-target chmod 0644 /etc/axonwall/certs/hub.crt 2>/dev/null || true
 fi
 
 # 3. Synchronize Slot A to Slot B for instant standby readiness
+# Unmount /target/media/cdrom* bind mount now (after pkgsel/grub-installer/10apt-cdrom-setup have finished)
+# and populate standard Debian Trixie APT repositories on /target before cloning to Slot B.
+while grep -q '/target/media/cdrom' /proc/mounts 2>/dev/null; do
+  umount /target/media/cdrom0 2>/dev/null || umount /target/media/cdrom 2>/dev/null || break
+done
+cat > /target/etc/apt/sources.list << 'APT_EOF'
+deb https://deb.debian.org/debian trixie main contrib non-free non-free-firmware
+deb https://deb.debian.org/debian-security trixie-security main contrib non-free non-free-firmware
+deb https://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware
+APT_EOF
+
 # Ensure stable /boot/vmlinuz and /boot/initrd.img symlinks exist on Slot A before replication
 if [ -d /target/boot ]; then
   LATEST_A_KERN=$(ls -1t /target/boot/vmlinuz-* 2>/dev/null | head -n1 || true)
@@ -253,17 +401,22 @@ if [ -d /target/boot ]; then
   fi
 fi
 
-if [ -b "$ROOT_B_DEV" ]; then
+INSTALL_VER="0.11.32"
+if [ -f /target/etc/axonwall/version ]; then
+  INSTALL_VER="$(head -n1 /target/etc/axonwall/version | tr -d '\r\n ')"
+fi
+
+if [ "$INSTALL_MODE" = "ab" ] && [ -b "$ROOT_B_DEV" ]; then
   STAGE_B="/tmp/stage_slot_b"
   mkdir -p "$STAGE_B"
   IS_MOUNTED=0
 
-  if mountpoint -q /target/mnt/standby 2>/dev/null; then
+  if is_mounted /target/mnt/standby; then
     STAGE_B="/target/mnt/standby"
     IS_MOUNTED=1
   else
     mount "$ROOT_B_DEV" "$STAGE_B" 2>/dev/null || true
-    if mountpoint -q "$STAGE_B" 2>/dev/null; then
+    if is_mounted "$STAGE_B"; then
       IS_MOUNTED=2
     fi
   fi
@@ -273,6 +426,8 @@ if [ -b "$ROOT_B_DEV" ]; then
     if command -v rsync >/dev/null 2>&1; then
       rsync -aAX --delete \
         --exclude=/mnt/standby \
+        --exclude=/mnt/tank \
+        --exclude=/media/* \
         --exclude=/var/lib/axonwall \
         --exclude=/boot/efi/* \
         --exclude=/proc/* \
@@ -289,6 +444,7 @@ if [ -b "$ROOT_B_DEV" ]; then
     if [ -f "$STAGE_B/etc/fstab" ]; then
       sed -i -E 's|^[^#[:space:]]+([[:space:]]+/[[:space:]]+)|LABEL=axon_root_b\1|' "$STAGE_B/etc/fstab" 2>/dev/null || true
       sed -i '\#/mnt/standby#d' "$STAGE_B/etc/fstab"
+      sed -i '\#/mnt/tank#d' "$STAGE_B/etc/fstab"
       if [ "$LUKS_ENABLED" = "1" ]; then
         sed -i '\#[[:space:]]/var/lib/axonwall[[:space:]]#d' "$STAGE_B/etc/fstab"
       fi
@@ -325,10 +481,6 @@ if [ -b "$ROOT_B_DEV" ]; then
     fi
 
     # Persist initial per-slot versions
-    INSTALL_VER="0.8.13"
-    if [ -f /target/etc/axonwall/version ]; then
-      INSTALL_VER="$(head -n1 /target/etc/axonwall/version | tr -d '\r\n ')"
-    fi
     INIT_SLOT_JSON="$(printf '{\n  "slotA": "%s",\n  "slotB": "%s (Factory Standby)",\n  "updatedAt": "%s"\n}\n' "$INSTALL_VER" "$INSTALL_VER" "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")")"
     mkdir -p /target/etc/axonwall /target/var/lib/axonwall "$STAGE_B/etc/axonwall" 2>/dev/null || true
     printf '%s' "$INIT_SLOT_JSON" > /target/etc/axonwall/slot_versions.json 2>/dev/null || true
@@ -338,33 +490,82 @@ if [ -b "$ROOT_B_DEV" ]; then
     # Unmount standby staging
     if [ $IS_MOUNTED -eq 1 ]; then
       umount /target/mnt/standby 2>/dev/null || true
+      rmdir /target/mnt/standby 2>/dev/null || true
     elif [ $IS_MOUNTED -eq 2 ]; then
       umount "$STAGE_B" 2>/dev/null || true
     fi
+
+    # Ensure filesystem label axon_root_b is set after unmounting
+    if [ "$ROOT_FSTYPE" = "xfs" ] && command -v xfs_admin >/dev/null 2>&1; then
+      xfs_admin -L axon_root_b "$ROOT_B_DEV" 2>/dev/null || true
+    else
+      e2label "$ROOT_B_DEV" axon_root_b 2>/dev/null || tune2fs -L axon_root_b "$ROOT_B_DEV" 2>/dev/null || true
+    fi
+  else
+    # Slot B exists but could not be mounted: the old code silently
+    # skipped the sync AND wrote no slot_versions at all, leaving an
+    # empty formatted standby nobody knew about. Warn loudly and record
+    # the honest state, so the watchdog/UI never believe B is usable.
+    echo "[-] WARNING: A/B install: slot B (${ROOT_B_DEV}) could not be mounted; NO standby system was synced."
+    echo "[-] WARNING: this install has no working fallback slot until a successful update populates slot B."
+    INIT_SLOT_JSON="$(printf '{\n  "slotA": "%s",\n  "slotB": "%s",\n  "updatedAt": "%s"\n}\n' "$INSTALL_VER" "Missing (standby sync failed: slot B unmountable)" "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")")"
+    mkdir -p /target/etc/axonwall /target/var/lib/axonwall 2>/dev/null || true
+    printf '%s' "$INIT_SLOT_JSON" > /target/etc/axonwall/slot_versions.json 2>/dev/null || true
+    printf '%s' "$INIT_SLOT_JSON" > /target/var/lib/axonwall/slot_versions.json 2>/dev/null || true
   fi
+else
+  SLOT_B_DESC="Rolling (Single-Root)"
+  if [ "$INSTALL_MODE" = "zbm" ]; then
+    SLOT_B_DESC="axonwall-${INSTALL_VER}@factory-initial"
+  elif [ "$INSTALL_MODE" = "ab" ]; then
+    # A/B mode with no slot-B block device (e.g. manual partitioning
+    # without the axon_root_b label): never claim "Rolling" for an A/B
+    # install -- install-mode still says ab, and the watchdog/UI would
+    # disagree about the layout. Warn loudly and record the honest state.
+    echo "[-] WARNING: A/B install: no slot B device found; NO standby system was synced."
+    echo "[-] WARNING: this install has no working fallback slot until a successful update populates slot B."
+    SLOT_B_DESC="Missing (no standby slot)"
+  fi
+  INIT_SLOT_JSON="$(printf '{\n  "slotA": "%s",\n  "slotB": "%s",\n  "updatedAt": "%s"\n}\n' "$INSTALL_VER" "$SLOT_B_DESC" "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")")"
+  mkdir -p /target/etc/axonwall /target/var/lib/axonwall 2>/dev/null || true
+  printf '%s' "$INIT_SLOT_JSON" > /target/etc/axonwall/slot_versions.json 2>/dev/null || true
+  printf '%s' "$INIT_SLOT_JSON" > /target/var/lib/axonwall/slot_versions.json 2>/dev/null || true
 fi
 
-# Clean up /mnt/standby mountpoint in Slot A fstab and configure /var/lib/axonwall/home bind-mount
-mkdir -p /target/var/lib/axonwall/home /target/var/lib/axonwall/ldap/config /target/var/lib/axonwall/ldap/data /target/var/lib/axonwall/ldap/accesslog /target/var/lib/axonwall/ldap/backups /target/var/lib/axonwall/secrets/ldap /target/var/lib/axonwall/secrets/ha-pki 2>/dev/null || true
-if [ -d /target/home ] && [ -n "$(ls -A /target/home 2>/dev/null || true)" ]; then
-  cp -a /target/home/. /target/var/lib/axonwall/home/ 2>/dev/null || true
+# Clean up /mnt/standby and /mnt/tank mountpoints in fstab and configure /var/lib/axonwall/home bind-mount (A/B mode only)
+mkdir -p /target/etc/axonwall /target/var/lib/axonwall/home /target/var/lib/axonwall/ldap/config /target/var/lib/axonwall/ldap/data /target/var/lib/axonwall/ldap/accesslog /target/var/lib/axonwall/ldap/backups /target/var/lib/axonwall/secrets/ldap /target/var/lib/axonwall/secrets/ha-pki 2>/dev/null || true
+echo "${INSTALL_MODE}" > /target/etc/axonwall/install-mode 2>/dev/null || true
+echo "${INSTALL_MODE}" > /target/var/lib/axonwall/install-mode 2>/dev/null || true
+
+if [ "$INSTALL_MODE" = "ab" ]; then
+  if [ -d /target/home ] && [ -n "$(ls -A /target/home 2>/dev/null || true)" ]; then
+    cp -a /target/home/. /target/var/lib/axonwall/home/ 2>/dev/null || true
+  fi
 fi
 chown 0:0 /target/var/lib/axonwall/home 2>/dev/null || true
 chmod 0755 /target/var/lib/axonwall /target/var/lib/axonwall/home 2>/dev/null || true
 if [ -f /target/etc/fstab ]; then
-  sed -i -E 's|^[^#[:space:]]+([[:space:]]+/[[:space:]]+)|LABEL=axon_root_a\1|' /target/etc/fstab 2>/dev/null || true
-  sed -i '\#/mnt/standby#d' /target/etc/fstab
-  if [ "$LUKS_ENABLED" = "1" ]; then
-    sed -i '\#[[:space:]]/var/lib/axonwall[[:space:]]#d' /target/etc/fstab
-  fi
-  if [ -b "$DATA_DEV" ] && [ "$DATA_DEV" != "$ROOT_A_DEV" ] && ! grep -qE '[[:space:]]/var/lib/axonwall[[:space:]]' /target/etc/fstab; then
-    echo "LABEL=axon_data  /var/lib/axonwall  ${DATA_FSTYPE:-ext4}  defaults,noatime  0  2" >> /target/etc/fstab
-  fi
-  if [ "$LOGS_ENABLED" = "1" ] && [ -b "$LOGS_DEV" ] && ! grep -qE '[[:space:]]/var/log[[:space:]]' /target/etc/fstab; then
-    echo "LABEL=axon_logs  /var/log  ${LOGS_FSTYPE:-xfs}  defaults,noatime  0  2" >> /target/etc/fstab
-  fi
-  if ! grep -q '/var/lib/axonwall/home' /target/etc/fstab; then
-    echo "/var/lib/axonwall/home  /home  none  bind  0  0" >> /target/etc/fstab
+  sed -i '\#/mnt/standby#d' /target/etc/fstab 2>/dev/null || true
+  sed -i '\#/mnt/tank#d' /target/etc/fstab 2>/dev/null || true
+  if [ "$INSTALL_MODE" = "zbm" ] || [ "$INSTALL_MODE" = "rolling" ]; then
+    sed -i -E 's|^[^#[:space:]]+([[:space:]]+/[[:space:]]+)|LABEL=axon_root\1|' /target/etc/fstab 2>/dev/null || true
+    if [ "$LOGS_ENABLED" = "1" ] && [ -b "$LOGS_DEV" ] && ! grep -qE '[[:space:]]/var/log[[:space:]]' /target/etc/fstab; then
+      echo "LABEL=axon_logs  /var/log  ${LOGS_FSTYPE:-xfs}  defaults,noatime  0  2" >> /target/etc/fstab
+    fi
+  else
+    sed -i -E 's|^[^#[:space:]]+([[:space:]]+/[[:space:]]+)|LABEL=axon_root_a\1|' /target/etc/fstab 2>/dev/null || true
+    if [ "$LUKS_ENABLED" = "1" ]; then
+      sed -i '\#[[:space:]]/var/lib/axonwall[[:space:]]#d' /target/etc/fstab
+    fi
+    if [ -b "$DATA_DEV" ] && [ "$DATA_DEV" != "$ROOT_A_DEV" ] && ! grep -qE '[[:space:]]/var/lib/axonwall[[:space:]]' /target/etc/fstab; then
+      echo "LABEL=axon_data  /var/lib/axonwall  ${DATA_FSTYPE:-ext4}  defaults,noatime  0  2" >> /target/etc/fstab
+    fi
+    if [ "$LOGS_ENABLED" = "1" ] && [ -b "$LOGS_DEV" ] && ! grep -qE '[[:space:]]/var/log[[:space:]]' /target/etc/fstab; then
+      echo "LABEL=axon_logs  /var/log  ${LOGS_FSTYPE:-xfs}  defaults,noatime  0  2" >> /target/etc/fstab
+    fi
+    if ! grep -q '/var/lib/axonwall/home' /target/etc/fstab; then
+      echo "/var/lib/axonwall/home  /home  none  bind  0  0" >> /target/etc/fstab
+    fi
   fi
 fi
 
@@ -373,7 +574,6 @@ ZFS_VDEVS=""
 if [ -b "$ZFS_DEV" ]; then
   ZFS_PART_NUM=$(echo "$ZFS_DEV" | grep -oE '[0-9]+$')
   wipefs -a "$ZFS_DEV" 2>/dev/null || true
-  parted -s "$TARGET_DISK" name "$ZFS_PART_NUM" axon_zfs_1 2>/dev/null || true
   sgdisk -c "${ZFS_PART_NUM}:axon_zfs_1" -t "${ZFS_PART_NUM}:bf01" "$TARGET_DISK" 2>/dev/null || true
   ZFS_VDEVS="$ZFS_DEV"
 fi
@@ -409,17 +609,23 @@ if [ "$SYSTEM_RAID_MODE" = "mirror" ] && [ -n "$SYSTEM_RAID_DISKS" ]; then
     in-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram 2>/dev/null || true
 
     # Replicate Slot A & Slot B onto secondary disk or assemble mdadm mirror
-    SEC_ROOT_A=$(part_dev "$sec_disk" "$ROOT_A_NUM")
-    SEC_ROOT_B=$(part_dev "$sec_disk" "$ROOT_B_NUM")
-    SEC_DATA=$(part_dev "$sec_disk" "$DATA_NUM")
-    if [ -b "$SEC_ROOT_A" ]; then
+    SEC_ROOT_A=""
+    SEC_ROOT_B=""
+    SEC_DATA=""
+    [ -n "${ROOT_A_NUM:-}" ] && SEC_ROOT_A=$(part_dev "$sec_disk" "$ROOT_A_NUM")
+    [ -n "${ROOT_B_NUM:-}" ] && SEC_ROOT_B=$(part_dev "$sec_disk" "$ROOT_B_NUM")
+    [ -n "${DATA_NUM:-}" ] && SEC_DATA=$(part_dev "$sec_disk" "$DATA_NUM")
+    if [ -n "$SEC_ROOT_A" ] && [ -b "$SEC_ROOT_A" ]; then
       dd if="$ROOT_A_DEV" of="$SEC_ROOT_A" bs=4M conv=fsync 2>/dev/null || true
+      e2label "$SEC_ROOT_A" "axon_root_a_m${DISK_IDX}" 2>/dev/null || xfs_admin -L "axon_root_a_m${DISK_IDX}" "$SEC_ROOT_A" 2>/dev/null || true
     fi
-    if [ -b "$SEC_ROOT_B" ]; then
+    if [ -n "$SEC_ROOT_B" ] && [ -b "$SEC_ROOT_B" ]; then
       dd if="$ROOT_B_DEV" of="$SEC_ROOT_B" bs=4M conv=fsync 2>/dev/null || true
+      e2label "$SEC_ROOT_B" "axon_root_b_m${DISK_IDX}" 2>/dev/null || xfs_admin -L "axon_root_b_m${DISK_IDX}" "$SEC_ROOT_B" 2>/dev/null || true
     fi
-    if [ -b "$SEC_DATA" ] && [ "$DATA_DEV" != "$ROOT_A_DEV" ]; then
+    if [ -n "$SEC_DATA" ] && [ -b "$SEC_DATA" ] && [ "$DATA_DEV" != "$ROOT_A_DEV" ]; then
       dd if="$DATA_DEV" of="$SEC_DATA" bs=4M conv=fsync 2>/dev/null || true
+      e2label "$SEC_DATA" "axon_data_m${DISK_IDX}" 2>/dev/null || xfs_admin -L "axon_data_m${DISK_IDX}" "$SEC_DATA" 2>/dev/null || true
     fi
 
     # Label ZFS partition on secondary system disk if ZFS allocation is active
@@ -427,7 +633,6 @@ if [ "$SYSTEM_RAID_MODE" = "mirror" ] && [ -n "$SYSTEM_RAID_DISKS" ]; then
       SEC_ZFS=$(part_dev "$sec_disk" "$ZFS_PART_NUM")
       if [ -b "$SEC_ZFS" ]; then
         wipefs -a "$SEC_ZFS" 2>/dev/null || true
-        parted -s "$sec_disk" name "$ZFS_PART_NUM" "axon_zfs_${DISK_IDX}" 2>/dev/null || true
         sgdisk -c "${ZFS_PART_NUM}:axon_zfs_${DISK_IDX}" -t "${ZFS_PART_NUM}:bf01" "$sec_disk" 2>/dev/null || true
         ZFS_VDEVS="${ZFS_VDEVS} ${SEC_ZFS}"
       fi
@@ -436,6 +641,15 @@ if [ "$SYSTEM_RAID_MODE" = "mirror" ] && [ -n "$SYSTEM_RAID_DISKS" ]; then
 fi
 
 # 5. Add any extra whole ZFS storage disks selected during install
+if [ "${ZFS_TANK_DISKS:-}" = "auto" ] && [ -z "$ZFS_EXTRA_DISKS" ]; then
+  for cand_d in /dev/sd[a-z] /dev/vd[a-z] /dev/nvme[0-9]n[1-9]; do
+    [ -b "$cand_d" ] || continue
+    [ "$cand_d" = "$TARGET_DISK" ] && continue
+    echo " ${SYSTEM_RAID_DISKS:-} " | grep -q " ${cand_d} " && continue
+    grep -q "^${cand_d}" /proc/mounts 2>/dev/null && continue
+    ZFS_EXTRA_DISKS="${ZFS_EXTRA_DISKS} ${cand_d}"
+  done
+fi
 for extra_d in $ZFS_EXTRA_DISKS; do
   if [ -b "$extra_d" ] && [ "$extra_d" != "$TARGET_DISK" ]; then
     wipefs -a "$extra_d" 2>/dev/null || true
@@ -447,7 +661,7 @@ for extra_d in $ZFS_EXTRA_DISKS; do
   fi
 done
 
-# 6. Resolve ZFS RAID Topology & Persist / Bootstrap Initial ZFS Pool ('tank')
+# 6. Resolve ZFS RAID Topology & Persist / Bootstrap Initial ZFS Pool ('zroot' in ZBM mode, 'tank' otherwise)
 if [ -n "$ZFS_VDEVS" ]; then
   VDEV_COUNT=$(echo "$ZFS_VDEVS" | wc -w | tr -d ' ')
   RESOLVED_TOPOLOGY="$ZFS_RAID_TOPOLOGY"
@@ -471,10 +685,23 @@ if [ -n "$ZFS_VDEVS" ]; then
   elif [ "$RESOLVED_TOPOLOGY" = "raidz2" ] && [ "$VDEV_COUNT" -lt 4 ]; then
     RESOLVED_TOPOLOGY=$( [ "$VDEV_COUNT" -ge 3 ] && echo "raidz1" || echo "stripe" )
   elif [ "$RESOLVED_TOPOLOGY" = "raidz3" ] && [ "$VDEV_COUNT" -lt 5 ]; then
-    RESOLVED_TOPOLOGY="raidz2"
+    # Cascade through the same count checks the other fallbacks use,
+    # instead of blindly emitting raidz2: raidz2 needs >= 4 disks,
+    # raidz1 >= 3, mirror 2, else stripe. (The old code emitted raidz2
+    # for a 2-disk raidz3, which zpool cannot create, so the pool
+    # silently never existed.)
+    if [ "$VDEV_COUNT" -ge 4 ]; then
+      RESOLVED_TOPOLOGY="raidz2"
+    elif [ "$VDEV_COUNT" -eq 3 ]; then
+      RESOLVED_TOPOLOGY="raidz1"
+    elif [ "$VDEV_COUNT" -eq 2 ]; then
+      RESOLVED_TOPOLOGY="mirror"
+    else
+      RESOLVED_TOPOLOGY="stripe"
+    fi
   fi
 
-  # Construct JSON array of VDEV paths for axonwalld firstboot bootstrap
+  # Construct JSON array of VDEV paths for axonwalld & axonwall-firstboot bootstrap
   JSON_VDEVS=""
   for v in $ZFS_VDEVS; do
     if [ -z "$JSON_VDEVS" ]; then
@@ -484,10 +711,16 @@ if [ -n "$ZFS_VDEVS" ]; then
     fi
   done
 
+  TARGET_POOL_NAME="tank"
+  if [ "$INSTALL_MODE" = "zbm" ]; then
+    TARGET_POOL_NAME="zroot"
+  fi
+
   mkdir -p /target/var/lib/axonwall
   cat << ZFS_JSON_EOF > /target/var/lib/axonwall/install-zfs.json
 {
-  "poolName": "tank",
+  "poolName": "${TARGET_POOL_NAME}",
+  "installMode": "${INSTALL_MODE}",
   "topology": "${RESOLVED_TOPOLOGY}",
   "vdevs": [${JSON_VDEVS}],
   "sizeGb": ${ZFS_GB:-0},
@@ -497,30 +730,175 @@ if [ -n "$ZFS_VDEVS" ]; then
 }
 ZFS_JSON_EOF
 
-  echo "[+] Recorded ZFS pool bootstrap specification in /var/lib/axonwall/install-zfs.json (topology=${RESOLVED_TOPOLOGY}, vdevs=${ZFS_VDEVS})"
+  echo "[+] Recorded ZFS pool bootstrap specification in /var/lib/axonwall/install-zfs.json (pool=${TARGET_POOL_NAME}, topology=${RESOLVED_TOPOLOGY}, vdevs=${ZFS_VDEVS})"
 
-  # If zpool is already installed in /target, create the pool immediately
+  # If zpool & zfs kernel module are available now, create the pool immediately (otherwise axonwall-firstboot / axonwalld creates it on first boot)
   ZPOOL_ARGS=""
   if [ "$RESOLVED_TOPOLOGY" != "stripe" ]; then
     ZPOOL_ARGS="$RESOLVED_TOPOLOGY"
   fi
-  in-target zpool create -f \
-    -o ashift=12 \
-    -o autotrim=on \
-    -O compression=lz4 \
-    -O acltype=posixacl \
-    -O xattr=sa \
-    -O normalization=formD \
-    -O mountpoint=/mnt/tank \
-    tank $ZPOOL_ARGS $ZFS_VDEVS 2>/dev/null || true
+  if [ "$INSTALL_MODE" = "zbm" ]; then
+    if in-target zpool create -f \
+      -o ashift=12 \
+      -o autotrim=on \
+      -O compression=lz4 \
+      -O acltype=posixacl \
+      -O xattr=sa \
+      -O normalization=formD \
+      -O canmount=off \
+      -O mountpoint=none \
+      zroot $ZPOOL_ARGS $ZFS_VDEVS 2>/dev/null; then
+      INIT_BE="zroot/ROOT/axonwall-${INSTALL_VER}"
+      in-target zfs create -o canmount=off -o mountpoint=none zroot/ROOT 2>/dev/null || true
+      in-target zfs create -o canmount=noauto -o mountpoint=/ "$INIT_BE" 2>/dev/null || true
+      in-target zfs create -o mountpoint=/mnt/tank zroot/tank 2>/dev/null || true
+      in-target zpool set bootfs="$INIT_BE" zroot 2>/dev/null || true
+      in-target zfs set "org.axonwall:active_be=${INIT_BE}" zroot/ROOT 2>/dev/null || true
+      in-target zfs set "org.axonwall:fallback_be=${INIT_BE}" zroot/ROOT 2>/dev/null || true
+      in-target zfs set "org.axonwall:bootcount=0" zroot/ROOT 2>/dev/null || true
+      in-target zfs set "org.axonwall:bootlimit=3" zroot/ROOT 2>/dev/null || true
+      in-target zfs set "org.axonwall:topology=${RESOLVED_TOPOLOGY}" zroot/ROOT 2>/dev/null || true
+      mkdir -p /mnt/zbm_root 2>/dev/null || true
+      if mount -t zfs "$INIT_BE" /mnt/zbm_root 2>/dev/null; then
+        if command -v rsync >/dev/null 2>&1; then
+          rsync -aAX --exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' --exclude='/run/*' --exclude='/tmp/*' --exclude='/mnt/*' --exclude='/boot/efi/*' /target/ /mnt/zbm_root/ 2>/dev/null || true
+        else
+          cp -a /target/. /mnt/zbm_root/ 2>/dev/null || true
+        fi
+        umount /mnt/zbm_root 2>/dev/null || true
+      fi
+      in-target zfs snapshot "${INIT_BE}@factory-initial" 2>/dev/null || true
+    fi
+  else
+    in-target zpool create -f \
+      -o ashift=12 \
+      -o autotrim=on \
+      -O compression=lz4 \
+      -O acltype=posixacl \
+      -O xattr=sa \
+      -O normalization=formD \
+      -O mountpoint=/mnt/tank \
+      tank $ZPOOL_ARGS $ZFS_VDEVS 2>/dev/null || true
+  fi
 fi
 
-# 7. Initialize GRUB environment for A/B boot counting & automated watchdog rollback
-mkdir -p /target/boot/grub
-in-target grub-editenv /boot/grub/grubenv create 2>/dev/null || true
-in-target grub-editenv /boot/grub/grubenv set active_slot=A 2>/dev/null || true
-in-target grub-editenv /boot/grub/grubenv set bootcount=0 2>/dev/null || true
-in-target grub-editenv /boot/grub/grubenv set bootlimit=3 2>/dev/null || true
+# 7. Initialize Bootloader (ZFSBootMenu Root-on-ZFS vs Rolling Single-Root vs A/B boot counting)
+if [ "$INSTALL_MODE" = "zbm" ]; then
+  echo "[+] Configuring ZFSBootMenu v3.1.0 Root-on-ZFS hooks & bootloader (removing GRUB)..."
+  rm -rf /target/boot/grub /target/boot/efi/EFI/debian /target/boot/efi/EFI/grub /target/etc/grub.d/40_axonwall_ab 2>/dev/null || true
+  mkdir -p /target/boot/efi/EFI/ZBM /target/boot/efi/EFI/BOOT /target/etc/zfsbootmenu/dracut.conf.d \
+           /target/etc/zfsbootmenu/hooks/early-setup.d /target/etc/zfsbootmenu/hooks/setup.d \
+           /target/boot/efi/EFI/ZBM/hooks/early-setup.d /target/boot/efi/EFI/ZBM/hooks/setup.d
+
+  # Stage splash bitmap
+  SPLASH_BMP="splash.bmp"
+  if [ "${INSTALL_EDITION:-axonwall}" = "vault" ] || [ -f /target/etc/axonwall/.vault-edition ]; then
+    SPLASH_BMP="splash-vault.bmp"
+  fi
+  for bcand in \
+    "/etc/zfsbootmenu/${SPLASH_BMP}" \
+    "/etc/axonwall/branding/${SPLASH_BMP}" \
+    "/target/etc/zfsbootmenu/${SPLASH_BMP}" \
+    "/target/etc/axonwall/branding/${SPLASH_BMP}" \
+    "/etc/zfsbootmenu/splash.bmp" \
+    "/etc/axonwall/branding/splash.bmp"; do
+    if [ -f "$bcand" ]; then
+      cp -f "$bcand" /target/etc/zfsbootmenu/splash.bmp 2>/dev/null || true
+      cp -f "$bcand" /target/boot/efi/EFI/ZBM/splash.bmp 2>/dev/null || true
+      break
+    fi
+  done
+
+  # Stage ZBM configuration and dracut theme configs
+  for f_cfg in /etc/zfsbootmenu/config.yaml /target/etc/zfsbootmenu/config.yaml; do
+    if [ -f "$f_cfg" ]; then
+      cp -f "$f_cfg" /target/etc/zfsbootmenu/config.yaml
+      break
+    fi
+  done
+  for f_col in /etc/zfsbootmenu/dracut.conf.d/colors.conf /target/etc/zfsbootmenu/dracut.conf.d/colors.conf; do
+    if [ -f "$f_col" ]; then
+      cp -f "$f_col" /target/etc/zfsbootmenu/dracut.conf.d/colors.conf
+      break
+    fi
+  done
+
+  # Stage theme and watchdog hooks
+  for f_th in /etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh /etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh /target/etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh /target/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh; do
+    if [ -f "$f_th" ]; then
+      cp -f "$f_th" /target/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh
+      cp -f "$f_th" /target/etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh
+      cp -f "$f_th" /target/boot/efi/EFI/ZBM/hooks/early-setup.d/15-axonwall-theme.sh
+      cp -f "$f_th" /target/boot/efi/EFI/ZBM/hooks/early-setup.d/90-axonwall-theme.sh
+      chmod +x /target/etc/zfsbootmenu/hooks/early-setup.d/*.sh /target/boot/efi/EFI/ZBM/hooks/early-setup.d/*.sh 2>/dev/null || true
+      break
+    fi
+  done
+  for f_wd in /etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh /target/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh; do
+    if [ -f "$f_wd" ]; then
+      cp -f "$f_wd" /target/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh
+      cp -f "$f_wd" /target/boot/efi/EFI/ZBM/hooks/setup.d/20-axonwall-watchdog.sh
+      chmod +x /target/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh /target/boot/efi/EFI/ZBM/hooks/setup.d/20-axonwall-watchdog.sh 2>/dev/null || true
+      break
+    fi
+  done
+
+  # Install UKI onto EFI partition (with .splash, embedded initramfs hooks, and BIOS Syslinux extraction)
+  if [ -f /target/usr/lib/zfsbootmenu/vmlinuz.efi ]; then
+    THEMED_DONE=0
+    if command -v python3 >/dev/null 2>&1 && [ -x /usr/lib/axonwall/theme-zbm-uki.py ] && [ -f /target/etc/zfsbootmenu/splash.bmp ]; then
+      if python3 /usr/lib/axonwall/theme-zbm-uki.py /target/usr/lib/zfsbootmenu/vmlinuz.efi \
+        -o /target/boot/efi/EFI/ZBM/VMLINUZ.EFI \
+        -s /target/etc/zfsbootmenu/splash.bmp \
+        --extract-linux /target/boot/efi/EFI/ZBM/vmlinuz-bootmenu \
+        --extract-initrd /target/boot/efi/EFI/ZBM/initramfs-bootmenu.img 2>/dev/null; then
+        THEMED_DONE=1
+      fi
+    fi
+    if [ "$THEMED_DONE" = "0" ]; then
+      cp -f /target/usr/lib/zfsbootmenu/vmlinuz.efi /target/boot/efi/EFI/ZBM/VMLINUZ.EFI 2>/dev/null || true
+    fi
+    cp -f /target/boot/efi/EFI/ZBM/VMLINUZ.EFI /target/boot/efi/EFI/ZBM/VMLINUZ-BACKUP.EFI 2>/dev/null || true
+    cp -f /target/boot/efi/EFI/ZBM/VMLINUZ.EFI /target/boot/efi/EFI/BOOT/BOOTX64.EFI 2>/dev/null || true
+
+    cat << 'ZBM_SYSLINUX_EOF' > /target/boot/efi/EFI/ZBM/syslinux.cfg
+DEFAULT zbm
+PROMPT 0
+TIMEOUT 5
+
+LABEL zbm
+  LINUX /EFI/ZBM/vmlinuz-bootmenu
+  INITRD /EFI/ZBM/initramfs-bootmenu.img
+  APPEND zfsbootmenu quiet loglevel=3 net.ifnames=0 zbm.timeout=5 zbm.autosize=1 zbm.hookroot=LABEL=AXON_EFI//EFI/ZBM/hooks console=ttyS0,115200 console=tty1
+
+LABEL zbm_backup
+  LINUX /EFI/ZBM/vmlinuz-bootmenu
+  INITRD /EFI/ZBM/initramfs-bootmenu.img
+  APPEND zfsbootmenu zbm.force_import=1 loglevel=3 net.ifnames=0 zbm.timeout=5 zbm.autosize=1 zbm.hookroot=LABEL=AXON_EFI//EFI/ZBM/hooks console=ttyS0,115200 console=tty1
+ZBM_SYSLINUX_EOF
+    cp -f /target/boot/efi/EFI/ZBM/syslinux.cfg /target/boot/efi/syslinux.cfg 2>/dev/null || true
+  fi
+
+  # Install CLI tools
+  mkdir -p /target/usr/local/bin /target/usr/lib/axonwall
+  if [ -f /usr/local/bin/axonwall-zbm-theme ]; then
+    cp -f /usr/local/bin/axonwall-zbm-theme /target/usr/local/bin/
+    chmod +x /target/usr/local/bin/axonwall-zbm-theme
+    ln -sf axonwall-zbm-theme /target/usr/local/bin/generate-zbm
+    ln -sf axonwall-zbm-theme /target/usr/local/bin/zbm-kcl
+  fi
+  [ -f /usr/lib/axonwall/theme-zbm-uki.py ] && cp -f /usr/lib/axonwall/theme-zbm-uki.py /target/usr/lib/axonwall/ && chmod +x /target/usr/lib/axonwall/theme-zbm-uki.py
+elif [ "$INSTALL_MODE" = "rolling" ]; then
+  echo "[+] Configuring standard Debian GRUB bootloader for Rolling Single-Root mode..."
+  mkdir -p /target/boot/grub
+  rm -f /target/etc/grub.d/40_axonwall_ab 2>/dev/null || true
+else
+  mkdir -p /target/boot/grub
+  in-target grub-editenv /boot/grub/grubenv create 2>/dev/null || true
+  in-target grub-editenv /boot/grub/grubenv set active_slot=A 2>/dev/null || true
+  in-target grub-editenv /boot/grub/grubenv set bootcount=0 2>/dev/null || true
+  in-target grub-editenv /boot/grub/grubenv set bootlimit=3 2>/dev/null || true
+fi
 
 # 8. Ensure stable /boot/vmlinuz and /boot/initrd.img symlinks exist on Slot A
 if [ -d /target/boot ]; then
@@ -543,11 +921,131 @@ link_in_boot = yes
 relative_links = yes
 KCONF_EOF
 
-# 9. Refresh GRUB configuration
-in-target update-grub 2>/dev/null || true
+# 9. Configure branded GRUB theme & visual styling (A/B and Rolling modes only; ZBM uses ZFSBootMenu directly)
+if [ "$INSTALL_MODE" != "zbm" ]; then
+  mkdir -p /target/boot/grub/themes/axonwall /target/etc/axonwall/branding /target/etc/default/grub.d
 
-# 10. Clean up sensitive installer state files
+  SPLASH_IMG="splash.png"
+  if [ "${INSTALL_EDITION:-axonwall}" = "vault" ] || [ -f /target/etc/axonwall/.vault-edition ]; then
+    SPLASH_IMG="splash-vault.png"
+  fi
+
+  for cand in \
+    "/target/etc/axonwall/branding/${SPLASH_IMG}" \
+    "/etc/axonwall/branding/${SPLASH_IMG}" \
+    "/cdrom/boot/grub/live-theme/${SPLASH_IMG}" \
+    "/cdrom/boot/grub/${SPLASH_IMG}" \
+    "/target/boot/grub/themes/axonwall/${SPLASH_IMG}" \
+    "/target/boot/grub/splash.png" \
+    "/target/etc/axonwall/branding/splash.png" \
+    "/etc/axonwall/branding/splash.png"; do
+    if [ -f "$cand" ]; then
+      cp -f "$cand" /target/boot/grub/themes/axonwall/splash.png 2>/dev/null || true
+      cp -f "$cand" /target/boot/grub/splash.png 2>/dev/null || true
+      cp -f "$cand" /target/etc/axonwall/branding/splash.png 2>/dev/null || true
+      break
+    fi
+  done
+
+  THEME_COPIED=0
+  for tcand in \
+    "/target/boot/grub/themes/axonwall/theme.txt" \
+    "/target/etc/axonwall/branding/theme.txt" \
+    "/etc/axonwall/branding/theme.txt" \
+    "/cdrom/boot/grub/live-theme/theme.txt"; do
+    if [ -f "$tcand" ]; then
+      cp -f "$tcand" /target/boot/grub/themes/axonwall/theme.txt 2>/dev/null || true
+      cp -f "$tcand" /target/etc/axonwall/branding/theme.txt 2>/dev/null || true
+      THEME_COPIED=1
+      break
+    fi
+  done
+
+  if [ "$THEME_COPIED" = "0" ] || [ ! -s /target/boot/grub/themes/axonwall/theme.txt ]; then
+    cat << 'THEME_EOF' > /target/boot/grub/themes/axonwall/theme.txt
+desktop-image: "splash.png"
+title-color: "#34d399"
+title-font: "Unifont Regular 16"
+title-text: ""
+message-font: "Unifont Regular 16"
+terminal-font: "Unifont Regular 16"
+
++ label {
+	top = 100%-66
+	left = 0
+	width = 100%
+	height = 20
+	text = "@KEYMAP_SHORT@"
+	align = "center"
+	color = "#94a3b8"
+	font = "Unifont Regular 16"
+}
+
++ boot_menu {
+	left = 9%
+	width = 82%
+	top = 34%
+	height = 46%
+	item_color = "#cbd5e1"
+	item_font = "Unifont Regular 16"
+	selected_item_color = "#34d399"
+	selected_item_font = "Unifont Regular 16"
+	item_height = 20
+	item_padding = 2
+	item_spacing = 6
+	icon_width = 0
+	icon_height = 0
+	item_icon_space = 0
+}
+
++ progress_bar {
+	id = "__timeout__"
+	left = 10%
+	top = 100%-92
+	height = 18
+	width = 80%
+	font = "Unifont Regular 16"
+	text_color = "#f8fafc"
+	fg_color = "#10b981"
+	bg_color = "#0f172a"
+	border_color = "#34d399"
+	text = "@TIMEOUT_NOTIFICATION_LONG@"
+}
+THEME_EOF
+    cp -f /target/boot/grub/themes/axonwall/theme.txt /target/etc/axonwall/branding/theme.txt 2>/dev/null || true
+  fi
+
+  for fcand in \
+    /target/usr/share/grub/unicode.pf2 \
+    /usr/share/grub/unicode.pf2 \
+    /target/boot/grub/unicode.pf2; do
+    if [ -f "$fcand" ]; then
+      cp -n "$fcand" /target/boot/grub/unicode.pf2 2>/dev/null || true
+      cp -n "$fcand" /target/boot/grub/themes/axonwall/unicode.pf2 2>/dev/null || true
+      break
+    fi
+  done
+
+  cat << 'CFG_EOF' > /target/etc/default/grub.d/axonwall-theme.cfg
+# Axonwall Branded GRUB Theme & Visual Styling
+GRUB_THEME="/boot/grub/themes/axonwall/theme.txt"
+GRUB_BACKGROUND="/boot/grub/themes/axonwall/splash.png"
+GRUB_GFXMODE="640x480,800x600,1024x768,auto"
+GRUB_GFXPAYLOAD_LINUX="keep"
+GRUB_COLOR_NORMAL="light-gray/black"
+GRUB_COLOR_HIGHLIGHT="light-green/dark-gray"
+CFG_EOF
+
+  # 10. Refresh GRUB configuration
+  in-target update-grub 2>/dev/null || true
+fi
+
+# 10. Clean up sensitive installer state files & persist installation log into target
 cleanup_secrets
 rm -f /var/lib/partman/axonwall-choices /tmp/axonwall-* /target/tmp/axonwall-* /target/run/axonwall-* 2>/dev/null || true
 
 echo "[✓] Axonwall A/B Dual-Root, System RAID & ZFS Setup successfully finished."
+if [ -f "$INSTALL_LOG" ] && [ -d /target/var/log ]; then
+  cp -f "$INSTALL_LOG" /target/var/log/axonwall-install.log 2>/dev/null || true
+  chmod 0600 /target/var/log/axonwall-install.log 2>/dev/null || true
+fi

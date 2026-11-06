@@ -12,10 +12,16 @@ export const InterfaceTypeSchema = z.enum([
   'loopback',
 ]);
 
+export const InterfaceRoleSchema = z.enum(['wan', 'wan-delegated', 'lan', 'dmz', 'opt', 'mgmt', 'ha-sync']);
+export type InterfaceRole = z.infer<typeof InterfaceRoleSchema>;
+
 export const InterfaceSchema = z.object({
   id: z.string().uuid().optional(),
-  name: z.string().min(1).max(32).regex(/^[a-zA-Z0-9_.-]+$/, 'Invalid interface name'), // e.g. "wan", "lan", "opt1"
-  device: z.string().min(1).max(32).regex(/^[a-zA-Z0-9_.:-]+$/, 'Invalid device identifier'), // e.g. "eth0", "enp1s0"
+  name: z.string().min(1).max(32).regex(/^[a-zA-Z0-9_.-]+$/, 'Invalid interface name'), // e.g. "wan1", "wan2", "lan1", "lan2"
+  device: z.string().min(1).max(32).regex(/^[a-zA-Z0-9_.:-]+$/, 'Invalid device identifier'), // e.g. "eth0", "enp1s0", "ens18"
+  role: InterfaceRoleSchema.optional(),
+  ipv6Mode: z.enum(['disabled', 'auto', 'static', 'delegated', 'ula-only']).optional(),
+  dhcpServer: z.boolean().optional(),
   type: InterfaceTypeSchema.default('static'),
   enabled: z.boolean().default(true),
   description: z.string().max(255).default(''),
@@ -34,13 +40,53 @@ export const InterfaceSchema = z.object({
 });
 export type Interface = z.infer<typeof InterfaceSchema>;
 
+export function inferInterfaceRole(iface: { name: string; role?: InterfaceRole }): 'wan' | 'lan' {
+  if (iface.role === 'wan' || iface.role === 'wan-delegated') return 'wan';
+  if (iface.role === 'lan' || iface.role === 'dmz' || iface.role === 'opt' || iface.role === 'mgmt' || iface.role === 'ha-sync') return 'lan';
+  const n = (iface.name || '').toLowerCase().trim();
+  if (n === 'wan' || n.startsWith('wan')) return 'wan';
+  return 'lan';
+}
+
+export function isInterfaceAuthoritativeDhcp(
+  iface: { name: string; role?: InterfaceRole; type?: string; dhcpServer?: boolean },
+  dhcp?: { enabled?: boolean; subnets?: Array<{ interface: string; enabled?: boolean }> },
+): boolean {
+  if (inferInterfaceRole(iface) === 'wan') return false;
+  if (iface.type && iface.type !== 'static') return false;
+  if (typeof iface.dhcpServer === 'boolean') return iface.dhcpServer;
+  if (dhcp?.subnets && dhcp.subnets.length > 0) {
+    return dhcp.subnets.some((s) => s.interface === iface.name && (s.enabled ?? true));
+  }
+  const n = (iface.name || '').toLowerCase().trim();
+  if (n.startsWith('opt')) return false;
+  return n === 'lan' || n === 'lan1';
+}
+
 export const AliasTypeSchema = z.enum(['host', 'network', 'port', 'mac', 'urltable', 'geoip', 'asn', 'fqdn']);
+
+export function isValidFirewallEndpoint(val: string): boolean {
+  if (!val || /[;#\r\n"'{}]/.test(val)) return false;
+  if (val === 'any' || val === 'wan_ip' || val === 'lan_net' || val === 'self') return true;
+  if (isValidIPv4(val) || isValidIPv6(val) || isValidCIDR(val)) return true;
+  if (/^\$[a-zA-Z0-9_-]+$/.test(val)) return true;
+  return false;
+}
+
+export function isValidPortSpec(val: string): boolean {
+  if (!val || /[;#\r\n"'{}]/.test(val)) return false;
+  return isValidPortRange(val) || /^\$[a-zA-Z0-9_-]+$/.test(val);
+}
 
 export const AliasSchema = z.object({
   id: z.string().uuid().optional(),
   name: z.string().regex(/^[a-zA-Z0-9_]+$/, 'Alias name must be alphanumeric or underscore'),
   type: AliasTypeSchema,
-  entries: z.array(z.string().min(1)),
+  entries: z.array(
+    z.string().min(1).refine((v) => !/[;\r\n{}"']/.test(v), {
+      message: 'Alias entry contains invalid characters',
+    }),
+  ),
   url: z.string().optional(),
   refreshIntervalHours: z.number().int().optional(),
   description: z.string().max(255).default(''),
@@ -59,12 +105,16 @@ export const FirewallRuleSchema = z.object({
   interface: z.string().min(1).default('lan'), // interface name or 'any' or 'floating'
   quick: z.boolean().default(true),
   protocol: RuleProtocolSchema.default('any'),
-  source: z.string().default('any'), // 'any', IP, CIDR, or '$alias_name'
-  sourcePort: z.string().refine((val) => val === '' || val === 'any' || isValidPortRange(val) || val.startsWith('$'), {
+  source: z.string().refine(isValidFirewallEndpoint, {
+    message: 'Invalid source endpoint (must be any, wan_ip, lan_net, self, IP, CIDR, or $alias)',
+  }).default('any'), // 'any', IP, CIDR, or '$alias_name'
+  sourcePort: z.string().refine((val) => val === '' || val === 'any' || isValidPortSpec(val), {
     message: 'Invalid source port range or alias',
   }).default(''),
-  destination: z.string().default('any'),
-  destinationPort: z.string().refine((val) => val === '' || val === 'any' || isValidPortRange(val) || val.startsWith('$'), {
+  destination: z.string().refine(isValidFirewallEndpoint, {
+    message: 'Invalid destination endpoint (must be any, wan_ip, lan_net, self, IP, CIDR, or $alias)',
+  }).default('any'),
+  destinationPort: z.string().refine((val) => val === '' || val === 'any' || isValidPortSpec(val), {
     message: 'Invalid destination port range or alias',
   }).default(''),
   gateway: z.string().optional(), // for policy routing
@@ -83,12 +133,24 @@ export const NatRuleSchema = z.object({
   type: NatTypeSchema.default('dnat'),
   interface: z.string().min(1).default('wan'),
   protocol: RuleProtocolSchema.default('tcp'),
-  source: z.string().default('any'),
-  sourcePort: z.string().default(''),
-  destination: z.string().default('wan_ip'),
-  destinationPort: z.string().default(''),
-  targetIp: z.string().optional(), // translated internal IP
-  targetPort: z.string().optional(), // translated internal port
+  source: z.string().refine(isValidFirewallEndpoint, {
+    message: 'Invalid NAT source endpoint',
+  }).default('any'),
+  sourcePort: z.string().refine((v) => !v || isValidPortSpec(v) || v === 'any', {
+    message: 'Invalid NAT source port',
+  }).default(''),
+  destination: z.string().refine(isValidFirewallEndpoint, {
+    message: 'Invalid NAT destination endpoint',
+  }).default('wan_ip'),
+  destinationPort: z.string().refine((v) => !v || isValidPortSpec(v) || v === 'any', {
+    message: 'Invalid NAT destination port',
+  }).default(''),
+  targetIp: z.string().refine((v) => !v || isValidIPv4(v) || isValidIPv6(v) || isValidCIDR(v) || v === 'wan_ip', {
+    message: 'Invalid NAT target IP',
+  }).optional(), // translated internal IP
+  targetPort: z.string().refine((v) => !v || isValidPortSpec(v) || v === 'any', {
+    message: 'Invalid NAT target port',
+  }).optional(), // translated internal port
   log: z.boolean().default(false),
   enabled: z.boolean().default(true),
   description: z.string().max(255).default(''),
@@ -129,6 +191,41 @@ export const WireGuardConfigSchema = z.object({
   address: z.string().default('10.10.0.1/24'),
   peers: z.array(WireGuardPeerSchema).default([]),
 });
+export type WireGuardConfig = z.infer<typeof WireGuardConfigSchema>;
+export type WireGuardPeer = z.infer<typeof WireGuardPeerSchema>;
+
+export const RosenpassPeerSchema = z.object({
+  id: z.string().optional(),
+  name: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-zA-Z0-9_-]+$/, 'Peer name must only contain alphanumeric characters, hyphens, and underscores'),
+  wgPeerPublicKey: z.string().min(32),
+  endpoint: z.string().optional(), // host:port e.g. 203.0.113.20:9999
+  pqPublicKeyPath: z.string().default('/etc/rosenpass/peers/peer-pq.pk'),
+  pqPublicKeySha256: z.string().optional(),
+  wgDevice: z.string().default('wg0'),
+  keyOut: z.string().optional(),
+  enabled: z.boolean().default(true),
+});
+export type RosenpassPeer = z.infer<typeof RosenpassPeerSchema>;
+
+export const RosenpassConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  listenPort: z.number().int().min(1).max(65535).default(9999),
+  listenAddresses: z.array(z.string()).default(['0.0.0.0:9999', '[::]:9999']),
+  wgDevice: z.string().default('wg0'),
+  verbosity: z.enum(['Quiet', 'Verbose']).default('Quiet'),
+  rekeyIntervalSeconds: z.number().int().min(30).max(300).default(120),
+  failClosedBootGuard: z.boolean().default(true),
+  memfdSecret: z.boolean().default(true),
+  publicKeyPath: z.string().default('/etc/rosenpass/pq.pk'),
+  secretKeyPath: z.string().default('/etc/rosenpass/pq.sk'),
+  publicKeySha256: z.string().optional(),
+  peers: z.array(RosenpassPeerSchema).default([]),
+});
+export type RosenpassConfig = z.infer<typeof RosenpassConfigSchema>;
 
 export const AntiLockoutSchema = z.object({
   enabled: z.boolean().default(true),
@@ -532,6 +629,7 @@ export const CaptivePortalZoneSchema = z.object({
   interface: z.string().min(1),
   listenPort: z.number().int().default(8999),
   authServers: z.array(z.string()).default(['ldap_internal']),
+  radiusSecret: z.string().optional(),
   sessionTimeoutMinutes: z.number().int().min(1).default(720),
   idleTimeoutMinutes: z.number().int().min(1).default(60),
   passThroughMacs: z.array(z.string()).default([]),
@@ -545,6 +643,7 @@ export type CaptivePortalZone = z.infer<typeof CaptivePortalZoneSchema>;
 
 export const CaptivePortalConfigSchema = z.object({
   enabled: z.boolean().default(false),
+  radiusSecret: z.string().optional(),
   zones: z.array(CaptivePortalZoneSchema).default([]),
 });
 export type CaptivePortalConfig = z.infer<typeof CaptivePortalConfigSchema>;
@@ -797,15 +896,35 @@ export type SnmpPluginConfig = z.infer<typeof SnmpPluginConfigSchema>;
 export const PluginCategorySchema = z.enum(['core_role', 'extension']);
 export type PluginCategory = z.infer<typeof PluginCategorySchema>;
 
+export const PluginLdapGroupSpecSchema = z.object({
+  cn: z.string().min(1),
+  gidNumber: z.number().int().min(1000).max(65535),
+  description: z.string().default(''),
+  role: z.enum(['admin', 'operator', 'readonly']),
+});
+export type PluginLdapGroupSpec = z.infer<typeof PluginLdapGroupSpecSchema>;
+
+export const PluginLdapIntegrationSpecSchema = z.object({
+  enabledByDefault: z.boolean().default(true),
+  serviceAccountCn: z.string().min(1),
+  groups: z.array(PluginLdapGroupSpecSchema).default([]),
+  inheritApplianceRoleGroups: z.boolean().default(true),
+  envPrefix: z.string().optional(),
+});
+export type PluginLdapIntegrationSpec = z.infer<typeof PluginLdapIntegrationSpecSchema>;
+
 export const PluginManifestSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   version: z.string().min(1),
   category: PluginCategorySchema.default('extension').optional(),
+  defaultEnabled: z.boolean().optional(),
+  dependencies: z.array(z.string()).default([]).optional(),
   description: z.string().default(''),
   author: z.string().default('Axonwall Community'),
   systemdUnits: z.array(z.string()).default([]),
   privileges: z.array(z.string()).default([]),
+  ldapIntegration: PluginLdapIntegrationSpecSchema.optional(),
   nftHooks: z.array(z.object({
     table: z.string(),
     chain: z.string(),
@@ -898,6 +1017,46 @@ export type AiConfig = z.infer<typeof AiConfigSchema>;
 export const SatelliteNodeSchema = z.object({
   id: z.string(),
   name: z.string(),
+  role: z.enum(['satellite', 'edge-ngfw']).default('satellite').optional(),
+  edgePlacement: z.enum(['hosted', 'dedicated']).default('hosted').optional(),
+  haState: z.enum(['active', 'standby', 'standalone']).default('standalone').optional(),
+  ipv6Mode: z.enum(['disabled', 'auto', 'static', 'delegated', 'ula-only']).default('auto').optional(),
+  wanIpv6Prefix: z.string().optional(),
+  disabledIpv6Interfaces: z.array(z.string()).optional(),
+  hardwareOffload: z.boolean().default(false).optional(),
+  portForwards: z.array(z.object({
+    proto: z.enum(['tcp', 'udp']),
+    wanPort: z.number().int().min(1).max(65535),
+    targetIp: z.string(),
+    targetPort: z.number().int().min(1).max(65535),
+    comment: z.string().optional(),
+  })).optional(),
+  ipv6Allow: z.array(z.object({
+    proto: z.enum(['tcp', 'udp', 'ipv6-icmp']),
+    dstIp6: z.string(),
+    dstPort: z.number().int().min(1).max(65535).optional(),
+    comment: z.string().optional(),
+  })).optional(),
+  zones: z.array(z.object({
+    name: z.string(),
+    vlanId: z.number().int().min(1).max(4094),
+    ipv4Cidr: z.string(),
+    ipv6Mode: z.enum(['disabled', 'auto', 'static', 'delegated', 'ula-only']).default('delegated'),
+    isolateClients: z.boolean().default(false).optional(),
+    allowInternet: z.boolean().default(true).optional(),
+  })).optional(),
+  skuProfile: z.enum([
+    'sku-vm-virtio',
+    'sku-x86-intel-n100-i226',
+    'sku-x86-enterprise-10g-25g',
+    'sku-arm64-router',
+    'generic-edge',
+  ]).default('sku-vm-virtio').optional(),
+  fastpathOffload: z.boolean().default(true).optional(),
+  wanInterface: z.string().default('eth0').optional(),
+  lanInterface: z.string().default('eth1').optional(),
+  wanAddress: z.string().optional(),
+  lanAddress: z.string().optional(),
   arch: z.enum(['mipsle', 'arm64', 'amd64', 'armv7', 'unknown']).default('unknown'),
   os: z.string().default('Linux'),
   ip: z.string().default('127.0.0.1'),
@@ -927,8 +1086,12 @@ export const SatelliteNodeSchema = z.object({
     memUsagePercent: z.number().default(0),
     uptimeSeconds: z.number().int().default(0),
     activeConns: z.number().int().default(0),
+    offloadedConns: z.number().int().default(0).optional(),
     rxBytesTotal: z.number().int().default(0),
     txBytesTotal: z.number().int().default(0),
+    pid1Mode: z.boolean().optional(),
+    kernelVersion: z.string().optional(),
+    skuProfile: z.string().optional(),
   }).optional(),
   activePolicyVersion: z.number().int().default(1),
 });
@@ -1195,6 +1358,72 @@ export const K3sConfigSchema = z.object({
 export type K3sConfig = z.infer<typeof K3sConfigSchema>;
 
 // =============================================================================
+// Vigilant Octo Waffle (VOW) — K8s GitOps & App Platform (Requires core-k3s)
+// =============================================================================
+
+export const VowCdRunnerSchema = z.enum(['argocd', 'flux', 'both']);
+export type VowCdRunner = z.infer<typeof VowCdRunnerSchema>;
+
+export const VowAppOverrideSchema = z.object({
+  appId: z.string().min(1),
+  namespace: z.string().default('default'),
+  storageClass: z.enum(['axonwall-replicated-ha', 'axonwall-zfs-local', 'openebs-hostpath', 'default']).default('axonwall-zfs-local'),
+  customValuesYaml: z.string().default(''),
+  customSubdomain: z.string().optional(),
+});
+export type VowAppOverride = z.infer<typeof VowAppOverrideSchema>;
+
+export const VowLdapAuthSchema = z.object({
+  enabled: z.boolean().default(true),
+  autoBindLocalLdap: z.boolean().default(true),
+  allowLocalBreakGlass: z.boolean().default(true),
+  autoProvisionPrincipals: z.boolean().default(true),
+  syncKeycloakUserFederation: z.boolean().default(true),
+  url: z.string().default('ldap://127.0.0.1:389'),
+  baseDn: z.string().optional(),
+  bindDn: z.string().optional(),
+  userSearchBase: z.string().optional(),
+  groupSearchBase: z.string().optional(),
+  ownerGroups: z.array(z.string()).default(['axonwall-admin']),
+  adminGroups: z.array(z.string()).default(['vow-admin']),
+  operatorGroups: z.array(z.string()).default(['axonwall-operator', 'vow-operator']),
+  viewerGroups: z.array(z.string()).default(['axonwall-readonly', 'vow-readonly']),
+  defaultRole: z.enum(['owner', 'admin', 'operator', 'viewer', 'none']).default('viewer'),
+});
+export type VowLdapAuth = z.infer<typeof VowLdapAuthSchema>;
+
+export const VowConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  cdRunner: VowCdRunnerSchema.default('argocd'),
+  domain: z.string().default('vow.axonwall.local'),
+  gitRepoUrl: z.string().default('https://github.com/DeployCoop/vigilant-octo-waffle.git'),
+  gitBranch: z.string().default('main'),
+  fluxInterval: z.string().default('5m'),
+  localTlsMkcert: z.boolean().default(true),
+  syncUnboundDns: z.boolean().default(true),
+  authzEnabled: z.boolean().default(true),
+  defaultRole: z.enum(['owner', 'admin', 'operator', 'viewer', 'webhook']).default('admin'),
+  ldapAuth: VowLdapAuthSchema.default({
+    enabled: true,
+    autoBindLocalLdap: true,
+    allowLocalBreakGlass: true,
+    autoProvisionPrincipals: true,
+    syncKeycloakUserFederation: true,
+    url: 'ldap://127.0.0.1:389',
+    ownerGroups: ['axonwall-admin'],
+    adminGroups: ['vow-admin'],
+    operatorGroups: ['axonwall-operator', 'vow-operator'],
+    viewerGroups: ['axonwall-readonly', 'vow-readonly'],
+    defaultRole: 'viewer',
+  }),
+  activePreset: z.enum(['minimal', 'storage', 'observability', 'ai', 'collaboration', 'full', 'custom']).default('minimal'),
+  activeBlueprint: z.string().optional(),
+  enabledApps: z.array(z.string()).default(['argocd', 'certmanager']),
+  appOverrides: z.array(VowAppOverrideSchema).default([]),
+});
+export type VowConfig = z.infer<typeof VowConfigSchema>;
+
+// =============================================================================
 // Virtualization, KVM/QEMU VMs, LXC Containers, VFIO & Deduplicated Backups
 // =============================================================================
 
@@ -1232,6 +1461,10 @@ export const VmNicSchema = z.object({
   model: VmNicModelSchema.default('virtio'),
   firewall: z.boolean().default(true),
   rateLimitMbps: z.number().int().min(0).default(0),
+  attachMode: z.enum(['bridge', 'macvtap-passthru', 'vfio']).default('bridge').optional(),
+  hostDevice: z.string().optional(),
+  queues: z.number().int().min(1).max(16).optional(),
+  pciAddr: z.string().optional(),
 });
 export type VmNic = z.infer<typeof VmNicSchema>;
 
@@ -1259,9 +1492,15 @@ export const VirtualMachineSchema = z.object({
   sockets: z.number().int().min(1).max(8).default(1),
   cores: z.number().int().min(1).max(128).default(2),
   cpuType: z.enum(['host', 'x86-64-v2-AES', 'kvm64', 'qemu64']).default('host'),
-  memoryMb: z.number().int().min(512).default(2048),
+  memoryMb: z.number().int().min(128).default(2048),
   balloonMinMb: z.number().int().min(0).default(0),
   disks: z.array(VmDiskSchema).default([]),
+  diskless: z.boolean().default(false).optional(),
+  kernelPath: z.string().optional(),
+  initrdPath: z.string().optional(),
+  kernelArgs: z.string().optional(),
+  fwCfg: z.array(z.object({ name: z.string(), file: z.string() })).optional(),
+  watchdog: z.enum(['none', 'i6300esb', 'ib700']).default('none').optional(),
   nics: z.array(VmNicSchema).default([]),
   iso: z.string().optional(),
   cloudInit: CloudInitConfigSchema.optional(),
@@ -1433,6 +1672,46 @@ export const McpServerConfigSchema = z.object({
 });
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 
+// =============================================================================
+// Host Malware, Rootkit & Ring-0 ("Ghost in the Ring") Defense Suite
+// =============================================================================
+
+export const HostMalwareDefenseConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  // Classic Host Malware, Rootkit & File Integrity Scanners
+  rkhunterEnabled: z.boolean().default(true),
+  chkrootkitEnabled: z.boolean().default(true),
+  clamavEnabled: z.boolean().default(false),
+  aideEnabled: z.boolean().default(true),
+  lynisEnabled: z.boolean().default(true),
+  yaraEnabled: z.boolean().default(true),
+  unhideEnabled: z.boolean().default(true),
+  debsumsEnabled: z.boolean().default(true),
+  scheduledScanCron: z.string().regex(
+    /^[0-9*,/-]+\s+[0-9*,/-]+\s+[0-9*,/-]+\s+[0-9*,/-]+\s+[0-9*,/-]+$/,
+    'Invalid 5-field cron expression',
+  ).default('0 3 * * *'),
+  // Ghost in the Ring: io_uring Syscall-Less Implant Hardening & Hunting (Curing / RingReaper)
+  ioUringDisabledMode: z.enum(['0', '1', '2']).default('1'),
+  ioUringAllowedGid: z.number().int().min(0).max(65535).default(994),
+  blockIoUringSqpoll: z.boolean().default(true),
+  // Ghost in the Ring: Offensive eBPF Rootkit Lockdown & Out-of-Band Detection (TripleCross / Boopkit / Symbiote)
+  unprivilegedBpfDisabled: z.boolean().default(true),
+  bpfJitHardenMode: z.enum(['0', '1', '2']).default('2'),
+  kernelLockdownMode: z.enum(['none', 'integrity', 'confidentiality']).default('confidentiality'),
+  bpfLsmGuardEnabled: z.boolean().default(true),
+  trustedBpfLoaderPaths: z.array(
+    z.string().regex(/^\/[a-zA-Z0-9._/-]+$/, 'Trusted BPF loader path must be a safe absolute path'),
+  ).default([
+    '/usr/sbin/bpftool',
+    '/usr/local/bin/axonwalld',
+  ]),
+  progIdrKcoreDiffEnabled: z.boolean().default(true),
+  pmuLbrBranchTracingEnabled: z.boolean().default(true),
+  autoQuarantineOnCritical: z.boolean().default(true),
+});
+export type HostMalwareDefenseConfig = z.infer<typeof HostMalwareDefenseConfigSchema>;
+
 export const VigilanteDeceptionConfigSchema = z.object({
   enabled: z.boolean().default(true),
   canaryServiceAccounts: z.array(z.string()).default(['cluster-admin-backup', 'vault-sync-sa']),
@@ -1459,6 +1738,15 @@ export const VigilanteFederationConfigSchema = z.object({
   autoIngestPeerBlocks: z.boolean().default(true),
 });
 export type VigilanteFederationConfig = z.infer<typeof VigilanteFederationConfigSchema>;
+
+export const VigilanteLdapAuthSchema = z.object({
+  enabled: z.boolean().default(true),
+  autoProvisionPrincipals: z.boolean().default(true),
+  allowLocalBreakGlass: z.boolean().default(true),
+  defaultRole: z.enum(['owner', 'admin', 'operator', 'viewer']).default('viewer'),
+  syncModuleSso: z.boolean().default(true),
+});
+export type VigilanteLdapAuthConfig = z.infer<typeof VigilanteLdapAuthSchema>;
 
 export const VigilanteConfigSchema = z.object({
   enabled: z.boolean().default(false),
@@ -1506,6 +1794,13 @@ export const VigilanteConfigSchema = z.object({
     nodeName: 'axonwall-soc-primary',
     peers: [],
     autoIngestPeerBlocks: true,
+  }),
+  ldapAuth: VigilanteLdapAuthSchema.default({
+    enabled: true,
+    autoProvisionPrincipals: true,
+    allowLocalBreakGlass: true,
+    defaultRole: 'viewer',
+    syncModuleSso: true,
   }),
 });
 export type VigilanteConfig = z.infer<typeof VigilanteConfigSchema>;
@@ -1601,6 +1896,198 @@ export const IdentityConfigSchema = z.object({
 });
 export type IdentityConfig = z.infer<typeof IdentityConfigSchema>;
 
+// =============================================================================
+// Eluvix Sovereign AI Router, Enterprise Tokenomics & Prompt/PII Guard Suite
+// =============================================================================
+
+export const EluvixTokenomicsSchema = z.object({
+  strategy: z.enum(['cost-complexity', 'prefill-isolation', 'lowest-latency', 'round-robin', 'priority']).default('cost-complexity'),
+  semanticCacheEnabled: z.boolean().default(true),
+  semanticCacheSimilarityThreshold: z.number().min(0.5).max(1.0).default(0.92),
+  semanticCacheBackend: z.enum(['sqlite', 'redis', 'milvus']).default('sqlite'),
+  kvPrefixAffinityEnabled: z.boolean().default(true),
+  prefillIsolationThresholdTokens: z.number().int().min(128).max(131072).default(1024),
+  kvArchitecture: z.enum(['deepseek-mla-fp8', 'gqa-fp8', 'gqa-bf16']).default('deepseek-mla-fp8'),
+  rdmaConnector: z.enum(['none', 'vllm-nixl', 'sglang-mooncake']).default('vllm-nixl'),
+  monthlyPromptVolumeMillions: z.number().min(0.1).max(100000).default(50),
+  localOffloadTargetPct: z.number().min(0).max(100).default(70),
+});
+export type EluvixTokenomics = z.infer<typeof EluvixTokenomicsSchema>;
+
+export const EluvixPromptGuardSchema = z.object({
+  enabled: z.boolean().default(true),
+  mode: z.enum(['heuristic', 'classifier', 'llm-guard']).default('heuristic'),
+  threshold: z.number().min(0.1).max(1.0).default(0.80),
+  enforcementAction: z.enum(['block', 'strip', 'divert', 'warn']).default('block'),
+  instructionOverride: z.boolean().default(true),
+  danJailbreak: z.boolean().default(true),
+  systemPromptLeak: z.boolean().default(true),
+  obfuscation: z.boolean().default(true),
+  bannedPhrases: z.array(z.string()).default([]),
+});
+export type EluvixPromptGuard = z.infer<typeof EluvixPromptGuardSchema>;
+
+export const EluvixPrivacyGuardSchema = z.object({
+  enabled: z.boolean().default(true),
+  action: z.enum(['anonymize', 'block', 'warn']).default('anonymize'),
+  redactionStyle: z.enum(['token', 'asterisk', 'hash']).default('token'),
+  detectEmail: z.boolean().default(true),
+  detectSsn: z.boolean().default(true),
+  detectCreditCard: z.boolean().default(true),
+  detectApiKey: z.boolean().default(true),
+  detectIpAddress: z.boolean().default(false),
+  detectPhone: z.boolean().default(true),
+  auditLogging: z.boolean().default(true),
+  whitelist: z.array(z.string()).default([]),
+});
+export type EluvixPrivacyGuard = z.infer<typeof EluvixPrivacyGuardSchema>;
+
+export const EluvixHarnessMeshSchema = z.object({
+  enabled: z.boolean().default(true),
+  defaultHarness: z.enum(['opencode', 'trueforge', 'acp', 'openhands', 'mastra', 'letta', 'a2a', 'hermes']).default('opencode'),
+  enabledHarnesses: z.array(
+    z.enum(['opencode', 'trueforge', 'acp', 'openhands', 'mastra', 'letta', 'a2a', 'hermes']),
+  ).default(['opencode', 'trueforge', 'acp', 'openhands']),
+  approvalPolicy: z.enum(['auto-deny', 'auto-approve-readonly', 'read-only', 'surface']).default('auto-approve-readonly'),
+  sandboxBackend: z.enum(['docker-local', 'gvisor', 'firecracker']).default('gvisor'),
+  memoryEngine: z.enum(['graphiti', 'mem0', 'letta', 'lightrag']).default('graphiti'),
+  injectAxonwallMcp: z.boolean().default(true),
+});
+export type EluvixHarnessMesh = z.infer<typeof EluvixHarnessMeshSchema>;
+
+export const EluvixLdapAuthSchema = z.object({
+  enabled: z.boolean().default(true),
+  autoBindLocalLdap: z.boolean().default(true),
+  allowLocalBreakGlass: z.boolean().default(true),
+  url: z.string().default('ldap://127.0.0.1:389'),
+  baseDn: z.string().optional(),
+  bindDn: z.string().optional(),
+  userSearchBase: z.string().optional(),
+  groupSearchBase: z.string().optional(),
+  adminGroups: z.array(z.string()).default(['axonwall-admin', 'eluvix-admin']),
+  operatorGroups: z.array(z.string()).default(['axonwall-operator', 'eluvix-operator']),
+  readonlyGroups: z.array(z.string()).default(['axonwall-readonly', 'eluvix-readonly']),
+  defaultRole: z.enum(['admin', 'operator', 'readonly', 'none']).default('readonly'),
+});
+export type EluvixLdapAuth = z.infer<typeof EluvixLdapAuthSchema>;
+
+export const EluvixConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  deploymentMode: z.enum(['systemd', 'docker', 'k3s-helm']).default('systemd'),
+  listenPort: z.number().int().min(1).max(65535).default(3588),
+  switchyardPort: z.number().int().min(1).max(65535).default(8080),
+  domain: z.string().default('eluvix.axonwall.local'),
+  gitRepoUrl: z.string().default('git@github.com:Eluvixrouter/eluvix.git'),
+  samePortTlsAutoUpgrade: z.boolean().default(true),
+  syncUnboundDns: z.boolean().default(true),
+  routeAxonwallCopilotThroughEluvix: z.boolean().default(true),
+  teePolicy: z.enum(['disabled', 'prefer-tee', 'require-tee', 'require-dual-attestation']).default('prefer-tee'),
+  ldapAuth: EluvixLdapAuthSchema.default({
+    enabled: true,
+    autoBindLocalLdap: true,
+    allowLocalBreakGlass: true,
+    url: 'ldap://127.0.0.1:389',
+    adminGroups: ['axonwall-admin', 'eluvix-admin'],
+    operatorGroups: ['axonwall-operator', 'eluvix-operator'],
+    readonlyGroups: ['axonwall-readonly', 'eluvix-readonly'],
+    defaultRole: 'readonly',
+  }),
+  tokenomics: EluvixTokenomicsSchema.default({
+    strategy: 'cost-complexity',
+    semanticCacheEnabled: true,
+    semanticCacheSimilarityThreshold: 0.92,
+    semanticCacheBackend: 'sqlite',
+    kvPrefixAffinityEnabled: true,
+    prefillIsolationThresholdTokens: 1024,
+    kvArchitecture: 'deepseek-mla-fp8',
+    rdmaConnector: 'vllm-nixl',
+    monthlyPromptVolumeMillions: 50,
+    localOffloadTargetPct: 70,
+  }),
+  promptGuard: EluvixPromptGuardSchema.default({
+    enabled: true,
+    mode: 'heuristic',
+    threshold: 0.80,
+    enforcementAction: 'block',
+    instructionOverride: true,
+    danJailbreak: true,
+    systemPromptLeak: true,
+    obfuscation: true,
+    bannedPhrases: [],
+  }),
+  privacyGuard: EluvixPrivacyGuardSchema.default({
+    enabled: true,
+    action: 'anonymize',
+    redactionStyle: 'token',
+    detectEmail: true,
+    detectSsn: true,
+    detectCreditCard: true,
+    detectApiKey: true,
+    detectIpAddress: false,
+    detectPhone: true,
+    auditLogging: true,
+    whitelist: [],
+  }),
+  harnessMesh: EluvixHarnessMeshSchema.default({
+    enabled: true,
+    defaultHarness: 'opencode',
+    enabledHarnesses: ['opencode', 'trueforge', 'acp', 'openhands'],
+    approvalPolicy: 'auto-approve-readonly',
+    sandboxBackend: 'gvisor',
+    memoryEngine: 'graphiti',
+    injectAxonwallMcp: true,
+  }),
+});
+export type EluvixConfig = z.infer<typeof EluvixConfigSchema>;
+
+export const HostedEdgeConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  placement: z.enum(['hosted', 'dedicated']).default('hosted'),
+  ukiSlot: z.enum(['A', 'B']).default('A'),
+  skuProfile: z.enum(['sku-vm-virtio', 'sku-x86-intel-n100-i226', 'sku-x86-enterprise-10g-25g', 'sku-arm64-router']).default('sku-vm-virtio'),
+  vcpus: z.number().int().min(1).max(64).default(2),
+  memoryMiB: z.number().int().min(128).max(65536).default(256),
+  wan: z.object({
+    hostDevice: z.string().default('eth0'),
+    bridgeName: z.string().default('br-wan'),
+    attachMode: z.enum(['bridge', 'macvtap-passthru', 'vfio']).default('bridge'),
+    macAddress: z.string().optional(),
+    ipv4Mode: z.enum(['dhcp', 'static', 'disabled']).default('dhcp'),
+    ipv4Address: z.string().optional(),
+    ipv4Gateway: z.string().optional(),
+    ipv6Mode: z.enum(['disabled', 'auto', 'static']).default('auto'),
+    ipv6RequestPrefix: z.number().int().min(48).max(64).default(56),
+  }).prefault({}),
+  lan: z.object({
+    bridgeName: z.string().default('br-lan'),
+    edgeAddress: z.string().default('10.0.0.1/24'),
+    hostAddress: z.string().default('10.0.0.2/24'),
+    ipv6Mode: z.enum(['disabled', 'delegated', 'ula-only', 'static']).default('delegated'),
+    ulaPrefix: z.string().optional(),
+  }).prefault({}),
+  ha: z.object({
+    enabled: z.boolean().default(true),
+    role: z.enum(['active', 'standby']).default('active'),
+    syncVlanId: z.number().int().min(1).max(4094).default(4001),
+    wanTransitVlanId: z.number().int().min(1).max(4094).default(4000),
+    sharedWanMac: z.string().optional(),
+  }).prefault({}),
+  portForwards: z.array(z.object({
+    proto: z.enum(['tcp', 'udp']),
+    wanPort: z.number().int().min(1).max(65535),
+    targetIp: z.string(),
+    targetPort: z.number().int().min(1).max(65535),
+    comment: z.string().optional(),
+  })).default([]),
+  ipv6Allow: z.array(z.object({
+    proto: z.enum(['tcp', 'udp', 'ipv6-icmp']),
+    dstIp6: z.string(),
+    dstPort: z.number().int().min(1).max(65535).optional(),
+    comment: z.string().optional(),
+  })).default([]),
+});
+export type HostedEdgeConfig = z.infer<typeof HostedEdgeConfigSchema>;
+
 export const DesiredStateSchema = z.object({
   version: z.number().int().default(1),
   capabilities: CoreCapabilitiesSchema.optional(),
@@ -1621,6 +2108,7 @@ export const DesiredStateSchema = z.object({
   routes: z.array(StaticRouteSchema).default([]),
   trafficShaper: TrafficShaperConfigSchema.optional(),
   wireguard: WireGuardConfigSchema.optional(),
+  rosenpass: RosenpassConfigSchema.optional(),
   ipsec: IpsecConfigSchema.optional(),
   openvpn: OpenVpnConfigSchema.optional(),
   headscale: HeadscaleConfigSchema.optional(),
@@ -1645,8 +2133,12 @@ export const DesiredStateSchema = z.object({
   zeroTrust: ZeroTrustConfigSchema.optional(),
   nas: NasConfigSchema.optional(),
   k3s: K3sConfigSchema.optional(),
+  vow: VowConfigSchema.optional(),
   virt: VirtConfigSchema.optional(),
+  hostedEdge: HostedEdgeConfigSchema.optional(),
   vigilante: VigilanteConfigSchema.optional(),
+  hostDefense: HostMalwareDefenseConfigSchema.optional(),
+  eluvix: EluvixConfigSchema.optional(),
   mcp: McpServerConfigSchema.optional(),
 });
 export type DesiredState = z.infer<typeof DesiredStateSchema>;

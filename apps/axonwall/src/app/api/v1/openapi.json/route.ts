@@ -1,11 +1,20 @@
 import { NextResponse } from 'next/server';
+import { getSession } from '@/server/auth';
 
 export async function GET() {
+  const session = await getSession();
+  if (!session || session.passwordChangeRequired) {
+    return NextResponse.json(
+      { error: session?.passwordChangeRequired ? 'Forbidden: Password change required' : 'Unauthorized' },
+      { status: session?.passwordChangeRequired ? 403 : 401 }
+    );
+  }
+
   const spec = {
     openapi: '3.1.0',
     info: {
       title: 'Axonwall Firewall REST API',
-      version: '0.11.15',
+      version: '0.11.59',
       description: 'Declarative REST API for managing Axonwall Linux nftables firewalls, routing, services, and commit-confirm apply pipeline.',
     },
     servers: [

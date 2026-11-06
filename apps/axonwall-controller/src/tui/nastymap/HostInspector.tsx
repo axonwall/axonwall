@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Box, Text, useInput } from 'ink';
 import type { NmapHost } from 'nastymap';
 
@@ -6,18 +6,29 @@ export interface HostInspectorProps {
   host: NmapHost;
   onBack: () => void;
   onUpdateHost?: (hostId: string, updater: (prev: NmapHost) => NmapHost | Partial<NmapHost>) => void;
+  readOnly?: boolean;
 }
 
-export function HostInspector({ host, onBack, onUpdateHost }: HostInspectorProps) {
+export function HostInspector({ host, onBack, onUpdateHost, readOnly = false }: HostInspectorProps) {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
 
   useInput((input, key) => {
     if (key.escape || key.backspace || input === 'b' || input === 'q') {
       onBack();
+    } else if (readOnly && (input === 'd' || input === 'r' || input === 't')) {
+      setStatusMsg('⚠️ Action blocked: operator is in read-only mode');
     } else if (input === 'd') {
       // Trigger deep re-scan
       setStatusMsg('Running deep scan (nmap -sV -sC -A -p-)...');
-      setTimeout(() => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
         if (onUpdateHost) {
           onUpdateHost(host.id, (prev) => {
             const hasPort = prev.ports.some((p) => p.portid === 8443);

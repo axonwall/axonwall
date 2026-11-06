@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
+	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -71,7 +74,7 @@ func (r *DesiredStateResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	err := r.applyState(data.StateJSON.ValueString())
+	err := r.applyState(ctx, data.StateJSON.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Error applying state", err.Error())
 		return
@@ -91,7 +94,7 @@ func (r *DesiredStateResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	url := r.client.Endpoint + "/state"
+	url := strings.TrimRight(r.client.Endpoint, "/") + "/state"
 	httpReq, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to create HTTP request to /state", err.Error())
@@ -103,7 +106,7 @@ func (r *DesiredStateResource) Read(ctx context.Context, req resource.ReadReques
 
 	httpResp, err := r.client.Client.Do(httpReq)
 	if err != nil {
-		// If daemon is unreachable during drift detection, keep existing state
+		resp.Diagnostics.AddError("Failed to read state from Axonwall API", err.Error())
 		return
 	}
 	defer httpResp.Body.Close()
@@ -113,11 +116,25 @@ func (r *DesiredStateResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	if httpResp.StatusCode >= 200 && httpResp.StatusCode < 300 {
-		bodyBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, 10<<20))
-		if err == nil && len(bodyBytes) > 0 {
-			var jsonObj interface{}
-			if err := json.Unmarshal(bodyBytes, &jsonObj); err == nil {
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
+		resp.Diagnostics.AddError(
+			"Axonwall API returned error on state read",
+			fmt.Sprintf("HTTP %d: %s", httpResp.StatusCode, string(respBody)),
+		)
+		return
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, 10<<20))
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read /state response body", err.Error())
+		return
+	}
+	if len(bodyBytes) > 0 {
+		var jsonObj interface{}
+		if err := json.Unmarshal(bodyBytes, &jsonObj); err == nil {
+			var existingObj interface{}
+			if json.Unmarshal([]byte(data.StateJSON.ValueString()), &existingObj) != nil || !reflect.DeepEqual(jsonObj, existingObj) {
 				if normBytes, err := json.Marshal(jsonObj); err == nil {
 					data.StateJSON = types.StringValue(string(normBytes))
 				}
@@ -135,7 +152,7 @@ func (r *DesiredStateResource) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 
-	err := r.applyState(data.StateJSON.ValueString())
+	err := r.applyState(ctx, data.StateJSON.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating state", err.Error())
 		return
@@ -148,14 +165,18 @@ func (r *DesiredStateResource) Delete(ctx context.Context, req resource.DeleteRe
 	// Do nothing on delete, or apply an empty state.
 }
 
-func (r *DesiredStateResource) applyState(stateJson string) error {
+func (r *DesiredStateResource) applyState(ctx context.Context, stateJson string) error {
+	if r.client == nil || r.client.Endpoint == "" {
+		return fmt.Errorf("axonwall provider client is not configured")
+	}
 	var parsedState map[string]interface{}
 	if err := json.Unmarshal([]byte(stateJson), &parsedState); err != nil {
 		return fmt.Errorf("invalid json payload: %w", err)
 	}
 
+	jobID := fmt.Sprintf("terraform-%d", time.Now().UnixNano())
 	payload := map[string]interface{}{
-		"jobId":                 "terraform",
+		"jobId":                 jobID,
 		"state":                 parsedState,
 		"confirmTimeoutSeconds": 120,
 	}
@@ -164,8 +185,9 @@ func (r *DesiredStateResource) applyState(stateJson string) error {
 		return err
 	}
 
-	url := r.client.Endpoint + "/apply"
-	httpReq, err := http.NewRequest("POST", url, bytes.NewReader(bodyBytes))
+	baseEndpoint := strings.TrimRight(r.client.Endpoint, "/")
+	url := baseEndpoint + "/apply"
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return err
 	}
@@ -186,8 +208,9 @@ func (r *DesiredStateResource) applyState(stateJson string) error {
 	}
 
 	// Confirm the configuration so it does not auto-rollback after the timeout
-	confirmUrl := r.client.Endpoint + "/confirm"
-	confirmReq, err := http.NewRequest("POST", confirmUrl, bytes.NewReader([]byte(`{"jobId":"terraform"}`)))
+	confirmUrl := baseEndpoint + "/confirm"
+	confirmPayload, _ := json.Marshal(map[string]string{"jobId": jobID})
+	confirmReq, err := http.NewRequestWithContext(ctx, "POST", confirmUrl, bytes.NewReader(confirmPayload))
 	if err != nil {
 		return fmt.Errorf("failed to create confirm request: %w", err)
 	}

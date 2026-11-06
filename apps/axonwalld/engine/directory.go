@@ -2,10 +2,16 @@ package engine
 
 import (
 	"bufio"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,6 +58,36 @@ type DirectoryStatus struct {
 	AdminUsersCount     int                  `json:"adminUsersCount"`
 	UnmigratedLocalCount int                 `json:"unmigratedLocalCount"`
 	PasswordPolicy      PasswordPolicyConfig `json:"passwordPolicy"`
+}
+
+type PluginLdapGroupSpec struct {
+	CN          string `json:"cn"`
+	GIDNumber   int    `json:"gidNumber"`
+	Description string `json:"description"`
+	Role        string `json:"role"` // "admin", "operator", "readonly"
+}
+
+type PluginLDAPSpec struct {
+	EnabledByDefault           bool                  `json:"enabledByDefault"`
+	ServiceAccountCN           string                `json:"serviceAccountCn"`
+	Groups                     []PluginLdapGroupSpec `json:"groups"`
+	InheritApplianceRoleGroups bool                  `json:"inheritApplianceRoleGroups"`
+	EnvPrefix                  string                `json:"envPrefix"`
+}
+
+type PluginLDAPBinding struct {
+	PluginID          string              `json:"pluginId"`
+	Enabled           bool                `json:"enabled"`
+	URL               string              `json:"url"`
+	BaseDN            string              `json:"baseDn"`
+	BindDN            string              `json:"bindDn"`
+	BindPassword      string              `json:"bindPassword"`
+	UserSearchBase    string              `json:"userSearchBase"`
+	UserSearchFilter  string              `json:"userSearchFilter"`
+	GroupSearchBase   string              `json:"groupSearchBase"`
+	GroupSearchFilter string              `json:"groupSearchFilter"`
+	RoleGroups        map[string][]string `json:"roleGroups"`
+	UpdatedAt         string              `json:"updatedAt"`
 }
 
 type DirectoryManager struct {
@@ -132,6 +168,12 @@ func seedUserZshrc(homeDir string, uid, gid int) {
 			_ = os.Chown(zshrcPath, uid, gid)
 		}
 	}
+	omzLink := filepath.Join(homeDir, ".oh-my-zsh")
+	if _, err := os.Lstat(omzLink); os.IsNotExist(err) {
+		if info, statErr := os.Stat("/usr/share/oh-my-zsh"); statErr == nil && info.IsDir() {
+			_ = os.Symlink("/usr/share/oh-my-zsh", omzLink)
+		}
+	}
 }
 
 // Bootstrap initializes OpenLDAP, SSSD, migrates any existing local human accounts,
@@ -182,8 +224,17 @@ func (d *DirectoryManager) Bootstrap(domain string, serverID int) error {
 			}
 		}
 		if !hasAdmin {
-			adminPass := d.readInitialAdminPassword()
+			adminPass, hasExistingScrypt := d.readInitialAdminPasswordWithState()
 			log.Printf("[Directory] No active admin user found in LDAP; seeding default 'admin' account...")
+			var savedEnv map[string][]byte
+			if hasExistingScrypt {
+				savedEnv = make(map[string][]byte)
+				for _, p := range []string{"/var/lib/axonwall/etc-axonwall/admin.env", "/etc/axonwall/admin.env", "/etc/axonwall/axonwall.env"} {
+					if b, err := os.ReadFile(p); err == nil {
+						savedEnv[p] = b
+					}
+				}
+			}
 			_ = d.CreateUser(CreateUserRequest{
 				Username:      "admin",
 				Comment:       "Axonwall Break-Glass Administrator",
@@ -191,11 +242,15 @@ func (d *DirectoryManager) Bootstrap(domain string, serverID int) error {
 				ApplianceRole: "admin",
 				Shell:         "/usr/bin/zsh",
 			})
+			for p, b := range savedEnv {
+				_ = os.WriteFile(p, b, 0600)
+			}
 		}
 	}
 
 	d.syncLocalNSSMirrorIfNoSSSD("")
 	_ = d.SyncRootSshPolicy()
+	d.EnsureAllDefaultPluginLDAPIntegrations()
 
 	// On musl/Alpine systems without SSSD, periodically mirror OpenLDAP users/groups (including HA syncrepl changes)
 	if !hasSSSD() {
@@ -211,7 +266,13 @@ func (d *DirectoryManager) Bootstrap(domain string, serverID int) error {
 }
 
 func (d *DirectoryManager) readInitialAdminPassword() string {
-	for _, path := range []string{"/etc/axonwall/admin.env", "/etc/axonwall/axonwall.env"} {
+	pw, _ := d.readInitialAdminPasswordWithState()
+	return pw
+}
+
+func (d *DirectoryManager) readInitialAdminPasswordWithState() (string, bool) {
+	sawScrypt := false
+	for _, path := range []string{"/var/lib/axonwall/etc-axonwall/admin.env", "/etc/axonwall/admin.env", "/etc/axonwall/axonwall.env"} {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -221,17 +282,219 @@ func (d *DirectoryManager) readInitialAdminPassword() string {
 			if strings.HasPrefix(line, "LOCAL_ADMIN_PASSWORD=") {
 				pw := strings.TrimSpace(strings.TrimPrefix(line, "LOCAL_ADMIN_PASSWORD="))
 				pw = strings.Trim(pw, `"'`)
+				if strings.HasPrefix(pw, "scrypt$") {
+					sawScrypt = true
+					continue
+				}
 				if pw != "" {
-					return pw
+					return pw, false
 				}
 			}
 		}
 	}
-	return "axonwall-admin-pass"
+	randBytes := make([]byte, 16)
+	if _, err := rand.Read(randBytes); err == nil {
+		return hex.EncodeToString(randBytes), sawScrypt
+	}
+	return fmt.Sprintf("axonwall-%d", time.Now().UnixNano()), sawScrypt
+}
+
+func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
+	prf := hmac.New(sha256.New, password)
+	hashLen := prf.Size()
+	numBlocks := (keyLen + hashLen - 1) / hashLen
+	var buf [4]byte
+	dk := make([]byte, 0, numBlocks*hashLen)
+	u := make([]byte, hashLen)
+	for block := 1; block <= numBlocks; block++ {
+		prf.Reset()
+		prf.Write(salt)
+		binary.BigEndian.PutUint32(buf[:], uint32(block))
+		prf.Write(buf[:])
+		dk = prf.Sum(dk)
+		t := dk[len(dk)-hashLen:]
+		copy(u, t)
+		for n := 2; n <= iter; n++ {
+			prf.Reset()
+			prf.Write(u)
+			u = prf.Sum(u[:0])
+			for x := range u {
+				t[x] ^= u[x]
+			}
+		}
+	}
+	return dk[:keyLen]
+}
+
+func salsaXOR(tmp *[16]uint32, in, out []uint32) {
+	w0 := tmp[0] ^ in[0]
+	w1 := tmp[1] ^ in[1]
+	w2 := tmp[2] ^ in[2]
+	w3 := tmp[3] ^ in[3]
+	w4 := tmp[4] ^ in[4]
+	w5 := tmp[5] ^ in[5]
+	w6 := tmp[6] ^ in[6]
+	w7 := tmp[7] ^ in[7]
+	w8 := tmp[8] ^ in[8]
+	w9 := tmp[9] ^ in[9]
+	w10 := tmp[10] ^ in[10]
+	w11 := tmp[11] ^ in[11]
+	w12 := tmp[12] ^ in[12]
+	w13 := tmp[13] ^ in[13]
+	w14 := tmp[14] ^ in[14]
+	w15 := tmp[15] ^ in[15]
+
+	x0, x1, x2, x3, x4, x5, x6, x7 := w0, w1, w2, w3, w4, w5, w6, w7
+	x8, x9, x10, x11, x12, x13, x14, x15 := w8, w9, w10, w11, w12, w13, w14, w15
+
+	for i := 0; i < 8; i += 2 {
+		x4 ^= bits.RotateLeft32(x0+x12, 7)
+		x8 ^= bits.RotateLeft32(x4+x0, 9)
+		x12 ^= bits.RotateLeft32(x8+x4, 13)
+		x0 ^= bits.RotateLeft32(x12+x8, 18)
+
+		x9 ^= bits.RotateLeft32(x5+x1, 7)
+		x13 ^= bits.RotateLeft32(x9+x5, 9)
+		x1 ^= bits.RotateLeft32(x13+x9, 13)
+		x5 ^= bits.RotateLeft32(x1+x13, 18)
+
+		x14 ^= bits.RotateLeft32(x10+x6, 7)
+		x2 ^= bits.RotateLeft32(x14+x10, 9)
+		x6 ^= bits.RotateLeft32(x2+x14, 13)
+		x10 ^= bits.RotateLeft32(x6+x2, 18)
+
+		x3 ^= bits.RotateLeft32(x15+x11, 7)
+		x7 ^= bits.RotateLeft32(x3+x15, 9)
+		x11 ^= bits.RotateLeft32(x7+x3, 13)
+		x15 ^= bits.RotateLeft32(x11+x7, 18)
+
+		x1 ^= bits.RotateLeft32(x0+x3, 7)
+		x2 ^= bits.RotateLeft32(x1+x0, 9)
+		x3 ^= bits.RotateLeft32(x2+x1, 13)
+		x0 ^= bits.RotateLeft32(x3+x2, 18)
+
+		x6 ^= bits.RotateLeft32(x5+x4, 7)
+		x7 ^= bits.RotateLeft32(x6+x5, 9)
+		x4 ^= bits.RotateLeft32(x7+x6, 13)
+		x5 ^= bits.RotateLeft32(x4+x7, 18)
+
+		x11 ^= bits.RotateLeft32(x10+x9, 7)
+		x8 ^= bits.RotateLeft32(x11+x10, 9)
+		x9 ^= bits.RotateLeft32(x8+x11, 13)
+		x10 ^= bits.RotateLeft32(x9+x8, 18)
+
+		x12 ^= bits.RotateLeft32(x15+x14, 7)
+		x13 ^= bits.RotateLeft32(x12+x15, 9)
+		x14 ^= bits.RotateLeft32(x13+x12, 13)
+		x15 ^= bits.RotateLeft32(x14+x13, 18)
+	}
+	x0 += w0
+	x1 += w1
+	x2 += w2
+	x3 += w3
+	x4 += w4
+	x5 += w5
+	x6 += w6
+	x7 += w7
+	x8 += w8
+	x9 += w9
+	x10 += w10
+	x11 += w11
+	x12 += w12
+	x13 += w13
+	x14 += w14
+	x15 += w15
+
+	out[0], tmp[0] = x0, x0
+	out[1], tmp[1] = x1, x1
+	out[2], tmp[2] = x2, x2
+	out[3], tmp[3] = x3, x3
+	out[4], tmp[4] = x4, x4
+	out[5], tmp[5] = x5, x5
+	out[6], tmp[6] = x6, x6
+	out[7], tmp[7] = x7, x7
+	out[8], tmp[8] = x8, x8
+	out[9], tmp[9] = x9, x9
+	out[10], tmp[10] = x10, x10
+	out[11], tmp[11] = x11, x11
+	out[12], tmp[12] = x12, x12
+	out[13], tmp[13] = x13, x13
+	out[14], tmp[14] = x14, x14
+	out[15], tmp[15] = x15, x15
+}
+
+func scryptBlockMix(tmp *[16]uint32, in, out []uint32, r int) {
+	copy(tmp[:], in[(2*r-1)*16:2*r*16])
+	for i := 0; i < 2*r; i += 2 {
+		salsaXOR(tmp, in[i*16:], out[i*8:])
+		salsaXOR(tmp, in[i*16+16:], out[i*8+r*16:])
+	}
+}
+
+func hashBreakGlassScrypt(pass string) (string, error) {
+	if strings.HasPrefix(pass, "scrypt$") {
+		return pass, nil
+	}
+	saltBytes := make([]byte, 16)
+	if _, err := rand.Read(saltBytes); err != nil {
+		return "", err
+	}
+	saltHex := hex.EncodeToString(saltBytes)
+	const (
+		N      = 16384
+		r      = 8
+		p      = 1
+		keyLen = 64
+	)
+	b := pbkdf2SHA256([]byte(pass), []byte(saltHex), 1, p*128*r)
+	xy := make([]uint32, 64*r)
+	v := make([]uint32, 32*N*r)
+	var tmp [16]uint32
+	x := xy[:32*r]
+	y := xy[32*r:]
+	for i := 0; i < 32*r; i++ {
+		x[i] = binary.LittleEndian.Uint32(b[4*i:])
+	}
+	for i := 0; i < N; i += 2 {
+		copy(v[i*(32*r):], x)
+		scryptBlockMix(&tmp, x, y, r)
+		copy(v[(i+1)*(32*r):], y)
+		scryptBlockMix(&tmp, y, x, r)
+	}
+	for i := 0; i < N; i += 2 {
+		j := int(x[(2*r-1)*16] & uint32(N-1))
+		for k := range x {
+			x[k] ^= v[j*(32*r)+k]
+		}
+		scryptBlockMix(&tmp, x, y, r)
+		j = int(y[(2*r-1)*16] & uint32(N-1))
+		for k := range y {
+			y[k] ^= v[j*(32*r)+k]
+		}
+		scryptBlockMix(&tmp, y, x, r)
+	}
+	for i, v32 := range x {
+		binary.LittleEndian.PutUint32(b[4*i:], v32)
+	}
+	dk := pbkdf2SHA256([]byte(pass), b, 1, keyLen)
+	return fmt.Sprintf("scrypt$%s$%s", saltHex, hex.EncodeToString(dk)), nil
 }
 
 func (d *DirectoryManager) syncBreakGlassPasswordFile(password string) {
-	for _, path := range []string{"/etc/axonwall/admin.env", "/etc/axonwall/axonwall.env"} {
+	if strings.ContainsAny(password, "\n\r\x00") || password == "" {
+		return
+	}
+	storedValue := password
+	if !strings.HasPrefix(password, "scrypt$") {
+		if hashed, err := hashBreakGlassScrypt(password); err == nil {
+			storedValue = hashed
+		}
+	}
+	for _, path := range []string{"/var/lib/axonwall/etc-axonwall/admin.env", "/etc/axonwall/admin.env", "/etc/axonwall/axonwall.env"} {
+		info, lerr := os.Lstat(path)
+		if lerr != nil || (info.Mode()&os.ModeSymlink) != 0 {
+			continue
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -240,7 +503,7 @@ func (d *DirectoryManager) syncBreakGlassPasswordFile(password string) {
 		updated := false
 		for i, line := range lines {
 			if strings.HasPrefix(strings.TrimSpace(line), "LOCAL_ADMIN_PASSWORD=") {
-				lines[i] = "LOCAL_ADMIN_PASSWORD=" + password
+				lines[i] = "LOCAL_ADMIN_PASSWORD=" + storedValue
 				updated = true
 			}
 		}
@@ -266,8 +529,19 @@ func (d *DirectoryManager) SetHAState(enabled bool, role string, serverID int, p
 func (d *DirectoryManager) checkWritePermitted() error {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if d.haEnabled && d.haRole == "BACKUP" {
-		return fmt.Errorf("appliance is currently in HA BACKUP state; identity directory mutations must be performed on the active MASTER node")
+	// A-M18: allowlist, not denylist. The old guard blocked only
+	// BACKUP, so a node in FAULT — VRRP failed, NAS and SQLite
+	// already demoted to backup behaviour — still accepted identity
+	// writes while the real master also accepted them, producing
+	// divergent directory state for syncrepl to reconcile. When HA
+	// is enabled, only MASTER may write.
+	// ASSUMPTION (flagged for product confirmation per the hunt
+	// report): FAULT must not write. If FAULT nodes are ever meant
+	// to accept writes (e.g. during a transitional window), this
+	// allowlist is the place to carve out that exception — but the
+	// default must stay fail-closed.
+	if d.haEnabled && d.haRole != "MASTER" {
+		return fmt.Errorf("appliance is currently in HA %s state; identity directory mutations must be performed on the active MASTER node", d.haRole)
 	}
 	return nil
 }
@@ -626,16 +900,27 @@ func (d *DirectoryManager) CreateUser(req CreateUserRequest) error {
 	if shell == "" {
 		shell = DefaultShellForRole(role)
 	}
+	if strings.ContainsAny(shell, "\n\r\x00") || !allowedLoginShells[shell] {
+		return fmt.Errorf("invalid or disallowed login shell '%s'", shell)
+	}
+
+	comment := strings.TrimSpace(req.Comment)
+	if strings.ContainsAny(comment, "\n\r\x00") {
+		return fmt.Errorf("invalid characters in user comment")
+	}
+	if comment == "" {
+		comment = username
+	}
+	for _, k := range req.SSHKeys {
+		if strings.ContainsAny(k, "\n\r\x00") {
+			return fmt.Errorf("invalid newline or control character in SSH public key")
+		}
+	}
 
 	uid := d.AllocateNextUID()
 	gid, err := d.EnsureLDAPGroupExists(username, uid)
 	if err != nil {
 		return err
-	}
-
-	comment := strings.TrimSpace(req.Comment)
-	if comment == "" {
-		comment = username
 	}
 	homeDir := "/home/" + username
 
@@ -754,6 +1039,9 @@ func (d *DirectoryManager) UpdateUser(username string, req UpdateUserRequest) er
 
 	var mods []string
 	if req.Comment != nil {
+		if strings.ContainsAny(*req.Comment, "\n\r\x00") {
+			return fmt.Errorf("invalid characters in user comment")
+		}
 		c := strings.TrimSpace(*req.Comment)
 		if c == "" {
 			c = username
@@ -762,7 +1050,11 @@ func (d *DirectoryManager) UpdateUser(username string, req UpdateUserRequest) er
 	}
 
 	if req.Shell != nil && strings.TrimSpace(*req.Shell) != "" {
-		mods = append(mods, fmt.Sprintf("replace: loginShell\nloginShell: %s", strings.TrimSpace(*req.Shell)))
+		sh := strings.TrimSpace(*req.Shell)
+		if strings.ContainsAny(sh, "\n\r\x00") || !allowedLoginShells[sh] {
+			return fmt.Errorf("invalid or disallowed login shell '%s'", sh)
+		}
+		mods = append(mods, fmt.Sprintf("replace: loginShell\nloginShell: %s", sh))
 	} else if req.ApplianceRole != nil && req.Shell == nil {
 		mods = append(mods, fmt.Sprintf("replace: loginShell\nloginShell: %s", DefaultShellForRole(*req.ApplianceRole)))
 	}
@@ -787,6 +1079,9 @@ func (d *DirectoryManager) UpdateUser(username string, req UpdateUserRequest) er
 		var keyBlock strings.Builder
 		keyBlock.WriteString("replace: sshPublicKey\n")
 		for _, k := range *req.SSHKeys {
+			if strings.ContainsAny(k, "\n\r\x00") {
+				return fmt.Errorf("invalid newline or control character in SSH public key")
+			}
 			k = strings.TrimSpace(k)
 			if k != "" {
 				keyBlock.WriteString("sshPublicKey: " + k + "\n")
@@ -1338,7 +1633,11 @@ MaxAuthTries 3
 	if string(existing) != sshdConf {
 		_ = os.MkdirAll(filepath.Dir(confPath), 0755)
 		if err := os.WriteFile(confPath, []byte(sshdConf), 0644); err == nil {
-			_ = exec.Command("systemctl", "reload", "ssh").Run()
+			if exec.Command("systemctl", "reload", "ssh").Run() != nil {
+				if exec.Command("systemctl", "reload", "sshd").Run() != nil {
+					_ = exec.Command("rc-service", "sshd", "reload").Run()
+				}
+			}
 		}
 	}
 	return nil
@@ -1384,17 +1683,20 @@ func (d *DirectoryManager) MigrateLocalHumanUsers() ([]string, error) {
 
 		_, _ = d.EnsureLDAPGroupExists(u.Username, u.GID)
 
-		comment := strings.TrimSpace(u.Comment)
+		comment := cleanNSSField(strings.TrimSpace(u.Comment))
 		if comment == "" {
 			comment = u.Username
 		}
-		shell := u.Shell
-		if shell == "" || shell == "/bin/bash" {
+		shell := strings.TrimSpace(u.Shell)
+		if shell == "" || shell == "/bin/bash" || !allowedLoginShells[shell] {
 			shell = "/usr/bin/zsh"
 		}
 
 		var sshLines strings.Builder
 		for _, k := range u.SSHKeys {
+			if strings.ContainsAny(k, "\n\r\x00") {
+				continue
+			}
 			k = strings.TrimSpace(k)
 			if k != "" {
 				sshLines.WriteString("sshPublicKey: " + k + "\n")
@@ -1546,4 +1848,179 @@ func (d *DirectoryManager) GetStatus() DirectoryStatus {
 
 	_ = time.Now()
 	return status
+}
+
+// EnsurePluginLDAPIntegration idempotently provisions a dedicated least-privilege LDAP
+// service bind account in ou=services,<baseDN>, creates plugin POSIX groups in ou=groups,<baseDN>,
+// and writes standard credentials to /etc/axonwall/ldap-plugins/<pluginId>.json and .env.
+func (d *DirectoryManager) EnsurePluginLDAPIntegration(pluginID string, spec PluginLDAPSpec) (*PluginLDAPBinding, error) {
+	d.mu.RLock()
+	baseDN := d.baseDN
+	d.mu.RUnlock()
+
+	if baseDN == "" {
+		var err error
+		baseDN, _, err = ResolveOrCreateBaseDN("axonwall.local")
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve LDAP base DN: %w", err)
+		}
+		d.mu.Lock()
+		d.baseDN = baseDN
+		d.mu.Unlock()
+	}
+
+	_ = os.MkdirAll(LDAPPluginClientsDir, 0755)
+	_ = os.MkdirAll(LDAPPluginSecretsDir, 0700)
+
+	// Ensure ou=services,<baseDN> exists
+	ouLdif := fmt.Sprintf("dn: ou=services,%s\nobjectClass: top\nobjectClass: organizationalUnit\nou: services\n", baseDN)
+	ouCmd := exec.Command("ldapadd", "-c", "-Y", "EXTERNAL", "-H", "ldapi:///")
+	ouCmd.Stdin = strings.NewReader(ouLdif)
+	_ = ouCmd.Run()
+
+	svcCN := spec.ServiceAccountCN
+	if svcCN == "" {
+		svcCN = "svc-" + pluginID
+	}
+	svcDN := fmt.Sprintf("cn=%s,ou=services,%s", svcCN, baseDN)
+
+	secretFile := filepath.Join(LDAPPluginSecretsDir, pluginID+".pw")
+	secret, err := ensureRandomSecretFile(secretFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate plugin LDAP secret: %w", err)
+	}
+
+	sshaHash, err := HashSSHA(secret)
+	if err != nil {
+		return nil, fmt.Errorf("failed to hash plugin LDAP secret: %w", err)
+	}
+
+	// Ensure service account exists
+	addLdif := fmt.Sprintf(`dn: %s
+objectClass: top
+objectClass: simpleSecurityObject
+objectClass: organizationalRole
+cn: %s
+description: Axonwall Dedicated LDAP Service Account for %s
+userPassword: %s
+`, svcDN, svcCN, pluginID, sshaHash)
+	cmd := exec.Command("ldapadd", "-c", "-Y", "EXTERNAL", "-H", "ldapi:///")
+	cmd.Stdin = strings.NewReader(addLdif)
+	out, addErr := cmd.CombinedOutput()
+	if addErr != nil && strings.Contains(string(out), "Already exists") {
+		modLdif := fmt.Sprintf("dn: %s\nchangetype: modify\nreplace: userPassword\nuserPassword: %s\n", svcDN, sshaHash)
+		mCmd := exec.Command("ldapmodify", "-Y", "EXTERNAL", "-H", "ldapi:///")
+		mCmd.Stdin = strings.NewReader(modLdif)
+		_ = mCmd.Run()
+	}
+
+	roleGroups := make(map[string][]string)
+	if spec.InheritApplianceRoleGroups {
+		roleGroups["admin"] = append(roleGroups["admin"], "axonwall-admin")
+		roleGroups["operator"] = append(roleGroups["operator"], "axonwall-operator")
+		roleGroups["readonly"] = append(roleGroups["readonly"], "axonwall-readonly")
+	}
+
+	// Ensure groups exist
+	for _, g := range spec.Groups {
+		if g.CN != "" {
+			_, _ = d.EnsureLDAPGroupExists(g.CN, g.GIDNumber)
+			if g.Role != "" {
+				roleGroups[g.Role] = append(roleGroups[g.Role], g.CN)
+			}
+		}
+	}
+
+	binding := &PluginLDAPBinding{
+		PluginID:          pluginID,
+		Enabled:           true,
+		URL:               "ldap://127.0.0.1:389",
+		BaseDN:            baseDN,
+		BindDN:            svcDN,
+		BindPassword:      secret,
+		UserSearchBase:    "ou=users," + baseDN,
+		UserSearchFilter:  "(uid={username})",
+		GroupSearchBase:   "ou=groups," + baseDN,
+		GroupSearchFilter: "(|(memberUid={username})(member={userDn}))",
+		RoleGroups:        roleGroups,
+		UpdatedAt:         time.Now().UTC().Format(time.RFC3339),
+	}
+
+	// Write /etc/axonwall/ldap-plugins/<pluginId>.json
+	jsonPath := filepath.Join(LDAPPluginClientsDir, pluginID+".json")
+	jsonData, _ := json.MarshalIndent(binding, "", "  ")
+	_ = os.WriteFile(jsonPath, append(jsonData, '\n'), 0640)
+
+	// Write /etc/axonwall/ldap-plugins/<pluginId>.env
+	envPrefix := spec.EnvPrefix
+	if envPrefix == "" {
+		envPrefix = strings.ToUpper(strings.ReplaceAll(pluginID, "-", "_")) + "_LDAP_"
+	}
+	var envBuf strings.Builder
+	envBuf.WriteString(fmt.Sprintf("# Managed by Axonwall Identity Engine for %s\n", pluginID))
+	envBuf.WriteString(fmt.Sprintf("%sENABLED=true\n", envPrefix))
+	envBuf.WriteString(fmt.Sprintf("%sURL=ldap://127.0.0.1:389\n", envPrefix))
+	envBuf.WriteString(fmt.Sprintf("%sBASE_DN=%s\n", envPrefix, baseDN))
+	envBuf.WriteString(fmt.Sprintf("%sBIND_DN=%s\n", envPrefix, svcDN))
+	envBuf.WriteString(fmt.Sprintf("%sBIND_PASSWORD=%s\n", envPrefix, secret))
+	envBuf.WriteString(fmt.Sprintf("%sUSER_SEARCH_BASE=ou=users,%s\n", envPrefix, baseDN))
+	envBuf.WriteString(fmt.Sprintf("%sUSER_SEARCH_FILTER=(uid={username})\n", envPrefix))
+	envBuf.WriteString(fmt.Sprintf("%sGROUP_SEARCH_BASE=ou=groups,%s\n", envPrefix, baseDN))
+	envBuf.WriteString(fmt.Sprintf("%sADMIN_GROUPS=%s\n", envPrefix, strings.Join(roleGroups["admin"], ",")))
+	envBuf.WriteString(fmt.Sprintf("%sOPERATOR_GROUPS=%s\n", envPrefix, strings.Join(roleGroups["operator"], ",")))
+	envBuf.WriteString(fmt.Sprintf("%sREADONLY_GROUPS=%s\n", envPrefix, strings.Join(roleGroups["readonly"], ",")))
+
+	envPath := filepath.Join(LDAPPluginClientsDir, pluginID+".env")
+	_ = os.WriteFile(envPath, []byte(envBuf.String()), 0640)
+
+	// Also ensure per-plugin destination config dir exists and has copy if standard
+	if pluginID == "eluvix" {
+		_ = os.MkdirAll("/etc/axonwall/eluvix", 0755)
+		_ = os.WriteFile("/etc/axonwall/eluvix/ldap.json", append(jsonData, '\n'), 0640)
+	}
+	if pluginID == "vigilant-octo-waffle" {
+		_ = os.MkdirAll("/etc/axonwall/vow", 0755)
+		_ = os.WriteFile("/etc/axonwall/vow/ldap.json", append(jsonData, '\n'), 0640)
+	}
+	if pluginID == "core-vigilante" || pluginID == "vigilante" {
+		_ = os.WriteFile(filepath.Join(LDAPPluginClientsDir, "vigilante.json"), append(jsonData, '\n'), 0640)
+		_ = os.WriteFile(filepath.Join(LDAPPluginClientsDir, "vigilante.env"), []byte(envBuf.String()), 0640)
+		_ = os.WriteFile(filepath.Join(LDAPPluginClientsDir, "core-vigilante.json"), append(jsonData, '\n'), 0640)
+		_ = os.WriteFile(filepath.Join(LDAPPluginClientsDir, "core-vigilante.env"), []byte(envBuf.String()), 0640)
+		_ = os.MkdirAll("/etc/axonwall/vigilante", 0755)
+		_ = os.WriteFile("/etc/axonwall/vigilante/ldap.json", append(jsonData, '\n'), 0640)
+		_ = os.MkdirAll("/var/lib/axonwall/vigilante", 0755)
+		_ = os.WriteFile("/var/lib/axonwall/vigilante/ldap.json", append(jsonData, '\n'), 0640)
+	}
+
+	return binding, nil
+}
+
+// EnsureAllDefaultPluginLDAPIntegrations provisions OpenLDAP service accounts, groups,
+// and binding files for core-vigilante and all extension plugins with EnabledByDefault.
+func (d *DirectoryManager) EnsureAllDefaultPluginLDAPIntegrations() {
+	if _, err := d.EnsurePluginLDAPIntegration("core-vigilante", GetCoreVigilanteLDAPSpec()); err != nil {
+		log.Printf("[Directory] Warning provisioning core-vigilante LDAP integration: %v", err)
+	}
+	for _, def := range GetExtensionPluginDefinitions() {
+		if def.LdapIntegration != nil && def.LdapIntegration.EnabledByDefault {
+			if _, err := d.EnsurePluginLDAPIntegration(def.ID, *def.LdapIntegration); err != nil {
+				log.Printf("[Directory] Warning provisioning %s LDAP integration: %v", def.ID, err)
+			}
+		}
+	}
+}
+
+// GetPluginLDAPBinding reads the persisted plugin LDAP binding configuration.
+func (d *DirectoryManager) GetPluginLDAPBinding(pluginID string) (*PluginLDAPBinding, error) {
+	jsonPath := filepath.Join(LDAPPluginClientsDir, pluginID+".json")
+	data, err := os.ReadFile(jsonPath)
+	if err != nil {
+		return nil, err
+	}
+	var binding PluginLDAPBinding
+	if err := json.Unmarshal(data, &binding); err != nil {
+		return nil, err
+	}
+	return &binding, nil
 }

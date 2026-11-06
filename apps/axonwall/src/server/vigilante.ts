@@ -1,15 +1,45 @@
 'use server';
 
+import net from 'node:net';
 import {
   type VigilanteConfig,
   type VigilanteModuleConfig,
   VigilanteConfigSchema,
   VigilanteModuleConfigSchema,
 } from '@axonwall/lib/schemas';
+import { enablePluginWithDependencies } from '@axonwall/lib/plugins';
 import { getCurrentDesiredState, applyDesiredState } from './agent';
 import { callAgentApi } from './agent-client';
 import { getSession } from './auth';
 import { assertActionPermitted } from './auth-guard';
+
+function validateIpOrCidr(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    throw new Error('Invalid IP or CIDR address');
+  }
+  const parts = trimmed.split('/');
+  if (parts.length > 2) {
+    throw new Error('Invalid IP or CIDR address');
+  }
+  const ipPart = parts[0] || '';
+  const family = net.isIP(ipPart);
+  if (family === 0) {
+    throw new Error('Invalid IP or CIDR address');
+  }
+  if (parts.length === 2) {
+    const prefixStr = parts[1] || '';
+    if (!/^\d+$/.test(prefixStr)) {
+      throw new Error('Invalid CIDR prefix length');
+    }
+    const prefix = Number(prefixStr);
+    const maxPrefix = family === 4 ? 32 : 128;
+    if (prefix < 0 || prefix > maxPrefix) {
+      throw new Error('Invalid CIDR prefix length');
+    }
+  }
+  return trimmed;
+}
 
 export interface SoarBlockedIP {
   ip: string;
@@ -95,7 +125,7 @@ export async function saveVigilanteConfigAction(
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
-  const state = await getCurrentDesiredState();
+  let state = await getCurrentDesiredState();
   const current = state.vigilante ?? VigilanteConfigSchema.parse({ enabled: true });
 
   const updated: VigilanteConfig = {
@@ -104,16 +134,20 @@ export async function saveVigilanteConfigAction(
   };
 
   state.vigilante = updated;
-  if (!state.capabilities) {
+  if (updated.enabled) {
+    const depRes = enablePluginWithDependencies('core-vigilante', state);
+    state = depRes.state;
+    state.vigilante = updated;
+  } else if (!state.capabilities) {
     state.capabilities = {
       firewallEnabled: true,
       nasEnabled: false,
       k3sEnabled: false,
       virtEnabled: false,
-      vigilanteEnabled: updated.enabled,
+      vigilanteEnabled: false,
     };
   } else {
-    state.capabilities.vigilanteEnabled = updated.enabled;
+    state.capabilities.vigilanteEnabled = false;
   }
 
   const result = await applyDesiredState(state);
@@ -129,11 +163,12 @@ export async function soarBlockIPAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'operator');
+  const validIp = validateIpOrCidr(ip);
 
   const res = await callAgentApi<{ success: boolean; message: string }>(
     '/v1/vigilante/soar/block-ip',
     'POST',
-    { ip, timeoutSec }
+    { ip: validIp, timeoutSec }
   );
 
   return res ?? { success: false, message: 'Failed to contact agent daemon' };
@@ -144,11 +179,12 @@ export async function soarUnblockIPAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'operator');
+  const validIp = validateIpOrCidr(ip);
 
   const res = await callAgentApi<{ success: boolean; message: string }>(
     '/v1/vigilante/soar/unblock-ip',
     'POST',
-    { ip }
+    { ip: validIp }
   );
 
   return res ?? { success: false, message: 'Failed to contact agent daemon' };
@@ -229,16 +265,20 @@ export async function toggleSecurityModuleAction(
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
-  const state = await getCurrentDesiredState();
+  let state = await getCurrentDesiredState();
   if (!state.vigilante) {
     state.vigilante = VigilanteConfigSchema.parse({ enabled: true });
   }
+  if (enabled || state.vigilante.enabled) {
+    const depRes = enablePluginWithDependencies('core-vigilante', state);
+    state = depRes.state;
+  }
 
-  const existingIndex = state.vigilante.modules.findIndex((m) => m.id === moduleId);
+  const existingIndex = state.vigilante!.modules.findIndex((m) => m.id === moduleId);
   if (existingIndex >= 0) {
-    state.vigilante.modules[existingIndex].enabled = enabled;
+    state.vigilante!.modules[existingIndex].enabled = enabled;
   } else {
-    state.vigilante.modules.push(
+    state.vigilante!.modules.push(
       VigilanteModuleConfigSchema.parse({
         id: moduleId as any,
         enabled,

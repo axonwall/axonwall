@@ -17,6 +17,7 @@ import {
 } from '@axonwall/lib/mcp';
 import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
 import { compileNftables } from '@axonwall/lib/compile/nft';
+import { serializeDesiredStateToYamlFiles } from '@axonwall/lib/yaml';
 import { hasMcpScope } from './authz.js';
 import { recordMcpAuditEntry, queryMcpAuditEntries } from './audit.js';
 
@@ -127,7 +128,6 @@ function loadLocalDesiredState(): DesiredState | null {
         const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
         const parsed = DesiredStateSchema.safeParse(raw);
         if (parsed.success) return parsed.data;
-        return raw as DesiredState;
       }
     } catch {
       // continue
@@ -619,6 +619,17 @@ export async function handleMcpReadResource(
       throw new Error(`Unknown MCP resource URI: ${uri}`);
   }
 
+  recordMcpAuditEntry({
+    keyId: env.key.id,
+    keyName: env.key.name,
+    agentType: env.key.agentType,
+    clientIp: env.clientIp,
+    toolName: `resource:${uri}`,
+    requiredScope: 'mcp:telemetry:read',
+    decision: 'allowed',
+    paramsSummary: { uri },
+  });
+
   return {
     contents: [
       {
@@ -858,24 +869,11 @@ export async function handleMcpCallTool(
         keyName: env.key.name,
       });
 
-      if (!daemonRes.ok && daemonRes.status !== 503) {
+      if (!daemonRes.ok || !daemonRes.data?.lease?.id) {
         return deny('mcp:traffic:blackhole', daemonRes.data?.error || 'Daemon rejected blackhole request', req.audit);
       }
 
-      const lease = daemonRes.ok
-        ? daemonRes.data.lease
-        : {
-            id: `mcp_lease_${crypto.randomBytes(6).toString('hex')}`,
-            kind: 'blackhole',
-            createdAt: new Date().toISOString(),
-            expiresAt: new Date(Date.now() + boundedTtl * 1000).toISOString(),
-            ttlSeconds: boundedTtl,
-            createdByKeyId: env.key.id,
-            createdByKeyName: env.key.name,
-            targetSummary: `Blackhole ${targetCheck.normalizedTarget} (${req.mode}, ${req.direction})`,
-            parameters: { ...req, target: targetCheck.normalizedTarget, ttlSeconds: boundedTtl },
-            audit: req.audit,
-          };
+      const lease = daemonRes.data.lease;
 
       let fleetPropagatedCount = 0;
       if (req.propagateToFleet && env.onFleetBroadcastBlock && targetCheck.normalizedTarget) {
@@ -962,24 +960,11 @@ export async function handleMcpCallTool(
         keyName: env.key.name,
       });
 
-      if (!daemonRes.ok && daemonRes.status !== 503) {
+      if (!daemonRes.ok || !daemonRes.data?.lease?.id) {
         return deny('mcp:traffic:shape', daemonRes.data?.error || 'Daemon rejected traffic shaping request', req.audit);
       }
 
-      const lease = daemonRes.ok
-        ? daemonRes.data.lease
-        : {
-            id: `mcp_lease_${crypto.randomBytes(6).toString('hex')}`,
-            kind: 'shape',
-            createdAt: new Date().toISOString(),
-            expiresAt: new Date(Date.now() + boundedTtl * 1000).toISOString(),
-            ttlSeconds: boundedTtl,
-            createdByKeyId: env.key.id,
-            createdByKeyName: env.key.name,
-            targetSummary: `Throttle ${targetCheck.normalizedTarget} to ${req.rateKbps} kbps`,
-            parameters: { ...req, target: targetCheck.normalizedTarget, ttlSeconds: boundedTtl },
-            audit: req.audit,
-          };
+      const lease = daemonRes.data.lease;
 
       const auditEntry = recordMcpAuditEntry({
         keyId: env.key.id,
@@ -1034,12 +1019,24 @@ export async function handleMcpCallTool(
         return deny('mcp:traffic:redirect', sourceCheck.reason || 'Source rejected by safety guard', req.audit);
       }
 
+      if (req.originalDstIp) {
+        const origDstCheck = validateMcpTarget(req.originalDstIp, ctx, { port: req.originalDstPort });
+        if (!origDstCheck.valid) {
+          return deny('mcp:traffic:redirect', origDstCheck.reason || 'originalDstIp rejected by safety guard', req.audit);
+        }
+      }
+
       const destCheck = validateRedirectTargetAllowlist(
         req.targetDestination,
         env.key.policyLimits.allowedRedirectTargets
       );
       if (!destCheck.valid) {
         return deny('mcp:traffic:redirect', destCheck.reason || 'Redirect destination not in allowlist', req.audit);
+      }
+      const rawRedirectHost = (destCheck.normalizedTarget || req.targetDestination).replace(/^\[([^\]]+)\](?::\d+)?$/, '$1').replace(/:\d+$/, '');
+      const redirectSafetyCheck = validateMcpTarget(rawRedirectHost, ctx);
+      if (!redirectSafetyCheck.valid) {
+        return deny('mcp:traffic:redirect', redirectSafetyCheck.reason || 'Redirect target rejected by safety guard', req.audit);
       }
 
       const boundedTtl = Math.min(req.ttlSeconds, env.key.policyLimits.maxTtlSeconds);
@@ -1056,24 +1053,11 @@ export async function handleMcpCallTool(
         keyName: env.key.name,
       });
 
-      if (!daemonRes.ok && daemonRes.status !== 503) {
+      if (!daemonRes.ok || !daemonRes.data?.lease?.id) {
         return deny('mcp:traffic:redirect', daemonRes.data?.error || 'Daemon rejected redirect request', req.audit);
       }
 
-      const lease = daemonRes.ok
-        ? daemonRes.data.lease
-        : {
-            id: `mcp_lease_${crypto.randomBytes(6).toString('hex')}`,
-            kind: 'redirect',
-            createdAt: new Date().toISOString(),
-            expiresAt: new Date(Date.now() + boundedTtl * 1000).toISOString(),
-            ttlSeconds: boundedTtl,
-            createdByKeyId: env.key.id,
-            createdByKeyName: env.key.name,
-            targetSummary: `Redirect ${sourceCheck.normalizedTarget} -> ${destCheck.normalizedTarget} (${req.redirectType})`,
-            parameters: { ...req, source: sourceCheck.normalizedTarget, ttlSeconds: boundedTtl },
-            audit: req.audit,
-          };
+      const lease = daemonRes.data.lease;
 
       const auditEntry = recordMcpAuditEntry({
         keyId: env.key.id,
@@ -1113,36 +1097,66 @@ export async function handleMcpCallTool(
       const scopeErr = requireScope('mcp:traffic:redirect', req.audit);
       if (scopeErr) return scopeErr;
 
-      if (req.domain.endsWith('.axonwall.local') || req.domain === 'localhost') {
+      const { ctx, activeLeasesCount } = await buildGuardContext(env.key, env.clientIp);
+      if (activeLeasesCount >= env.key.policyLimits.maxActiveLeases) {
+        return deny(
+          'mcp:traffic:redirect',
+          `Maximum active tactical leases (${env.key.policyLimits.maxActiveLeases}) reached for key '${env.key.name}'`,
+          req.audit
+        );
+      }
+
+      const normDomain = req.domain.trim().toLowerCase().replace(/\.+$/, '');
+      const localState = loadLocalDesiredState();
+      const sysDomain = localState?.system?.domain?.trim().toLowerCase().replace(/\.+$/, '');
+      if (
+        normDomain === 'localhost' ||
+        normDomain.endsWith('.localhost') ||
+        normDomain === 'axonwall.local' ||
+        normDomain.endsWith('.axonwall.local') ||
+        normDomain === 'home.arpa' ||
+        normDomain.endsWith('.home.arpa') ||
+        (sysDomain && (normDomain === sysDomain || normDomain.endsWith(`.${sysDomain}`)))
+      ) {
         return deny('mcp:traffic:redirect', `Cannot sinkhole internal appliance domain '${req.domain}'`, req.audit);
+      }
+
+      const cleanSinkholeIp = req.sinkholeIp.trim();
+      const isNullSinkhole =
+        cleanSinkholeIp === '0.0.0.0' || cleanSinkholeIp === '::' || cleanSinkholeIp === '127.0.0.1';
+      if (!isNullSinkhole) {
+        const allowCheck = validateRedirectTargetAllowlist(
+          cleanSinkholeIp,
+          env.key.policyLimits.allowedRedirectTargets
+        );
+        if (!allowCheck.valid) {
+          return deny(
+            'mcp:traffic:redirect',
+            allowCheck.reason || `Custom sinkholeIp '${cleanSinkholeIp}' must be in allowedRedirectTargets`,
+            req.audit
+          );
+        }
+        const targetCheck = validateMcpTarget(cleanSinkholeIp, ctx);
+        if (!targetCheck.valid) {
+          return deny('mcp:traffic:redirect', targetCheck.reason || 'Sinkhole IP rejected by safety guard', req.audit);
+        }
       }
 
       const boundedTtl = Math.min(req.ttlSeconds, env.key.policyLimits.maxTtlSeconds);
       const daemonRes = await callAxonwalldApi('POST', '/v1/mcp/sinkhole-dns', {
         ...req,
+        domain: normDomain,
+        sinkholeIp: cleanSinkholeIp,
         ttlSeconds: boundedTtl,
         keyId: env.key.id,
         keyName: env.key.name,
       });
 
-      if (!daemonRes.ok && daemonRes.status !== 503) {
+      if (!daemonRes.ok || !daemonRes.data?.lease?.id) {
         return deny('mcp:traffic:redirect', daemonRes.data?.error || 'Daemon rejected DNS sinkhole request', req.audit);
       }
 
-      const lease = daemonRes.ok
-        ? daemonRes.data.lease
-        : {
-            id: `mcp_lease_${crypto.randomBytes(6).toString('hex')}`,
-            kind: 'dns_sinkhole',
-            createdAt: new Date().toISOString(),
-            expiresAt: new Date(Date.now() + boundedTtl * 1000).toISOString(),
-            ttlSeconds: boundedTtl,
-            createdByKeyId: env.key.id,
-            createdByKeyName: env.key.name,
-            targetSummary: `DNS Sinkhole ${req.domain} -> ${req.sinkholeIp}`,
-            parameters: { ...req, ttlSeconds: boundedTtl },
-            audit: req.audit,
-          };
+      const lease = daemonRes.data.lease;
 
       const auditEntry = recordMcpAuditEntry({
         keyId: env.key.id,
@@ -1153,8 +1167,8 @@ export async function handleMcpCallTool(
         requiredScope: 'mcp:traffic:redirect',
         decision: 'allowed',
         paramsSummary: {
-          domain: req.domain,
-          sinkholeIp: req.sinkholeIp,
+          domain: normDomain,
+          sinkholeIp: cleanSinkholeIp,
           ttlSeconds: boundedTtl,
         },
         auditMetadata: req.audit,
@@ -1187,7 +1201,29 @@ export async function handleMcpCallTool(
         return deny('mcp:traffic:*', 'leaseId is required');
       }
 
+      const leasesRes = await callAxonwalldApi<{ leases?: Array<{ id?: string; kind?: string }> }>('GET', '/v1/mcp/leases');
+      if (leasesRes.ok && Array.isArray(leasesRes.data?.leases)) {
+        const targetLease = leasesRes.data.leases.find((l) => l.id === leaseId);
+        if (targetLease?.kind && !hasMcpScope(env.key, 'mcp:firewall:write')) {
+          const requiredForKind =
+            targetLease.kind === 'blackhole'
+              ? 'mcp:traffic:blackhole'
+              : targetLease.kind === 'shape'
+                ? 'mcp:traffic:shape'
+                : targetLease.kind === 'redirect' || targetLease.kind === 'dns_sinkhole'
+                  ? 'mcp:traffic:redirect'
+                  : null;
+          if (requiredForKind && !hasMcpScope(env.key, requiredForKind)) {
+            return deny(requiredForKind, `MCP key lacks required scope '${requiredForKind}' to revert ${targetLease.kind} lease '${leaseId}'`);
+          }
+        }
+      }
+
       const daemonRes = await callAxonwalldApi('POST', '/v1/mcp/revert', { leaseId });
+      if (!daemonRes.ok) {
+        return deny('mcp:traffic:*', daemonRes.data?.error || `Failed to revert lease '${leaseId}'`);
+      }
+
       recordMcpAuditEntry({
         keyId: env.key.id,
         keyName: env.key.name,
@@ -1205,7 +1241,7 @@ export async function handleMcpCallTool(
           {
             type: 'text',
             text: JSON.stringify(
-              daemonRes.ok ? daemonRes.data : { success: true, leaseId, note: daemonRes.data?.error },
+              daemonRes.data,
               null,
               2
             ),
@@ -1215,24 +1251,27 @@ export async function handleMcpCallTool(
     }
 
     case 'mcp_emergency_clear_all': {
-      const hasAnyWriteScope =
-        hasMcpScope(env.key, 'mcp:traffic:blackhole') ||
-        hasMcpScope(env.key, 'mcp:traffic:shape') ||
-        hasMcpScope(env.key, 'mcp:traffic:redirect') ||
-        hasMcpScope(env.key, 'mcp:firewall:write');
-      if (!hasAnyWriteScope) {
-        return deny('mcp:traffic:*', 'MCP key lacks any traffic control write scope to flush leases');
+      if (!hasMcpScope(env.key, 'mcp:firewall:apply')) {
+        return deny('mcp:firewall:apply', "Authorization denied: 'mcp_emergency_clear_all' requires scope 'mcp:firewall:apply'");
       }
 
       const reason = typeof args.reason === 'string' ? args.reason.trim() : 'Emergency flush via MCP';
       const daemonRes = await callAxonwalldApi('POST', '/v1/mcp/flush', {});
+      // B-H5: a daemon failure here must deny, not report success with
+      // clearedCount 0 while every tactical lease is still active.
+      if (!daemonRes.ok) {
+        return deny(
+          'mcp:firewall:apply',
+          daemonRes.data?.error || 'Daemon unavailable: emergency clear-all was not applied; tactical leases are still active'
+        );
+      }
       recordMcpAuditEntry({
         keyId: env.key.id,
         keyName: env.key.name,
         agentType: env.key.agentType,
         clientIp: env.clientIp,
         toolName,
-        requiredScope: 'mcp:traffic:*',
+        requiredScope: 'mcp:firewall:apply',
         decision: 'allowed',
         paramsSummary: { reason },
       });
@@ -1244,7 +1283,7 @@ export async function handleMcpCallTool(
             text: JSON.stringify(
               {
                 success: true,
-                clearedCount: daemonRes.ok ? daemonRes.data?.clearedCount ?? 0 : 0,
+                clearedCount: daemonRes.data?.clearedCount ?? 0,
                 reason,
               },
               null,
@@ -1270,52 +1309,223 @@ export async function handleMcpCallTool(
         if (applyErr) return applyErr;
       }
 
-      const { ctx } = await buildGuardContext(env.key, env.clientIp);
-      if (req.rule.action === 'block' || req.rule.action === 'reject') {
-        if (req.rule.source && req.rule.source !== 'any' && !req.rule.source.startsWith('$')) {
-          const srcCheck = validateMcpTarget(req.rule.source, ctx);
-          if (!srcCheck.valid) {
-            return deny('mcp:firewall:write', `Rule source rejected by guard: ${srcCheck.reason}`, req.audit);
-          }
-        }
-        if (req.rule.destinationPort && /^\d+$/.test(req.rule.destinationPort)) {
-          const portNum = Number(req.rule.destinationPort);
-          if ((ctx.antiLockoutPorts ?? [2966, 22, 9876]).includes(portNum)) {
-            return deny(
-              'mcp:firewall:write',
-              `Blocking anti-lockout port ${portNum} is prohibited`,
-              req.audit
-            );
-          }
-        }
-      }
-
       const state = loadLocalDesiredState();
       if (!state) {
         return deny('mcp:firewall:write', 'DesiredState file (/etc/axonwall/state.json) not found on appliance', req.audit);
       }
 
-      state.rules.push(req.rule);
-      try {
-        fs.writeFileSync('/etc/axonwall/state.json', JSON.stringify(state, null, 2), { mode: 0o600 });
-      } catch {
-        // Fallback if /etc/axonwall not writable in dev
+      const { ctx } = await buildGuardContext(env.key, env.clientIp);
+      const checkEndpoint = (endpointVal: string | undefined, label: 'source' | 'destination', disallowWildcard: boolean): string | null => {
+        if (!endpointVal || endpointVal === 'any') {
+          if (disallowWildcard) {
+            return `Wildcard '${endpointVal || 'any'}' ${label} on ${req.rule.action} rule exceeds blast-radius policy and is prohibited via MCP`;
+          }
+          return null;
+        }
+        if (endpointVal === 'self' || endpointVal === 'wan_ip') {
+          if (req.rule.action === 'block' || req.rule.action === 'reject') {
+            return `Targeting appliance endpoint '${endpointVal}' in ${label} on ${req.rule.action} rule is prohibited by anti-lockout guard`;
+          }
+          return null;
+        }
+        if (endpointVal === 'lan_net') {
+          if (req.rule.action === 'block' || req.rule.action === 'reject') {
+            return `Targeting entire '${endpointVal}' in ${label} on ${req.rule.action} rule is prohibited by anti-lockout guard`;
+          }
+          return null;
+        }
+        if (endpointVal.startsWith('$')) {
+          const aliasName = endpointVal.slice(1);
+          const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName);
+          if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
+            return `Referenced alias '${endpointVal}' in ${label} does not exist or has no entries`;
+          }
+          for (const entry of aliasObj.entries) {
+            if (req.rule.action === 'block' || req.rule.action === 'reject') {
+              const entryCheck = validateMcpTarget(entry, ctx);
+              if (!entryCheck.valid) {
+                return `Alias '${endpointVal}' entry '${entry}' in ${label} rejected by guard: ${entryCheck.reason}`;
+              }
+            }
+          }
+          return null;
+        }
+        if (req.rule.action === 'block' || req.rule.action === 'reject') {
+          const directCheck = validateMcpTarget(endpointVal, ctx);
+          if (!directCheck.valid) {
+            return `Rule ${label} rejected by guard: ${directCheck.reason}`;
+          }
+        }
+        return null;
+      };
+
+      const isBlockOrReject = req.rule.action === 'block' || req.rule.action === 'reject';
+      if (!isBlockOrReject) {
+        const srcErr = checkEndpoint(req.rule.source, 'source', false);
+        if (srcErr) return deny('mcp:firewall:write', srcErr, req.audit);
+        const dstErr = checkEndpoint(req.rule.destination, 'destination', false);
+        if (dstErr) return deny('mcp:firewall:write', dstErr, req.audit);
+        const ruleIface = (req.rule.interface || 'any').toLowerCase();
+        const isWanOrAny = ruleIface === 'wan' || ruleIface === 'any';
+        const rawPassDport = (req.rule.destinationPort || '').trim();
+        if (
+          isWanOrAny &&
+          (!req.rule.source || req.rule.source === 'any') &&
+          (!req.rule.destination || req.rule.destination === 'any' || req.rule.destination === 'self' || req.rule.destination === 'wan_ip') &&
+          (!rawPassDport || rawPassDport === 'any')
+        ) {
+          return deny(
+            'mcp:firewall:write',
+            `Unscoped wildcard pass rule on '${ruleIface}' is prohibited via MCP`,
+            req.audit,
+          );
+        }
       }
+
+      if (isBlockOrReject) {
+        const srcErr = checkEndpoint(req.rule.source, 'source', true);
+        if (srcErr) return deny('mcp:firewall:write', srcErr, req.audit);
+        if (req.rule.destination && req.rule.destination !== 'any') {
+          const dstErr = checkEndpoint(req.rule.destination, 'destination', false);
+          if (dstErr) return deny('mcp:firewall:write', dstErr, req.audit);
+        }
+
+        const protectedTcpPorts = ctx.antiLockoutPorts ?? [2966, 22, 9876];
+        const protectedUdpPorts = [53, 67, 68, 51820];
+        const rawDport = (req.rule.destinationPort || '').trim();
+        const affectsTcp =
+          req.rule.protocol === 'any' || req.rule.protocol === 'tcp' || req.rule.protocol === 'tcp_udp';
+        const affectsUdp =
+          req.rule.protocol === 'any' || req.rule.protocol === 'udp' || req.rule.protocol === 'tcp_udp';
+        const protectedPorts = Array.from(
+          new Set([
+            ...(affectsTcp ? protectedTcpPorts : []),
+            ...(affectsUdp ? protectedUdpPorts : []),
+          ])
+        );
+
+        if ((affectsTcp || affectsUdp) && (!rawDport || rawDport === 'any')) {
+          return deny(
+            'mcp:firewall:write',
+            `Wildcard/empty destinationPort on ${req.rule.action} rule covers protected ports (${protectedPorts.join(', ')})`,
+            req.audit,
+          );
+        }
+        const validatePortToken = (part: string): string | null => {
+          if (/^\d+$/.test(part)) {
+            const portNum = Number(part);
+            if (portNum < 1 || portNum > 65535) {
+              return `Invalid destinationPort '${part}'`;
+            }
+            if (protectedPorts.includes(portNum)) {
+              return `Blocking protected port ${portNum} is prohibited`;
+            }
+            return null;
+          }
+          const rangeMatch = part.match(/^(\d+)\s*[-:]\s*(\d+)$/);
+          if (rangeMatch) {
+            const start = Math.min(Number(rangeMatch[1]), Number(rangeMatch[2]));
+            const end = Math.max(Number(rangeMatch[1]), Number(rangeMatch[2]));
+            if (start < 1 || end > 65535) {
+              return `Invalid port range '${part}'`;
+            }
+            const hit = protectedPorts.find((p) => p >= start && p <= end);
+            if (hit !== undefined) {
+              return `Port range ${part} overlaps protected port ${hit}`;
+            }
+            return null;
+          }
+          return `Invalid or unresolvable destinationPort token '${part}'`;
+        };
+        if (rawDport && rawDport !== 'any') {
+          if (rawDport.startsWith('$')) {
+            const aliasName = rawDport.slice(1);
+            const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName && a.type === 'port');
+            if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
+              return deny(
+                'mcp:firewall:write',
+                `Referenced port alias '${rawDport}' in destinationPort does not exist or has no entries`,
+                req.audit,
+              );
+            }
+            for (const entry of aliasObj.entries) {
+              const portErr = validatePortToken(entry.trim());
+              if (portErr) return deny('mcp:firewall:write', portErr, req.audit);
+            }
+          } else {
+            for (const part of rawDport.split(',').map((s) => s.trim()).filter(Boolean)) {
+              const portErr = validatePortToken(part);
+              if (portErr) return deny('mcp:firewall:write', portErr, req.audit);
+            }
+          }
+        }
+      }
+
+      const previousRules = [...state.rules];
+      if (isBlockOrReject) {
+        const firstPassIdx = state.rules.findIndex((r) => r.action === 'pass');
+        if (firstPassIdx !== -1) {
+          state.rules.splice(firstPassIdx, 0, req.rule);
+        } else {
+          state.rules.push(req.rule);
+        }
+      } else {
+        state.rules.push(req.rule);
+      }
+
+      const persistDesiredState = (targetState: DesiredState) => {
+        try {
+          fs.writeFileSync('/etc/axonwall/state.json', JSON.stringify(targetState, null, 2), { mode: 0o600 });
+        } catch {
+          // Fallback if /etc/axonwall not writable in dev
+        }
+        try {
+          fs.writeFileSync('/var/lib/axonwall/state.json', JSON.stringify(targetState, null, 2), { mode: 0o600 });
+        } catch {}
+        try {
+          const yamlFiles = serializeDesiredStateToYamlFiles(targetState);
+          for (const dir of ['/etc/axonwall', '/var/lib/axonwall/etc-axonwall']) {
+            if (fs.existsSync(dir)) {
+              for (const [fn, content] of Object.entries(yamlFiles)) {
+                fs.writeFileSync(`${dir}/${fn}`, content, { mode: 0o660 });
+              }
+            }
+          }
+        } catch {}
+      };
+
+      persistDesiredState(state);
 
       let applyStatus = 'staged_only';
       if (req.applyImmediately) {
         const compiled = compileNftables(state);
+        const hashInput = JSON.stringify({
+          nftScript: compiled.nftScript,
+          files: [...compiled.files]
+            .sort((a, b) => a.path.localeCompare(b.path))
+            .map((f) => ({ path: f.path, content: f.content, fileMode: f.fileMode })),
+          reloadServices: [...compiled.reloadServices].sort(),
+        });
         const applyRes = await callAxonwalldApi('POST', '/v1/apply', {
-          jobId: `mcp_apply_${Date.now()}`,
-          bundleHash: crypto.createHash('sha256').update(compiled.nftScript).digest('hex'),
-          nftablesRuleset: compiled.nftScript,
+          nftScript: compiled.nftScript,
+          confirmTimeoutSeconds: req.confirmTimeoutSeconds,
           files: compiled.files,
+          jobId: `mcp_apply_${Date.now()}`,
+          bundleHash: crypto.createHash('sha256').update(hashInput).digest('hex'),
+          nftablesRuleset: compiled.nftScript,
           reloadServices: compiled.reloadServices,
           commitConfirmTimeoutSec: req.confirmTimeoutSeconds,
         });
-        applyStatus = applyRes.ok
-          ? `applied_with_commit_confirm_${req.confirmTimeoutSeconds}s`
-          : `apply_error: ${applyRes.data?.error}`;
+        if (!applyRes.ok) {
+          state.rules = previousRules;
+          persistDesiredState(state);
+          return deny(
+            'mcp:firewall:apply',
+            applyRes.data?.error || 'Daemon rejected ruleset apply; rolled back staged rule',
+            req.audit,
+          );
+        }
+        applyStatus = `applied_with_commit_confirm_${req.confirmTimeoutSeconds}s`;
       }
 
       const auditEntry = recordMcpAuditEntry({

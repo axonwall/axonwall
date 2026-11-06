@@ -21,9 +21,12 @@ import (
 )
 
 const (
-	mcpStateFilePath       = "/var/lib/axonwall/mcp-tactical-state.json"
 	unboundMcpSinkholePath = "/etc/unbound/unbound.conf.d/mcp-sinkhole.conf"
 )
+
+// mcpStateFilePath is a var (not a const) so tests can redirect persisted
+// lease state into a temp dir; the production value is unchanged.
+var mcpStateFilePath = "/var/lib/axonwall/mcp-tactical-state.json"
 
 var safeIfaceRegex = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,15}$`)
 
@@ -122,17 +125,17 @@ type McpDnsSinkholeReq struct {
 
 // ConntrackFlow represents an active tracked connection in the Linux kernel.
 type ConntrackFlow struct {
-	Protocol  string `json:"protocol"`
-	State     string `json:"state,omitempty"`
-	SrcIP     string `json:"srcIp"`
-	DstIP     string `json:"dstIp"`
-	SrcPort   int    `json:"srcPort,omitempty"`
-	DstPort   int    `json:"dstPort,omitempty"`
-	Packets   uint64 `json:"packets"`
-	Bytes     uint64 `json:"bytes"`
-	Assured   bool   `json:"assured"`
-	Mark      string `json:"mark,omitempty"`
-	ReplyDst  string `json:"replyDst,omitempty"`
+	Protocol string `json:"protocol"`
+	State    string `json:"state,omitempty"`
+	SrcIP    string `json:"srcIp"`
+	DstIP    string `json:"dstIp"`
+	SrcPort  int    `json:"srcPort,omitempty"`
+	DstPort  int    `json:"dstPort,omitempty"`
+	Packets  uint64 `json:"packets"`
+	Bytes    uint64 `json:"bytes"`
+	Assured  bool   `json:"assured"`
+	Mark     string `json:"mark,omitempty"`
+	ReplyDst string `json:"replyDst,omitempty"`
 }
 
 // McpTrafficManager manages the isolated `table inet axonwall_mcp` ruleset, tactical `tc` classes,
@@ -140,15 +143,78 @@ type ConntrackFlow struct {
 type McpTrafficManager struct {
 	mu         sync.Mutex
 	leases     map[string]*McpTacticalLease
-	nextClass  int
 	stopTicker chan struct{}
+	// reservedClassIDs holds tc class / policy-routing table IDs that
+	// are allocated but not yet covered by a lease in m.leases: either
+	// allocated and still in kernel setup, or freed by a delete whose
+	// kernel cleanup has not finished yet. See allocClassIDLocked.
+	reservedClassIDs map[int]struct{}
+}
+
+// mcpClassIDRange is the shared pool for tc classes (shape) and
+// policy-routing tables (redirect). Both namespaces draw from it so
+// one allocator covers every kernel artifact keyed by ClassID.
+const (
+	mcpClassIDMin = 500
+	mcpClassIDMax = 9000
+)
+
+// allocClassIDLocked returns the lowest ID in the pool that is neither
+// held by a live lease nor reserved, and reserves it. Callers hold
+// m.mu. The reservation is what makes scan-based allocation safe
+// across the alloc-then-unlock-then-insert shape of Shape/Redirect:
+// without it, two concurrent creations could both scan the same free
+// ID before either inserted its lease. The reservation is released
+// when the lease is inserted (the leases map then covers the ID), or
+// after kernel cleanup when a lease is deleted, so a freed ID is
+// never recycled underneath a cleanup that deletes artifacts by ID.
+// A-L5: the old counter wrapped 9000 -> 500 without any in-use check,
+// so a new lease could reuse a live lease's ID and reverting either
+// one then deleted both leases' enforcement.
+func (m *McpTrafficManager) allocClassIDLocked() (int, error) {
+	used := make(map[int]struct{}, len(m.leases)+len(m.reservedClassIDs))
+	for _, l := range m.leases {
+		if l.ClassID != 0 {
+			used[l.ClassID] = struct{}{}
+		}
+	}
+	for id := range m.reservedClassIDs {
+		used[id] = struct{}{}
+	}
+	for id := mcpClassIDMin; id <= mcpClassIDMax; id++ {
+		if _, ok := used[id]; !ok {
+			if m.reservedClassIDs == nil {
+				m.reservedClassIDs = make(map[int]struct{})
+			}
+			m.reservedClassIDs[id] = struct{}{}
+			return id, nil
+		}
+	}
+	return 0, fmt.Errorf("no free MCP class/table ID in range %d-%d", mcpClassIDMin, mcpClassIDMax)
+}
+
+// reserveClassIDLocked marks id as reserved (no-op for 0, which means
+// "no kernel artifact"). Callers hold m.mu.
+func (m *McpTrafficManager) reserveClassIDLocked(id int) {
+	if id == 0 {
+		return
+	}
+	if m.reservedClassIDs == nil {
+		m.reservedClassIDs = make(map[int]struct{})
+	}
+	m.reservedClassIDs[id] = struct{}{}
+}
+
+// releaseClassIDLocked frees a reservation. Callers hold m.mu.
+func (m *McpTrafficManager) releaseClassIDLocked(id int) {
+	delete(m.reservedClassIDs, id)
 }
 
 func NewMcpTrafficManager() *McpTrafficManager {
 	mgr := &McpTrafficManager{
-		leases:     make(map[string]*McpTacticalLease),
-		nextClass:  500,
-		stopTicker: make(chan struct{}),
+		leases:           make(map[string]*McpTacticalLease),
+		reservedClassIDs: make(map[int]struct{}),
+		stopTicker:       make(chan struct{}),
 	}
 	mgr.loadState()
 	if err := mgr.ReconcileKernelState(); err != nil {
@@ -184,9 +250,9 @@ func (m *McpTrafficManager) loadState() {
 		exp, err := time.Parse(time.RFC3339, l.ExpiresAt)
 		if err == nil && exp.After(now) {
 			m.leases[l.ID] = l
-			if l.ClassID >= m.nextClass {
-				m.nextClass = l.ClassID + 1
-			}
+			// A-L5: no counter to restore — allocation scans the
+			// live leases, so a restart can never reissue an ID
+			// that a reloaded lease still holds.
 		}
 	}
 }
@@ -229,6 +295,9 @@ func (m *McpTrafficManager) purgeExpiredLeases() {
 		if err != nil || !exp.After(now) {
 			expired = append(expired, l)
 			delete(m.leases, l.ID)
+			// A-L5: hold each ID reserved until its kernel cleanup
+			// finishes (see allocClassIDLocked).
+			m.reserveClassIDLocked(l.ClassID)
 		}
 	}
 	if len(expired) == 0 {
@@ -242,7 +311,16 @@ func (m *McpTrafficManager) purgeExpiredLeases() {
 		log.Printf("[MCP Janitor] Expiring tactical lease %s (%s: %s)", l.ID, l.Kind, l.TargetSummary)
 		m.cleanupKernelArtifactsForLease(l)
 	}
-	_ = m.ReconcileKernelState()
+	m.mu.Lock()
+	for _, l := range expired {
+		m.releaseClassIDLocked(l.ClassID)
+	}
+	m.mu.Unlock()
+	// A-M13: a failed rebuild must not pass silently — the expired leases
+	// are gone from the records, but the kernel table may still enforce them.
+	if err := m.ReconcileKernelState(); err != nil {
+		log.Printf("[MCP Traffic] Janitor kernel reconciliation failed (kernel table may still enforce expired leases): %v", err)
+	}
 }
 
 // ListLeases returns all currently active tactical leases with updated remaining TTL seconds.
@@ -286,6 +364,9 @@ func (m *McpTrafficManager) ReconcileKernelState() error {
 
 	for _, ipStr := range append(posture.ApplianceIPs, posture.GatewayAndHaIPs...) {
 		if parsed := net.ParseIP(ipStr); parsed != nil {
+			if parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsLinkLocalMulticast() || parsed.IsMulticast() {
+				continue
+			}
 			if parsed.To4() != nil {
 				protectedV4 = append(protectedV4, parsed.String())
 			} else {
@@ -310,13 +391,13 @@ func (m *McpTrafficManager) ReconcileKernelState() error {
 	nft.WriteString("table inet axonwall_mcp {\n")
 
 	// Protected immunity sets
-	nft.WriteString("  set mcp_protected_v4 {\n    type ipv4_addr;\n    flags interval;\n")
+	nft.WriteString("  set mcp_protected_v4 {\n    type ipv4_addr;\n    flags interval;\n    auto-merge;\n")
 	if len(protectedV4) > 0 {
 		nft.WriteString(fmt.Sprintf("    elements = { %s };\n", strings.Join(protectedV4, ", ")))
 	}
 	nft.WriteString("  }\n")
 
-	nft.WriteString("  set mcp_protected_v6 {\n    type ipv6_addr;\n    flags interval;\n")
+	nft.WriteString("  set mcp_protected_v6 {\n    type ipv6_addr;\n    flags interval;\n    auto-merge;\n")
 	if len(protectedV6) > 0 {
 		nft.WriteString(fmt.Sprintf("    elements = { %s };\n", strings.Join(protectedV6, ", ")))
 	}
@@ -387,11 +468,19 @@ func (m *McpTrafficManager) ReconcileKernelState() error {
 			}
 
 		case "shape":
+			shapeDir, _ := l.Parameters["direction"].(string)
+			if shapeDir == "" {
+				shapeDir = "both"
+			}
 			if l.FwMark > 0 {
-				mangleRules = append(mangleRules,
-					fmt.Sprintf("    %s saddr %s meta mark set 0x%x counter comment \"%s\"", family, target, l.FwMark, l.ID),
-					fmt.Sprintf("    %s daddr %s meta mark set 0x%x counter comment \"%s\"", family, target, l.FwMark, l.ID),
-				)
+				if shapeDir == "both" || shapeDir == "ingress" || shapeDir == "inbound" {
+					mangleRules = append(mangleRules,
+						fmt.Sprintf("    %s saddr %s meta mark set 0x%x counter comment \"%s\"", family, target, l.FwMark, l.ID))
+				}
+				if shapeDir == "both" || shapeDir == "egress" || shapeDir == "outbound" {
+					mangleRules = append(mangleRules,
+						fmt.Sprintf("    %s daddr %s meta mark set 0x%x counter comment \"%s\"", family, target, l.FwMark, l.ID))
+				}
 			}
 			if dscpVal, ok := l.Parameters["dscpMark"]; ok && dscpVal != nil {
 				var dscp int
@@ -516,11 +605,19 @@ func (m *McpTrafficManager) ReconcileKernelState() error {
 	nft.WriteString("  }\n")
 	nft.WriteString("}\n")
 
-	// Apply nftables script atomically via stdin
+	// Apply nftables script atomically via stdin.
+	// A-M13: validate the complete replacement script before touching the
+	// live table, then apply it. Either failure is returned to the caller
+	// instead of being logged away while the lease is reported as active.
+	checkCmd := exec.Command("nft", "-c", "-f", "-")
+	checkCmd.Stdin = strings.NewReader(nft.String())
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("nftables validation failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(nft.String())
 	if out, err := cmd.CombinedOutput(); err != nil {
-		log.Printf("[MCP Traffic] Warning: nftables apply returned error: %v (%s)", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("nftables apply failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
 	// Reconcile Unbound DNS sinkhole configuration
@@ -581,14 +678,22 @@ func (m *McpTrafficManager) cleanupKernelArtifactsForLease(l *McpTacticalLease) 
 		if dev != "" {
 			classMinor := strconv.Itoa(l.ClassID)
 			markStr := fmt.Sprintf("0x%x", l.FwMark)
-			_ = exec.Command("tc", "filter", "del", "dev", dev, "parent", "1:", "protocol", "ip", "prio", "10", "handle", markStr, "fw", "flowid", "1:"+classMinor).Run()
+			proto := "ip"
+			if l.IsIPv6 {
+				proto = "ipv6"
+			}
+			_ = exec.Command("tc", "filter", "del", "dev", dev, "parent", "1:", "protocol", proto, "prio", "10", "handle", markStr, "fw", "flowid", "1:"+classMinor).Run()
 			_ = exec.Command("tc", "qdisc", "del", "dev", dev, "parent", "1:"+classMinor).Run()
 			_ = exec.Command("tc", "class", "del", "dev", dev, "classid", "1:"+classMinor).Run()
 		}
 	} else if l.Kind == "redirect" {
 		if rType, _ := l.Parameters["redirectType"].(string); rType == "policy_route" && l.FwMark > 0 {
 			markHex := fmt.Sprintf("0x%x", l.FwMark)
-			_ = exec.Command("ip", "rule", "del", "fwmark", markHex, "table", strconv.Itoa(l.ClassID)).Run()
+			if l.IsIPv6 {
+				_ = exec.Command("ip", "-6", "rule", "del", "fwmark", markHex, "table", strconv.Itoa(l.ClassID)).Run()
+			} else {
+				_ = exec.Command("ip", "rule", "del", "fwmark", markHex, "table", strconv.Itoa(l.ClassID)).Run()
+			}
 		}
 	}
 }
@@ -695,17 +800,41 @@ func (m *McpTrafficManager) BlackholeTraffic(req McpBlackholeReq) (*McpTacticalL
 	if req.KillActiveConnections {
 		hostOnly := strings.Split(normTarget, "/")[0]
 		if net.ParseIP(hostOnly) != nil {
-			_ = exec.Command("conntrack", "-D", "-s", hostOnly).Run()
-			_ = exec.Command("conntrack", "-D", "-d", hostOnly).Run()
+			_ = exec.Command("conntrack", "-D", "-s", normTarget).Run()
+			_ = exec.Command("conntrack", "-D", "-d", normTarget).Run()
 		}
 	}
 
 	m.mu.Lock()
 	m.leases[lease.ID] = lease
+	// A-L5: the leases map now covers this ID, so the allocation
+	// reservation is released (no-op when ClassID is 0).
+	m.releaseClassIDLocked(lease.ClassID)
 	m.saveStateLocked()
 	m.mu.Unlock()
 
-	_ = m.ReconcileKernelState()
+	// A-M13: a lease whose kernel rules failed to land must not be stored,
+	// persisted, or returned as active. Remove it, clean up any artifacts
+	// applied before the reconcile, and fail the creation; a best-effort
+	// healing reconcile rebuilds the table for the remaining leases.
+	if err := m.ReconcileKernelState(); err != nil {
+		m.mu.Lock()
+		delete(m.leases, lease.ID)
+		// A-L5: hold the ID reserved until kernel cleanup finishes,
+		// so a concurrent creation cannot recycle it underneath
+		// cleanupKernelArtifactsForLease (which deletes by ID).
+		m.reserveClassIDLocked(lease.ClassID)
+		m.saveStateLocked()
+		m.mu.Unlock()
+		m.cleanupKernelArtifactsForLease(lease)
+		m.mu.Lock()
+		m.releaseClassIDLocked(lease.ClassID)
+		m.mu.Unlock()
+		if herr := m.ReconcileKernelState(); herr != nil {
+			log.Printf("[MCP Traffic] Warning: healing kernel reconciliation also failed after lease %s creation failure: %v", lease.ID, herr)
+		}
+		return nil, fmt.Errorf("kernel reconcile failed for lease %s: %w", lease.ID, err)
+	}
 	return lease, nil
 }
 
@@ -736,10 +865,10 @@ func (m *McpTrafficManager) ShapeTraffic(req McpShapeReq) (*McpTacticalLease, er
 	}
 
 	m.mu.Lock()
-	classID := m.nextClass
-	m.nextClass++
-	if m.nextClass > 9000 {
-		m.nextClass = 500
+	classID, allocErr := m.allocClassIDLocked()
+	if allocErr != nil {
+		m.mu.Unlock()
+		return nil, allocErr
 	}
 	fwMark := 0x2000 + classID
 	m.mu.Unlock()
@@ -813,10 +942,34 @@ func (m *McpTrafficManager) ShapeTraffic(req McpShapeReq) (*McpTacticalLease, er
 
 	m.mu.Lock()
 	m.leases[lease.ID] = lease
+	// A-L5: the leases map now covers this ID, so the allocation
+	// reservation is released (no-op when ClassID is 0).
+	m.releaseClassIDLocked(lease.ClassID)
 	m.saveStateLocked()
 	m.mu.Unlock()
 
-	_ = m.ReconcileKernelState()
+	// A-M13: a lease whose kernel rules failed to land must not be stored,
+	// persisted, or returned as active. Remove it, clean up any artifacts
+	// applied before the reconcile, and fail the creation; a best-effort
+	// healing reconcile rebuilds the table for the remaining leases.
+	if err := m.ReconcileKernelState(); err != nil {
+		m.mu.Lock()
+		delete(m.leases, lease.ID)
+		// A-L5: hold the ID reserved until kernel cleanup finishes,
+		// so a concurrent creation cannot recycle it underneath
+		// cleanupKernelArtifactsForLease (which deletes by ID).
+		m.reserveClassIDLocked(lease.ClassID)
+		m.saveStateLocked()
+		m.mu.Unlock()
+		m.cleanupKernelArtifactsForLease(lease)
+		m.mu.Lock()
+		m.releaseClassIDLocked(lease.ClassID)
+		m.mu.Unlock()
+		if herr := m.ReconcileKernelState(); herr != nil {
+			log.Printf("[MCP Traffic] Warning: healing kernel reconciliation also failed after lease %s creation failure: %v", lease.ID, herr)
+		}
+		return nil, fmt.Errorf("kernel reconcile failed for lease %s: %w", lease.ID, err)
+	}
 	return lease, nil
 }
 
@@ -852,8 +1005,11 @@ func (m *McpTrafficManager) RedirectTraffic(req McpRedirectReq) (*McpTacticalLea
 	}
 
 	m.mu.Lock()
-	tableID := m.nextClass
-	m.nextClass++
+	tableID, allocErr := m.allocClassIDLocked()
+	if allocErr != nil {
+		m.mu.Unlock()
+		return nil, allocErr
+	}
 	fwMark := 0x4000 + tableID
 	m.mu.Unlock()
 
@@ -897,10 +1053,34 @@ func (m *McpTrafficManager) RedirectTraffic(req McpRedirectReq) (*McpTacticalLea
 
 	m.mu.Lock()
 	m.leases[lease.ID] = lease
+	// A-L5: the leases map now covers this ID, so the allocation
+	// reservation is released (no-op when ClassID is 0).
+	m.releaseClassIDLocked(lease.ClassID)
 	m.saveStateLocked()
 	m.mu.Unlock()
 
-	_ = m.ReconcileKernelState()
+	// A-M13: a lease whose kernel rules failed to land must not be stored,
+	// persisted, or returned as active. Remove it, clean up any artifacts
+	// applied before the reconcile, and fail the creation; a best-effort
+	// healing reconcile rebuilds the table for the remaining leases.
+	if err := m.ReconcileKernelState(); err != nil {
+		m.mu.Lock()
+		delete(m.leases, lease.ID)
+		// A-L5: hold the ID reserved until kernel cleanup finishes,
+		// so a concurrent creation cannot recycle it underneath
+		// cleanupKernelArtifactsForLease (which deletes by ID).
+		m.reserveClassIDLocked(lease.ClassID)
+		m.saveStateLocked()
+		m.mu.Unlock()
+		m.cleanupKernelArtifactsForLease(lease)
+		m.mu.Lock()
+		m.releaseClassIDLocked(lease.ClassID)
+		m.mu.Unlock()
+		if herr := m.ReconcileKernelState(); herr != nil {
+			log.Printf("[MCP Traffic] Warning: healing kernel reconciliation also failed after lease %s creation failure: %v", lease.ID, herr)
+		}
+		return nil, fmt.Errorf("kernel reconcile failed for lease %s: %w", lease.ID, err)
+	}
 	return lease, nil
 }
 
@@ -917,8 +1097,12 @@ func (m *McpTrafficManager) SinkholeDNS(req McpDnsSinkholeReq) (*McpTacticalLeas
 	if sinkIP == "" {
 		sinkIP = "0.0.0.0"
 	}
-	if net.ParseIP(sinkIP) == nil {
-		return nil, fmt.Errorf("invalid sinkhole IP '%s'", sinkIP)
+	parsedSinkIP := net.ParseIP(sinkIP)
+	if parsedSinkIP == nil || parsedSinkIP.To4() == nil {
+		return nil, fmt.Errorf("invalid sinkhole IP '%s': must be a valid IPv4 address", sinkIP)
+	}
+	if sinkIP != "0.0.0.0" && sinkIP != "127.0.0.1" && !parsedSinkIP.IsPrivate() && !parsedSinkIP.IsLoopback() {
+		return nil, fmt.Errorf("disallowed sinkhole IP '%s': must be 0.0.0.0, loopback, or RFC1918 private IPv4", sinkIP)
 	}
 	if req.TTLSeconds < 10 {
 		req.TTLSeconds = 3600
@@ -945,10 +1129,34 @@ func (m *McpTrafficManager) SinkholeDNS(req McpDnsSinkholeReq) (*McpTacticalLeas
 
 	m.mu.Lock()
 	m.leases[lease.ID] = lease
+	// A-L5: the leases map now covers this ID, so the allocation
+	// reservation is released (no-op when ClassID is 0).
+	m.releaseClassIDLocked(lease.ClassID)
 	m.saveStateLocked()
 	m.mu.Unlock()
 
-	_ = m.ReconcileKernelState()
+	// A-M13: a lease whose kernel rules failed to land must not be stored,
+	// persisted, or returned as active. Remove it, clean up any artifacts
+	// applied before the reconcile, and fail the creation; a best-effort
+	// healing reconcile rebuilds the table for the remaining leases.
+	if err := m.ReconcileKernelState(); err != nil {
+		m.mu.Lock()
+		delete(m.leases, lease.ID)
+		// A-L5: hold the ID reserved until kernel cleanup finishes,
+		// so a concurrent creation cannot recycle it underneath
+		// cleanupKernelArtifactsForLease (which deletes by ID).
+		m.reserveClassIDLocked(lease.ClassID)
+		m.saveStateLocked()
+		m.mu.Unlock()
+		m.cleanupKernelArtifactsForLease(lease)
+		m.mu.Lock()
+		m.releaseClassIDLocked(lease.ClassID)
+		m.mu.Unlock()
+		if herr := m.ReconcileKernelState(); herr != nil {
+			log.Printf("[MCP Traffic] Warning: healing kernel reconciliation also failed after lease %s creation failure: %v", lease.ID, herr)
+		}
+		return nil, fmt.Errorf("kernel reconcile failed for lease %s: %w", lease.ID, err)
+	}
 	return lease, nil
 }
 
@@ -961,30 +1169,62 @@ func (m *McpTrafficManager) RevertLease(leaseID string) (*McpTacticalLease, erro
 		return nil, fmt.Errorf("tactical lease '%s' not found or already expired", leaseID)
 	}
 	delete(m.leases, leaseID)
+	// A-L5: hold the ID reserved until kernel cleanup finishes (see
+	// allocClassIDLocked).
+	m.reserveClassIDLocked(lease.ClassID)
 	m.saveStateLocked()
 	m.mu.Unlock()
 
 	m.cleanupKernelArtifactsForLease(lease)
-	_ = m.ReconcileKernelState()
+	m.mu.Lock()
+	m.releaseClassIDLocked(lease.ClassID)
+	m.mu.Unlock()
+	// A-M13: a failed rebuild means the kernel table may still enforce the
+	// lease (or may be partial). Report the failure so the caller does not
+	// record the revert as complete; a healing rebuild is attempted for
+	// the remaining leases.
+	if err := m.ReconcileKernelState(); err != nil {
+		if herr := m.ReconcileKernelState(); herr != nil {
+			log.Printf("[MCP Traffic] Warning: healing kernel reconciliation also failed after revert of lease %s: %v", lease.ID, herr)
+		}
+		return nil, fmt.Errorf("kernel reconcile failed while reverting lease %s: %w", lease.ID, err)
+	}
 	return lease, nil
 }
 
 // FlushAllLeases is the emergency panic switch: clears all MCP tactical leases and flushes kernel artifacts.
-func (m *McpTrafficManager) FlushAllLeases() int {
+// It returns the number of leases cleared and, on a failed kernel rebuild, an error: the records are
+// cleared but the kernel table may still enforce some leases, which must not be reported as flushed.
+func (m *McpTrafficManager) FlushAllLeases() (int, error) {
 	m.mu.Lock()
 	all := make([]*McpTacticalLease, 0, len(m.leases))
 	for _, l := range m.leases {
 		all = append(all, l)
 	}
 	m.leases = make(map[string]*McpTacticalLease)
+	// A-L5: hold every cleared ID reserved until its kernel cleanup
+	// finishes (see allocClassIDLocked).
+	for _, l := range all {
+		m.reserveClassIDLocked(l.ClassID)
+	}
 	m.saveStateLocked()
 	m.mu.Unlock()
 
 	for _, l := range all {
 		m.cleanupKernelArtifactsForLease(l)
 	}
-	_ = m.ReconcileKernelState()
-	return len(all)
+	m.mu.Lock()
+	for _, l := range all {
+		m.releaseClassIDLocked(l.ClassID)
+	}
+	m.mu.Unlock()
+	if err := m.ReconcileKernelState(); err != nil {
+		if herr := m.ReconcileKernelState(); herr != nil {
+			log.Printf("[MCP Traffic] Warning: healing kernel reconciliation also failed after flush: %v", herr)
+		}
+		return len(all), fmt.Errorf("kernel reconcile failed while flushing %d leases: %w", len(all), err)
+	}
+	return len(all), nil
 }
 
 // QueryActiveFlows parses `/proc/net/nf_conntrack` (or `conntrack -L`) to return live connection flows.

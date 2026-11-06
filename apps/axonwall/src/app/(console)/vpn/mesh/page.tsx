@@ -42,10 +42,11 @@ export default function MeshVpnPage() {
   }, []);
 
   const handleSaveHeadscaleConfig = async () => {
+    const prevFullState = fullState;
     setSavingConfig(true);
     setStatusMsg(null);
     try {
-      const current = fullState || (await getCurrentDesiredState());
+      const current = await getCurrentDesiredState();
       const nextState: DesiredState = {
         ...current,
         headscale: {
@@ -60,6 +61,7 @@ export default function MeshVpnPage() {
       }
       setStatusMsg(res.message || 'Saved Headscale configuration to /etc/axonwall/vpn.yaml');
     } catch (err: any) {
+      setFullState(prevFullState);
       setStatusMsg(`Error: ${err?.message || 'Failed to save Headscale settings'}`);
     } finally {
       setSavingConfig(false);
@@ -123,7 +125,7 @@ export default function MeshVpnPage() {
       const res = await fetch('/api/v1/vpn/mesh/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newUserName.trim() }),
+        body: JSON.stringify({ action: 'create', name: newUserName.trim() }),
       });
       if (res.ok) {
         setNewUserName('');
@@ -142,6 +144,7 @@ export default function MeshVpnPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
+          action: 'create',
           user: newKeyUser.trim(),
           reusable: true,
           ephemeral: false,

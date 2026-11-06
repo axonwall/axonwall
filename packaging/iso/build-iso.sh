@@ -70,12 +70,12 @@ echo "[+] Configuring live-build for Debian 13 (Trixie)..."
 lb config \
   --mode debian \
   --distribution trixie \
-  --mirror-bootstrap "http://deb.debian.org/debian/" \
-  --mirror-chroot "http://deb.debian.org/debian/" \
-  --mirror-chroot-security "http://deb.debian.org/debian-security/" \
-  --mirror-binary "http://deb.debian.org/debian/" \
-  --mirror-binary-security "http://deb.debian.org/debian-security/" \
-  --mirror-debian-installer "http://deb.debian.org/debian/" \
+  --mirror-bootstrap "https://deb.debian.org/debian/" \
+  --mirror-chroot "https://deb.debian.org/debian/" \
+  --mirror-chroot-security "https://deb.debian.org/debian-security/" \
+  --mirror-binary "https://deb.debian.org/debian/" \
+  --mirror-binary-security "https://deb.debian.org/debian-security/" \
+  --mirror-debian-installer "https://deb.debian.org/debian/" \
   --keyring-packages debian-archive-keyring \
   --architectures amd64 \
   --linux-flavours amd64 \
@@ -86,7 +86,7 @@ lb config \
   --chroot-squashfs-compression-type xz \
   --binary-images iso-hybrid \
   --bootloaders "syslinux,grub-efi" \
-  --bootappend-live "boot=live components hostname=${LIVE_HOSTNAME} username=axonwall live-config.user-default-groups=sudo,adm,dialout console=tty0 console=ttyS0,115200" \
+  --bootappend-live "boot=live components quiet loglevel=3 systemd.show_status=0 hostname=${LIVE_HOSTNAME} username=axonwall live-config.user-default-groups=sudo,adm,dialout live-config.nottyautologin console=ttyS0,115200 console=tty0" \
   --bootappend-install "auto=true priority=critical preseed/file=/preseed.cfg" \
   --debian-installer live \
   --debian-installer-distribution trixie \
@@ -120,6 +120,44 @@ if [[ -d "${SCRIPT_DIR}/config/hooks" ]]; then
 fi
 chmod +x config/hooks/live/* config/hooks/normal/* 2>/dev/null || true
 
+# Copy branded GRUB2 & ISOLINUX bootloader templates and splash artwork
+mkdir -p config/bootloaders/isolinux config/bootloaders/grub-pc/live-theme config/includes.chroot/etc/axonwall/branding config/includes.chroot/boot/grub/themes/axonwall config/includes.chroot/etc/default/grub.d
+if [[ -d "${SCRIPT_DIR}/config/bootloaders" ]]; then
+  cp -r "${SCRIPT_DIR}/config/bootloaders/"* config/bootloaders/
+fi
+SPLASH_SRC="${SCRIPT_DIR}/branding/splash.png"
+SPLASH_BMP="${SCRIPT_DIR}/branding/splash.bmp"
+if [[ "${FLAVOR}" == "vault" && -f "${SCRIPT_DIR}/branding/splash-vault.png" ]]; then
+  SPLASH_SRC="${SCRIPT_DIR}/branding/splash-vault.png"
+  SPLASH_BMP="${SCRIPT_DIR}/branding/splash-vault.bmp"
+fi
+if [[ ( ! -f "${SPLASH_SRC}" || ! -f "${SPLASH_BMP}" ) ]] && command -v python3 &>/dev/null && [[ -f "${SCRIPT_DIR}/branding/generate-splash.py" ]]; then
+  python3 "${SCRIPT_DIR}/branding/generate-splash.py" "${SCRIPT_DIR}/branding" || true
+fi
+if [[ -f "${SPLASH_SRC}" ]]; then
+  cp "${SPLASH_SRC}" config/includes.chroot/etc/axonwall/branding/splash.png
+  cp "${SPLASH_SRC}" config/includes.chroot/boot/grub/themes/axonwall/splash.png
+  cp "${SPLASH_SRC}" config/includes.chroot/boot/grub/splash.png
+  cp "${SPLASH_SRC}" config/bootloaders/isolinux/splash.png
+  cp "${SPLASH_SRC}" config/bootloaders/grub-pc/live-theme/splash.png
+fi
+if [[ -f "${SPLASH_BMP}" ]]; then
+  mkdir -p config/includes.chroot/etc/axonwall/branding config/includes.chroot/etc/zfsbootmenu
+  cp "${SPLASH_BMP}" config/includes.chroot/etc/axonwall/branding/splash.bmp
+  cp "${SPLASH_BMP}" config/includes.chroot/etc/zfsbootmenu/splash.bmp
+fi
+if [[ -f "${SCRIPT_DIR}/config/bootloaders/grub-pc/live-theme/theme.txt" ]]; then
+  cp "${SCRIPT_DIR}/config/bootloaders/grub-pc/live-theme/theme.txt" config/includes.chroot/boot/grub/themes/axonwall/theme.txt
+  cp "${SCRIPT_DIR}/config/bootloaders/grub-pc/live-theme/theme.txt" config/includes.chroot/etc/axonwall/branding/theme.txt
+fi
+
+# Stage detect-cloudinit into Live chroot so unattended/live installer can discover NoCloud seeds
+if [[ -f "${SCRIPT_DIR}/config/includes.installer/usr/lib/axonwall/detect-cloudinit" ]]; then
+  mkdir -p config/includes.chroot/usr/lib/axonwall
+  cp "${SCRIPT_DIR}/config/includes.installer/usr/lib/axonwall/detect-cloudinit" config/includes.chroot/usr/lib/axonwall/detect-cloudinit
+  chmod +x config/includes.chroot/usr/lib/axonwall/detect-cloudinit
+fi
+
 if [[ "${FLAVOR}" == "vault" ]]; then
   echo "[+] Applying Vault Edition overlay (firewall payload removed)..."
   # The firewall stack is ABSENT from a vault image, not disabled:
@@ -149,7 +187,9 @@ fi
 
 # Ensure firstboot marker directory and service enable symlink exist
 mkdir -p config/includes.chroot/etc/axonwall/
-touch config/includes.chroot/etc/axonwall/.firstboot
+if [[ "${FLAVOR}" == "axonwall" ]]; then
+  touch config/includes.chroot/etc/axonwall/.firstboot
+fi
 mkdir -p config/includes.chroot/etc/systemd/system/multi-user.target.wants/
 if [[ -f config/includes.chroot/etc/systemd/system/axonwall-firstboot.service ]]; then
   ln -sf /etc/systemd/system/axonwall-firstboot.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-firstboot.service
@@ -157,6 +197,9 @@ fi
 
 # Copy systemd units for the flavor
 mkdir -p config/includes.chroot/etc/systemd/system/multi-user.target.wants/
+# Appliance console & Next-Gen TUI Installer unit ships in BOTH flavors
+cp "${SCRIPT_DIR}/../debian/axonwall-console.service" config/includes.chroot/etc/systemd/system/ || true
+ln -sf /etc/systemd/system/axonwall-console.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-console.service
 if [[ "${FLAVOR}" == "axonwall" ]]; then
   cp "${SCRIPT_DIR}/../debian/axonwalld.service" config/includes.chroot/etc/systemd/system/ || true
   ln -sf /etc/systemd/system/axonwalld.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwalld.service
@@ -164,8 +207,6 @@ if [[ "${FLAVOR}" == "axonwall" ]]; then
   ln -sf /etc/systemd/system/axonwall-controller.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-controller.service
   cp "${SCRIPT_DIR}/../debian/axonwall-ui.service" config/includes.chroot/etc/systemd/system/ || true
   ln -sf /etc/systemd/system/axonwall-ui.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-ui.service
-  cp "${SCRIPT_DIR}/../debian/axonwall-console.service" config/includes.chroot/etc/systemd/system/ || true
-  ln -sf /etc/systemd/system/axonwall-console.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-console.service
   cp "${SCRIPT_DIR}/../debian/headscale.service" config/includes.chroot/etc/systemd/system/ || true
   ln -sf /etc/systemd/system/headscale.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/headscale.service
 
@@ -222,6 +263,30 @@ if [[ -f config/includes.chroot/usr/local/bin/axonwall-opshell ]]; then
   chmod +x config/includes.chroot/usr/local/bin/axonwall-opshell
 fi
 
+if [[ -f config/includes.chroot/usr/local/bin/axonwall-config ]]; then
+  chmod +x config/includes.chroot/usr/local/bin/axonwall-config
+fi
+
+if [[ -f config/includes.chroot/usr/local/bin/axonwall-install ]]; then
+  chmod +x config/includes.chroot/usr/local/bin/axonwall-install
+fi
+
+if [[ -f config/includes.chroot/usr/local/bin/axonwall-cloud-init ]]; then
+  chmod +x config/includes.chroot/usr/local/bin/axonwall-cloud-init
+fi
+
+if [[ -f config/includes.chroot/usr/local/bin/axonwall-zbm-theme ]]; then
+  chmod +x config/includes.chroot/usr/local/bin/axonwall-zbm-theme
+  ln -sf axonwall-zbm-theme config/includes.chroot/usr/local/bin/generate-zbm
+  ln -sf axonwall-zbm-theme config/includes.chroot/usr/local/bin/zbm-kcl
+fi
+
+for rk_script in axonwall-hunt-rootkits hunt-io-uring-implants.sh hunt-ebpf-rootkits.sh audit_hidden_bpf_prog_idr.py; do
+  if [[ -f "config/includes.chroot/usr/local/bin/${rk_script}" ]]; then
+    chmod +x "config/includes.chroot/usr/local/bin/${rk_script}"
+  fi
+done
+
 if [[ -f config/includes.chroot/etc/sudoers.d/axonwall ]]; then
   chmod 0440 config/includes.chroot/etc/sudoers.d/axonwall
 fi
@@ -233,6 +298,35 @@ echo "${VERSION}" > config/includes.chroot/etc/axonwall/version
 
 # Copy compiled daemon binaries if present
 mkdir -p config/includes.chroot/usr/sbin/
+
+# Fetch ZFSBootMenu v3.1.0 Unified Kernel Image (UKI) for Root-on-ZFS installations (ships in both flavors)
+ZBM_VERSION="3.1.0"
+ZBM_KVER="linux6.12"
+ZBM_SHA256="131d55c7b385df8cd319d267b6aa15d97f8c32c94f5149bd906556715fadf4e7"
+ZBM_CACHE="${WORK_DIR}/cache/zfsbootmenu-release-x86_64-v${ZBM_VERSION}-${ZBM_KVER}.EFI"
+mkdir -p "${WORK_DIR}/cache" config/includes.chroot/usr/lib/zfsbootmenu config/includes.chroot/usr/lib/axonwall
+if [[ ! -f "${ZBM_CACHE}" ]]; then
+  echo "[+] Fetching ZFSBootMenu v${ZBM_VERSION} (${ZBM_KVER}) UKI..."
+  curl -fsSL -o "${ZBM_CACHE}" "https://github.com/zbm-dev/zfsbootmenu/releases/download/v${ZBM_VERSION}/zfsbootmenu-release-x86_64-v${ZBM_VERSION}-${ZBM_KVER}.EFI"
+fi
+echo "${ZBM_SHA256}  ${ZBM_CACHE}" | sha256sum -c -
+
+# Theme ZFSBootMenu UKI with Axonwall splash bitmap, embedded initramfs hooks, and console parameters
+if command -v python3 &>/dev/null && command -v objcopy &>/dev/null && [[ -f "${SCRIPT_DIR}/branding/theme-zbm-uki.py" && -f "${SPLASH_BMP}" ]]; then
+  echo "[+] Theming ZFSBootMenu UKI (embedding branded .splash section and initramfs hooks)..."
+  python3 "${SCRIPT_DIR}/branding/theme-zbm-uki.py" \
+    "${ZBM_CACHE}" \
+    -o config/includes.chroot/usr/lib/zfsbootmenu/vmlinuz.efi \
+    -s "${SPLASH_BMP}"
+else
+  cp -f "${ZBM_CACHE}" config/includes.chroot/usr/lib/zfsbootmenu/vmlinuz.efi
+fi
+chmod 0644 config/includes.chroot/usr/lib/zfsbootmenu/vmlinuz.efi
+
+if [[ -f "${SCRIPT_DIR}/branding/theme-zbm-uki.py" ]]; then
+  cp -f "${SCRIPT_DIR}/branding/theme-zbm-uki.py" config/includes.chroot/usr/lib/axonwall/theme-zbm-uki.py
+  chmod +x config/includes.chroot/usr/lib/axonwall/theme-zbm-uki.py
+fi
 
 if [[ "${FLAVOR}" == "axonwall" ]]; then
 # Fetch Headscale binary
@@ -264,6 +358,61 @@ if [[ ! -f config/includes.chroot/usr/sbin/litestream ]]; then
   chmod +x config/includes.chroot/usr/sbin/litestream
   rm -f "${LITE_TAR}"
 fi
+
+# Fetch Helm v3 binary for Kubernetes & Cloud-Native package management
+HELM_VERSION="3.17.4"
+HELM_SHA256="c91e3d7293849eff3b4dc4ea7994c338bcc92f914864d38b5789bab18a1d775d"
+mkdir -p config/includes.chroot/usr/local/bin
+if [[ ! -f config/includes.chroot/usr/local/bin/helm ]]; then
+  echo "[+] Fetching Helm v${HELM_VERSION}..."
+  HELM_TAR="$(mktemp -t helm-XXXXXX.tar.gz)"
+  curl -fsSL -o "${HELM_TAR}" "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"
+  echo "${HELM_SHA256}  ${HELM_TAR}" | sha256sum -c -
+  tar -xzf "${HELM_TAR}" -C config/includes.chroot/usr/local/bin/ --strip-components=1 linux-amd64/helm
+  chmod 0755 config/includes.chroot/usr/local/bin/helm
+  rm -f "${HELM_TAR}"
+fi
+
+# Fetch kubectl binary for Kubernetes cluster administration
+KUBECTL_VERSION="1.32.3"
+KUBECTL_SHA256="ab209d0c5134b61486a0486585604a616a5bb2fc07df46d304b3c95817b2d79f"
+if [[ ! -f config/includes.chroot/usr/local/bin/kubectl ]]; then
+  echo "[+] Fetching kubectl v${KUBECTL_VERSION}..."
+  curl -fsSL -o config/includes.chroot/usr/local/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+  echo "${KUBECTL_SHA256}  config/includes.chroot/usr/local/bin/kubectl" | sha256sum -c -
+  chmod 0755 config/includes.chroot/usr/local/bin/kubectl
+fi
+
+# Stage Vault Edition payload into /usr/share/axonwall/vault/ so the unified
+# main ISO can install EITHER Axonwall NGFW OR Axonwall Vault Edition.
+mkdir -p config/includes.chroot/usr/share/axonwall/vault
+WEED_VERSION="4.48"
+WEED_SHA256="4a7d108384d044d95212d1342cdda9533fa55842c1c9b41f606ca3c8a9561124"
+if [[ ! -f config/includes.chroot/usr/share/axonwall/vault/weed ]]; then
+  echo "[+] Fetching SeaweedFS v${WEED_VERSION} for unified Vault Edition installer support..."
+  WEED_TAR="$(mktemp -t seaweedfs-XXXXXX.tar.gz)"
+  curl -fsSL -o "${WEED_TAR}" "https://github.com/seaweedfs/seaweedfs/releases/download/${WEED_VERSION}/linux_amd64.tar.gz"
+  echo "${WEED_SHA256}  ${WEED_TAR}" | sha256sum -c -
+  tar -xzf "${WEED_TAR}" -C config/includes.chroot/usr/share/axonwall/vault/ weed
+  chmod +x config/includes.chroot/usr/share/axonwall/vault/weed
+  rm -f "${WEED_TAR}"
+fi
+cp "${SCRIPT_DIR}/../vault/seaweedfs.service" \
+   "${SCRIPT_DIR}/../vault/axonwall-vault-firstboot.service" \
+   "${SCRIPT_DIR}/../vault/axonwall-vault-provision.service" \
+   "${SCRIPT_DIR}/../vault/axonwall-vault.sysusers" \
+   "${SCRIPT_DIR}/../vault/axonwall-vault.tmpfiles" \
+   "${SCRIPT_DIR}/../vault/axonwall-vault-provision" \
+   "${SCRIPT_DIR}/../vault/axonwall-vault-status" \
+   "${SCRIPT_DIR}/../vault/axonwall-vault-firstboot" \
+   "${SCRIPT_DIR}/../vault/nftables.conf" \
+   config/includes.chroot/usr/share/axonwall/vault/
+chmod +x config/includes.chroot/usr/share/axonwall/vault/axonwall-vault-provision \
+         config/includes.chroot/usr/share/axonwall/vault/axonwall-vault-status \
+         config/includes.chroot/usr/share/axonwall/vault/axonwall-vault-firstboot
+if [[ -f "${SCRIPT_DIR}/branding/splash-vault.png" ]]; then
+  cp "${SCRIPT_DIR}/branding/splash-vault.png" config/includes.chroot/usr/share/axonwall/vault/splash-vault.png
+fi
 else
 # Fetch SeaweedFS binary (Vault Edition storage engine)
 WEED_VERSION="4.48"
@@ -285,25 +434,47 @@ if [[ ! -f config/includes.chroot/usr/sbin/weed ]]; then
 fi
 fi
 
-if [[ "${FLAVOR}" == "axonwall" && -f "${SCRIPT_DIR}/../../apps/axonwalld/bin/axonwalld" ]]; then
-  cp "${SCRIPT_DIR}/../../apps/axonwalld/bin/axonwalld" config/includes.chroot/usr/sbin/
-  chmod +x config/includes.chroot/usr/sbin/axonwalld
+if [[ "${FLAVOR}" == "axonwall" ]]; then
+  if [[ -f "${SCRIPT_DIR}/../../apps/axonwalld/bin/axonwalld" ]]; then
+    cp "${SCRIPT_DIR}/../../apps/axonwalld/bin/axonwalld" config/includes.chroot/usr/sbin/
+    chmod +x config/includes.chroot/usr/sbin/axonwalld
+  else
+    echo "[!] ERROR: apps/axonwalld/bin/axonwalld is missing; cannot build ISO without the daemon." >&2
+    exit 1
+  fi
 fi
 
-if [[ "${FLAVOR}" == "axonwall" && -f "${SCRIPT_DIR}/../../apps/axonwall-console/bin/axonwall-console" ]]; then
+if command -v go &>/dev/null; then
+  echo "[+] Compiling axonwall-console TUI & Next-Gen Installer..."
+  (cd "${SCRIPT_DIR}/../../apps/axonwall-console" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/axonwall-console .)
+fi
+if [[ -f "${SCRIPT_DIR}/../../apps/axonwall-console/bin/axonwall-console" ]]; then
   cp "${SCRIPT_DIR}/../../apps/axonwall-console/bin/axonwall-console" config/includes.chroot/usr/sbin/
   chmod +x config/includes.chroot/usr/sbin/axonwall-console
+else
+  echo "[!] ERROR: apps/axonwall-console/bin/axonwall-console is missing; cannot build ISO without Next-Gen Installer TUI." >&2
+  exit 1
 fi
 
-if [[ "${FLAVOR}" == "axonwall" && -f "${SCRIPT_DIR}/../../apps/axonwall-satellite/bin/axonwall-satellite-amd64" ]]; then
-  cp "${SCRIPT_DIR}/../../apps/axonwall-satellite/bin/axonwall-satellite-amd64" config/includes.chroot/usr/sbin/axonwall-satellite
-  chmod +x config/includes.chroot/usr/sbin/axonwall-satellite
+if [[ "${FLAVOR}" == "axonwall" ]]; then
+  if [[ -f "${SCRIPT_DIR}/../../apps/axonwall-satellite/bin/axonwall-satellite-amd64" ]]; then
+    cp "${SCRIPT_DIR}/../../apps/axonwall-satellite/bin/axonwall-satellite-amd64" config/includes.chroot/usr/sbin/axonwall-satellite
+    chmod +x config/includes.chroot/usr/sbin/axonwall-satellite
+  else
+    echo "[!] ERROR: apps/axonwall-satellite/bin/axonwall-satellite-amd64 is missing; cannot build ISO without the satellite binary." >&2
+    exit 1
+  fi
 fi
 
 if [[ "${FLAVOR}" == "axonwall" ]]; then
 mkdir -p config/includes.chroot/usr/share/axonwall/satellites/
 if [[ -d "${SCRIPT_DIR}/../../apps/axonwall-satellite/bin" ]]; then
   cp -r "${SCRIPT_DIR}/../../apps/axonwall-satellite/bin/"* config/includes.chroot/usr/share/axonwall/satellites/ 2>/dev/null || true
+fi
+if [[ -f "${SCRIPT_DIR}/../edge-uki/output/axonwall-edge-sku-vm-virtio.efi" ]]; then
+  mkdir -p config/includes.chroot/usr/lib/axonwall/edge/slot-A
+  cp "${SCRIPT_DIR}/../edge-uki/output/axonwall-edge-sku-vm-virtio.efi" config/includes.chroot/usr/lib/axonwall/edge/slot-A/axonwall-edge-sku-vm-virtio.efi
+  chmod 0644 config/includes.chroot/usr/lib/axonwall/edge/slot-A/axonwall-edge-sku-vm-virtio.efi
 fi
 fi
 
@@ -325,11 +496,17 @@ if [[ -d "${SCRIPT_DIR}/../../apps/axonwall/.next/standalone" ]]; then
     cp -r "${SCRIPT_DIR}/../../apps/axonwall/public" config/includes.chroot/opt/axonwall/apps/axonwall/
     cp -r "${SCRIPT_DIR}/../../apps/axonwall/public" config/includes.chroot/opt/axonwall/
   fi
+else
+  echo "[!] ERROR: apps/axonwall/.next/standalone is missing (run the Next.js production build first); cannot build ISO without the web console." >&2
+  exit 1
 fi
 
 if [[ -f "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/index.js" ]]; then
   cp "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/index.js" config/includes.chroot/opt/axonwall/apps/axonwall-controller/dist/
   cp "${SCRIPT_DIR}/../../apps/axonwall-controller/package.json" config/includes.chroot/opt/axonwall/apps/axonwall-controller/
+else
+  echo "[!] ERROR: apps/axonwall-controller/dist/index.js is missing (run the controller build first); cannot build ISO without the controller." >&2
+  exit 1
 fi
 if [[ -f "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/axonwallctl.js" ]]; then
   cp "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/axonwallctl.js" config/includes.chroot/opt/axonwall/apps/axonwall-controller/dist/
@@ -409,10 +586,18 @@ systemd
 systemd-sysv
 grub-pc
 grub-pc-bin
+grub-efi-amd64-bin
+efibootmgr
+dosfstools
+mtools
+e2fsprogs
+squashfs-tools
 ucf
 os-prober
 isolinux
+syslinux
 syslinux-common
+extlinux
 nftables
 iproute2
 ethtool
@@ -424,9 +609,19 @@ jq
 ca-certificates
 net-tools
 dnsutils
+bind9-host
 nmap
+kubectl
+mkcert
 zsh
 vim
+neovim
+less
+binutils
+zstd
+xz-utils
+bzip2
+unzip
 btop
 htop
 sysstat
@@ -455,7 +650,10 @@ mdadm
 gdisk
 parted
 smartmontools
+linux-headers-amd64
+zfs-dkms
 zfsutils-linux
+zfs-initramfs
 cryptsetup
 systemd-cryptsetup
 tpm2-tools
@@ -466,6 +664,15 @@ openssh-server
 openssh-client
 libpam-modules
 chrony
+rkhunter
+chkrootkit
+yara
+unhide
+lynis
+debsums
+bpftool
+python3-drgn
+linux-perf
 EOF
 else
 cat << 'EOF' > config/package-lists/axonwall.list.chroot
@@ -488,10 +695,18 @@ systemd
 systemd-sysv
 grub-pc
 grub-pc-bin
+grub-efi-amd64-bin
+efibootmgr
+dosfstools
+mtools
+e2fsprogs
+squashfs-tools
 ucf
 os-prober
 isolinux
+syslinux
 syslinux-common
+extlinux
 nftables
 iproute2
 wireguard-tools
@@ -499,6 +714,7 @@ sqlite3
 suricata
 kea-dhcp4-server
 unbound
+dns-root-data
 frr
 strongswan
 openvpn
@@ -515,9 +731,19 @@ ca-certificates
 nodejs
 net-tools
 dnsutils
+bind9-host
 nmap
+kubectl
+mkcert
 zsh
 vim
+neovim
+less
+binutils
+zstd
+xz-utils
+bzip2
+unzip
 btop
 htop
 sysstat
@@ -546,9 +772,19 @@ mdadm
 gdisk
 parted
 smartmontools
+linux-headers-amd64
+zfs-dkms
 zfsutils-linux
+zfs-initramfs
 cloud-init
 cloud-guest-utils
+qemu-system-x86
+qemu-utils
+ovmf
+xorriso
+bridge-utils
+libvirt-clients
+lxc
 cryptsetup
 systemd-cryptsetup
 tpm2-tools
@@ -556,6 +792,7 @@ xfsprogs
 samba
 nfs-kernel-server
 open-iscsi
+tgt
 etckeeper
 git
 openssh-server
@@ -568,6 +805,15 @@ libnss-sss
 libpam-sss
 libpam-modules
 chrony
+rkhunter
+chkrootkit
+yara
+unhide
+lynis
+debsums
+bpftool
+python3-drgn
+linux-perf
 EOF
 fi
 

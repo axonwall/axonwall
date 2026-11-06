@@ -30,7 +30,8 @@ export function compileKeepalived(ha: HighAvailabilityConfig, hostname: string =
     const safeInterface = vrrp.interface.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, '');
     if (!safeName || !safeInterface) continue;
 
-    const isMaster = ha.nodeRole === 'master' && !ha.maintenanceMode;
+    const effectiveRole = ha.role || ha.nodeRole || 'master';
+    const isMaster = effectiveRole === 'master' && !ha.maintenanceMode;
     // In maintenance mode, drop priority to lowest to force peer takeover
     const effectivePriority = ha.maintenanceMode ? 1 : Math.max(1, Math.min(255, Number(vrrp.priority) || 100));
     const safeVrid = Math.max(1, Math.min(255, Number(vrrp.vrid) || 1));
@@ -111,7 +112,8 @@ export function compileConntrackd(ha: HighAvailabilityConfig, localIp: string = 
     lines.push('    }');
   } else {
     // Unicast UDP
-    const rawPeer = (sync.peerAddress || ha.peerAddress || '192.168.1.2').split(/[\r\n]/)[0].trim();
+    const effectivePeer = ha.peerIp || ha.peerAddress || '';
+    const rawPeer = (sync.peerAddress || effectivePeer || '192.168.1.2').split(/[\r\n]/)[0].trim();
     const safePeerAddress = rawPeer.replace(/[^a-fA-F0-9:.]/g, '');
     lines.push('    UDP {');
     lines.push(`        IPv4_address ${safeLocalIp}`);
@@ -229,7 +231,19 @@ export function filterHaSyncState(state: DesiredState, sync: HaSyncSections): Pa
 export function compileKeaHaHook(ha: HighAvailabilityConfig, localIp: string): Record<string, any> | null {
   if (!ha.enabled) return null;
 
-  const isPrimary = ha.nodeRole === 'master';
+  const effectiveRole = ha.role || ha.nodeRole || 'master';
+  const effectivePeer = ha.peerIp || ha.peerAddress || '';
+  const safePeer = effectivePeer.trim();
+  const safeLocal = (localIp || '').trim();
+  const safeHostRegex = /^[a-zA-Z0-9.:-]+$/;
+  if (!safePeer || !safeHostRegex.test(safePeer)) {
+    throw new Error(`Invalid HA peerAddress for Kea HA hook: ${effectivePeer}`);
+  }
+  if (!safeLocal || !safeHostRegex.test(safeLocal)) {
+    throw new Error(`Invalid localIp for Kea HA hook: ${localIp}`);
+  }
+
+  const isPrimary = effectiveRole === 'master';
   return {
     library: '/usr/lib/x86_64-linux-gnu/kea/hooks/libdhcp_ha.so',
     parameters: {
@@ -244,13 +258,13 @@ export function compileKeaHaHook(ha: HighAvailabilityConfig, localIp: string): R
           peers: [
             {
               name: 'axon-primary',
-              url: `http://${isPrimary ? localIp : ha.peerAddress}:8001/`,
+              url: `http://${isPrimary ? safeLocal : safePeer}:8001/`,
               role: 'primary',
               auto_failover: true,
             },
             {
               name: 'axon-secondary',
-              url: `http://${!isPrimary ? localIp : ha.peerAddress}:8001/`,
+              url: `http://${!isPrimary ? safeLocal : safePeer}:8001/`,
               role: 'standby',
               auto_failover: true,
             },
@@ -284,31 +298,31 @@ export function compileLitestreamConfig(ha: HighAvailabilityConfig): string {
   for (const dbPath of sync.databases) {
     const safeDbPath = (dbPath || '').replace(/[\r\n\0]/g, '').trim();
     if (!safeDbPath) continue;
-    lines.push(`  - path: ${safeDbPath}`);
+    lines.push(`  - path: ${JSON.stringify(safeDbPath)}`);
     lines.push('    replicas:');
     if (sync.litestreamBucket) {
       const safeBucket = (sync.litestreamBucket || '').replace(/[\r\n\0]/g, '').trim();
       const safeS3Path = safeDbPath.replace(/\//g, '_');
       lines.push(`      - type: s3`);
-      lines.push(`        bucket: ${safeBucket}`);
-      lines.push(`        path: ${safeS3Path}`);
+      lines.push(`        bucket: ${JSON.stringify(safeBucket)}`);
+      lines.push(`        path: ${JSON.stringify(safeS3Path)}`);
       if (sync.litestreamEndpoint) {
         const safeEndpoint = (sync.litestreamEndpoint || '').replace(/[\r\n\0]/g, '').trim();
-        lines.push(`        endpoint: ${safeEndpoint}`);
+        lines.push(`        endpoint: ${JSON.stringify(safeEndpoint)}`);
       }
       if (sync.litestreamAccessKeyId) {
         const safeKeyId = (sync.litestreamAccessKeyId || '').replace(/[\r\n\0]/g, '').trim();
-        lines.push(`        access-key-id: ${safeKeyId}`);
+        lines.push(`        access-key-id: ${JSON.stringify(safeKeyId)}`);
       }
       if (sync.litestreamSecretAccessKey) {
         const safeSecret = (sync.litestreamSecretAccessKey || '').replace(/[\r\n\0]/g, '').trim();
-        lines.push(`        secret-access-key: ${safeSecret}`);
+        lines.push(`        secret-access-key: ${JSON.stringify(safeSecret)}`);
       }
     } else {
       // Local/peer directory replica
       const replicaDir = safeDbPath.replace('.sqlite', '.replica');
       lines.push(`      - type: file`);
-      lines.push(`        path: ${replicaDir}`);
+      lines.push(`        path: ${JSON.stringify(replicaDir)}`);
     }
     const safeInterval = Math.max(1, Math.min(86400, Number(sync.syncIntervalSeconds) || 5));
     lines.push(`        sync-interval: ${safeInterval}s`);
@@ -331,7 +345,9 @@ export function compileSqliteSyncConfig(ha: HighAvailabilityConfig, localIp: str
     transport: 'mtls' as const,
     requireSignedPayloads: false,
   };
-  const isMaster = ha.nodeRole === 'master' && !ha.maintenanceMode;
+  const effectiveRole = ha.role || ha.nodeRole || 'master';
+  const effectivePeer = ha.peerIp || ha.peerAddress || '';
+  const isMaster = effectiveRole === 'master' && !ha.maintenanceMode;
 
   return {
     enabled: Boolean(sync.enabled && ha.enabled),
@@ -342,7 +358,7 @@ export function compileSqliteSyncConfig(ha: HighAvailabilityConfig, localIp: str
     listenPort: sync.listenPort,
     transport: sync.transport,
     requireSignedPayloads: sync.requireSignedPayloads,
-    peerAddress: sync.peerAddress || ha.peerAddress,
+    peerAddress: sync.peerAddress || effectivePeer,
     peerPort: sync.peerPort || sync.listenPort,
     authToken: sync.authToken || ha.vrrpInstances?.[0]?.authPassword || '',
     localAddress: localIp,

@@ -1,6 +1,6 @@
 {
-  "name": "axonwall-monorepo",
-  "version": "0.11.15",
+  "name": "axonwall",
+  "version": "0.11.59",
   "private": true,
   "license": "GPL-2.0-or-later",
   "packageManager": "pnpm@12.9.1",
@@ -16,15 +16,19 @@
   "devDependencies": {
     "@biomejs/biome": "2.5.15",
     "turbo": "^2.11.9",
-    "typescript": "^5.8.2"
+    "typescript": "^7.0.2"
   },
   "resolutions": {
-    "postcss": ">=8.5.23"
+    "postcss": ">=8.5.23",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "overrides": {
-    "postcss": ">=8.5.23"
+    "postcss": ">=8.5.23",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "dependencies": {
-    "postcss": "^8.5.29"
+    "postcss": "^8.5.32"
   }
 }

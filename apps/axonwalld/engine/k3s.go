@@ -19,10 +19,13 @@ import (
 
 type K3sRuntimeBundle struct {
 	Enabled               bool   `json:"enabled"`
-	Role                  string `json:"role"` // "master" or "backup"
+	Role                  string `json:"role"`   // "master" or "backup"
+	HaRole                string `json:"haRole"` // alias emitted by compiler
 	PeerIp                string `json:"peerIp"`
+	HaPeerAddress         string `json:"haPeerAddress"` // alias emitted by compiler
 	SyncPort              int    `json:"syncPort"`
 	AuthToken             string `json:"authToken"`
+	HaSharedSecret        string `json:"haSharedSecret"` // alias emitted by compiler
 	AutoJoinHaPeer        bool   `json:"autoJoinHaPeer"`
 	K3sConfigYaml         string `json:"k3sConfigYaml"`
 	OpenEbsManifestYaml   string `json:"openEbsManifestYaml"`
@@ -96,7 +99,20 @@ func (m *K3sManager) GetClusterNodeToken() (string, error) {
 
 // FetchPeerClusterToken contacts the primary HA node's sync endpoint to retrieve the K3s join token.
 func FetchPeerClusterToken(peerIp string, syncPort int, authToken string) (string, error) {
-	return FetchPeerClusterTokenWithClient(peerIp, syncPort, authToken, &http.Client{Timeout: 8 * time.Second}, "http")
+	cleanPeer := strings.TrimSpace(peerIp)
+	if parsed := net.ParseIP(cleanPeer); parsed == nil || parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsLinkLocalMulticast() || parsed.IsUnspecified() {
+		return "", fmt.Errorf("invalid or disallowed HA peer IP: %s", peerIp)
+	}
+	if HasHAPKI() {
+		if tlsCfg, err := LoadHAPKITLSConfig(); err == nil {
+			client := &http.Client{
+				Timeout:   8 * time.Second,
+				Transport: &http.Transport{TLSClientConfig: tlsCfg},
+			}
+			return FetchPeerClusterTokenWithClient(cleanPeer, syncPort, authToken, client, "https")
+		}
+	}
+	return FetchPeerClusterTokenWithClient(cleanPeer, syncPort, authToken, &http.Client{Timeout: 8 * time.Second}, "http")
 }
 
 // FetchPeerClusterTokenWithClient is FetchPeerClusterToken over a
@@ -145,6 +161,18 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 	if err := json.Unmarshal(rawJSON, &bundle); err != nil {
 		return fmt.Errorf("invalid K3s runtime bundle json: %w", err)
 	}
+	if bundle.Role == "" && bundle.HaRole != "" {
+		bundle.Role = bundle.HaRole
+	}
+	if bundle.PeerIp == "" && bundle.HaPeerAddress != "" {
+		bundle.PeerIp = bundle.HaPeerAddress
+	}
+	if bundle.AuthToken == "" && bundle.HaSharedSecret != "" {
+		bundle.AuthToken = bundle.HaSharedSecret
+	}
+	if bundle.SyncPort <= 0 {
+		bundle.SyncPort = 8443
+	}
 
 	// Validate free-text config before it can reach privileged paths
 	// (audit D-05): an invalid bundle changes nothing on disk.
@@ -173,6 +201,9 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 		_ = exec.Command("systemctl", "stop", "k3s").Run()
 		return nil
 	}
+
+	// Ensure IP forwarding and loose reverse-path filtering (rp_filter=2) are active for K3s CNI overlay pod traffic
+	_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1", "net.ipv4.conf.all.rp_filter=2", "net.ipv4.conf.default.rp_filter=2").Run()
 
 	_ = os.MkdirAll("/etc/rancher/k3s", 0755)
 	_ = os.MkdirAll("/var/lib/rancher/k3s/server/manifests", 0755)
@@ -217,6 +248,59 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 	}
 
 	_ = exec.Command("systemctl", "reload-or-restart", "k3s").Run()
+	return nil
+}
+
+type VowRuntimeBundle struct {
+	Enabled                  bool   `json:"enabled"`
+	K3sDependencyMet         bool   `json:"k3sDependencyMet"`
+	CombinedK3sManifestsYaml string `json:"combinedK3sManifestsYaml"`
+	EnablerEnv               string `json:"enablerEnv"`
+	AuthzYaml                string `json:"authzYaml"`
+}
+
+// ApplyVowConfig reconciles the Vigilant Octo Waffle (VOW) GitOps & App Platform
+// manifests and environment files onto the in-house K3s cluster.
+func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
+	var bundle VowRuntimeBundle
+	if err := json.Unmarshal(rawJSON, &bundle); err != nil {
+		return fmt.Errorf("invalid VOW runtime bundle json: %w", err)
+	}
+
+	manifestPath := filepath.Join("/var/lib/rancher/k3s/server/manifests", "axonwall-vow.yaml")
+	if !bundle.Enabled || !bundle.K3sDependencyMet {
+		_ = os.Remove(manifestPath)
+		return nil
+	}
+
+	_ = os.MkdirAll("/etc/axonwall/vow", 0750)
+	_ = os.MkdirAll("/var/lib/rancher/k3s/server/manifests", 0755)
+
+	if bundle.EnablerEnv != "" {
+		envPath := "/etc/axonwall/vow/.env.enabler"
+		if f, err := os.OpenFile(envPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0640); err == nil {
+			_, _ = f.WriteString(bundle.EnablerEnv)
+			_ = f.Close()
+		}
+	}
+	if bundle.AuthzYaml != "" {
+		authzPath := "/etc/axonwall/vow/authz.yaml"
+		if f, err := os.OpenFile(authzPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0640); err == nil {
+			_, _ = f.WriteString(bundle.AuthzYaml)
+			_ = f.Close()
+		}
+	}
+	if bundle.CombinedK3sManifestsYaml != "" {
+		if err := validateK3sManifest(bundle.CombinedK3sManifestsYaml); err != nil {
+			return fmt.Errorf("vow bundle rejected: %w", err)
+		}
+		if f, err := os.OpenFile(manifestPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0644); err == nil {
+			_, _ = f.WriteString(bundle.CombinedK3sManifestsYaml)
+			_ = f.Close()
+		}
+	}
+
+	slog.Info("Reconciled Vigilant Octo Waffle manifests onto in-house K3s cluster")
 	return nil
 }
 

@@ -15,31 +15,101 @@ if [ -z "$(get_auto_disks)" ] || \
 	exit 0
 fi
 
+# Ensure all lingering kernel locks from previous installations or live probes are released
+swapoff -a 2>/dev/null || true
+if command -v mdadm >/dev/null 2>&1; then
+	for md in /dev/md*; do
+		[ -b "$md" ] && mdadm --stop "$md" 2>/dev/null || true
+	done
+fi
+if command -v cryptsetup >/dev/null 2>&1; then
+	cryptsetup close axon_crypt_data 2>/dev/null || true
+fi
+if command -v dmsetup >/dev/null 2>&1; then
+	for dm in $(dmsetup ls --target crypt 2>/dev/null | awk '{print $1}'); do
+		dmsetup remove -f "$dm" 2>/dev/null || true
+	done
+fi
+if command -v zpool >/dev/null 2>&1; then
+	zpool export -a 2>/dev/null || true
+fi
+for mp in /target/boot/efi /target/var/log /target/var/lib/axonwall /target/mnt/* /target; do
+	umount -f "$mp" 2>/dev/null || true
+done
+udevadm settle 2>/dev/null || true
+
 mkdir -p /var/lib/partman
 touch /var/lib/partman/initial_auto
 
-# Load Axonwall debconf templates if available
-if [ -f /usr/lib/axonwall/axonwall.templates ]; then
-	debconf-loadtemplate axonwall /usr/lib/axonwall/axonwall.templates 2>/dev/null || true
-	debconf-loadtemplate partman /usr/lib/axonwall/axonwall.templates 2>/dev/null || true
-fi
+# Preseed debconf to auto-handle partition commit warnings and purge stale metadata
+db_set partman-auto/purge_lvm_from_device true 2>/dev/null || true
+db_fset partman-auto/purge_lvm_from_device seen true 2>/dev/null || true
+db_set partman-lvm/device_remove_lvm true 2>/dev/null || true
+db_fset partman-lvm/device_remove_lvm seen true 2>/dev/null || true
+db_set partman-md/device_remove_md true 2>/dev/null || true
+db_fset partman-md/device_remove_md seen true 2>/dev/null || true
+db_set partman-partitioning/unknown_label true 2>/dev/null || true
+db_fset partman-partitioning/unknown_label seen true 2>/dev/null || true
+db_set partman/exception_handler "Ignore" 2>/dev/null || true
+db_fset partman/exception_handler seen true 2>/dev/null || true
+db_set partman-base/exception_handler "Ignore" 2>/dev/null || true
+db_fset partman-base/exception_handler seen true 2>/dev/null || true
 
-# Check for attached unattended Cloud-Init or Autoinstall media (NoCloud / AXONCFG / kernel cmdline)
-cloud_user_data=""
-cidata_dev="$(blkid -L cidata 2>/dev/null || blkid -L AXONCFG 2>/dev/null || true)"
-if [ -n "$cidata_dev" ] && [ -b "$cidata_dev" ]; then
-	mkdir -p /tmp/cidata_mnt
-	if mount -o ro "$cidata_dev" /tmp/cidata_mnt 2>/dev/null; then
-		if [ -f /tmp/cidata_mnt/user-data ]; then
-			cloud_user_data="/tmp/cidata_mnt/user-data"
-			mkdir -p /var/lib/partman
-			cp /tmp/cidata_mnt/user-data /var/lib/partman/cloud-config.yaml
-			[ -f /tmp/cidata_mnt/meta-data ] && cp /tmp/cidata_mnt/meta-data /var/lib/partman/meta-data
-			[ -f /tmp/cidata_mnt/network-config ] && cp /tmp/cidata_mnt/network-config /var/lib/partman/network-config
-		fi
-		umount /tmp/cidata_mnt 2>/dev/null || true
+# Load Axonwall debconf templates into live cdebconf daemon (and fallback to debconf-loadtemplate)
+if [ -f /usr/lib/axonwall/axonwall.templates ]; then
+	if type db_x_loadtemplatefile >/dev/null 2>&1; then
+		db_x_loadtemplatefile /usr/lib/axonwall/axonwall.templates axonwall 2>/dev/null || true
+		db_x_loadtemplatefile /usr/lib/axonwall/axonwall.templates partman 2>/dev/null || true
+		db_x_loadtemplatefile /usr/lib/axonwall/axonwall.templates passwd 2>/dev/null || true
+		db_x_loadtemplatefile /usr/lib/axonwall/axonwall.templates user-setup 2>/dev/null || true
+	else
+		env -u DEBIAN_HAS_FRONTEND debconf-loadtemplate axonwall /usr/lib/axonwall/axonwall.templates 2>/dev/null || true
+		env -u DEBIAN_HAS_FRONTEND debconf-loadtemplate partman /usr/lib/axonwall/axonwall.templates 2>/dev/null || true
 	fi
 fi
+
+# Helper to guarantee interactive debconf prompts display even under auto=true priority=critical
+ask_critical() {
+	db_fset "$1" seen false 2>/dev/null || true
+	db_input critical "$1" || true
+	db_go || true
+}
+
+# Check for attached Cloud-Init or Autoinstall media if not already extracted during file-preseed
+if [ ! -s /var/lib/partman/cloud-config.yaml ] && [ -f /usr/lib/axonwall/detect-cloudinit ]; then
+	sh /usr/lib/axonwall/detect-cloudinit 2>/dev/null || true
+fi
+
+seed_dev="$(cat /var/lib/partman/cloudinit-seed-dev 2>/dev/null || true)"
+seed_disk=""
+if [ -n "$seed_dev" ]; then
+	seed_disk="$(echo "$seed_dev" | sed -E 's/p?[0-9]+$//')"
+fi
+
+cdrom_dev="$(awk '$2 == "/cdrom" {print $1}' /proc/mounts 2>/dev/null | head -n1 || true)"
+cdrom_disk=""
+if [ -n "$cdrom_dev" ]; then
+	cdrom_disk="$(echo "$cdrom_dev" | sed -E 's/p?[0-9]+$//')"
+fi
+
+is_installer_media() {
+	_chk="$1"
+	[ -z "$_chk" ] && return 0
+	if [ -n "$seed_dev" ] && { [ "$_chk" = "$seed_dev" ] || [ "$_chk" = "$seed_disk" ]; }; then
+		return 0
+	fi
+	if [ -n "$cdrom_dev" ] && { [ "$_chk" = "$cdrom_dev" ] || [ "$_chk" = "$cdrom_disk" ]; }; then
+		return 0
+	fi
+	if grep -qE "^${_chk}(p?[0-9]+)?[[:space:]].*(/cdrom|/run/live|/lib/live|/rofs|iso9660|squashfs)" /proc/mounts 2>/dev/null; then
+		return 0
+	fi
+	_b="$(basename "$_chk")"
+	if [ -f "/sys/block/${_b}/ro" ] && [ "$(cat "/sys/block/${_b}/ro" 2>/dev/null)" = "1" ]; then
+		return 0
+	fi
+	return 1
+}
 
 # See if any autopartition method has been set
 method=""
@@ -55,12 +125,22 @@ fi
 
 # Axonwall: Prompt user to select target disk(s) and RAID/ZFS topology if not set
 if [ "$method" ] && [ -z "$disks" ]; then
-	# Enumerate all candidate block devices for multi-disk RAID & ZFS selection
+	# Enumerate all candidate block devices for multi-disk RAID & ZFS selection (excluding installer media & Cloud-Init seed)
 	all_devs=""
 	disk_count=0
-	for d in $(get_auto_disks); do
-		d_dev="$(cat "$d/device" 2>/dev/null || echo "$d")"
-		if [ -n "$d_dev" ]; then
+	first_auto_partman_disk=""
+	first_auto_dev=""
+	for d in $(get_auto_disks | cut -f1); do
+		[ -d "$d" ] && [ -f "$d/device" ] || continue
+		d_dev="$(cat "$d/device" 2>/dev/null || true)"
+		if [ -n "$d_dev" ] && [ -b "$d_dev" ]; then
+			if is_installer_media "$d_dev"; then
+				continue
+			fi
+			if [ -z "$first_auto_dev" ]; then
+				first_auto_dev="$d_dev"
+				first_auto_partman_disk="$d"
+			fi
 			disk_count=$(( disk_count + 1 ))
 			if [ -z "$all_devs" ]; then
 				all_devs="$d_dev"
@@ -75,6 +155,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 	disk=""
 	dev_name=""
 	partition_mode="auto"
+	install_mode="ab"
 	efi_mb=512
 	root_fstype="ext4"
 	data_fstype="ext4"
@@ -94,13 +175,48 @@ if [ "$method" ] && [ -z "$disks" ]; then
 	zfs_raid_topology="auto"
 
 	# 1. Unattended Cloud-Init Seed Mode vs Interactive Prompts
-	if [ -f /var/lib/partman/cloud-config.yaml ]; then
-		logger -t axonwall-installer "Detected attached Cloud-Init seed (/var/lib/partman/cloud-config.yaml); applying declarative storage..."
-		# Try to parse target disk from cloud-config.yaml or fall back to first detected auto disk
-		c_target="$(grep -A 5 'target_disks:' /var/lib/partman/cloud-config.yaml 2>/dev/null | grep -E '^\s*-\s*/dev/' | head -n1 | tr -d ' -"' || true)"
-		if [ -n "$c_target" ] && [ -b "$c_target" ]; then
+	# Only bypass interactive partitioning when unattended zero-touch storage is explicitly requested
+	# via kernel cmdline (axonwall.unattended=1) or cloud-config.yaml (storage.unattended: true).
+	# Attaching a standard Cloud-Init drive for networking/SSH/credentials still presents the full
+	# interactive partitioning and disk selection workflow.
+	ci_unattended_storage=0
+	if grep -qE 'axonwall\.unattended=(1|true|yes)' /proc/cmdline 2>/dev/null; then
+		ci_unattended_storage=1
+	elif [ -f /var/lib/partman/cloud-config.yaml ]; then
+		if grep -A 12 'storage:' /var/lib/partman/cloud-config.yaml 2>/dev/null | grep -qE '^[[:space:]]*(unattended|auto_partition):[[:space:]]*true'; then
+			ci_unattended_storage=1
+		fi
+	fi
+
+	if [ "$ci_unattended_storage" = "1" ] && [ -f /var/lib/partman/cloud-config.yaml ]; then
+		logger -t axonwall-installer "Unattended storage mode requested via Cloud-Init (/var/lib/partman/cloud-config.yaml); applying declarative storage..."
+		# Try to parse target disk(s) from cloud-config.yaml or fall back to first detected auto disk
+		c_target_disks="$(grep -A 8 'target_disks:' /var/lib/partman/cloud-config.yaml 2>/dev/null | grep -E '^\s*-\s*/dev/' | tr -d ' -"' || true)"
+		c_target="$(echo "$c_target_disks" | head -n1)"
+		if [ -n "$c_target" ] && [ -b "$c_target" ] && ! is_installer_media "$c_target"; then
 			dev_name="$c_target"
 			disk="$(dev_to_partman "$c_target" 2>/dev/null || echo "$c_target")"
+		fi
+
+		# Check for declarative system_raid configuration in cloud-config
+		if grep -A 6 "system_raid:" /var/lib/partman/cloud-config.yaml 2>/dev/null | grep -q "enabled:\s*true"; then
+			if [ -n "$c_target_disks" ]; then
+				valid_raid_disks=""
+				for d_candidate in $c_target_disks; do
+					if [ -b "$d_candidate" ] && ! is_installer_media "$d_candidate"; then
+						valid_raid_disks="${valid_raid_disks:+$valid_raid_disks }$d_candidate"
+					fi
+				done
+				v_count=$(echo "$valid_raid_disks" | wc -w | tr -d ' ')
+				if [ "$v_count" -ge 2 ]; then
+					system_raid_mode="mirror"
+					system_raid_disks="$valid_raid_disks"
+					first_disk="$(echo "$system_raid_disks" | awk '{print $1}')"
+					dev_name="$first_disk"
+					disk="$(dev_to_partman "$first_disk" 2>/dev/null || echo "$first_disk")"
+					logger -t axonwall-installer "Configured declarative System RAID-1 mirror across: $system_raid_disks"
+				fi
+			fi
 		fi
 
 		# Custom EFI size
@@ -135,11 +251,21 @@ if [ "$method" ] && [ -z "$disks" ]; then
 				luks_tpm2=1
 			fi
 			luks_passphrase="$(grep -A 6 "encryption:" /var/lib/partman/cloud-config.yaml 2>/dev/null | grep "passphrase:" | head -n1 | sed -e 's/.*passphrase:[[:space:]]*//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
+			if [ "$luks_passphrase" = "CHANGE_ME_ON_DEPLOY" ]; then
+				luks_passphrase=""
+				[ "$luks_tpm2" = "0" ] && luks_enabled=0
+			fi
 		fi
 
 		if [ -z "$dev_name" ]; then
-			disk=$(select_auto_disk) || exit 99
-			dev_name="$(cat "$disk/device" 2>/dev/null || echo "$disk")"
+			if [ -n "$first_auto_dev" ] && [ -n "$first_auto_partman_disk" ]; then
+				disk="$first_auto_partman_disk"
+				dev_name="$first_auto_dev"
+			else
+				db_fset partman-auto/select_disk seen false 2>/dev/null || true
+				disk=$(select_auto_disk) || exit 99
+				dev_name="$(cat "$disk/device" 2>/dev/null || echo "$disk")"
+			fi
 			system_raid_mode="single"
 			system_raid_disks="$dev_name"
 		fi
@@ -149,76 +275,221 @@ if [ "$method" ] && [ -z "$disks" ]; then
 		disk_size_gb=$(( disk_sectors * 512 / 1024 / 1024 / 1024 ))
 		[ "$disk_size_gb" -le 0 ] && disk_size_gb=32
 
+		# Detect ZBM Root-on-ZFS or Rolling Single-Root mode in cloud-config.yaml
+		if grep -qE '(layout|layout_mode|install_mode):[[:space:]]*(zbm|zfsbootmenu|root_on_zfs)' /var/lib/partman/cloud-config.yaml 2>/dev/null; then
+			install_mode="zbm"
+			partition_mode="zbm"
+			logger -t axonwall-installer "Cloud-Init requested ZFSBootMenu Root-on-ZFS mode"
+		elif grep -qE '(layout|layout_mode|install_mode):[[:space:]]*(rolling|single_root)|ab_slots:[[:space:]]*false' /var/lib/partman/cloud-config.yaml 2>/dev/null; then
+			install_mode="rolling"
+			partition_mode="rolling"
+			logger -t axonwall-installer "Cloud-Init requested Rolling Standard Linux (Single Root / — No A/B Slots)"
+		fi
+
 		root_gb="${root_gb:-16}"
 		swap_gb="${swap_gb:-2}"
 		root_mb=$(( root_gb * 1024 ))
 		swap_mb=$(( swap_gb * 1024 ))
-		remaining_gb=$(( disk_size_gb - (root_gb * 2) - swap_gb - logs_gb - 1 ))
-		[ "$remaining_gb" -lt 4 ] && remaining_gb=4
-		data_gb="$remaining_gb"
+		if [ "$install_mode" = "zbm" ]; then
+			remaining_gb=$(( disk_size_gb - swap_gb - logs_gb - 1 ))
+			[ "$remaining_gb" -lt 12 ] && remaining_gb=12
+			if [ "$remaining_gb" -ge 32 ]; then
+				root_gb=16
+			else
+				root_gb=8
+			fi
+			root_mb=$(( root_gb * 1024 ))
+			zfs_gb=$(( remaining_gb - root_gb ))
+			[ "$zfs_gb" -lt 4 ] && zfs_gb=4
+			zfs_alloc_mode="remainder"
+			data_gb=0
+		elif [ "$install_mode" = "rolling" ]; then
+			remaining_gb=$(( disk_size_gb - swap_gb - logs_gb - 1 ))
+			[ "$remaining_gb" -lt 4 ] && remaining_gb=4
+			data_gb="$remaining_gb"
+		else
+			remaining_gb=$(( disk_size_gb - (root_gb * 2) - swap_gb - logs_gb - 1 ))
+			[ "$remaining_gb" -lt 4 ] && remaining_gb=4
+			data_gb="$remaining_gb"
+		fi
 
-		# ZFS allocation
-		if grep -A 6 "zfs:" /var/lib/partman/cloud-config.yaml 2>/dev/null | grep -q "enabled:\s*true"; then
+		# ZFS allocation (for rolling and ab modes)
+		if [ "$install_mode" != "zbm" ] && grep -A 6 "zfs:" /var/lib/partman/cloud-config.yaml 2>/dev/null | grep -q "enabled:\s*true"; then
 			zfs_alloc_mode="custom"
 			c_zgb="$(awk '/zfs:/,/[a-z_]:/ {if (/system_disk_size_gb:/) print $2}' /var/lib/partman/cloud-config.yaml 2>/dev/null | tr -dc '0-9' | head -n1)"
 			if [ -n "$c_zgb" ] && [ "$c_zgb" -gt 0 ]; then
 				zfs_gb="$c_zgb"
 				data_gb=$(( remaining_gb - zfs_gb ))
+				if [ "$install_mode" = "rolling" ]; then
+					root_gb="$data_gb"
+					[ "$root_gb" -lt 8 ] && root_gb=8
+					root_mb=$(( root_gb * 1024 ))
+				fi
 			fi
 		fi
 		data_mb=$(( data_gb * 1024 ))
 		zfs_mb=$(( zfs_gb * 1024 ))
 	else
 		# Interactive Mode: Select Partitioning Workflow
-		db_input critical axonwall/partition_mode || true
-		db_go || true
+		# If cloud-config.yaml hints at zbm or rolling mode, pre-select it as the default choice
+		if [ -f /var/lib/partman/cloud-config.yaml ] && grep -qE '(layout|layout_mode|install_mode):[[:space:]]*(zbm|zfsbootmenu|root_on_zfs)' /var/lib/partman/cloud-config.yaml 2>/dev/null; then
+			db_set axonwall/partition_mode "ZFSBootMenu Root-on-ZFS (Boot Environments, Snapshots & Full ZFS RAID)" 2>/dev/null || true
+		elif [ -f /var/lib/partman/cloud-config.yaml ] && grep -qE '(layout|layout_mode|install_mode):[[:space:]]*(rolling|single_root)|ab_slots:[[:space:]]*false' /var/lib/partman/cloud-config.yaml 2>/dev/null; then
+			db_set axonwall/partition_mode "Rolling Standard Linux (Single Root / - No A/B Slots, Full APT Support)" 2>/dev/null || true
+		fi
+		ask_critical axonwall/partition_mode
 		db_get axonwall/partition_mode || true
 		case "$RET" in
 			"Automated"*|"Express"*)
 				partition_mode="auto"
+				install_mode="ab"
+				;;
+			"ZFSBootMenu"*|"Root-on-ZFS"*|"zbm"*)
+				partition_mode="zbm"
+				install_mode="zbm"
+				;;
+			"Rolling"*)
+				partition_mode="rolling"
+				install_mode="rolling"
 				;;
 			"Guided"*)
 				partition_mode="guided"
+				install_mode="ab"
 				;;
 			"Custom"*|"Expert"*|"Wizard"*)
 				partition_mode="wizard"
+				install_mode="ab"
 				;;
 			"Manual"*)
 				partition_mode="manual"
+				install_mode="ab"
 				;;
 			*)
 				partition_mode="auto"
+				install_mode="ab"
 				;;
 		esac
 
-		# If Custom Wizard and multiple disks detected, offer System RAID-1 mirror
-		if [ "$partition_mode" = "wizard" ] && [ "$disk_count" -ge 2 ]; then
-			db_input critical axonwall/system_raid_mode || true
-			db_go || true
+		# Offer A/B System RAID-1 mirror across disks only for Guided/Wizard A/B modes when 2+ disks are present
+		if [ "$disk_count" -ge 2 ] && [ "$install_mode" = "ab" ] && { [ "$partition_mode" = "guided" ] || [ "$partition_mode" = "wizard" ]; }; then
+			ask_critical axonwall/system_raid_mode
 			db_get axonwall/system_raid_mode || true
 			case "$RET" in
 				"RAID-1"*)
 					system_raid_mode="mirror"
 					db_subst axonwall/system_raid_disks CHOICES "$all_devs" || true
-					db_input critical axonwall/system_raid_disks || true
-					db_go || true
+					ask_critical axonwall/system_raid_disks
 					db_get axonwall/system_raid_disks || true
 					system_raid_disks="$(echo "$RET" | tr -d ',' | tr -s ' ')"
+					sel_raid_count=$(echo "$system_raid_disks" | wc -w | tr -d ' ')
 					primary_dev="$(echo "$system_raid_disks" | awk '{print $1}')"
-					if [ -n "$primary_dev" ]; then
+					if [ "$sel_raid_count" -ge 2 ] && [ -n "$primary_dev" ]; then
 						dev_name="$primary_dev"
 						disk="$(dev_to_partman "$primary_dev" 2>/dev/null || echo "$primary_dev")"
+					elif [ "$sel_raid_count" -eq 1 ] && [ -n "$primary_dev" ]; then
+						system_raid_mode="single"
+						dev_name="$primary_dev"
+						disk="$(dev_to_partman "$primary_dev" 2>/dev/null || echo "$primary_dev")"
+					else
+						system_raid_mode="single"
+						system_raid_disks=""
 					fi
+					;;
+				*)
+					system_raid_mode="single"
 					;;
 			esac
 		fi
 
-		# If primary disk not yet set (Automated, Guided, Manual, or Single-Disk Custom), select disk
+		# Hardware Self-Evaluation for Express modes (auto, zbm, rolling)
 		if [ -z "$dev_name" ]; then
-			disk=$(select_auto_disk) || exit 99
-			dev_name="$(cat "$disk/device" 2>/dev/null || echo "$disk")"
-			system_raid_mode="single"
-			system_raid_disks="$dev_name"
+			if [ "$partition_mode" = "auto" ] || [ "$partition_mode" = "zbm" ] || [ "$partition_mode" = "rolling" ]; then
+				disk="$first_auto_partman_disk"
+				dev_name="$first_auto_dev"
+				system_raid_mode="single"
+				system_raid_disks="$dev_name"
+
+				if [ "$disk_count" -ge 2 ]; then
+					# Evaluate candidate disk sizes (in GiB) to detect homogeneous vs heterogeneous storage tiers
+					min_gb=999999
+					max_gb=0
+					all_dev_list=""
+					for d in $(get_auto_disks | cut -f1); do
+						[ -d "$d" ] && [ -f "$d/device" ] || continue
+						d_dev="$(cat "$d/device" 2>/dev/null || true)"
+						if [ -z "$d_dev" ] || [ ! -b "$d_dev" ]; then
+							continue
+						fi
+						if is_installer_media "$d_dev"; then
+							continue
+						fi
+						d_base="$(basename "$d_dev")"
+						d_sec="$(cat "/sys/block/${d_base}/size" 2>/dev/null || echo 0)"
+						d_gb=$(( d_sec * 512 / 1024 / 1024 / 1024 ))
+						[ "$d_gb" -le 0 ] && d_gb=32
+						[ "$d_gb" -lt "$min_gb" ] && min_gb="$d_gb"
+						[ "$d_gb" -gt "$max_gb" ] && max_gb="$d_gb"
+						all_dev_list="${all_dev_list:+$all_dev_list }$d_dev"
+					done
+
+					if [ $(( min_gb * 2 )) -lt "$max_gb" ]; then
+						# Heterogeneous tier: smaller disk(s) (<= min_gb * 3 / 2) for OS, larger disk(s) for ZFS tank
+						sys_tier=""
+						sys_cnt=0
+						data_tier=""
+						for d_dev in $all_dev_list; do
+							d_base="$(basename "$d_dev")"
+							d_sec="$(cat "/sys/block/${d_base}/size" 2>/dev/null || echo 0)"
+							d_gb=$(( d_sec * 512 / 1024 / 1024 / 1024 ))
+							[ "$d_gb" -le 0 ] && d_gb=32
+							if [ "$d_gb" -le $(( min_gb * 3 / 2 )) ] && [ "$sys_cnt" -lt 2 ]; then
+								sys_tier="${sys_tier:+$sys_tier }$d_dev"
+								sys_cnt=$(( sys_cnt + 1 ))
+							else
+								data_tier="${data_tier:+$data_tier }$d_dev"
+							fi
+						done
+						primary_dev="$(echo "$sys_tier" | awk '{print $1}')"
+						if [ -n "$primary_dev" ]; then
+							dev_name="$primary_dev"
+							disk="$(dev_to_partman "$primary_dev" 2>/dev/null || echo "$primary_dev")"
+							system_raid_disks="$sys_tier"
+							[ "$sys_cnt" -ge 2 ] && system_raid_mode="mirror"
+							zfs_extra_disks="$data_tier"
+						fi
+					else
+						# Homogeneous disks
+						if [ "$partition_mode" = "zbm" ]; then
+							# ZFSBootMenu: pool all homogeneous disks into zroot (2=mirror, 3+=raidz1)
+							system_raid_disks="$all_dev_list"
+							system_raid_mode="mirror"
+							if [ "$disk_count" -eq 2 ]; then
+								zfs_raid_topology="mirror"
+							else
+								zfs_raid_topology="raidz1"
+							fi
+						elif [ "$disk_count" -eq 2 ]; then
+							system_raid_disks="$all_dev_list"
+							system_raid_mode="mirror"
+							zfs_raid_topology="mirror"
+						else
+							# 3+ homogeneous disks in A/B or Rolling: first 2 mirrored for OS, remaining for ZFS tank
+							d1="$(echo "$all_dev_list" | awk '{print $1}')"
+							d2="$(echo "$all_dev_list" | awk '{print $2}')"
+							system_raid_disks="$d1 $d2"
+							system_raid_mode="mirror"
+							zfs_extra_disks="$(echo "$all_dev_list" | cut -d' ' -f3-)"
+							zfs_raid_topology="auto"
+						fi
+					fi
+				fi
+			else
+				db_fset partman-auto/select_disk seen false 2>/dev/null || true
+				disk=$(select_auto_disk) || exit 99
+				dev_name="$(cat "$disk/device" 2>/dev/null || echo "$disk")"
+				system_raid_mode="single"
+				system_raid_disks="$dev_name"
+			fi
 		fi
 
 		dev_base="$(basename "$dev_name")"
@@ -228,8 +499,60 @@ if [ "$method" ] && [ -z "$disks" ]; then
 			disk_size_gb=32
 		fi
 
+		# Evaluate system RAM to auto-size swap without prompting in Express modes
+		mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 4194304)"
+		mem_gb=$(( mem_kb / 1024 / 1024 ))
+		auto_swap_gb=2
+		if [ "$disk_size_gb" -lt 30 ]; then
+			auto_swap_gb=1
+		elif [ "$mem_gb" -ge 16 ]; then
+			auto_swap_gb=2
+		elif [ "$disk_size_gb" -ge 120 ]; then
+			auto_swap_gb=4
+		fi
+
 		# Handle specific partition modes
-		if [ "$partition_mode" = "auto" ]; then
+		if [ "$partition_mode" = "zbm" ]; then
+			# Mode: ZFSBootMenu Root-on-ZFS (Self-Evaluated Express Setup — Zero Extra Prompts)
+			swap_gb="$auto_swap_gb"
+			swap_mb=$(( swap_gb * 1024 ))
+
+			remaining_gb=$(( disk_size_gb - swap_gb - 1 ))
+			[ "$remaining_gb" -lt 12 ] && remaining_gb=12
+			if [ "$remaining_gb" -ge 32 ]; then
+				root_gb=16
+			else
+				root_gb=8
+			fi
+			root_mb=$(( root_gb * 1024 ))
+			zfs_gb=$(( remaining_gb - root_gb ))
+			[ "$zfs_gb" -lt 4 ] && zfs_gb=4
+			zfs_mb=$(( zfs_gb * 1024 ))
+			zfs_alloc_mode="remainder"
+			data_gb=0
+			data_mb=0
+		elif [ "$partition_mode" = "rolling" ]; then
+			# Mode: Rolling Standard Linux (Self-Evaluated Express Setup — Zero Extra Prompts)
+			swap_gb="$auto_swap_gb"
+			swap_mb=$(( swap_gb * 1024 ))
+
+			remaining_gb=$(( disk_size_gb - swap_gb - 1 ))
+			[ "$remaining_gb" -lt 8 ] && remaining_gb=8
+
+			zfs_alloc_mode="none"
+			zfs_gb=0
+			root_gb="$remaining_gb"
+			if [ -z "$zfs_extra_disks" ] && [ "$remaining_gb" -ge 48 ]; then
+				zfs_alloc_mode="remainder"
+				root_gb=32
+				zfs_gb=$(( remaining_gb - root_gb ))
+			fi
+
+			root_mb=$(( root_gb * 1024 ))
+			data_gb=0
+			data_mb=0
+			zfs_mb=$(( zfs_gb * 1024 ))
+		elif [ "$partition_mode" = "auto" ]; then
 			# Mode 1: Express Automated Partitioning (Zero Questions, Optimal Sizing)
 			if [ "$disk_size_gb" -lt 30 ]; then
 				root_gb=8
@@ -264,8 +587,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 				db_set axonwall/root_size "8 GB per slot (Compact - 16-32 GB embedded/eMMC)"
 			fi
 
-			db_input critical axonwall/root_size || true
-			db_go || true
+			ask_critical axonwall/root_size
 			db_get axonwall/root_size || true
 			root_choice="$RET"
 
@@ -278,8 +600,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 					root_gb=32
 					;;
 				"Custom"*)
-					db_input critical axonwall/custom_root_size || true
-					db_go || true
+					ask_critical axonwall/custom_root_size
 					db_get axonwall/custom_root_size || true
 					val="$(echo "$RET" | tr -dc '0-9')"
 					if [ -n "$val" ] && [ "$val" -ge 6 ]; then
@@ -299,8 +620,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 				root_gb="$max_allowed_gb"
 			fi
 
-			db_input critical axonwall/swap_size || true
-			db_go || true
+			ask_critical axonwall/swap_size
 			db_get axonwall/swap_size || true
 			swap_choice="$RET"
 
@@ -332,16 +652,14 @@ if [ "$method" ] && [ -z "$disks" ]; then
 			zfs_mb=0
 		elif [ "$partition_mode" = "wizard" ]; then
 			# Mode 3: Custom Storage Wizard
-			db_input critical axonwall/custom_efi_size || true
-			db_go || true
+			ask_critical axonwall/custom_efi_size
 			db_get axonwall/custom_efi_size || true
 			c_efi="$(echo "$RET" | tr -dc '0-9')"
 			if [ -n "$c_efi" ] && [ "$c_efi" -ge 128 ]; then
 				efi_mb="$c_efi"
 			fi
 
-			db_input critical axonwall/root_fstype || true
-			db_go || true
+			ask_critical axonwall/root_fstype
 			db_get axonwall/root_fstype || true
 			case "$RET" in
 				*"xfs"*) root_fstype="xfs" ;;
@@ -352,8 +670,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 				db_set axonwall/root_size "8 GB per slot (Compact - 16-32 GB embedded/eMMC)"
 			fi
 
-			db_input critical axonwall/root_size || true
-			db_go || true
+			ask_critical axonwall/root_size
 			db_get axonwall/root_size || true
 			root_choice="$RET"
 
@@ -366,8 +683,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 					root_gb=32
 					;;
 				"Custom"*)
-					db_input critical axonwall/custom_root_size || true
-					db_go || true
+					ask_critical axonwall/custom_root_size
 					db_get axonwall/custom_root_size || true
 					val="$(echo "$RET" | tr -dc '0-9')"
 					if [ -n "$val" ] && [ "$val" -ge 6 ]; then
@@ -387,8 +703,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 				root_gb="$max_allowed_gb"
 			fi
 
-			db_input critical axonwall/swap_size || true
-			db_go || true
+			ask_critical axonwall/swap_size
 			db_get axonwall/swap_size || true
 			swap_choice="$RET"
 
@@ -408,18 +723,15 @@ if [ "$method" ] && [ -z "$disks" ]; then
 					;;
 			esac
 
-			db_input critical axonwall/separate_log_partition || true
-			db_go || true
+			ask_critical axonwall/separate_log_partition
 			db_get axonwall/separate_log_partition || true
 			if [ "$RET" = "true" ]; then
 				logs_enabled=1
-				db_input critical axonwall/custom_log_size || true
-				db_go || true
+				ask_critical axonwall/custom_log_size
 				db_get axonwall/custom_log_size || true
 				l_val="$(echo "$RET" | tr -dc '0-9')"
 				logs_gb="${l_val:-20}"
-				db_input critical axonwall/log_fstype || true
-				db_go || true
+				ask_critical axonwall/log_fstype
 				db_get axonwall/log_fstype || true
 				case "$RET" in
 					*"ext4"*) logs_fstype="ext4" ;;
@@ -427,39 +739,33 @@ if [ "$method" ] && [ -z "$disks" ]; then
 				esac
 			fi
 
-			db_input critical axonwall/data_alloc_mode || true
-			db_go || true
+			ask_critical axonwall/data_alloc_mode
 			db_get axonwall/data_alloc_mode || true
 			case "$RET" in
 				*"Explicit"*)
 					data_alloc_mode="explicit"
-					db_input critical axonwall/custom_data_size || true
-					db_go || true
+					ask_critical axonwall/custom_data_size
 					db_get axonwall/custom_data_size || true
 					d_val="$(echo "$RET" | tr -dc '0-9')"
 					data_gb="${d_val:-32}"
 					;;
 			esac
 
-			db_input critical axonwall/data_fstype || true
-			db_go || true
+			ask_critical axonwall/data_fstype
 			db_get axonwall/data_fstype || true
 			case "$RET" in
 				*"xfs"*) data_fstype="xfs" ;;
 				*) data_fstype="ext4" ;;
 			esac
 
-			db_input critical axonwall/encryption_enabled || true
-			db_go || true
+			ask_critical axonwall/encryption_enabled
 			db_get axonwall/encryption_enabled || true
 			if [ "$RET" = "true" ]; then
 				luks_enabled=1
-				db_input critical axonwall/encryption_passphrase || true
-				db_go || true
+				ask_critical axonwall/encryption_passphrase
 				db_get axonwall/encryption_passphrase || true
 				luks_passphrase="$RET"
-				db_input critical axonwall/tpm2_unlock || true
-				db_go || true
+				ask_critical axonwall/tpm2_unlock
 				db_get axonwall/tpm2_unlock || true
 				[ "$RET" = "true" ] && luks_tpm2=1
 			fi
@@ -472,8 +778,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 				remaining_gb=4
 			fi
 
-			db_input critical axonwall/zfs_allocation || true
-			db_go || true
+			ask_critical axonwall/zfs_allocation
 			db_get axonwall/zfs_allocation || true
 			zfs_alloc_choice="$RET"
 
@@ -508,8 +813,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 					;;
 				"Custom ZFS"*)
 					zfs_alloc_mode="custom"
-					db_input critical axonwall/custom_zfs_size || true
-					db_go || true
+					ask_critical axonwall/custom_zfs_size
 					db_get axonwall/custom_zfs_size || true
 					c_val="$(echo "$RET" | tr -dc '0-9')"
 					if [ -n "$c_val" ] && [ "$c_val" -ge 1 ]; then
@@ -537,10 +841,20 @@ if [ "$method" ] && [ -z "$disks" ]; then
 
 			data_mb=$(( data_gb * 1024 ))
 			zfs_mb=$(( zfs_gb * 1024 ))
+		fi
 
+		# Offer any remaining secondary disks for the ZFS storage pool only in Guided / Wizard modes
+		if [ "$partition_mode" = "guided" ] || [ "$partition_mode" = "wizard" ]; then
 			extra_candidates=""
-			for d in $(get_auto_disks); do
-				d_dev="$(cat "$d/device" 2>/dev/null || echo "$d")"
+			for d in $(get_auto_disks | cut -f1); do
+				[ -d "$d" ] && [ -f "$d/device" ] || continue
+				d_dev="$(cat "$d/device" 2>/dev/null || true)"
+				if [ -z "$d_dev" ] || [ ! -b "$d_dev" ]; then
+					continue
+				fi
+				if is_installer_media "$d_dev"; then
+					continue
+				fi
 				is_sys=0
 				for s_dev in $system_raid_disks; do
 					if [ "$d_dev" = "$s_dev" ]; then
@@ -560,8 +874,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 			zfs_extra_disks=""
 			if [ -n "$extra_candidates" ]; then
 				db_subst axonwall/zfs_extra_disks CHOICES "$extra_candidates" || true
-				db_input critical axonwall/zfs_extra_disks || true
-				db_go || true
+				ask_critical axonwall/zfs_extra_disks
 				db_get axonwall/zfs_extra_disks || true
 				zfs_extra_disks="$(echo "$RET" | tr -d ',' | tr -s ' ')"
 			fi
@@ -577,9 +890,8 @@ if [ "$method" ] && [ -z "$disks" ]; then
 			done
 
 			zfs_raid_topology="auto"
-			if [ "$zfs_vdev_count" -ge 1 ]; then
-				db_input critical axonwall/zfs_raid_topology || true
-				db_go || true
+			if [ "$zfs_vdev_count" -ge 2 ]; then
+				ask_critical axonwall/zfs_raid_topology
 				db_get axonwall/zfs_raid_topology || true
 				case "$RET" in
 					"Stripe"*) zfs_raid_topology="stripe" ;;
@@ -591,6 +903,8 @@ if [ "$method" ] && [ -z "$disks" ]; then
 					"dRAID2"*) zfs_raid_topology="draid2" ;;
 					*) zfs_raid_topology="auto" ;;
 				esac
+			elif [ "$zfs_vdev_count" -eq 1 ]; then
+				zfs_raid_topology="stripe"
 			fi
 		fi
 	fi
@@ -599,15 +913,13 @@ if [ "$method" ] && [ -z "$disks" ]; then
 	db_set partman-auto/disk "$dev_name"
 
 	if [ -n "$dev_name" ]; then
-		echo "grub-installer grub-installer/bootdev string $dev_name" | debconf-set-selections 2>/dev/null || true
-		echo "grub-installer grub-installer/choose_bootdev select $dev_name" | debconf-set-selections 2>/dev/null || true
+		db_set grub-installer/bootdev "$dev_name" 2>/dev/null || true
+		db_set grub-installer/choose_bootdev "$dev_name" 2>/dev/null || true
 	fi
 
 	# Default to modern GPT partition table layout
-	db_set partman-partitioning/default_label "gpt"
-	db_set partman-partitioning/choose_label "gpt"
-	echo "partman-partitioning partman-partitioning/default_label string gpt" | debconf-set-selections 2>/dev/null || true
-	echo "partman-partitioning partman-partitioning/choose_label select gpt" | debconf-set-selections 2>/dev/null || true
+	db_set partman-partitioning/default_label "gpt" 2>/dev/null || true
+	db_set partman-partitioning/choose_label "gpt" 2>/dev/null || true
 
 	# 7. Persist installer partition & RAID choices for finish-install hook
 	logs_mb=$(( logs_gb * 1024 ))
@@ -626,6 +938,7 @@ if [ "$method" ] && [ -z "$disks" ]; then
 
 	cat << EOF > /var/lib/partman/axonwall-choices
 PARTITION_MODE=$(sh_esc "${partition_mode}")
+INSTALL_MODE=$(sh_esc "${install_mode}")
 ROOT_GB=${root_gb}
 ROOT_MB=${root_mb}
 ROOT_FSTYPE=$(sh_esc "${root_fstype}")
@@ -653,8 +966,122 @@ ZFS_RAID_TOPOLOGY=$(sh_esc "${zfs_raid_topology}")
 EOF
 	chmod 0600 /var/lib/partman/axonwall-choices
 
-	# 8. Dynamically construct A/B Dual-Root (+ Optional Logs & ZFS Partition) recipe
-	cat << RECIPE_CONTENT > /tmp/axonwall-ab-recipe
+	# 8. Dynamically construct partition recipe (ZFSBootMenu Root-on-ZFS vs Rolling Single-Root vs A/B Dual-Root)
+	if [ "$install_mode" = "zbm" ]; then
+		cat << RECIPE_ZBM_HEADER > /tmp/axonwall-ab-recipe
+axonwall-ab ::
+	1 1 1 free
+		\$iflabel{ gpt }
+		\$reusemethod{ }
+		method{ biosgrub } .
+	${efi_mb} ${efi_mb} ${efi_mb} free
+		\$primary{ }
+		\$iflabel{ msdos gpt }
+		\$reusemethod{ }
+		method{ efi }
+		format{ } .
+RECIPE_ZBM_HEADER
+
+		if [ "$swap_mb" -gt 0 ]; then
+			cat << SWAP_ZBM_BLOCK >> /tmp/axonwall-ab-recipe
+	512 ${swap_mb} ${swap_mb} linux-swap
+		method{ swap }
+		format{ } .
+SWAP_ZBM_BLOCK
+		fi
+
+		cat << RECIPE_ZBM_BODY >> /tmp/axonwall-ab-recipe
+	4096 ${root_mb} ${root_mb} ext4
+		method{ format }
+		format{ }
+		use_filesystem{ }
+		filesystem{ ext4 }
+		mountpoint{ / } .
+	1024 10000 -1 ext4
+		method{ format }
+		format{ }
+		use_filesystem{ }
+		filesystem{ ext4 }
+		mountpoint{ /mnt/tank } .
+RECIPE_ZBM_BODY
+	elif [ "$install_mode" = "rolling" ]; then
+		cat << RECIPE_ROLLING_HEADER > /tmp/axonwall-ab-recipe
+axonwall-ab ::
+	1 1 1 free
+		\$iflabel{ gpt }
+		\$reusemethod{ }
+		method{ biosgrub } .
+	${efi_mb} ${efi_mb} ${efi_mb} free
+		\$primary{ }
+		\$iflabel{ msdos gpt }
+		\$reusemethod{ }
+		method{ efi }
+		format{ } .
+RECIPE_ROLLING_HEADER
+
+		if [ "$swap_mb" -gt 0 ]; then
+			cat << SWAP_ROLLING_BLOCK >> /tmp/axonwall-ab-recipe
+	512 ${swap_mb} ${swap_mb} linux-swap
+		method{ swap }
+		format{ } .
+SWAP_ROLLING_BLOCK
+		fi
+
+		if [ "$logs_enabled" -eq 1 ] && [ "$logs_mb" -gt 0 ]; then
+			cat << LOGS_ROLLING_BLOCK >> /tmp/axonwall-ab-recipe
+	512 ${logs_mb} ${logs_mb} ${logs_fstype}
+		method{ format }
+		format{ }
+		use_filesystem{ }
+		filesystem{ ${logs_fstype} }
+		mountpoint{ /var/log } .
+LOGS_ROLLING_BLOCK
+		fi
+
+		if [ "$zfs_mb" -gt 0 ]; then
+			if [ "$zfs_alloc_mode" = "custom" ]; then
+				cat << ROOT_ZFS_CUSTOM_BLOCK >> /tmp/axonwall-ab-recipe
+	4096 ${root_mb} ${root_mb} ${root_fstype}
+		method{ format }
+		format{ }
+		use_filesystem{ }
+		filesystem{ ${root_fstype} }
+		mountpoint{ / } .
+	1024 ${zfs_mb} ${zfs_mb} ext4
+		method{ format }
+		format{ }
+		use_filesystem{ }
+		filesystem{ ext4 }
+		mountpoint{ /mnt/tank } .
+ROOT_ZFS_CUSTOM_BLOCK
+			else
+				cat << ROOT_ZFS_REM_BLOCK >> /tmp/axonwall-ab-recipe
+	4096 ${root_mb} ${root_mb} ${root_fstype}
+		method{ format }
+		format{ }
+		use_filesystem{ }
+		filesystem{ ${root_fstype} }
+		mountpoint{ / } .
+	1024 10000 -1 ext4
+		method{ format }
+		format{ }
+		use_filesystem{ }
+		filesystem{ ext4 }
+		mountpoint{ /mnt/tank } .
+ROOT_ZFS_REM_BLOCK
+			fi
+		else
+			cat << ROOT_FULL_BLOCK >> /tmp/axonwall-ab-recipe
+	4096 10000 -1 ${root_fstype}
+		method{ format }
+		format{ }
+		use_filesystem{ }
+		filesystem{ ${root_fstype} }
+		mountpoint{ / } .
+ROOT_FULL_BLOCK
+		fi
+	else
+		cat << RECIPE_CONTENT > /tmp/axonwall-ab-recipe
 axonwall-ab ::
 	1 1 1 free
 		\$iflabel{ gpt }
@@ -680,16 +1107,16 @@ axonwall-ab ::
 		mountpoint{ /mnt/standby } .
 RECIPE_CONTENT
 
-	if [ "$swap_mb" -gt 0 ]; then
-		cat << SWAP_BLOCK >> /tmp/axonwall-ab-recipe
+		if [ "$swap_mb" -gt 0 ]; then
+			cat << SWAP_BLOCK >> /tmp/axonwall-ab-recipe
 	512 ${swap_mb} ${swap_mb} linux-swap
 		method{ swap }
 		format{ } .
 SWAP_BLOCK
-	fi
+		fi
 
-	if [ "$logs_enabled" -eq 1 ] && [ "$logs_mb" -gt 0 ]; then
-		cat << LOGS_BLOCK >> /tmp/axonwall-ab-recipe
+		if [ "$logs_enabled" -eq 1 ] && [ "$logs_mb" -gt 0 ]; then
+			cat << LOGS_BLOCK >> /tmp/axonwall-ab-recipe
 	512 ${logs_mb} ${logs_mb} ${logs_fstype}
 		method{ format }
 		format{ }
@@ -697,11 +1124,11 @@ SWAP_BLOCK
 		filesystem{ ${logs_fstype} }
 		mountpoint{ /var/log } .
 LOGS_BLOCK
-	fi
+		fi
 
-	if [ "$zfs_mb" -gt 0 ]; then
-		if [ "$zfs_alloc_mode" = "custom" ] || [ "$data_alloc_mode" = "explicit" ]; then
-			cat << DATA_ZFS_CUSTOM_BLOCK >> /tmp/axonwall-ab-recipe
+		if [ "$zfs_mb" -gt 0 ]; then
+			if [ "$zfs_alloc_mode" = "custom" ] || [ "$data_alloc_mode" = "explicit" ]; then
+				cat << DATA_ZFS_CUSTOM_BLOCK >> /tmp/axonwall-ab-recipe
 	512 ${data_mb} ${data_mb} ${data_fstype}
 		method{ format }
 		format{ }
@@ -712,10 +1139,11 @@ LOGS_BLOCK
 		method{ format }
 		format{ }
 		use_filesystem{ }
-		filesystem{ ext4 } .
+		filesystem{ ext4 }
+		mountpoint{ /mnt/tank } .
 DATA_ZFS_CUSTOM_BLOCK
-		else
-			cat << DATA_ZFS_REM_BLOCK >> /tmp/axonwall-ab-recipe
+			else
+				cat << DATA_ZFS_REM_BLOCK >> /tmp/axonwall-ab-recipe
 	512 ${data_mb} ${data_mb} ${data_fstype}
 		method{ format }
 		format{ }
@@ -726,12 +1154,13 @@ DATA_ZFS_CUSTOM_BLOCK
 		method{ format }
 		format{ }
 		use_filesystem{ }
-		filesystem{ ext4 } .
+		filesystem{ ext4 }
+		mountpoint{ /mnt/tank } .
 DATA_ZFS_REM_BLOCK
-		fi
-	else
-		if [ "$data_alloc_mode" = "explicit" ]; then
-			cat << DATA_EXPLICIT_BLOCK >> /tmp/axonwall-ab-recipe
+			fi
+		else
+			if [ "$data_alloc_mode" = "explicit" ]; then
+				cat << DATA_EXPLICIT_BLOCK >> /tmp/axonwall-ab-recipe
 	512 ${data_mb} ${data_mb} ${data_fstype}
 		method{ format }
 		format{ }
@@ -739,8 +1168,8 @@ DATA_ZFS_REM_BLOCK
 		filesystem{ ${data_fstype} }
 		mountpoint{ /var/lib/axonwall } .
 DATA_EXPLICIT_BLOCK
-		else
-			cat << DATA_BLOCK >> /tmp/axonwall-ab-recipe
+			else
+				cat << DATA_BLOCK >> /tmp/axonwall-ab-recipe
 	512 10000 -1 ${data_fstype}
 		method{ format }
 		format{ }
@@ -748,6 +1177,7 @@ DATA_EXPLICIT_BLOCK
 		filesystem{ ${data_fstype} }
 		mountpoint{ /var/lib/axonwall } .
 DATA_BLOCK
+			fi
 		fi
 	fi
 
@@ -763,14 +1193,30 @@ DATA_BLOCK
 	# We clear expert_recipe and point expert_recipe_file directly to /tmp/axonwall-ab-recipe.
 	db_reset partman-auto/expert_recipe 2>/dev/null || true
 	db_set partman-auto/expert_recipe "" 2>/dev/null || true
-	db_set partman-auto/expert_recipe_file "/tmp/axonwall-ab-recipe"
-	db_set partman-auto/choose_recipe "axonwall-ab"
-	echo "partman-auto partman-auto/expert_recipe_file string /tmp/axonwall-ab-recipe" | debconf-set-selections 2>/dev/null || true
-	echo "partman-auto partman-auto/choose_recipe select axonwall-ab" | debconf-set-selections 2>/dev/null || true
+	db_set partman-auto/expert_recipe_file "/tmp/axonwall-ab-recipe" 2>/dev/null || true
+	db_set partman-auto/choose_recipe "axonwall-ab" 2>/dev/null || true
+	db_set partman-target/no_mountpoint false 2>/dev/null || true
+	db_fset partman-target/no_mountpoint seen true 2>/dev/null || true
+	db_set partman-basicfilesystems/no_mount_point false 2>/dev/null || true
+	db_fset partman-basicfilesystems/no_mount_point seen true 2>/dev/null || true
+
+	# Make sure swap, mdadm, and device-mapper locks on target disks are completely released before autopartition writes
+	swapoff -a 2>/dev/null || true
+	if command -v mdadm >/dev/null 2>&1; then
+		for md in /dev/md*; do
+			[ -b "$md" ] && mdadm --stop "$md" 2>/dev/null || true
+		done
+	fi
+	if command -v cryptsetup >/dev/null 2>&1; then
+		cryptsetup close axon_crypt_data 2>/dev/null || true
+	fi
+	udevadm settle 2>/dev/null || true
 
 	# Perform autopartitioning directly on the primary chosen disk
 	autopartition "$disk"
 	status=$?
+
+	udevadm settle 2>/dev/null || true
 
 	if [ "$partition_mode" = "manual" ]; then
 		# Manual mode: Let operator edit partitions interactively in Debian partman UI
@@ -784,15 +1230,12 @@ DATA_BLOCK
 		exit 0
 	else
 		# Automated, Guided, or Custom Wizard: Auto-commit and advance straight to base installation
-		db_set partman/choose_partition "finish"
+		db_set partman/choose_partition "finish" 2>/dev/null || true
 		db_fset partman/choose_partition seen true 2>/dev/null || true
 		db_set partman/confirm true 2>/dev/null || true
 		db_fset partman/confirm seen true 2>/dev/null || true
 		db_set partman/confirm_nooverwrite true 2>/dev/null || true
 		db_fset partman/confirm_nooverwrite seen true 2>/dev/null || true
-		echo "partman partman/choose_partition select finish" | debconf-set-selections 2>/dev/null || true
-		echo "partman partman/confirm boolean true" | debconf-set-selections 2>/dev/null || true
-		echo "partman partman/confirm_nooverwrite boolean true" | debconf-set-selections 2>/dev/null || true
 
 		# In partman display.d loop:
 		#   $s || { exitcode=$?; if [ $exitcode -ge 100 ]; then break; else continue 2; fi }

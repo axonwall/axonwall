@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestPluginManager_ListPlugins(t *testing.T) {
@@ -22,15 +23,32 @@ func TestPluginManager_ListPlugins(t *testing.T) {
 
 	foundWorkstation := false
 	foundNastyMap := false
+	foundVow := false
+	foundEluvix := false
 	for _, p := range plugins {
 		if p.ID == "cli-workstation" {
 			foundWorkstation = true
 			if len(p.RequiredBinaries) == 0 {
 				t.Errorf("cli-workstation missing required binaries metadata")
 			}
+			if !p.DefaultEnabled {
+				t.Errorf("expected cli-workstation to have DefaultEnabled=true")
+			}
+			if !p.Enabled {
+				t.Errorf("expected cli-workstation to be Enabled=true by default")
+			}
 		}
 		if p.ID == "cli-diagnostics-nastymap" {
 			foundNastyMap = true
+		}
+		if p.ID == "vigilant-octo-waffle" {
+			foundVow = true
+			if len(p.Dependencies) != 1 || p.Dependencies[0] != "core-k3s" {
+				t.Errorf("expected vigilant-octo-waffle to have Dependencies=[core-k3s], got %v", p.Dependencies)
+			}
+		}
+		if p.ID == "eluvix" {
+			foundEluvix = true
 		}
 	}
 
@@ -39,6 +57,12 @@ func TestPluginManager_ListPlugins(t *testing.T) {
 	}
 	if !foundNastyMap {
 		t.Errorf("expected cli-diagnostics-nastymap plugin in definitions")
+	}
+	if !foundVow {
+		t.Errorf("expected vigilant-octo-waffle plugin in definitions")
+	}
+	if !foundEluvix {
+		t.Errorf("expected eluvix plugin in definitions")
 	}
 }
 
@@ -98,3 +122,33 @@ func TestPluginManager_StatePersistence(t *testing.T) {
 		t.Errorf("failed to reload persisted plugin state")
 	}
 }
+
+func TestPluginManager_NonBlockingListDuringAction(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "axonwall-plugins-test-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	pm := NewPluginManager(tmpDir)
+
+	// Simulate an in-progress package manager action holding actionMu
+	pm.actionMu.Lock()
+
+	done := make(chan bool, 1)
+	go func() {
+		// ListPlugins should not be blocked by actionMu
+		_ = pm.ListPlugins()
+		done <- true
+	}()
+
+	select {
+	case <-done:
+		// success: ListPlugins returned without deadlock
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ListPlugins was blocked by package action lock!")
+	}
+
+	pm.actionMu.Unlock()
+}
+

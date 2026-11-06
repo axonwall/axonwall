@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,20 +34,49 @@ type HealthCheckResult struct {
 	DurationMs int64       `json:"durationMs"`
 }
 
-// PartitionStatus details the state of the A/B dual-root system and GRUB boot watchdog.
+// ZfsSnapshotDetail provides rich telemetry for an individual OpenZFS snapshot.
+type ZfsSnapshotDetail struct {
+	Name      string `json:"name"`      // e.g. "factory-initial"
+	FullName  string `json:"fullName"`  // e.g. "zroot/ROOT/axonwall-0.11.52@factory-initial"
+	Dataset   string `json:"dataset"`   // e.g. "zroot/ROOT/axonwall-0.11.52"
+	BeName    string `json:"beName"`    // e.g. "axonwall-0.11.52"
+	UsedSize  string `json:"usedSize"`  // e.g. "142M"
+	ReferSize string `json:"referSize"` // e.g. "1.41G"
+	CreatedAt string `json:"createdAt"` // e.g. "Sun Nov  1 16:12 2026"
+}
+
+// ZfsBootEnvironment represents an OpenZFS Boot Environment managed by ZFSBootMenu v3.1.x.
+type ZfsBootEnvironment struct {
+	Name            string              `json:"name"`       // e.g. "axonwall-0.11.30"
+	Dataset         string              `json:"dataset"`    // e.g. "zroot/ROOT/axonwall-0.11.30"
+	ActiveNow       bool                `json:"activeNow"`  // Currently mounted on /
+	ActiveNext      bool                `json:"activeNext"` // Staged in zpool bootfs for next reboot
+	Version         string              `json:"version"`
+	UsedSize        string              `json:"usedSize"`
+	CreatedAt       string              `json:"createdAt"`
+	Snapshots       []string            `json:"snapshots"`
+	SnapshotDetails []ZfsSnapshotDetail `json:"snapshotDetails,omitempty"`
+}
+
+// PartitionStatus details the state of the A/B dual-root, Rolling single-root, or ZFSBootMenu system and boot watchdog.
 type PartitionStatus struct {
-	ActiveSlot       string              `json:"activeSlot"`       // "A" or "B"
-	InactiveSlot     string              `json:"inactiveSlot"`     // "B" or "A"
-	ActiveRootDevice string              `json:"activeRootDevice"` // e.g. "/dev/sda2" or "axon_root_a"
-	BootCount        int                 `json:"bootCount"`        // Current boot attempt count
-	BootLimit        int                 `json:"bootLimit"`        // Maximum attempts before fallback
-	HealthVerified   bool                `json:"healthVerified"`   // True once quorum passes and bootcount is cleared
-	LastVerifiedAt   time.Time           `json:"lastVerifiedAt"`   // Time verification finished
-	KernelVersion    string              `json:"kernelVersion"`    // Linux kernel release
-	OsVersion        string              `json:"osVersion"`        // OS release string
-	SlotAVersion     string              `json:"slotAVersion"`     // Installed OS version on Slot A
-	SlotBVersion     string              `json:"slotBVersion"`     // Installed OS version on Slot B
-	Checks           []HealthCheckResult `json:"checks"`
+	InstallMode      string               `json:"installMode"`      // "ab", "rolling", or "zbm"
+	ActiveSlot       string               `json:"activeSlot"`       // "A" or "B" (or "ZBM")
+	InactiveSlot     string               `json:"inactiveSlot"`     // "B" or "A"
+	ActiveRootDevice string               `json:"activeRootDevice"` // e.g. "/dev/sda2" or "zroot/ROOT/axonwall-0.11.30"
+	BootCount        int                  `json:"bootCount"`        // Current boot attempt count
+	BootLimit        int                  `json:"bootLimit"`        // Maximum attempts before fallback
+	HealthVerified   bool                 `json:"healthVerified"`   // True once quorum passes and bootcount is cleared
+	LastVerifiedAt   time.Time            `json:"lastVerifiedAt"`   // Time verification finished
+	KernelVersion    string               `json:"kernelVersion"`    // Linux kernel release
+	OsVersion        string               `json:"osVersion"`        // OS release string
+	SlotAVersion     string               `json:"slotAVersion"`     // Installed OS version on Slot A / Active BE
+	SlotBVersion     string               `json:"slotBVersion"`     // Installed OS version on Slot B / Standby BE
+	Checks           []HealthCheckResult  `json:"checks"`
+	ZbmPoolName      string               `json:"zbmPoolName,omitempty"`
+	ZbmPoolTopology  string               `json:"zbmPoolTopology,omitempty"`
+	ZbmPoolHealth    string               `json:"zbmPoolHealth,omitempty"`
+	BootEnvironments []ZfsBootEnvironment `json:"bootEnvironments,omitempty"`
 }
 
 type PersistedSlotVersions struct {
@@ -70,6 +101,8 @@ type WatchdogEngine struct {
 	checkControlPlane   func() HealthCheckResult
 	readSlotDiskVersion func(slot string) string
 	readInstalledVer    func() string
+	runZfsCmd           func(args ...string) ([]byte, error)
+	runZpoolCmd         func(args ...string) ([]byte, error)
 }
 
 // NewWatchdogEngine initializes the A/B system watchdog engine with default paths.
@@ -95,6 +128,12 @@ func NewWatchdogEngineCustom(grubenvPath string, cmdlinePath string) *WatchdogEn
 	we.checkControlPlane = we.verifyControlPlane
 	we.readSlotDiskVersion = we.readSlotVersionFromDiskReal
 	we.readInstalledVer = readInstalledVersion
+	we.runZfsCmd = func(args ...string) ([]byte, error) {
+		return exec.Command("zfs", args...).CombinedOutput()
+	}
+	we.runZpoolCmd = func(args ...string) ([]byte, error) {
+		return exec.Command("zpool", args...).CombinedOutput()
+	}
 	we.detectInitialState()
 	return we
 }
@@ -237,9 +276,15 @@ func readVersionFromDirectory(dir string) string {
 		if data, err := os.ReadFile(fpath); err == nil {
 			trimmed := strings.TrimSpace(string(data))
 			if strings.HasPrefix(trimmed, "{") {
+				var pkg struct {
+					Version string `json:"version"`
+				}
+				if err := json.Unmarshal(data, &pkg); err == nil && strings.TrimSpace(pkg.Version) != "" {
+					return strings.TrimSpace(pkg.Version)
+				}
 				if idx := strings.Index(trimmed, `"version":`); idx != -1 {
 					s := trimmed[idx+10:]
-					s = strings.Trim(strings.Split(s, ",")[0], ` "`)
+					s = strings.TrimSpace(strings.Trim(strings.Split(s, ",")[0], ` "`+"\n\r\t}"))
 					if s != "" {
 						return s
 					}
@@ -279,9 +324,13 @@ func (we *WatchdogEngine) readSlotVersionFromDiskReal(slot string) string {
 	}
 
 	// 2. Temporarily mount read-only
-	tmpDir, err := os.MkdirTemp("", "axon_slot_check_*")
+	_ = os.MkdirAll("/run/axonwall", 0750)
+	tmpDir, err := os.MkdirTemp("/run/axonwall", "axon_slot_check_*")
 	if err != nil {
-		return ""
+		tmpDir, err = os.MkdirTemp("", "axon_slot_check_*")
+		if err != nil {
+			return ""
+		}
 	}
 	defer os.Remove(tmpDir)
 
@@ -300,25 +349,120 @@ func (we *WatchdogEngine) readSlotVersionFromDiskReal(slot string) string {
 	return readVersionFromDirectory(tmpDir)
 }
 
+var (
+	zbmIdentifierRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+	zbmSnapshotRegex   = regexp.MustCompile(`^([a-zA-Z0-9._/-]+@)?[a-zA-Z0-9._-]+$`)
+)
+
+// detectRunningSlotFromCmdline reports which slot the running kernel
+// actually booted from, based only on the kernel cmdline. The second
+// return is false when the cmdline is unreadable or carries no slot
+// marker, so callers can fall back to in-memory state instead of
+// trusting detectActiveSlotFromSystem's default-A. (E9: the in-memory
+// ActiveSlot is updated by ActivateSlot BEFORE any reboot, so after
+// arming it names the staged slot, not the running one.)
+func detectRunningSlotFromCmdline(cmdlinePath string) (string, bool) {
+	cmdlineBytes, err := os.ReadFile(cmdlinePath)
+	if err != nil {
+		return "", false
+	}
+	cmdline := string(cmdlineBytes)
+	if strings.Contains(cmdline, "axon_root_b") || strings.Contains(cmdline, "rootfsB") || strings.Contains(cmdline, "slot=B") {
+		return "B", true
+	}
+	if strings.Contains(cmdline, "axon_root_a") || strings.Contains(cmdline, "rootfsA") || strings.Contains(cmdline, "slot=A") {
+		return "A", true
+	}
+	return "", false
+}
+
+func detectInstallModeCustom(cmdlinePath string) string {
+	for _, p := range []string{"/etc/axonwall/install-mode", "/var/lib/axonwall/install-mode"} {
+		if data, err := os.ReadFile(p); err == nil {
+			content := strings.ToLower(strings.TrimSpace(string(data)))
+			if strings.Contains(content, "zbm") || strings.Contains(content, "zfsbootmenu") {
+				return "zbm"
+			}
+			if strings.Contains(content, "rolling") {
+				return "rolling"
+			}
+			if strings.Contains(content, "ab") {
+				return "ab"
+			}
+		}
+	}
+	if cmdlineBytes, err := os.ReadFile(cmdlinePath); err == nil {
+		cmdline := string(cmdlineBytes)
+		if strings.Contains(cmdline, "zfs=") || strings.Contains(cmdline, "zroot/ROOT") || strings.Contains(cmdline, "boot=zfs") {
+			return "zbm"
+		}
+		if strings.Contains(cmdline, "rolling") {
+			return "rolling"
+		}
+	}
+	if mountsData, err := os.ReadFile("/proc/mounts"); err == nil {
+		scanner := bufio.NewScanner(bytes.NewReader(mountsData))
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			if len(fields) >= 3 && fields[1] == "/" {
+				if fields[2] == "zfs" || strings.Contains(fields[0], "zroot/ROOT") {
+					return "zbm"
+				}
+				break
+			}
+		}
+	}
+	return "ab"
+}
+
+func detectInstallMode() string {
+	return detectInstallModeCustom("/proc/cmdline")
+}
+
 func (we *WatchdogEngine) detectInitialState() {
 	we.mu.Lock()
 	defer we.mu.Unlock()
 
+	installMode := detectInstallModeCustom(we.cmdlinePath)
 	activeSlot, rootDevice := detectActiveSlotFromSystem(we.cmdlinePath)
 	inactiveSlot := "B"
 	if activeSlot == "B" {
 		inactiveSlot = "A"
 	}
-
-	// 2. Read GRUB environment variables
-	grubEnv := we.readGrubEnvInternal()
-	bootCount := 1
-	if val, ok := grubEnv["bootcount"]; ok {
-		fmt.Sscanf(val, "%d", &bootCount)
+	if installMode == "rolling" {
+		activeSlot = "A"
+		inactiveSlot = "A"
+	} else if installMode == "zbm" {
+		activeSlot = "A"
+		inactiveSlot = "B"
 	}
+
+	// 2. Read boot-counting parameters
+	bootCount := 1
 	bootLimit := 3
-	if val, ok := grubEnv["bootlimit"]; ok {
-		fmt.Sscanf(val, "%d", &bootLimit)
+	if installMode == "zbm" {
+		if bcOut, err := we.runZfsCmd("get", "-H", "-o", "value", "org.axonwall:bootcount", "zroot/ROOT"); err == nil {
+			val := strings.TrimSpace(string(bcOut))
+			var c int
+			if n, pErr := fmt.Sscanf(val, "%d", &c); pErr == nil && n == 1 {
+				bootCount = c
+			}
+		}
+		if blOut, err := we.runZfsCmd("get", "-H", "-o", "value", "org.axonwall:bootlimit", "zroot/ROOT"); err == nil {
+			val := strings.TrimSpace(string(blOut))
+			var l int
+			if n, pErr := fmt.Sscanf(val, "%d", &l); pErr == nil && n == 1 {
+				bootLimit = l
+			}
+		}
+	} else {
+		grubEnv := we.readGrubEnvInternal()
+		if val, ok := grubEnv["bootcount"]; ok {
+			fmt.Sscanf(val, "%d", &bootCount)
+		}
+		if val, ok := grubEnv["bootlimit"]; ok {
+			fmt.Sscanf(val, "%d", &bootLimit)
+		}
 	}
 
 	// 3. Detect Kernel and OS versions
@@ -345,11 +489,46 @@ func (we *WatchdogEngine) detectInitialState() {
 		readDisk = we.readSlotVersionFromDiskReal
 	}
 
-	// The active slot's version is authoritative from the currently running system
-	if activeSlot == "A" {
+	var zbmPoolName, zbmPoolTopology, zbmPoolHealth string
+	var bootEnvironments []ZfsBootEnvironment
+
+	if installMode == "rolling" {
 		slotAVer = appVer
-		// For the inactive slot: if missing or identical to active slot (e.g. from previous corrupted persistence),
-		// inspect the physical inactive partition.
+		slotBVer = "Rolling (Single-Root)"
+	} else if installMode == "zbm" {
+		zbmPoolName = "zroot"
+		zbmPoolTopology = "mirror"
+		zbmPoolHealth = "ONLINE"
+
+		if topOut, err := we.runZfsCmd("get", "-H", "-o", "value", "org.axonwall:topology", "zroot/ROOT"); err == nil {
+			top := strings.TrimSpace(string(topOut))
+			if top != "" && top != "-" {
+				zbmPoolTopology = top
+			}
+		}
+		if hlthOut, err := we.runZpoolCmd("list", "-H", "-o", "health", "zroot"); err == nil {
+			hlth := strings.TrimSpace(string(hlthOut))
+			if hlth != "" {
+				zbmPoolHealth = hlth
+			}
+		}
+
+		bootEnvironments = we.listBootEnvironmentsLocked()
+		slotAVer = appVer
+		slotBVer = "Standby BE"
+		for _, be := range bootEnvironments {
+			if be.ActiveNow {
+				rootDevice = be.Dataset
+				slotAVer = be.Version
+			} else if slotBVer == "Standby BE" || slotBVer == "" {
+				slotBVer = be.Version
+			}
+		}
+		if rootDevice == "" {
+			rootDevice = "zroot/ROOT/axonwall-" + appVer
+		}
+	} else if activeSlot == "A" {
+		slotAVer = appVer
 		if slotBVer == "" || slotBVer == slotAVer {
 			if diskVer := readDisk("B"); diskVer != "" {
 				slotBVer = diskVer
@@ -360,7 +539,6 @@ func (we *WatchdogEngine) detectInitialState() {
 		}
 	} else if activeSlot == "B" {
 		slotBVer = appVer
-		// For the inactive slot: if missing or identical to active slot, inspect physical partition.
 		if slotAVer == "" || slotAVer == slotBVer {
 			if diskVer := readDisk("A"); diskVer != "" {
 				slotAVer = diskVer
@@ -372,12 +550,18 @@ func (we *WatchdogEngine) detectInitialState() {
 	}
 
 	activeVer := slotAVer
-	if activeSlot == "B" {
+	if activeSlot == "B" && installMode != "zbm" {
 		activeVer = slotBVer
 	}
 	osVer := fmt.Sprintf("Axonwall OS v%s", activeVer)
+	if installMode == "rolling" {
+		osVer = fmt.Sprintf("Axonwall OS v%s (Rolling)", activeVer)
+	} else if installMode == "zbm" {
+		osVer = fmt.Sprintf("Axonwall OS v%s (Root-on-ZFS)", activeVer)
+	}
 
 	we.status = PartitionStatus{
+		InstallMode:      installMode,
 		ActiveSlot:       activeSlot,
 		InactiveSlot:     inactiveSlot,
 		ActiveRootDevice: rootDevice,
@@ -389,19 +573,30 @@ func (we *WatchdogEngine) detectInitialState() {
 		SlotAVersion:     slotAVer,
 		SlotBVersion:     slotBVer,
 		Checks:           []HealthCheckResult{},
+		ZbmPoolName:      zbmPoolName,
+		ZbmPoolTopology:  zbmPoolTopology,
+		ZbmPoolHealth:    zbmPoolHealth,
+		BootEnvironments: bootEnvironments,
 	}
 	we.saveSlotVersionsLocked()
 }
 
 func readInstalledVersion() string {
-	appVer := "0.11.15"
+	appVer := "0.11.59"
 	for _, vpath := range []string{"/etc/axonwall/version", "/opt/axonwall/apps/axonwall/package.json", "/opt/axonwall/package.json", "./package.json", "../package.json"} {
 		if data, err := os.ReadFile(vpath); err == nil {
 			trimmed := strings.TrimSpace(string(data))
 			if strings.HasPrefix(trimmed, "{") {
+				var pkg struct {
+					Version string `json:"version"`
+				}
+				if err := json.Unmarshal(data, &pkg); err == nil && strings.TrimSpace(pkg.Version) != "" {
+					appVer = strings.TrimSpace(pkg.Version)
+					break
+				}
 				if idx := strings.Index(trimmed, `"version":`); idx != -1 {
 					sub := trimmed[idx+10:]
-					sub = strings.Trim(strings.Split(sub, ",")[0], ` "`)
+					sub = strings.TrimSpace(strings.Trim(strings.Split(sub, ",")[0], ` "`+"\n\r\t}"))
 					if sub != "" {
 						appVer = sub
 						break
@@ -433,13 +628,24 @@ func (we *WatchdogEngine) RunVerification() PartitionStatus {
 
 // Stop shuts down background watchdog routines.
 func (we *WatchdogEngine) Stop() {
-	close(we.stopChan)
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	select {
+	case <-we.stopChan:
+		// Already closed
+	default:
+		close(we.stopChan)
+	}
 }
 
 // GetStatus returns a snapshot of partition health and GRUB variables.
 func (we *WatchdogEngine) GetStatus() PartitionStatus {
 	we.mu.Lock()
 	defer we.mu.Unlock()
+
+	if we.status.InstallMode == "" {
+		we.status.InstallMode = detectInstallMode()
+	}
 
 	slotAVer, slotBVer := we.loadSlotVersions()
 	if slotAVer != "" {
@@ -450,12 +656,54 @@ func (we *WatchdogEngine) GetStatus() PartitionStatus {
 	}
 
 	appVer := we.getInstalledVersion()
+	if we.status.InstallMode == "rolling" {
+		we.status.ActiveSlot = "A"
+		we.status.InactiveSlot = "A"
+		we.status.SlotAVersion = appVer
+		we.status.SlotBVersion = "Rolling (Single-Root)"
+		we.status.OsVersion = fmt.Sprintf("Axonwall OS v%s (Rolling)", appVer)
+		return we.status
+	} else if we.status.InstallMode == "zbm" {
+		we.status.ActiveSlot = "A"
+		we.status.InactiveSlot = "B"
+		bes := we.listBootEnvironmentsLocked()
+		if len(bes) > 0 {
+			we.status.BootEnvironments = bes
+			for _, be := range bes {
+				if be.ActiveNow {
+					we.status.ActiveRootDevice = be.Dataset
+					we.status.SlotAVersion = be.Version
+				} else if we.status.SlotBVersion == "Standby BE" || we.status.SlotBVersion == "" {
+					we.status.SlotBVersion = be.Version
+				}
+			}
+		}
+		if we.status.SlotAVersion == "" {
+			we.status.SlotAVersion = appVer
+		}
+		if we.status.SlotBVersion == "" {
+			we.status.SlotBVersion = "Standby BE"
+		}
+		we.status.OsVersion = fmt.Sprintf("Axonwall OS v%s (Root-on-ZFS)", we.status.SlotAVersion)
+		return we.status
+	}
+
 	readDisk := we.readSlotDiskVersion
 	if readDisk == nil {
 		readDisk = we.readSlotVersionFromDiskReal
 	}
 
-	if we.status.ActiveSlot == "A" {
+	// E9: the running slot is derived from the kernel cmdline, not
+	// from in-memory ActiveSlot (which ActivateSlot already moved to
+	// the staged slot before any reboot). Using ActiveSlot here used
+	// to overwrite the staged slot's version with the running version,
+	// so after arming both slots reported the running version.
+	runningSlot := we.status.ActiveSlot
+	if slot, ok := detectRunningSlotFromCmdline(we.cmdlinePath); ok {
+		runningSlot = slot
+	}
+
+	if runningSlot == "A" {
 		we.status.SlotAVersion = appVer
 		if we.status.SlotBVersion == "" || we.status.SlotBVersion == "Standby" || we.status.SlotBVersion == "Unknown" || we.status.SlotBVersion == we.status.SlotAVersion {
 			readDisk := we.readSlotDiskVersion
@@ -467,7 +715,7 @@ func (we *WatchdogEngine) GetStatus() PartitionStatus {
 				we.saveSlotVersionsLocked()
 			}
 		}
-	} else if we.status.ActiveSlot == "B" {
+	} else if runningSlot == "B" {
 		we.status.SlotBVersion = appVer
 		if we.status.SlotAVersion == "" || we.status.SlotAVersion == "Standby" || we.status.SlotAVersion == "Unknown" || we.status.SlotAVersion == we.status.SlotBVersion {
 			readDisk := we.readSlotDiskVersion
@@ -482,13 +730,431 @@ func (we *WatchdogEngine) GetStatus() PartitionStatus {
 	}
 
 	activeVer := we.status.SlotAVersion
-	if we.status.ActiveSlot == "B" {
+	if runningSlot == "B" {
 		activeVer = we.status.SlotBVersion
 	}
 	if activeVer != "" {
 		we.status.OsVersion = fmt.Sprintf("Axonwall OS v%s", activeVer)
 	}
 	return we.status
+}
+
+func (we *WatchdogEngine) listBootEnvironmentsLocked() []ZfsBootEnvironment {
+	if we.runZfsCmd == nil {
+		return we.status.BootEnvironments
+	}
+
+	// 1. Get next boot dataset from bootfs
+	nextBootDataset := ""
+	if we.runZpoolCmd != nil {
+		if out, err := we.runZpoolCmd("get", "-H", "-o", "value", "bootfs", "zroot"); err == nil {
+			nextBootDataset = strings.TrimSpace(string(out))
+		}
+	}
+
+	// 2. Get active now dataset from /proc/mounts
+	nowDataset := ""
+	if mountsData, err := os.ReadFile("/proc/mounts"); err == nil {
+		scanner := bufio.NewScanner(bytes.NewReader(mountsData))
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			if len(fields) >= 2 && fields[1] == "/" {
+				nowDataset = fields[0]
+				break
+			}
+		}
+	}
+
+	// 3. Query filesystems under zroot/ROOT
+	out, err := we.runZfsCmd("list", "-H", "-o", "name,used,creation", "-t", "filesystem", "-r", "zroot/ROOT")
+	if err != nil {
+		if len(we.status.BootEnvironments) > 0 {
+			return we.status.BootEnvironments
+		}
+		return nil
+	}
+
+	// 4. Query all snapshots under zroot/ROOT
+	snapMap := make(map[string][]string)
+	snapDetailMap := make(map[string][]ZfsSnapshotDetail)
+	if snapOut, snapErr := we.runZfsCmd("list", "-H", "-o", "name,used,refer,creation", "-t", "snapshot", "-r", "zroot/ROOT"); snapErr == nil {
+		snapScanner := bufio.NewScanner(bytes.NewReader(snapOut))
+		for snapScanner.Scan() {
+			snapLine := strings.TrimSpace(snapScanner.Text())
+			if snapLine == "" {
+				continue
+			}
+			fields := strings.Split(snapLine, "\t")
+			fullSnap := strings.TrimSpace(fields[0])
+			var usedSize, referSize, createdAt string
+			if len(fields) >= 4 {
+				usedSize = strings.TrimSpace(fields[1])
+				referSize = strings.TrimSpace(fields[2])
+				createdAt = strings.TrimSpace(strings.Join(fields[3:], " "))
+			}
+			parts := strings.SplitN(fullSnap, "@", 2)
+			if len(parts) == 2 {
+				ds := parts[0]
+				sName := parts[1]
+				snapMap[ds] = append(snapMap[ds], sName)
+				snapDetailMap[ds] = append(snapDetailMap[ds], ZfsSnapshotDetail{
+					Name:      sName,
+					FullName:  fullSnap,
+					Dataset:   ds,
+					BeName:    strings.TrimPrefix(ds, "zroot/ROOT/"),
+					UsedSize:  usedSize,
+					ReferSize: referSize,
+					CreatedAt: createdAt,
+				})
+			}
+		}
+	}
+
+	var results []ZfsBootEnvironment
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) < 3 {
+			fields = strings.Fields(line)
+			if len(fields) < 3 {
+				continue
+			}
+		}
+		dsName := strings.TrimSpace(fields[0])
+		if dsName == "zroot/ROOT" || !strings.HasPrefix(dsName, "zroot/ROOT/") {
+			continue
+		}
+		beName := strings.TrimPrefix(dsName, "zroot/ROOT/")
+		usedSize := strings.TrimSpace(fields[1])
+		createdAt := strings.TrimSpace(strings.Join(fields[2:], " "))
+
+		isActiveNow := (dsName == nowDataset)
+		isActiveNext := (dsName == nextBootDataset)
+		if !isActiveNow && len(results) == 0 && nowDataset == "" {
+			isActiveNow = true
+		}
+
+		ver := strings.TrimPrefix(beName, "axonwall-")
+		ver = strings.TrimPrefix(ver, "v")
+
+		be := ZfsBootEnvironment{
+			Name:            beName,
+			Dataset:         dsName,
+			ActiveNow:       isActiveNow,
+			ActiveNext:      isActiveNext,
+			Version:         ver,
+			UsedSize:        usedSize,
+			CreatedAt:       createdAt,
+			Snapshots:       snapMap[dsName],
+			SnapshotDetails: snapDetailMap[dsName],
+		}
+		results = append(results, be)
+	}
+
+	if len(results) == 0 && len(we.status.BootEnvironments) > 0 {
+		return we.status.BootEnvironments
+	}
+	return results
+}
+
+// ListBootEnvironments returns all OpenZFS boot environments.
+func (we *WatchdogEngine) ListBootEnvironments() ([]ZfsBootEnvironment, error) {
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	bes := we.listBootEnvironmentsLocked()
+	we.status.BootEnvironments = bes
+	return bes, nil
+}
+
+// CreateBootEnvironmentSnapshot creates a point-in-time ZFS snapshot on a Boot Environment dataset.
+func (we *WatchdogEngine) CreateBootEnvironmentSnapshot(beName, label string) (string, error) {
+	beName = strings.TrimSpace(beName)
+	beName = strings.TrimPrefix(beName, "zroot/ROOT/")
+	if beName == "" || beName == "axonwall-active" {
+		we.mu.RLock()
+		for _, be := range we.status.BootEnvironments {
+			if be.ActiveNow {
+				beName = be.Name
+				break
+			}
+		}
+		if beName == "" && len(we.status.BootEnvironments) > 0 {
+			beName = we.status.BootEnvironments[0].Name
+		}
+		we.mu.RUnlock()
+	}
+	label = strings.TrimSpace(label)
+	label = strings.ReplaceAll(label, " ", "-")
+	if label == "" {
+		label = fmt.Sprintf("manual-%s", time.Now().UTC().Format("20060102-150405"))
+	}
+	if !zbmIdentifierRegex.MatchString(beName) {
+		return "", fmt.Errorf("invalid boot environment name: %q", beName)
+	}
+	if !zbmIdentifierRegex.MatchString(label) {
+		return "", fmt.Errorf("invalid snapshot label: %q (use letters, numbers, hyphens, underscores, or periods)", label)
+	}
+	fullSnap := fmt.Sprintf("zroot/ROOT/%s@%s", beName, label)
+	out, err := we.runZfsCmd("snapshot", fullSnap)
+	if err != nil {
+		return "", fmt.Errorf("zfs snapshot failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	log.Printf("[Watchdog/ZBM] Created Boot Environment snapshot: %s", fullSnap)
+
+	we.mu.Lock()
+	we.status.BootEnvironments = we.listBootEnvironmentsLocked()
+	we.mu.Unlock()
+
+	return fullSnap, nil
+}
+
+// DeleteBootEnvironmentSnapshot destroys an existing ZFS snapshot on a Boot Environment dataset.
+func (we *WatchdogEngine) DeleteBootEnvironmentSnapshot(snapshot string) error {
+	snapshot = strings.TrimSpace(snapshot)
+	if !zbmSnapshotRegex.MatchString(snapshot) {
+		return fmt.Errorf("invalid snapshot name: %q", snapshot)
+	}
+	fullSnap := snapshot
+	if !strings.HasPrefix(fullSnap, "zroot/ROOT/") && !strings.Contains(fullSnap, "/") {
+		fullSnap = "zroot/ROOT/" + fullSnap
+	} else if !strings.HasPrefix(fullSnap, "zroot/") {
+		fullSnap = "zroot/ROOT/" + strings.TrimPrefix(fullSnap, "/")
+	}
+	if !strings.Contains(fullSnap, "@") {
+		return fmt.Errorf("snapshot identifier must include '@label': %q", snapshot)
+	}
+
+	out, err := we.runZfsCmd("destroy", fullSnap)
+	if err != nil {
+		return fmt.Errorf("zfs destroy snapshot failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	log.Printf("[Watchdog/ZBM] Destroyed Boot Environment snapshot: %s", fullSnap)
+
+	we.mu.Lock()
+	we.status.BootEnvironments = we.listBootEnvironmentsLocked()
+	we.mu.Unlock()
+
+	return nil
+}
+
+// RollbackBootEnvironmentSnapshot rolls a Boot Environment dataset back to a point-in-time snapshot.
+func (we *WatchdogEngine) RollbackBootEnvironmentSnapshot(snapshot string) error {
+	snapshot = strings.TrimSpace(snapshot)
+	if !zbmSnapshotRegex.MatchString(snapshot) {
+		return fmt.Errorf("invalid snapshot name: %q", snapshot)
+	}
+	fullSnap := snapshot
+	if !strings.HasPrefix(fullSnap, "zroot/ROOT/") && !strings.Contains(fullSnap, "/") {
+		fullSnap = "zroot/ROOT/" + fullSnap
+	} else if !strings.HasPrefix(fullSnap, "zroot/") {
+		fullSnap = "zroot/ROOT/" + strings.TrimPrefix(fullSnap, "/")
+	}
+	if !strings.Contains(fullSnap, "@") {
+		return fmt.Errorf("snapshot identifier must include '@label': %q", snapshot)
+	}
+
+	out, err := we.runZfsCmd("rollback", "-r", fullSnap)
+	if err != nil {
+		return fmt.Errorf("zfs rollback failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	log.Printf("[Watchdog/ZBM] Rolled back Boot Environment to snapshot: %s", fullSnap)
+
+	we.mu.Lock()
+	we.status.BootEnvironments = we.listBootEnvironmentsLocked()
+	we.mu.Unlock()
+
+	return nil
+}
+
+// CloneSnapshotToBootEnvironment clones an existing snapshot into a new standalone Boot Environment.
+func (we *WatchdogEngine) CloneSnapshotToBootEnvironment(snapshot, newBeName string) (string, error) {
+	snapshot = strings.TrimSpace(snapshot)
+	newBeName = strings.TrimSpace(newBeName)
+	if !zbmIdentifierRegex.MatchString(newBeName) {
+		return "", fmt.Errorf("invalid target boot environment name: %q", newBeName)
+	}
+	if !zbmSnapshotRegex.MatchString(snapshot) {
+		return "", fmt.Errorf("invalid snapshot name: %q", snapshot)
+	}
+	fullSnap := snapshot
+	if !strings.HasPrefix(fullSnap, "zroot/ROOT/") && !strings.Contains(fullSnap, "/") {
+		fullSnap = "zroot/ROOT/" + fullSnap
+	} else if !strings.HasPrefix(fullSnap, "zroot/") {
+		fullSnap = "zroot/ROOT/" + strings.TrimPrefix(fullSnap, "/")
+	}
+
+	targetDataset := "zroot/ROOT/" + newBeName
+	out, err := we.runZfsCmd("clone", "-o", "canmount=noauto", "-o", "mountpoint=/", fullSnap, targetDataset)
+	if err != nil {
+		return "", fmt.Errorf("zfs clone failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	log.Printf("[Watchdog/ZBM] Cloned snapshot %s to new Boot Environment: %s", fullSnap, targetDataset)
+
+	we.mu.Lock()
+	we.status.BootEnvironments = we.listBootEnvironmentsLocked()
+	we.mu.Unlock()
+
+	return targetDataset, nil
+}
+
+// ActivateBootEnvironment sets the targeted Boot Environment as the active bootfs for next reboot.
+// E3: the watchdog property sets are part of the arming, not best-effort
+// decoration. If any of them fails, the previous bootfs is restored and an
+// error is returned, so activation is atomic or reported failed — never a
+// success with bootfs and the watchdog's view of active/fallback disagreeing.
+func (we *WatchdogEngine) ActivateBootEnvironment(beName string) error {
+	beName = strings.TrimSpace(beName)
+	if !zbmIdentifierRegex.MatchString(beName) {
+		return fmt.Errorf("invalid boot environment name: %q", beName)
+	}
+	targetDataset := "zroot/ROOT/" + beName
+	prevBootfs := ""
+	if out, err := we.runZpoolCmd("get", "-H", "-o", "value", "bootfs", "zroot"); err == nil {
+		prevBootfs = strings.TrimSpace(string(out))
+	}
+	prevActiveBe := ""
+	if out, err := we.runZfsCmd("get", "-H", "-o", "value", "org.axonwall:active_be", "zroot/ROOT"); err == nil {
+		prevActiveBe = strings.TrimSpace(string(out))
+	}
+	prevBootcount := ""
+	if out, err := we.runZfsCmd("get", "-H", "-o", "value", "org.axonwall:bootcount", "zroot/ROOT"); err == nil {
+		prevBootcount = strings.TrimSpace(string(out))
+	}
+	prevBootlimit := ""
+	if out, err := we.runZfsCmd("get", "-H", "-o", "value", "org.axonwall:bootlimit", "zroot/ROOT"); err == nil {
+		prevBootlimit = strings.TrimSpace(string(out))
+	}
+	out, err := we.runZpoolCmd("set", "bootfs="+targetDataset, "zroot")
+	if err != nil {
+		return fmt.Errorf("zpool set bootfs failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	armErr := ""
+	if out, err := we.runZfsCmd("set", "org.axonwall:active_be="+targetDataset, "zroot/ROOT"); err != nil {
+		armErr = fmt.Sprintf("failed to set org.axonwall:active_be: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if armErr == "" {
+		if out, err := we.runZfsCmd("set", "org.axonwall:bootcount=0", "zroot/ROOT"); err != nil {
+			armErr = fmt.Sprintf("failed to reset org.axonwall:bootcount: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	if armErr == "" {
+		if out, err := we.runZfsCmd("set", "org.axonwall:bootlimit=3", "zroot/ROOT"); err != nil {
+			armErr = fmt.Sprintf("failed to set org.axonwall:bootlimit: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	if armErr != "" {
+		// Roll the arming back to the previously read values so a failed
+		// activation leaves bootfs and the watchdog properties consistent.
+		if prevBootfs != "" && prevBootfs != "-" && prevBootfs != targetDataset {
+			if _, rerr := we.runZpoolCmd("set", "bootfs="+prevBootfs, "zroot"); rerr != nil {
+				log.Printf("[Watchdog/ZBM] Warning: Failed to roll back bootfs to %s after arming failure: %v", prevBootfs, rerr)
+			}
+		}
+		if prevActiveBe != "" && prevActiveBe != "-" {
+			if _, rerr := we.runZfsCmd("set", "org.axonwall:active_be="+prevActiveBe, "zroot/ROOT"); rerr != nil {
+				log.Printf("[Watchdog/ZBM] Warning: Failed to roll back org.axonwall:active_be to %s after arming failure: %v", prevActiveBe, rerr)
+			}
+		} else {
+			_, _ = we.runZfsCmd("inherit", "org.axonwall:active_be", "zroot/ROOT")
+		}
+		if prevBootcount != "" && prevBootcount != "-" {
+			if _, rerr := we.runZfsCmd("set", "org.axonwall:bootcount="+prevBootcount, "zroot/ROOT"); rerr != nil {
+				log.Printf("[Watchdog/ZBM] Warning: Failed to roll back org.axonwall:bootcount to %s after arming failure: %v", prevBootcount, rerr)
+			}
+		} else {
+			_, _ = we.runZfsCmd("inherit", "org.axonwall:bootcount", "zroot/ROOT")
+		}
+		if prevBootlimit != "" && prevBootlimit != "-" {
+			if _, rerr := we.runZfsCmd("set", "org.axonwall:bootlimit="+prevBootlimit, "zroot/ROOT"); rerr != nil {
+				log.Printf("[Watchdog/ZBM] Warning: Failed to roll back org.axonwall:bootlimit to %s after arming failure: %v", prevBootlimit, rerr)
+			}
+		} else {
+			_, _ = we.runZfsCmd("inherit", "org.axonwall:bootlimit", "zroot/ROOT")
+		}
+		return fmt.Errorf("boot environment arming failed (%s); arming rolled back to its previous values", armErr)
+	}
+
+	we.mu.Lock()
+	we.status.BootCount = 0
+	we.status.BootLimit = 3
+	we.status.HealthVerified = false
+	for i := range we.status.BootEnvironments {
+		we.status.BootEnvironments[i].ActiveNext = (we.status.BootEnvironments[i].Dataset == targetDataset)
+	}
+	we.mu.Unlock()
+
+	log.Printf("[Watchdog/ZBM] Successfully activated Boot Environment %s for next boot.", targetDataset)
+	return nil
+}
+
+// DeleteBootEnvironment deletes a standby Boot Environment.
+func (we *WatchdogEngine) DeleteBootEnvironment(beName string) error {
+	beName = strings.TrimSpace(beName)
+	if !zbmIdentifierRegex.MatchString(beName) {
+		return fmt.Errorf("invalid boot environment name: %q", beName)
+	}
+	targetDataset := "zroot/ROOT/" + beName
+
+	// E4: refuse to delete the fallback Boot Environment. The
+	// org.axonwall:fallback_be property is the rollback pointer the
+	// ZBM watchdog hook follows on a failed boot; destroying the BE
+	// it names would leave it pointing at a destroyed dataset and
+	// consume the one autonomous fallback. The property is read live
+	// from ZFS here, not from cached status, so a fallback armed
+	// since the last status refresh is still protected. An unreadable
+	// property (unset, or a non-ZBM box) means "no fallback set" and
+	// does not block the delete; the destroy itself still fails if
+	// the dataset does not exist. This guard deliberately does not
+	// depend on what ZFSBootMenu does with a missing bootfs target
+	// (inferred, not observed on hardware): it only prevents the
+	// pointer from being poisoned in the first place.
+	if we.runZfsCmd != nil {
+		if out, err := we.runZfsCmd("get", "-H", "-o", "value", "org.axonwall:fallback_be", "zroot/ROOT"); err == nil {
+			fallback := strings.TrimSpace(string(out))
+			if fallback != "" && fallback != "-" && (fallback == targetDataset || fallback == beName) {
+				return fmt.Errorf("cannot delete Boot Environment %s: it is the fallback Boot Environment (org.axonwall:fallback_be=%s); activate another BE as fallback first", beName, fallback)
+			}
+		} else {
+			log.Printf("[Watchdog/ZBM] Warning: could not read org.axonwall:fallback_be before deleting %s: %v", beName, err)
+		}
+	}
+
+	we.mu.RLock()
+	for _, be := range we.status.BootEnvironments {
+		if be.Dataset == targetDataset {
+			if be.ActiveNow {
+				we.mu.RUnlock()
+				return fmt.Errorf("cannot delete currently running Boot Environment (%s)", beName)
+			}
+			if be.ActiveNext {
+				we.mu.RUnlock()
+				return fmt.Errorf("cannot delete Boot Environment staged for next boot (%s); activate another BE first", beName)
+			}
+		}
+	}
+	we.mu.RUnlock()
+
+	out, err := we.runZfsCmd("destroy", "-r", targetDataset)
+	if err != nil {
+		return fmt.Errorf("zfs destroy failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	log.Printf("[Watchdog/ZBM] Destroyed Boot Environment: %s", targetDataset)
+
+	we.mu.Lock()
+	updated := make([]ZfsBootEnvironment, 0, len(we.status.BootEnvironments))
+	for _, be := range we.status.BootEnvironments {
+		if be.Dataset != targetDataset {
+			updated = append(updated, be)
+		}
+	}
+	we.status.BootEnvironments = updated
+	we.mu.Unlock()
+
+	return nil
 }
 
 // runVerificationSequence executes the three-step health quorum tests.
@@ -532,13 +1198,36 @@ func (we *WatchdogEngine) runVerificationSequence() {
 	if allPassed {
 		we.status.HealthVerified = true
 		we.status.BootCount = 0
-		log.Printf("[Watchdog] SUCCESS: All health verification checks passed for Slot %s.", we.status.ActiveSlot)
+		log.Printf("[Watchdog] SUCCESS: All health verification checks passed for Slot %s (mode=%s).", we.status.ActiveSlot, we.status.InstallMode)
 
-		// Reset bootcount in GRUB environment
-		if err := we.writeGrubEnvKey("bootcount", "0"); err != nil {
-			log.Printf("[Watchdog] Warning: Failed to commit bootcount to grubenv: %v", err)
+		if we.status.InstallMode == "zbm" {
+			if _, err := we.runZfsCmd("set", "org.axonwall:bootcount=0", "zroot/ROOT"); err != nil {
+				log.Printf("[Watchdog] Warning: Failed to commit bootcount=0 to zroot/ROOT: %v", err)
+			} else {
+				log.Printf("[Watchdog] Committed bootcount=0 to zroot/ROOT. Boot Environment is marked permanently healthy.")
+			}
+			activeBe := we.status.ActiveRootDevice
+			if strings.HasPrefix(activeBe, "zroot/ROOT/") {
+				if originOut, err := we.runZfsCmd("get", "-H", "-o", "value", "origin", activeBe); err == nil {
+					origin := strings.TrimSpace(string(originOut))
+					if origin != "" && origin != "-" {
+						log.Printf("[Watchdog] Active Boot Environment %s is a clone of %s; promoting to independent dataset...", activeBe, origin)
+						if promOut, promErr := we.runZfsCmd("promote", activeBe); promErr != nil {
+							log.Printf("[Watchdog] Warning: Failed to promote %s: %v (%s)", activeBe, promErr, string(promOut))
+						} else {
+							log.Printf("[Watchdog] Successfully promoted %s.", activeBe)
+						}
+					}
+				}
+				_, _ = we.runZfsCmd("set", "org.axonwall:fallback_be="+activeBe, "zroot/ROOT")
+			}
 		} else {
-			log.Printf("[Watchdog] Committed bootcount=0 to %s. Partition is marked permanently healthy.", we.grubenvPath)
+			// Reset bootcount in GRUB environment
+			if err := we.writeGrubEnvKey("bootcount", "0"); err != nil {
+				log.Printf("[Watchdog] Warning: Failed to commit bootcount to grubenv: %v", err)
+			} else {
+				log.Printf("[Watchdog] Committed bootcount=0 to %s. Partition is marked permanently healthy.", we.grubenvPath)
+			}
 		}
 	} else {
 		we.status.HealthVerified = false
@@ -561,7 +1250,9 @@ func (we *WatchdogEngine) verifyInterfaces() HealthCheckResult {
 	hasLoopback := false
 	upCount := 0
 	for _, iface := range ifaces {
-		if (iface.Flags & net.FlagLoopback) != 0 {
+		// A-M17 (slice E note): loopback must exist AND be up; the
+		// old check counted a merely-present loopback as healthy.
+		if (iface.Flags&net.FlagLoopback) != 0 && (iface.Flags&net.FlagUp) != 0 {
 			hasLoopback = true
 		}
 		if (iface.Flags & net.FlagUp) != 0 {
@@ -589,11 +1280,16 @@ func (we *WatchdogEngine) verifyNftables() HealthCheckResult {
 	cmd := exec.Command("nft", "--version")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		// Mock fallback if running in dev environment without nftables
+		// A-M17: a missing nft binary is a FAIL, not a pass. The old
+		// code scored it as a simulated pass, so
+		// runVerificationSequence committed bootcount=0 and marked
+		// the slot permanently healthy on an image whose firewall
+		// tooling was absent — disarming exactly the A/B fallback
+		// that exists to catch a broken firewall image.
 		return HealthCheckResult{
 			Name:   "Kernel nftables Atomic Baseline",
-			Status: CheckStatusPass,
-			Detail: "Simulated nftables kernel verification (development mode)",
+			Status: CheckStatusFail,
+			Detail: fmt.Sprintf("nft binary is missing or not executable: %v", err),
 		}
 	}
 
@@ -645,7 +1341,16 @@ func (we *WatchdogEngine) verifyNftables() HealthCheckResult {
 }
 
 func (we *WatchdogEngine) verifyControlPlane() HealthCheckResult {
-	// Verify directory presence and control plane accessibility
+	// A-M17: the old check only created /run/axonwall and then
+	// claimed "daemon sockets responsive" without touching any
+	// socket or service. Probe something real instead: a connect to
+	// any of the daemon's own Unix sockets proves a listener is
+	// behind it (connecting to a bound Unix listener succeeds even
+	// before the server's accept loop starts, so this is safe to run
+	// during early-boot verification), and a systemctl is-active
+	// check covers a daemon whose sockets are not yet bound.
+	// Nothing responsive means FAIL — the slot must not be marked
+	// healthy on an unverified control plane.
 	runDir := "/run/axonwall"
 	if os.Geteuid() != 0 {
 		runDir = filepath.Join(os.TempDir(), "axonwall-run")
@@ -658,17 +1363,76 @@ func (we *WatchdogEngine) verifyControlPlane() HealthCheckResult {
 		}
 	}
 
+	for _, sockPath := range []string{
+		"/run/axonwall/agent-api.sock",
+		"/run/axonwall/agent.sock",
+		"/run/axonwall/ha.sock",
+	} {
+		conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return HealthCheckResult{
+				Name:   "Control Plane Quorum",
+				Status: CheckStatusPass,
+				Detail: fmt.Sprintf("Control plane socket responsive: %s", sockPath),
+			}
+		}
+	}
+
+	if _, err := exec.LookPath("systemctl"); err == nil {
+		if out, err := exec.Command("systemctl", "is-active", "axonwalld").CombinedOutput(); err == nil && strings.TrimSpace(string(out)) == "active" {
+			return HealthCheckResult{
+				Name:   "Control Plane Quorum",
+				Status: CheckStatusPass,
+				Detail: "Control plane service axonwalld is active.",
+			}
+		}
+	}
+
 	return HealthCheckResult{
 		Name:   "Control Plane Quorum",
-		Status: CheckStatusPass,
-		Detail: "Runtime control plane storage and daemon sockets responsive.",
+		Status: CheckStatusFail,
+		Detail: "No control plane socket responded (agent-api.sock, agent.sock, ha.sock) and axonwalld is not active",
 	}
 }
 
-// TriggerRollback manually switches the target boot slot to the alternate partition and reboots.
+// TriggerRollback manually switches the target boot slot to the alternate partition or fallback BE and reboots.
 func (we *WatchdogEngine) TriggerRollback() error {
 	we.mu.Lock()
 	defer we.mu.Unlock()
+
+	mode := we.status.InstallMode
+	if mode == "" {
+		mode = detectInstallModeCustom(we.cmdlinePath)
+	}
+
+	if mode == "rolling" {
+		return fmt.Errorf("A/B partition rollback is not available on Rolling Single-Root installations")
+	}
+
+	if mode == "zbm" {
+		fallbackOut, err := we.runZfsCmd("get", "-H", "-o", "value", "org.axonwall:fallback_be", "zroot/ROOT")
+		fallbackBe := ""
+		if err == nil {
+			fallbackBe = strings.TrimSpace(string(fallbackOut))
+		}
+		if fallbackBe == "" || fallbackBe == "-" {
+			for _, be := range we.status.BootEnvironments {
+				if !be.ActiveNow {
+					fallbackBe = be.Dataset
+					break
+				}
+			}
+		}
+		if fallbackBe == "" || fallbackBe == "-" {
+			return fmt.Errorf("no fallback Boot Environment available for rollback")
+		}
+		beName := strings.TrimPrefix(fallbackBe, "zroot/ROOT/")
+		we.mu.Unlock()
+		err = we.ActivateBootEnvironment(beName)
+		we.mu.Lock()
+		return err
+	}
 
 	targetSlot := we.status.InactiveSlot
 	log.Printf("[Watchdog] Triggering safe manual rollback to Slot %s...", targetSlot)
@@ -688,10 +1452,42 @@ func (we *WatchdogEngine) TriggerRollback() error {
 	return nil
 }
 
-// ActivateSlot sets a specific slot for the next boot.
+// ActivateSlot sets a specific slot or Boot Environment for the next boot.
 func (we *WatchdogEngine) ActivateSlot(targetSlot string) error {
 	we.mu.Lock()
 	defer we.mu.Unlock()
+
+	mode := we.status.InstallMode
+	if mode == "" {
+		mode = detectInstallModeCustom(we.cmdlinePath)
+	}
+
+	if mode == "rolling" {
+		return fmt.Errorf("A/B partition slot switching is not available on Rolling Single-Root installations")
+	}
+
+	if mode == "zbm" {
+		targetBE := strings.TrimSpace(targetSlot)
+		if strings.EqualFold(targetBE, "A") {
+			for _, be := range we.status.BootEnvironments {
+				if be.ActiveNow {
+					targetBE = be.Name
+					break
+				}
+			}
+		} else if strings.EqualFold(targetBE, "B") {
+			for _, be := range we.status.BootEnvironments {
+				if !be.ActiveNow {
+					targetBE = be.Name
+					break
+				}
+			}
+		}
+		we.mu.Unlock()
+		err := we.ActivateBootEnvironment(targetBE)
+		we.mu.Lock()
+		return err
+	}
 
 	targetSlot = strings.ToUpper(strings.TrimSpace(targetSlot))
 	if targetSlot != "A" && targetSlot != "B" {
@@ -718,10 +1514,19 @@ func (we *WatchdogEngine) ActivateSlot(targetSlot string) error {
 }
 
 // ApplyFirmwareUpdate executes the privileged firmware updater for a target slot and version,
-// updates GRUB boot variables, and records the new version on the target slot.
+// updates bootloader variables, and records the new version on the target slot or Boot Environment.
 func (we *WatchdogEngine) ApplyFirmwareUpdate(targetSlot, targetVersion string) (string, error) {
+	we.mu.RLock()
+	currMode := we.status.InstallMode
+	we.mu.RUnlock()
+	isZbm := currMode == "zbm" || detectInstallModeCustom(we.cmdlinePath) == "zbm"
+	isRolling := currMode == "rolling" || detectInstallModeCustom(we.cmdlinePath) == "rolling"
 	targetSlot = strings.ToUpper(strings.TrimSpace(targetSlot))
-	if targetSlot != "A" && targetSlot != "B" {
+	if isRolling {
+		targetSlot = "A"
+	} else if isZbm {
+		targetSlot = "B"
+	} else if targetSlot != "A" && targetSlot != "B" {
 		targetSlot = "B"
 	}
 	targetVersion = strings.TrimSpace(strings.TrimPrefix(targetVersion, "v"))
@@ -735,23 +1540,25 @@ func (we *WatchdogEngine) ApplyFirmwareUpdate(targetSlot, targetVersion string) 
 		}
 	}
 
-	// The flash must actually happen before anything is armed or
-	// stamped. Previously a failed -- or entirely missing -- updater
-	// was logged as a "warning" and the function went on to arm the
-	// target slot in grubenv, record the new version, and report
-	// success for a flash that never occurred.
 	updaterFound := false
 	for _, up := range we.updaterPaths {
 		if _, err := os.Stat(up); err != nil {
 			continue
 		}
 		updaterFound = true
-		cmd := exec.Command(up, "--slot", targetSlot, "--version", targetVersion)
+		var cmd *exec.Cmd
+		if isZbm {
+			cmd = exec.Command(up, "--zbm", "--version", targetVersion)
+		} else if isRolling {
+			cmd = exec.Command(up, "--rolling", "--version", targetVersion)
+		} else {
+			cmd = exec.Command(up, "--slot", targetSlot, "--version", targetVersion)
+		}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("axonwall-update failed for slot %s (v%s): %v: %s", targetSlot, targetVersion, err, strings.TrimSpace(string(out)))
 		}
-		log.Printf("[Watchdog] axonwall-update completed for Slot %s (v%s)", targetSlot, targetVersion)
+		log.Printf("[Watchdog] axonwall-update completed for Slot %s (v%s, rolling=%v, zbm=%v)", targetSlot, targetVersion, isRolling, isZbm)
 		break
 	}
 	if !updaterFound {
@@ -761,9 +1568,37 @@ func (we *WatchdogEngine) ApplyFirmwareUpdate(targetSlot, targetVersion string) 
 	we.mu.Lock()
 	defer we.mu.Unlock()
 
-	_ = we.writeGrubEnvKey("active_slot", targetSlot)
-	_ = we.writeGrubEnvKey("bootcount", "0")
-	_ = we.writeGrubEnvKey("bootlimit", "3")
+	if isRolling {
+		we.status.InstallMode = "rolling"
+		we.status.SlotAVersion = targetVersion
+		we.status.SlotBVersion = "Rolling (Single-Root)"
+		we.saveSlotVersionsLocked()
+		if err := os.MkdirAll("/etc/axonwall", 0770); err == nil {
+			_ = os.WriteFile("/etc/axonwall/version", []byte(targetVersion+"\n"), 0644)
+		}
+		we.status.OsVersion = fmt.Sprintf("Axonwall OS v%s (Rolling)", targetVersion)
+		return fmt.Sprintf("Axonwall v%s successfully updated in-place on Rolling Root (/). Services are reloading.", targetVersion), nil
+	}
+
+	if isZbm {
+		we.status.InstallMode = "zbm"
+		we.status.SlotBVersion = targetVersion
+		we.status.BootCount = 0
+		we.status.BootLimit = 3
+		we.status.BootEnvironments = we.listBootEnvironmentsLocked()
+		we.saveSlotVersionsLocked()
+		return fmt.Sprintf("Firmware v%s successfully staged to new ZFS Boot Environment (axonwall-%s)! Watchdog bootcount armed (bootlimit=3). Reboot when ready.", targetVersion, targetVersion), nil
+	}
+
+	if err := we.writeGrubEnvKey("active_slot", targetSlot); err != nil {
+		return "", fmt.Errorf("failed to set active_slot in grubenv: %w", err)
+	}
+	if err := we.writeGrubEnvKey("bootcount", "0"); err != nil {
+		return "", fmt.Errorf("failed to reset bootcount in grubenv: %w", err)
+	}
+	if err := we.writeGrubEnvKey("bootlimit", "3"); err != nil {
+		return "", fmt.Errorf("failed to set bootlimit in grubenv: %w", err)
+	}
 
 	currentRunningVer := readInstalledVersion()
 	if targetSlot == "A" {
@@ -825,7 +1660,8 @@ func (we *WatchdogEngine) writeGrubEnvKey(key, value string) error {
 		slotADev := resolveLabelDevice("axon_root_a")
 		if info, statErr := os.Stat(slotADev); statErr == nil && (info.Mode()&os.ModeDevice) != 0 {
 			if cmdlineBytes, cErr := os.ReadFile(we.cmdlinePath); cErr == nil && strings.Contains(string(cmdlineBytes), "axon_root_b") {
-				mntDir := "/tmp/axonwall-grubsync-a"
+				_ = os.MkdirAll("/run/axonwall", 0750)
+				mntDir := "/run/axonwall/grubsync-a"
 				_ = os.MkdirAll(mntDir, 0700)
 				if mErr := exec.Command("mount", slotADev, mntDir).Run(); mErr == nil {
 					targetEnv := filepath.Join(mntDir, "boot", "grub", "grubenv")
@@ -862,10 +1698,28 @@ func writeGrubEnvKeyAtPath(envPath string, currentEnv map[string]string, key, va
 	}
 	env[key] = value
 
+	// A-L4: the block is fixed at 1024 bytes, and the old code sliced
+	// the serialised content to 1024, silently dropping keys in Go
+	// map iteration order — the just-set key itself could be the one
+	// truncated, while the caller was told the write succeeded.
+	// Serialise in sorted key order (deterministic) and fail closed
+	// instead of persisting a partial block: a caller that cannot set
+	// active_slot/bootcount must report failure, not boot with a
+	// grubenv that silently lost the key it just set.
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	var buf bytes.Buffer
 	buf.WriteString("# GRUB Environment Block\n")
-	for k, v := range env {
-		buf.WriteString(fmt.Sprintf("%s=%s\n", k, v))
+	for _, k := range keys {
+		buf.WriteString(fmt.Sprintf("%s=%s\n", k, env[k]))
+	}
+
+	if buf.Len() > 1024 {
+		return fmt.Errorf("grubenv content (%d bytes) exceeds the 1024-byte GRUB environment block; refusing to truncate keys (set %q, %d keys total)", buf.Len(), key, len(keys))
 	}
 
 	// Pad with '#' up to 1024 bytes
@@ -875,5 +1729,5 @@ func writeGrubEnvKeyAtPath(envPath string, currentEnv map[string]string, key, va
 
 	// Ensure parent dir exists
 	_ = os.MkdirAll(filepath.Dir(envPath), 0755)
-	return os.WriteFile(envPath, buf.Bytes()[:1024], 0644)
+	return os.WriteFile(envPath, buf.Bytes(), 0644)
 }

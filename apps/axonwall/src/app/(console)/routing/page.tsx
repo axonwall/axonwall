@@ -27,22 +27,7 @@ export default function RoutingPage() {
     try {
       const state = await getCurrentDesiredState();
       setFullState(state);
-      setGateways(
-        state.gateways?.length
-          ? state.gateways
-          : [
-              {
-                name: 'WAN_DHCP',
-                interface: 'wan',
-                gatewayIp: '192.168.1.1',
-                monitorIp: '1.1.1.1',
-                weight: 1,
-                isDefault: true,
-                enabled: true,
-                description: 'Primary WAN Gateway',
-              },
-            ]
-      );
+      setGateways(state.gateways || []);
       setRoutes(state.routes || []);
       if (isManual) {
         setStatusMsg(`Successfully loaded ${state.routes?.length || 0} static route(s) from /etc/axonwall/routing.yaml`);
@@ -59,12 +44,15 @@ export default function RoutingPage() {
   }, [loadRoutingData]);
 
   const persistRouting = async (nextGateways: Gateway[], nextRoutes: StaticRoute[]) => {
+    const prevFullState = fullState;
+    const prevGateways = gateways;
+    const prevRoutes = routes;
     setGateways(nextGateways);
     setRoutes(nextRoutes);
     setSaving(true);
     setStatusMsg(null);
     try {
-      const current = fullState || (await getCurrentDesiredState());
+      const current = await getCurrentDesiredState();
       const nextState: DesiredState = {
         ...current,
         gateways: nextGateways,
@@ -74,6 +62,9 @@ export default function RoutingPage() {
       const res = await applyDesiredState(nextState);
       setStatusMsg(res.message || 'Saved routing configuration to /etc/axonwall/routing.yaml');
     } catch (err: any) {
+      setGateways(prevGateways);
+      setRoutes(prevRoutes);
+      setFullState(prevFullState);
       setStatusMsg(`Error: ${err?.message || 'Failed to save routing state'}`);
     } finally {
       setSaving(false);

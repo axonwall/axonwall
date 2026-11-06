@@ -10,7 +10,7 @@ WORK_DIR="${SCRIPT_DIR}/build"
 OUTPUT_DIR="${SCRIPT_DIR}/output"
 
 # Extract version from package.json
-VERSION=$(node -p "require('${ROOT_DIR}/package.json').version" 2>/dev/null || echo "0.11.15")
+VERSION=$(node -p "require('${ROOT_DIR}/package.json').version" 2>/dev/null || echo "0.11.59")
 ARCH="amd64"
 PKG_NAME="axonwall_${VERSION}_${ARCH}"
 
@@ -32,11 +32,11 @@ Section: net
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: Axonwall Core Team <ops@axonwall.io>
-Depends: nftables (>= 1.0.0), iproute2, wireguard-tools, keepalived, conntrackd, nodejs (>= 20.0.0), openssh-server, openssh-client, slapd, ldap-utils, sssd-ldap, sssd-tools, libnss-sss, libpam-sss, libpam-modules, chrony, openssl, curl, ca-certificates, rsync, python3, zsh, zsh-autosuggestions, zsh-syntax-highlighting, vim, tmux, fzf, ripgrep, fd-find, bat, mtr-tiny, btop, htop, sysstat, iotop, iftop, slurm, net-tools, dnsutils, nmap
-Recommends: starship, zoxide, unbound, kea-dhcp4-server, frr, suricata, strongswan, openvpn, etckeeper, git
+Depends: nftables (>= 1.0.0), iproute2, wireguard-tools, keepalived, conntrack, conntrackd, nodejs (>= 20.0.0), openssh-server, openssh-client, slapd, ldap-utils, sssd-ldap, sssd-tools, libnss-sss, libpam-sss, libpam-modules, chrony, openssl, curl, wget, jq, ca-certificates, rsync, python3, sqlite3, ethtool, pciutils, tcpdump, kmod, procps, iputils-ping, nano, less, binutils, zstd, xz-utils, bzip2, unzip, zsh, zsh-autosuggestions, zsh-syntax-highlighting, vim, neovim, tmux, fzf, ripgrep, fd-find, bat, mtr-tiny, btop, htop, sysstat, iotop, iftop, slurm, net-tools, dnsutils, bind9-host, nmap, kubectl, mkcert
+Recommends: starship, zoxide, unbound, kea-dhcp4-server, frr, suricata, strongswan, openvpn, etckeeper, git, qemu-system-x86, qemu-utils, ovmf, xorriso, bridge-utils, libvirt-clients, lxc, zfsutils-linux, zfs-initramfs, mdadm, gdisk, parted, smartmontools, xfsprogs, cryptsetup, tpm2-tools, samba, nfs-kernel-server, open-iscsi, tgt, cloud-init, cloud-guest-utils, rkhunter, chkrootkit, yara, unhide, lynis, debsums, bpftool, python3-drgn, linux-perf
 Homepage: https://axonwall.com
 Description: Modern Linux Router & Next-Gen Firewall
- Axonwall replaces legacy BSD/PHP firewalls (OPNsense/pfSense) with a
+ Axonwall replaces legacy BSD/PHP firewalls with a
  modern reactive architecture built on Linux nftables, Next.js, OpenLDAP,
  and a privileged Go daemon with commit-confirm transaction safety.
 EOF
@@ -66,19 +66,33 @@ mkdir -p "${WORK_DIR}/opt/axonwall/apps/axonwall"
 mkdir -p "${WORK_DIR}/opt/axonwall/apps/axonwall-controller/dist"
 
 # 4. Copy Binaries
+# Core payloads are fail-closed, mirroring the console-binary guard in
+# build-iso.sh: a package built without its daemon, UI, or controller
+# installs "successfully" and is only discovered broken at service
+# start on the target. Optional payloads (satellite bin dir, edge EFI)
+# stay conditional below.
 if [[ -f "${ROOT_DIR}/apps/axonwalld/bin/axonwalld" ]]; then
   cp "${ROOT_DIR}/apps/axonwalld/bin/axonwalld" "${WORK_DIR}/usr/sbin/axonwalld"
   chmod 755 "${WORK_DIR}/usr/sbin/axonwalld"
+else
+  echo "[!] ERROR: apps/axonwalld/bin/axonwalld is missing; cannot build deb without the daemon." >&2
+  exit 1
 fi
 
 if [[ -f "${ROOT_DIR}/apps/axonwall-console/bin/axonwall-console" ]]; then
   cp "${ROOT_DIR}/apps/axonwall-console/bin/axonwall-console" "${WORK_DIR}/usr/sbin/axonwall-console"
   chmod 755 "${WORK_DIR}/usr/sbin/axonwall-console"
+else
+  echo "[!] ERROR: apps/axonwall-console/bin/axonwall-console is missing; cannot build deb without the console TUI." >&2
+  exit 1
 fi
 
 if [[ -f "${ROOT_DIR}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" ]]; then
   cp "${ROOT_DIR}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" "${WORK_DIR}/usr/sbin/axonwall-satellite"
   chmod 755 "${WORK_DIR}/usr/sbin/axonwall-satellite"
+else
+  echo "[!] ERROR: apps/axonwall-satellite/bin/axonwall-satellite-amd64 is missing; cannot build deb without the satellite binary." >&2
+  exit 1
 fi
 
 # Hub TLS certificate rotation tool (audit B-14)
@@ -87,6 +101,12 @@ chmod 755 "${WORK_DIR}/usr/local/bin/axonwall-rotate-hub-cert"
 
 if [[ -d "${ROOT_DIR}/apps/axonwall-satellite/bin" ]]; then
   cp -r "${ROOT_DIR}/apps/axonwall-satellite/bin/"* "${WORK_DIR}/usr/share/axonwall/satellites/" 2>/dev/null || true
+fi
+
+if [[ -f "${ROOT_DIR}/packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi" ]]; then
+  mkdir -p "${WORK_DIR}/usr/lib/axonwall/edge/slot-A"
+  cp "${ROOT_DIR}/packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi" "${WORK_DIR}/usr/lib/axonwall/edge/slot-A/axonwall-edge-sku-vm-virtio.efi"
+  chmod 0644 "${WORK_DIR}/usr/lib/axonwall/edge/slot-A/axonwall-edge-sku-vm-virtio.efi"
 fi
 
 # Fetch Headscale binary if absent
@@ -118,35 +138,99 @@ if [[ ! -f "${WORK_DIR}/usr/sbin/litestream" ]]; then
   rm -f "${LITE_TAR}"
 fi
 
+# Fetch Helm v3 binary if absent
+HELM_VERSION="3.17.4"
+HELM_SHA256="c91e3d7293849eff3b4dc4ea7994c338bcc92f914864d38b5789bab18a1d775d"
+if [[ ! -f "${WORK_DIR}/usr/local/bin/helm" ]]; then
+  echo "[+] Downloading Helm v${HELM_VERSION} binary..."
+  HELM_TAR="$(mktemp -t helm-XXXXXX.tar.gz)"
+  curl -fsSL -o "${HELM_TAR}" "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"
+  echo "${HELM_SHA256}  ${HELM_TAR}" | sha256sum -c -
+  tar -xzf "${HELM_TAR}" -C "${WORK_DIR}/usr/local/bin/" --strip-components=1 linux-amd64/helm
+  chmod 755 "${WORK_DIR}/usr/local/bin/helm"
+  rm -f "${HELM_TAR}"
+fi
+
+# Fetch kubectl binary if absent (ensures .deb updates via axonwall-update include kubectl)
+KUBECTL_VERSION="1.32.3"
+KUBECTL_SHA256="ab209d0c5134b61486a0486585604a616a5bb2fc07df46d304b3c95817b2d79f"
+if [[ ! -f "${WORK_DIR}/usr/local/bin/kubectl" ]]; then
+  echo "[+] Downloading kubectl v${KUBECTL_VERSION} binary..."
+  curl -fsSL -o "${WORK_DIR}/usr/local/bin/kubectl" "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+  echo "${KUBECTL_SHA256}  ${WORK_DIR}/usr/local/bin/kubectl" | sha256sum -c -
+  chmod 755 "${WORK_DIR}/usr/local/bin/kubectl"
+fi
+
 # 5. Copy System Scripts & Terminal Configs
 CHROOT_SRC="${ROOT_DIR}/packaging/iso/config/includes.chroot"
-if [[ -f "${CHROOT_SRC}/usr/local/bin/axonwall-firstboot" ]]; then
-  cp "${CHROOT_SRC}/usr/local/bin/axonwall-firstboot" "${WORK_DIR}/usr/local/bin/"
-  chmod 755 "${WORK_DIR}/usr/local/bin/axonwall-firstboot"
+for bin_script in \
+  axonwall-firstboot \
+  axonwall-import \
+  axonwall-ha-notify \
+  axonwall-update \
+  axonwall-opshell \
+  axonwallctl \
+  axonwall-tui \
+  axonwall-config \
+  axonwall-install \
+  axonwall-cloud-init \
+  axonwall-zbm-theme \
+  axonwall-hunt-rootkits \
+  hunt-io-uring-implants.sh \
+  hunt-ebpf-rootkits.sh \
+  audit_hidden_bpf_prog_idr.py
+do
+  if [[ -f "${CHROOT_SRC}/usr/local/bin/${bin_script}" ]]; then
+    cp "${CHROOT_SRC}/usr/local/bin/${bin_script}" "${WORK_DIR}/usr/local/bin/"
+    chmod 755 "${WORK_DIR}/usr/local/bin/${bin_script}"
+  fi
+done
+ln -sf axonwall-zbm-theme "${WORK_DIR}/usr/local/bin/generate-zbm"
+ln -sf axonwall-zbm-theme "${WORK_DIR}/usr/local/bin/zbm-kcl"
+
+if [[ -f "${ROOT_DIR}/packaging/iso/branding/theme-zbm-uki.py" ]]; then
+  mkdir -p "${WORK_DIR}/usr/lib/axonwall"
+  cp "${ROOT_DIR}/packaging/iso/branding/theme-zbm-uki.py" "${WORK_DIR}/usr/lib/axonwall/theme-zbm-uki.py"
+  chmod 755 "${WORK_DIR}/usr/lib/axonwall/theme-zbm-uki.py"
+elif [[ -f "${CHROOT_SRC}/usr/lib/axonwall/theme-zbm-uki.py" ]]; then
+  mkdir -p "${WORK_DIR}/usr/lib/axonwall"
+  cp "${CHROOT_SRC}/usr/lib/axonwall/theme-zbm-uki.py" "${WORK_DIR}/usr/lib/axonwall/theme-zbm-uki.py"
+  chmod 755 "${WORK_DIR}/usr/lib/axonwall/theme-zbm-uki.py"
 fi
-if [[ -f "${CHROOT_SRC}/usr/local/bin/axonwall-import" ]]; then
-  cp "${CHROOT_SRC}/usr/local/bin/axonwall-import" "${WORK_DIR}/usr/local/bin/"
-  chmod 755 "${WORK_DIR}/usr/local/bin/axonwall-import"
+
+if [[ -d "${CHROOT_SRC}/etc/axonwall/yara" ]]; then
+  mkdir -p "${WORK_DIR}/etc/axonwall/yara"
+  cp -a "${CHROOT_SRC}/etc/axonwall/yara/." "${WORK_DIR}/etc/axonwall/yara/"
+  chmod -R a+rX "${WORK_DIR}/etc/axonwall/yara"
 fi
-if [[ -f "${CHROOT_SRC}/usr/local/bin/axonwall-ha-notify" ]]; then
-  cp "${CHROOT_SRC}/usr/local/bin/axonwall-ha-notify" "${WORK_DIR}/usr/local/bin/"
-  chmod 755 "${WORK_DIR}/usr/local/bin/axonwall-ha-notify"
+if [[ -d "${CHROOT_SRC}/etc/axonwall/branding" ]]; then
+  mkdir -p "${WORK_DIR}/etc/axonwall/branding"
+  cp -a "${CHROOT_SRC}/etc/axonwall/branding/." "${WORK_DIR}/etc/axonwall/branding/"
+  chmod -R a+rX "${WORK_DIR}/etc/axonwall/branding"
 fi
-if [[ -f "${CHROOT_SRC}/usr/local/bin/axonwall-update" ]]; then
-  cp "${CHROOT_SRC}/usr/local/bin/axonwall-update" "${WORK_DIR}/usr/local/bin/"
-  chmod 755 "${WORK_DIR}/usr/local/bin/axonwall-update"
+if [[ -d "${CHROOT_SRC}/etc/zfsbootmenu" ]]; then
+  mkdir -p "${WORK_DIR}/etc/zfsbootmenu"
+  cp -a "${CHROOT_SRC}/etc/zfsbootmenu/." "${WORK_DIR}/etc/zfsbootmenu/"
+  chmod -R a+rX "${WORK_DIR}/etc/zfsbootmenu"
 fi
-if [[ -f "${CHROOT_SRC}/usr/local/bin/axonwall-opshell" ]]; then
-  cp "${CHROOT_SRC}/usr/local/bin/axonwall-opshell" "${WORK_DIR}/usr/local/bin/"
-  chmod 755 "${WORK_DIR}/usr/local/bin/axonwall-opshell"
+if [[ -f "${CHROOT_SRC}/etc/rkhunter.conf.local" ]]; then
+  cp "${CHROOT_SRC}/etc/rkhunter.conf.local" "${WORK_DIR}/etc/rkhunter.conf.local"
+  chmod 0644 "${WORK_DIR}/etc/rkhunter.conf.local"
 fi
-if [[ -f "${CHROOT_SRC}/usr/local/bin/axonwallctl" ]]; then
-  cp "${CHROOT_SRC}/usr/local/bin/axonwallctl" "${WORK_DIR}/usr/local/bin/"
-  chmod 755 "${WORK_DIR}/usr/local/bin/axonwallctl"
+if [[ -f "${CHROOT_SRC}/etc/modprobe.d/axonwall-blacklist.conf" ]]; then
+  mkdir -p "${WORK_DIR}/etc/modprobe.d"
+  cp "${CHROOT_SRC}/etc/modprobe.d/axonwall-blacklist.conf" "${WORK_DIR}/etc/modprobe.d/axonwall-blacklist.conf"
+  chmod 0644 "${WORK_DIR}/etc/modprobe.d/axonwall-blacklist.conf"
 fi
-if [[ -f "${CHROOT_SRC}/usr/local/bin/axonwall-tui" ]]; then
-  cp "${CHROOT_SRC}/usr/local/bin/axonwall-tui" "${WORK_DIR}/usr/local/bin/"
-  chmod 755 "${WORK_DIR}/usr/local/bin/axonwall-tui"
+if [[ -f "${CHROOT_SRC}/etc/sysctl.d/99-axonwall.conf" ]]; then
+  mkdir -p "${WORK_DIR}/etc/sysctl.d"
+  cp "${CHROOT_SRC}/etc/sysctl.d/99-axonwall.conf" "${WORK_DIR}/etc/sysctl.d/99-axonwall.conf"
+  chmod 0644 "${WORK_DIR}/etc/sysctl.d/99-axonwall.conf"
+fi
+if [[ -d "${CHROOT_SRC}/etc/axonwall/nvim" ]]; then
+  mkdir -p "${WORK_DIR}/etc/axonwall/nvim"
+  cp -a "${CHROOT_SRC}/etc/axonwall/nvim/." "${WORK_DIR}/etc/axonwall/nvim/"
+  chmod -R a+rX "${WORK_DIR}/etc/axonwall/nvim"
 fi
 if [[ -f "${CHROOT_SRC}/etc/axonwall/starship.toml" ]]; then
   cp "${CHROOT_SRC}/etc/axonwall/starship.toml" "${WORK_DIR}/etc/axonwall/starship.toml"
@@ -167,12 +251,17 @@ if [[ -f "${CHROOT_SRC}/etc/zsh/axonwall.zsh" ]]; then
   chmod 0644 "${WORK_DIR}/etc/zsh/axonwall.zsh"
 fi
 if [[ -f "${CHROOT_SRC}/etc/zsh/zshenv" ]]; then
-  cp "${CHROOT_SRC}/etc/zsh/zshenv" "${WORK_DIR}/etc/zsh/zshenv"
-  chmod 0644 "${WORK_DIR}/etc/zsh/zshenv"
+  cp "${CHROOT_SRC}/etc/zsh/zshenv" "${WORK_DIR}/usr/share/axonwall/zshenv"
+  chmod 0644 "${WORK_DIR}/usr/share/axonwall/zshenv"
 fi
 if [[ -f "${CHROOT_SRC}/etc/skel/.zshrc" ]]; then
   cp "${CHROOT_SRC}/etc/skel/.zshrc" "${WORK_DIR}/etc/skel/.zshrc"
   chmod 0644 "${WORK_DIR}/etc/skel/.zshrc"
+fi
+if [[ -d "${CHROOT_SRC}/usr/share/oh-my-zsh" ]]; then
+  mkdir -p "${WORK_DIR}/usr/share/oh-my-zsh"
+  cp -a "${CHROOT_SRC}/usr/share/oh-my-zsh/." "${WORK_DIR}/usr/share/oh-my-zsh/"
+  chmod -R a+rX "${WORK_DIR}/usr/share/oh-my-zsh"
 fi
 if [[ -f "${CHROOT_SRC}/etc/vim/vimrc.local" ]]; then
   cp "${CHROOT_SRC}/etc/vim/vimrc.local" "${WORK_DIR}/etc/vim/vimrc.local"
@@ -228,17 +317,29 @@ if [[ -d "${ROOT_DIR}/apps/axonwall/.next/standalone" ]]; then
     cp -r "${ROOT_DIR}/apps/axonwall/public" "${WORK_DIR}/opt/axonwall/apps/axonwall/"
     cp -r "${ROOT_DIR}/apps/axonwall/public" "${WORK_DIR}/opt/axonwall/"
   fi
+else
+  echo "[!] ERROR: apps/axonwall/.next/standalone is missing (run the Next.js production build first); cannot build deb without the web console." >&2
+  exit 1
 fi
 
 if [[ -f "${ROOT_DIR}/apps/axonwall-controller/dist/index.js" ]]; then
   cp "${ROOT_DIR}/apps/axonwall-controller/dist/index.js" "${WORK_DIR}/opt/axonwall/apps/axonwall-controller/dist/"
   cp "${ROOT_DIR}/apps/axonwall-controller/package.json" "${WORK_DIR}/opt/axonwall/apps/axonwall-controller/"
+else
+  echo "[!] ERROR: apps/axonwall-controller/dist/index.js is missing (run the controller build first); cannot build deb without the controller." >&2
+  exit 1
 fi
 if [[ -f "${ROOT_DIR}/apps/axonwall-controller/dist/axonwallctl.js" ]]; then
   cp "${ROOT_DIR}/apps/axonwall-controller/dist/axonwallctl.js" "${WORK_DIR}/opt/axonwall/apps/axonwall-controller/dist/"
 fi
 if [[ -f "${ROOT_DIR}/apps/axonwall-controller/dist/axonwall-tui.js" ]]; then
   cp "${ROOT_DIR}/apps/axonwall-controller/dist/axonwall-tui.js" "${WORK_DIR}/opt/axonwall/apps/axonwall-controller/dist/"
+fi
+
+# 7b. Declare all packaged /etc files in DEBIAN/conffiles so dpkg preserves operator edits
+if [[ -d "${WORK_DIR}/etc" ]]; then
+  (cd "${WORK_DIR}" && find etc -type f | sed 's|^|/|' | LC_ALL=C sort) > "${WORK_DIR}/DEBIAN/conffiles"
+  chmod 0644 "${WORK_DIR}/DEBIAN/conffiles"
 fi
 
 # 8. Build Debian Archive via dpkg-deb (or docker fallback if dpkg-deb is absent)

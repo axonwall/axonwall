@@ -13,8 +13,24 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
+
+type VigilanteCompiledBundle struct {
+	K3sDependencyMet bool   `json:"k3sDependencyMet"`
+	NftablesRuleset  string `json:"nftablesRuleset"`
+	UnboundOverrides string `json:"unboundOverrides"`
+	K3sManifests     string `json:"k3sManifests"`
+	ConfigYaml       string `json:"configYaml"`
+	LdapEnv          string `json:"ldapEnv"`
+}
+
+type VigilanteRuntimeBundle struct {
+	Enabled        bool                     `json:"enabled"`
+	K3sEnabled     bool                     `json:"k3sEnabled"`
+	CompiledBundle *VigilanteCompiledBundle `json:"compiledBundle,omitempty"`
+}
 
 var (
 	validPoolDatasetRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$`)
@@ -86,6 +102,9 @@ func (vm *VigilanteManager) BlockIP(rawIP string, timeoutSec int) error {
 	if err != nil {
 		return err
 	}
+	if _, _, _, err := ValidateTargetSafety(cleanIP, "", 0, 24, 64); err != nil {
+		return err
+	}
 
 	if timeoutSec <= 0 {
 		timeoutSec = 86400 // Default 24 hours
@@ -101,8 +120,10 @@ func (vm *VigilanteManager) BlockIP(rawIP string, timeoutSec int) error {
 	elementSpec := fmt.Sprintf("{ %s timeout %ds }", cleanIP, timeoutSec)
 	cmd := exec.Command("nft", "add", "element", "inet", "axonwall", setName, elementSpec)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		// Log warning but don't fail completely if nftables set hasn't been loaded yet in dev mode
 		log.Printf("[VigilanteManager] nft add element warning: %v, out: %s", err, string(out))
+		if os.Geteuid() == 0 {
+			return fmt.Errorf("failed to add IP %s to nftables SOAR blocklist: %s (%w)", cleanIP, string(out), err)
+		}
 	}
 
 	vm.mu.Lock()
@@ -219,11 +240,15 @@ func (vm *VigilanteManager) CreateIncidentSnapshot(pool, dataset, incidentID str
 	if dataset == "" {
 		dataset = "vigilante-evidence"
 	}
+	targetDataset := fmt.Sprintf("%s/%s", pool, dataset)
+	if !validPoolDatasetRegex.MatchString(targetDataset) {
+		return "", fmt.Errorf("invalid pool or dataset name: %q", targetDataset)
+	}
 	if !validIncidentIDRegex.MatchString(incidentID) {
 		return "", fmt.Errorf("invalid incident id: %q", incidentID)
 	}
 
-	fullSpec := fmt.Sprintf("%s/%s@incident-%s", pool, dataset, incidentID)
+	fullSpec := fmt.Sprintf("%s@incident-%s", targetDataset, incidentID)
 	cmd := exec.Command("zfs", "snapshot", fullSpec)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("zfs snapshot failed: %s (%w)", string(out), err)
@@ -231,6 +256,58 @@ func (vm *VigilanteManager) CreateIncidentSnapshot(pool, dataset, incidentID str
 
 	log.Printf("[VigilanteManager] Created immutable incident snapshot: %s", fullSpec)
 	return fullSpec, nil
+}
+
+// ApplyConfig reconciles the Vigilante runtime config.yaml, OpenLDAP SSO environment,
+// and in-house K3s manifests (/var/lib/rancher/k3s/server/manifests/axonwall-vigilante.yaml).
+func (vm *VigilanteManager) ApplyConfig(rawJSON []byte) error {
+	var bundle VigilanteRuntimeBundle
+	if err := json.Unmarshal(rawJSON, &bundle); err != nil {
+		return fmt.Errorf("invalid vigilante runtime bundle json: %w", err)
+	}
+
+	manifestPath := filepath.Join("/var/lib/rancher/k3s/server/manifests", "axonwall-vigilante.yaml")
+	if !bundle.Enabled {
+		_ = os.Remove(manifestPath)
+		return nil
+	}
+
+	_ = os.MkdirAll(vm.evidenceRoot, 0750)
+	_ = os.MkdirAll("/etc/axonwall/vigilante", 0750)
+
+	if bundle.CompiledBundle != nil {
+		if bundle.CompiledBundle.ConfigYaml != "" {
+			cfgPath := filepath.Join(vm.evidenceRoot, "config.yaml")
+			if f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0640); err == nil {
+				_, _ = f.WriteString(bundle.CompiledBundle.ConfigYaml)
+				_ = f.Close()
+			}
+		}
+		if bundle.CompiledBundle.LdapEnv != "" {
+			envPath := "/etc/axonwall/vigilante/ldap.env"
+			if f, err := os.OpenFile(envPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0640); err == nil {
+				_, _ = f.WriteString(bundle.CompiledBundle.LdapEnv)
+				_ = f.Close()
+			}
+		}
+		if (bundle.K3sEnabled || bundle.CompiledBundle.K3sDependencyMet) && bundle.CompiledBundle.K3sManifests != "" {
+			if err := validateK3sManifest(bundle.CompiledBundle.K3sManifests); err != nil {
+				return fmt.Errorf("vigilante K3s manifest failed security validation: %w", err)
+			}
+			_ = os.MkdirAll("/var/lib/rancher/k3s/server/manifests", 0755)
+			if f, err := os.OpenFile(manifestPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0644); err == nil {
+				_, _ = f.WriteString(bundle.CompiledBundle.K3sManifests)
+				_ = f.Close()
+			}
+		} else {
+			_ = os.Remove(manifestPath)
+		}
+	} else {
+		_ = os.Remove(manifestPath)
+	}
+
+	log.Printf("[VigilanteManager] Reconciled Vigilante runtime configuration and in-house K3s manifests")
+	return nil
 }
 
 // StreamLiveTelemetry handles SSE streaming of live security alerts
@@ -275,18 +352,20 @@ func (vm *VigilanteManager) StreamLiveTelemetry(w http.ResponseWriter, r *http.R
 	// Seek to end of file to stream only new alerts
 	_, _ = logFile.Seek(0, os.SEEK_END)
 	reader := bufio.NewReader(logFile)
-
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	var pendingLine string
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		default:
-			line, err := reader.ReadString('\n')
+			chunk, err := reader.ReadString('\n')
+			if len(chunk) > 0 {
+				pendingLine += chunk
+			}
 			if err == nil {
-				line = strings.TrimSpace(line)
+				line := strings.TrimSpace(pendingLine)
+				pendingLine = ""
 				if line != "" {
 					var raw map[string]any
 					if jsonErr := json.Unmarshal([]byte(line), &raw); jsonErr == nil {

@@ -50,17 +50,9 @@ export default function DnsBlocklistPage() {
     },
   ]);
 
-  const [whitelist, setWhitelist] = useState<string[]>([
-    'gateway.discord.gg',
-    'app.datadoghq.com',
-    'github.com',
-  ]);
+  const [whitelist, setWhitelist] = useState<string[]>([]);
 
-  const [blacklist, setBlacklist] = useState<string[]>([
-    'telemetry.device-manufacturer.com',
-    'adservice.evil-tracker.org',
-    'beacon.analytics-tracker.net',
-  ]);
+  const [blacklist, setBlacklist] = useState<string[]>([]);
 
   const [newWhiteDomain, setNewWhiteDomain] = useState('');
   const [newBlackDomain, setNewBlackDomain] = useState('');
@@ -83,8 +75,8 @@ export default function DnsBlocklistPage() {
               }))
             );
           }
-          if (state.dns.blocklist.whitelist) setWhitelist(state.dns.blocklist.whitelist);
-          if (state.dns.blocklist.blacklist) setBlacklist(state.dns.blocklist.blacklist);
+          setWhitelist(state.dns.blocklist.whitelist || []);
+          setBlacklist(state.dns.blocklist.blacklist || []);
         }
       })
       .catch(() => {});
@@ -109,10 +101,11 @@ export default function DnsBlocklistPage() {
     feeds.reduce((acc, f) => (f.enabled ? acc + f.entriesCount : acc), 0) + blacklist.length;
 
   const handleSave = async () => {
+    const prevFullState = fullState;
     setIsSaving(true);
     setSaveSuccess(false);
     try {
-      const current = fullState || (await getCurrentDesiredState());
+      const current = await getCurrentDesiredState();
       const nextState: DesiredState = {
         ...current,
         dns: {
@@ -120,6 +113,7 @@ export default function DnsBlocklistPage() {
           blocklist: {
             enabled,
             feeds: feeds.map((f) => ({
+              id: f.id,
               name: f.name,
               url: f.url,
               entriesCount: f.entriesCount,
@@ -135,6 +129,8 @@ export default function DnsBlocklistPage() {
       await applyDesiredState(nextState);
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3000);
+    } catch {
+      setFullState(prevFullState);
     } finally {
       setIsSaving(false);
     }

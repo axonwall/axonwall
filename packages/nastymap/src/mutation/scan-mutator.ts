@@ -81,11 +81,11 @@ export function mergeScanResults(baseScan: NmapRun, newScan: NmapRun): NmapRun {
       // Existing host: merge ports, OS, scripts, and preserve user tags & comments
       const existing = hostMap.get(key)!;
 
-      // Merge ports
-      const portMap = new Map<number, NmapPort>();
-      for (const p of existing.ports) portMap.set(p.portid, p);
-      for (const p of newHost.ports) portMap.set(p.portid, p); // Overwrite / add updated port
-      const mergedPorts = Array.from(portMap.values()).sort((a, b) => a.portid - b.portid);
+      // Merge ports keyed by portid/protocol
+      const portMap = new Map<string, NmapPort>();
+      for (const p of existing.ports) portMap.set(`${p.portid}/${p.protocol}`, p);
+      for (const p of newHost.ports) portMap.set(`${p.portid}/${p.protocol}`, p); // Overwrite / add updated port
+      const mergedPorts = Array.from(portMap.values()).sort((a, b) => a.portid - b.portid || a.protocol.localeCompare(b.protocol));
 
       // Merge scripts
       const scriptMap = new Map<string, any>();
@@ -130,9 +130,19 @@ export function mergeScanResults(baseScan: NmapRun, newScan: NmapRun): NmapRun {
  * Adds a new host to an Nmap scan
  */
 export function addHostToScan(scan: NmapRun, host: NmapHost): NmapRun {
+  const nextHosts = [...scan.hosts, host];
   return {
     ...scan,
-    hosts: [...scan.hosts, host],
+    hosts: nextHosts,
+    runstats: {
+      ...scan.runstats,
+      hosts: {
+        ...scan.runstats?.hosts,
+        up: nextHosts.filter((h) => h.status.state === 'up').length,
+        down: nextHosts.filter((h) => h.status.state === 'down').length,
+        total: nextHosts.length,
+      },
+    },
   };
 }
 
@@ -144,11 +154,21 @@ export function removeHostFromScan(scan: NmapRun, hostIdOrIp: string): NmapRun {
   const filtered = scan.hosts.filter(
     (h) =>
       h.id.toLowerCase() !== targetId &&
-      (!h.ipv4 || h.ipv4.toLowerCase() !== targetId)
+      (!h.ipv4 || h.ipv4.toLowerCase() !== targetId) &&
+      (!h.ipv6 || h.ipv6.toLowerCase() !== targetId)
   );
 
   return {
     ...scan,
     hosts: filtered,
+    runstats: {
+      ...scan.runstats,
+      hosts: {
+        ...scan.runstats?.hosts,
+        up: filtered.filter((h) => h.status.state === 'up').length,
+        down: filtered.filter((h) => h.status.state === 'down').length,
+        total: filtered.length,
+      },
+    },
   };
 }

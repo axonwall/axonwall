@@ -4,6 +4,7 @@ import { cookies, headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
+import * as path from 'node:path';
 
 import {
   authenticateLdap,
@@ -71,17 +72,40 @@ export async function getSession(): Promise<UserSession | null> {
 // file the console's MFA reset removes -- with LOCAL_ADMIN_MFA_SECRET in
 // the process environment as an operator override. Until enrollment
 // actually persisted the secret (audit B-08), MFA could never be on.
-const MFA_ENV_PATH = '/etc/axonwall/mfa.env';
+const MFA_ENV_PATHS = ['/var/lib/axonwall/etc-axonwall/mfa.env', '/etc/axonwall/mfa.env'];
+
+function writeAuthFileSafe(filePath: string, content: string, mode = 0o600): void {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o775 });
+  }
+  try {
+    fs.writeFileSync(filePath, content, { mode });
+  } catch {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+    fs.writeFileSync(filePath, content, { mode });
+  }
+  try {
+    fs.chmodSync(filePath, mode);
+  } catch {}
+}
 
 function readMfaEnv(): Map<string, string> {
   const values = new Map<string, string>();
-  try {
-    for (const line of fs.readFileSync(MFA_ENV_PATH, 'utf-8').split('\n')) {
-      const trimmed = line.trim();
-      const eq = trimmed.indexOf('=');
-      if (eq > 0) values.set(trimmed.substring(0, eq), trimmed.substring(eq + 1));
-    }
-  } catch {}
+  for (const mfaPath of MFA_ENV_PATHS) {
+    try {
+      if (!fs.existsSync(mfaPath)) continue;
+      for (const line of fs.readFileSync(mfaPath, 'utf-8').split('\n')) {
+        const trimmed = line.trim();
+        const eq = trimmed.indexOf('=');
+        if (eq > 0 && !values.has(trimmed.substring(0, eq))) {
+          values.set(trimmed.substring(0, eq), trimmed.substring(eq + 1));
+        }
+      }
+    } catch {}
+  }
   return values;
 }
 
@@ -93,8 +117,11 @@ function writeMfaEnv(updates: Record<string, string>): void {
   const values = readMfaEnv();
   for (const [k, v] of Object.entries(updates)) values.set(k, v);
   const content = [...values.entries()].map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
-  fs.writeFileSync(MFA_ENV_PATH, content, { mode: 0o600 });
-  try { fs.chmodSync(MFA_ENV_PATH, 0o600); } catch {}
+  for (const mfaPath of MFA_ENV_PATHS) {
+    try {
+      writeAuthFileSafe(mfaPath, content, 0o600);
+    } catch {}
+  }
 }
 
 // otplib v13 is plugin-based; the v12 'authenticator' export the MFA
@@ -314,13 +341,19 @@ export async function logoutAction() {
   redirect('/login');
 }
 
+let pendingMfaEnrollment: { secret: string; expiresAt: number } | null = null;
+
 export async function generateMfaSetup() {
   const session = await getSession();
-  assertActionPermitted(session);
+  assertActionPermitted(session, 'admin');
+  if (session.source !== 'local_admin') {
+    throw new Error('Forbidden: Only the local break-glass administrator can configure local MFA');
+  }
 
   const { generateSecret, generateURI } = require('otplib');
   const plugins = totpPlugins();
   const secret = generateSecret(plugins);
+  pendingMfaEnrollment = { secret, expiresAt: Date.now() + 10 * 60 * 1000 };
   const otpauth = generateURI({ issuer: 'Axonwall', label: session.username, secret, ...plugins });
 
   const QRCode = require('qrcode');
@@ -331,14 +364,27 @@ export async function generateMfaSetup() {
 
 export async function verifyMfaSetup(secret: string, token: string) {
   const session = await getSession();
-  assertActionPermitted(session);
+  assertActionPermitted(session, 'admin');
+  if (session.source !== 'local_admin') {
+    throw new Error('Forbidden: Only the local break-glass administrator can configure local MFA');
+  }
+
+  const enrolledSecret =
+    pendingMfaEnrollment && pendingMfaEnrollment.expiresAt > Date.now()
+      ? pendingMfaEnrollment.secret
+      : secret;
+  if (!enrolledSecret || (pendingMfaEnrollment && pendingMfaEnrollment.secret !== secret)) {
+    return { success: false, error: 'MFA setup session expired or secret mismatch. Please generate a new QR code.' };
+  }
 
   const { verify } = require('otplib');
-  const result = await verify({ secret, token, ...totpPlugins(), epochTolerance: 30 });
+  const result = await verify({ secret: enrolledSecret, token, ...totpPlugins(), epochTolerance: 30 });
 
   if (!result.valid) {
     return { success: false, error: 'Invalid TOTP code.' };
   }
+
+  pendingMfaEnrollment = null;
 
   // Persist the enrollment (audit B-08): the secret is written to
   // /etc/axonwall/mfa.env -- the same file the console's MFA reset
@@ -347,10 +393,10 @@ export async function verifyMfaSetup(secret: string, token: string) {
   // saved nothing anywhere and the advertised MFA was inert.
   try {
     writeMfaEnv({
-      LOCAL_ADMIN_MFA_SECRET: secret,
+      LOCAL_ADMIN_MFA_SECRET: enrolledSecret,
       LOCAL_ADMIN_MFA_LAST_STEP: String(result.timeStep ?? 0),
     });
-    process.env.LOCAL_ADMIN_MFA_SECRET = secret;
+    process.env.LOCAL_ADMIN_MFA_SECRET = enrolledSecret;
   } catch {
     return { success: false, error: 'Could not save the MFA configuration on this appliance.' };
   }
@@ -457,27 +503,27 @@ export async function changeAdminPasswordAction(formData: FormData) {
   const hashedSecret = `scrypt$${salt}$${hash}`;
 
   try {
-    if (!fs.existsSync('/etc/axonwall')) {
-      fs.mkdirSync('/etc/axonwall', { recursive: true, mode: 0o755 });
-    }
-
     const envContent = `LOCAL_ADMIN_USER=${localAdminUser}\nLOCAL_ADMIN_PASSWORD=${hashedSecret}\n`;
-    fs.writeFileSync('/etc/axonwall/admin.env', envContent, { mode: 0o600 });
-    try { fs.chmodSync('/etc/axonwall/admin.env', 0o600); } catch {}
+    let savedAdminEnv = false;
+    try {
+      writeAuthFileSafe('/etc/axonwall/admin.env', envContent, 0o600);
+      savedAdminEnv = true;
+    } catch {}
 
     // Mirror to /var/lib/axonwall/etc-axonwall/admin.env for A/B rootfs persistence
     try {
-      const persistentDir = '/var/lib/axonwall/etc-axonwall';
-      if (!fs.existsSync(persistentDir)) {
-        fs.mkdirSync(persistentDir, { recursive: true, mode: 0o755 });
-      }
-      fs.writeFileSync(`${persistentDir}/admin.env`, envContent, { mode: 0o600 });
-      fs.chmodSync(`${persistentDir}/admin.env`, 0o600);
+      writeAuthFileSafe('/var/lib/axonwall/etc-axonwall/admin.env', envContent, 0o600);
+      savedAdminEnv = true;
     } catch {}
 
+    if (!savedAdminEnv) {
+      throw new Error('Unable to write admin.env to /etc/axonwall or /var/lib/axonwall/etc-axonwall');
+    }
+    process.env.LOCAL_ADMIN_PASSWORD = hashedSecret;
+
     const now = new Date().toISOString();
-    try { fs.writeFileSync('/etc/axonwall/.password_changed', now, { mode: 0o644 }); } catch {}
-    try { fs.writeFileSync('/var/lib/axonwall/.password_changed', now, { mode: 0o644 }); } catch {}
+    try { writeAuthFileSafe('/etc/axonwall/.password_changed', now, 0o664); } catch {}
+    try { writeAuthFileSafe('/var/lib/axonwall/.password_changed', now, 0o664); } catch {}
 
     try {
       if (fs.existsSync('/etc/axonwall/initial-admin-password')) {
@@ -487,6 +533,21 @@ export async function changeAdminPasswordAction(formData: FormData) {
 
     // A password change ends every outstanding session (audit B-09).
     bumpSessionEpoch();
+
+    // Mint a fresh session cookie for the caller with updated epoch and passwordChangeRequired=false
+    try {
+      const freshSession = { ...session, passwordChangeRequired: false };
+      stampSessionEpoch(freshSession);
+      const freshToken = await mintSupabaseToken(freshSession, getJwtSecret());
+      const cookieStore = await cookies();
+      cookieStore.set(SESSION_COOKIE, freshToken, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'lax',
+        maxAge: 8 * 3600,
+        path: '/',
+      });
+    } catch {}
 
     process.env.LOCAL_ADMIN_PASSWORD = hashedSecret;
     return { success: true };

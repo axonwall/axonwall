@@ -32,7 +32,22 @@ type TaskManager struct {
 	node    string
 	logDir  string
 	counter uint64
+	// A-L7: cap on retained tasks (see DefaultMaxRetainedTasks).
+	// Zero means "use the default"; tests may set a smaller cap.
+	maxRetained int
 }
+
+// DefaultMaxRetainedTasks bounds how many task records (and their log
+// files) a long-lived daemon keeps. Task records and
+// /var/log/axonwall/tasks log files used to grow without bound —
+// months of routine VM/backup operations accumulated forever. The
+// cap is applied on insert: the oldest *finished* tasks are evicted
+// first (running tasks are never evicted, so a live task's record
+// and log file cannot disappear under its goroutine). 200 retains
+// 4x the 50 tasks the API list endpoint serves (main.go) while
+// bounding memory and disk; raise it only with a matching retention
+// story for the log directory.
+const DefaultMaxRetainedTasks = 200
 
 func NewTaskManager() *TaskManager {
 	nodeName, err := os.Hostname()
@@ -46,9 +61,63 @@ func NewTaskManager() *TaskManager {
 	}
 
 	return &TaskManager{
-		tasks:  make(map[string]*TaskRecord),
-		node:   nodeName,
-		logDir: logDir,
+		tasks:       make(map[string]*TaskRecord),
+		node:        nodeName,
+		logDir:      logDir,
+		maxRetained: DefaultMaxRetainedTasks,
+	}
+}
+
+// retentionCap returns the configured cap, defaulting when unset
+// (e.g. a TaskManager built literally in a test).
+func (m *TaskManager) retentionCap() int {
+	if m.maxRetained > 0 {
+		return m.maxRetained
+	}
+	return DefaultMaxRetainedTasks
+}
+
+// taskLogOwned reports whether path is a log file this manager may
+// delete: inside its logDir, or inside the temp fallback dir
+// StartTask uses when the primary log file cannot be opened.
+func (m *TaskManager) taskLogOwned(path string) bool {
+	for _, dir := range []string{m.logDir, filepath.Join(os.TempDir(), "axonwall", "tasks")} {
+		if dir == "" {
+			continue
+		}
+		if rel, err := filepath.Rel(dir, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneRetainedTasksLocked evicts the oldest finished tasks while
+// the retained count exceeds the cap, deleting their log files.
+// Caller must hold m.mu (write). Running tasks are never evicted:
+// their goroutine still writes to the record and its log file.
+func (m *TaskManager) pruneRetainedTasksLocked() {
+	cap := m.retentionCap()
+	for len(m.tasks) > cap {
+		var oldest *TaskRecord
+		for _, t := range m.tasks {
+			if t.Status == "running" {
+				continue
+			}
+			if oldest == nil || t.StartTime < oldest.StartTime ||
+				(t.StartTime == oldest.StartTime && t.UPID < oldest.UPID) {
+				oldest = t
+			}
+		}
+		if oldest == nil {
+			// Every retained task is still running; nothing safe
+			// to evict. The next insert re-checks after some finish.
+			return
+		}
+		delete(m.tasks, oldest.UPID)
+		if oldest.LogFile != "" && m.taskLogOwned(oldest.LogFile) {
+			_ = os.Remove(oldest.LogFile)
+		}
 	}
 }
 
@@ -61,9 +130,16 @@ func (m *TaskManager) GenerateUPID(taskType, targetId, user string) string {
 	pstart := m.counter
 	m.mu.Unlock()
 
-	cleanType := strings.ReplaceAll(taskType, ":", "_")
-	cleanId := strings.ReplaceAll(targetId, ":", "_")
-	cleanUser := strings.ReplaceAll(user, ":", "_")
+	sanitizeUPIDToken := func(s string) string {
+		s = strings.ReplaceAll(s, ":", "_")
+		s = strings.ReplaceAll(s, "/", "_")
+		s = strings.ReplaceAll(s, "\\", "_")
+		s = strings.ReplaceAll(s, "..", "_")
+		return s
+	}
+	cleanType := sanitizeUPIDToken(taskType)
+	cleanId := sanitizeUPIDToken(targetId)
+	cleanUser := sanitizeUPIDToken(user)
 	if cleanUser == "" {
 		cleanUser = "root@axonwall"
 	}
@@ -100,6 +176,8 @@ func (m *TaskManager) StartTask(taskType, targetId, user string, fn func(log fun
 
 	m.mu.Lock()
 	m.tasks[upid] = task
+	// A-L7: cap retained tasks (and their log files) on insert.
+	m.pruneRetainedTasksLocked()
 	m.mu.Unlock()
 
 	if logFile != nil {
@@ -143,6 +221,11 @@ func (m *TaskManager) StartTask(taskType, targetId, user string, fn func(log fun
 	return upid
 }
 
+// A-M14: GetTask/ListTasks return copies, never the live record. The
+// task goroutine mutates Status/EndTime under m.mu while API readers
+// previously received the same pointer and read it without any lock,
+// which `go test -race` flags and which can surface torn snapshots
+// (status observed as finished while EndTime is not yet final).
 func (m *TaskManager) GetTask(upid string) (*TaskRecord, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -151,7 +234,8 @@ func (m *TaskManager) GetTask(upid string) (*TaskRecord, error) {
 	if !exists {
 		return nil, fmt.Errorf("task not found: %s", upid)
 	}
-	return task, nil
+	cp := *task
+	return &cp, nil
 }
 
 func (m *TaskManager) ListTasks(limit int) []*TaskRecord {
@@ -160,7 +244,8 @@ func (m *TaskManager) ListTasks(limit int) []*TaskRecord {
 
 	result := make([]*TaskRecord, 0, len(m.tasks))
 	for _, t := range m.tasks {
-		result = append(result, t)
+		cp := *t
+		result = append(result, &cp)
 	}
 
 	// Sort descending by StartTime
@@ -179,6 +264,9 @@ func (m *TaskManager) ListTasks(limit int) []*TaskRecord {
 }
 
 func (m *TaskManager) GetTaskLog(upid string, startLine int) ([]string, bool, error) {
+	// A-M14: GetTask returns a snapshot taken under RLock, so the
+	// Status/LogFile reads below observe a consistent copy even
+	// while the task goroutine mutates the live record.
 	task, err := m.GetTask(upid)
 	if err != nil {
 		return nil, false, err

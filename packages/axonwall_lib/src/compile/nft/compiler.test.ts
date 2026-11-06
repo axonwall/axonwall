@@ -272,11 +272,73 @@ describe('Axonwall nftables Compiler', () => {
     expect(res.nftScript).not.toContain('dport 9000');
   });
 
-  it('compiles satellite nftables for both nested and top-level tunnelIp', () => {
+  it('compiles satellite nftables for both nested and top-level tunnelIp and Super-Slim Edge NGFW UKI role', () => {
     const sat1 = compileSatelliteNftables({ id: 'sat-1', tunnelIp: '10.99.0.5/24' });
     expect(sat1.nftScript).toContain('udp dport 51820 accept comment "allow-wireguard"');
+    expect(sat1.nftScript).toContain('tcp dport 22 accept comment "allow-ssh"');
     const sat2 = compileSatelliteNftables({ id: 'sat-2', wireguard: { tunnelIp: '10.99.0.6/24' } });
     expect(sat2.nftScript).toContain('udp dport 51820 accept comment "allow-wireguard"');
+
+    const edgeUki = compileSatelliteNftables({
+      id: 'edge-n100-01',
+      role: 'edge-ngfw',
+      skuProfile: 'sku-x86-intel-n100-i226',
+      wanInterface: 'eth0',
+      lanInterface: 'eth1',
+      fastpathOffload: true,
+      wireguard: { tunnelIp: '10.99.0.10/24' },
+    });
+    expect(edgeUki.nftScript).toContain('flowtable fastpath {');
+    expect(edgeUki.nftScript).toContain('devices = { "eth0", "eth1" };');
+    expect(edgeUki.nftScript).toContain('meta l4proto { tcp, udp } ct state established flow add @fastpath comment "wire-speed-flowtable-offload"');
+    expect(edgeUki.nftScript).toContain('icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment "rfc4890-icmpv6"');
+    expect(edgeUki.nftScript).toContain('iifname "eth0" meta l4proto udp udp sport 547 udp dport 546 accept comment "allow-dhcpv6-client"');
+    expect(edgeUki.nftScript).toContain('oifname "eth0" masquerade comment "edge-ngfw-wan-masquerade"');
+    expect(edgeUki.nftScript).toContain('log prefix "axonwall-rule:wan-drop: "');
+    // The terminal WAN drop must come after the WireGuard / Headscale accepts
+    const wanDropIdx = edgeUki.nftScript.indexOf('log-and-drop-wan-input');
+    expect(wanDropIdx).toBeGreaterThan(edgeUki.nftScript.indexOf('headscale-mesh'));
+    if (edgeUki.nftScript.includes('allow-wireguard')) {
+      expect(wanDropIdx).toBeGreaterThan(edgeUki.nftScript.indexOf('allow-wireguard'));
+    }
+    expect(edgeUki.nftScript).not.toContain('tcp dport 22 accept');
+  });
+
+  it('compiles satellite nftables with disabledIpv6Interfaces, hardwareOffload, portForwards, ipv6Allow, and VLAN zones', () => {
+    const edgeEnterprise = compileSatelliteNftables({
+      id: 'edge-10g-01',
+      role: 'edge-ngfw',
+      skuProfile: 'sku-x86-enterprise-10g-25g',
+      wanInterface: 'eth0',
+      lanInterface: 'eth1',
+      fastpathOffload: true,
+      hardwareOffload: true,
+      disabledIpv6Interfaces: ['eth0'],
+      portForwards: [
+        { proto: 'tcp', wanPort: 443, targetIp: '10.0.0.2', targetPort: 443, comment: 'k3s-https-ingress' },
+        { proto: 'udp', wanPort: 51820, targetIp: '10.0.0.2', targetPort: 51820 },
+      ],
+      ipv6Allow: [
+        { proto: 'tcp', dstIp6: '2001:db8:1::2', dstPort: 443, comment: 'allow-v6-https' },
+      ],
+      zones: [
+        { name: 'iot', vlanId: 40, ipv4Cidr: '10.0.40.1/24', ipv6Mode: 'disabled', isolateClients: true, allowInternet: true },
+        { name: 'trusted', vlanId: 20, ipv4Cidr: '10.0.20.1/24', ipv6Mode: 'delegated', isolateClients: false, allowInternet: true },
+      ],
+    });
+
+    expect(edgeEnterprise.nftScript).toContain('flags offload;');
+    expect(edgeEnterprise.nftScript).toContain('iifname "eth0" meta nfproto ipv6 drop comment "ipv6-disabled-on-interface"');
+    expect(edgeEnterprise.nftScript).toContain('oifname "eth0" meta nfproto ipv6 drop comment "ipv6-disabled-on-interface"');
+    expect(edgeEnterprise.nftScript).toContain('iifname "eth1.40" meta nfproto ipv6 drop comment "ipv6-disabled-on-interface"');
+    expect(edgeEnterprise.nftScript).toContain('oifname "eth1.40" meta nfproto ipv6 drop comment "ipv6-disabled-on-interface"');
+    expect(edgeEnterprise.nftScript).toContain('chain prerouting {');
+    expect(edgeEnterprise.nftScript).toContain('iifname "eth0" tcp dport 443 dnat ip to 10.0.0.2:443 comment "k3s-https-ingress"');
+    expect(edgeEnterprise.nftScript).toContain('iifname "eth0" ip daddr 10.0.0.2 tcp dport 443 accept comment "k3s-https-ingress"');
+    expect(edgeEnterprise.nftScript).toContain('ip6 daddr 2001:db8:1::2 tcp dport 443 accept comment "allow-v6-https"');
+    expect(edgeEnterprise.nftScript).toContain('iifname "eth1.40" oifname "eth0" accept comment "zone-iot-to-wan"');
+    expect(edgeEnterprise.nftScript).toContain('iifname "eth1.40" oifname != "eth0" drop comment "zone-iot-east-west-drop"');
+    expect(edgeEnterprise.nftScript).toContain('iifname "eth1.20" oifname "eth0" accept comment "zone-trusted-to-wan"');
   });
 
   it('detects shadowed rules and unused aliases via linter', () => {
@@ -491,4 +553,71 @@ describe('Axonwall nftables Compiler — Device Validation and Flowtable Handlin
     expect(res.nftScript).not.toContain('flowtable ft_fastpath');
     expect(res.nftScript).not.toContain('flow add @ft_fastpath');
   });
+
+  it('supports Multi-WAN, Multi-LAN, and Authoritative vs Joined Network DHCP across N ports', () => {
+    const multiPortState: DesiredState = DesiredStateSchema.parse({
+      system: {
+        flowtableOffload: true,
+        antiLockout: {
+          enabled: true,
+          interface: 'lan1',
+          interfaces: ['lan1', 'lan2', 'mgmt', 'wan1', 'wan2'],
+          ports: [22, 443, 2966],
+        },
+      },
+      interfaces: [
+        { name: 'wan1', role: 'wan', device: 'eth0', type: 'dhcp', enabled: true, dhcpServer: false },
+        { name: 'wan2', role: 'wan', device: 'eth1', type: 'static', enabled: true, dhcpServer: false, ipv4Address: '203.0.113.2/24' },
+        { name: 'lan1', role: 'lan', device: 'eth2', type: 'static', enabled: true, dhcpServer: true, ipv4Address: '192.168.10.1/24' },
+        { name: 'lan2', role: 'lan', device: 'eth3', type: 'static', enabled: true, dhcpServer: false, ipv4Address: '192.168.20.250/24' },
+        { name: 'mgmt', role: 'lan', device: 'eth4', type: 'dhcp', enabled: true, dhcpServer: false },
+      ],
+      dhcp: {
+        enabled: true,
+        subnets: [
+          {
+            interface: 'lan1',
+            subnet: '192.168.10.0/24',
+            poolStart: '192.168.10.100',
+            poolEnd: '192.168.10.200',
+            routers: ['192.168.10.1'],
+          },
+          {
+            interface: 'lan2',
+            subnet: '192.168.20.0/24',
+            poolStart: '192.168.20.100',
+            poolEnd: '192.168.20.200',
+            routers: ['192.168.20.250'],
+          },
+          {
+            interface: 'wan2',
+            subnet: '203.0.113.0/24',
+            poolStart: '203.0.113.100',
+            poolEnd: '203.0.113.200',
+          },
+        ],
+      },
+    });
+
+    const res = compileNftables(multiPortState);
+    // Both WAN interfaces receive outbound NAT masquerading
+    expect(res.nftScript).toContain('oifname "eth0" masquerade comment "default-gateway-masquerade"');
+    expect(res.nftScript).toContain('oifname "eth1" masquerade comment "default-gateway-masquerade"');
+
+    // All LAN interfaces receive anti-lockout rules, while WAN interfaces never do
+    expect(res.nftScript).toContain('iifname "eth2" tcp dport { 22, 443, 2966 } accept comment "anti-lockout-lan1"');
+    expect(res.nftScript).toContain('iifname "eth3" tcp dport { 22, 443, 2966 } accept comment "anti-lockout-lan2"');
+    expect(res.nftScript).toContain('iifname "eth4" tcp dport { 22, 443, 2966 } accept comment "anti-lockout-mgmt"');
+    expect(res.nftScript).not.toContain('anti-lockout-wan1');
+    expect(res.nftScript).not.toContain('anti-lockout-wan2');
+
+    // Kea DHCPv4 only binds to authoritative LAN interfaces (lan1 -> eth2), never joined networks (lan2, mgmt) or WANs (wan2)
+    const keaFile = res.files.find((f) => f.path === '/etc/kea/kea-dhcp4.conf');
+    expect(keaFile).toBeDefined();
+    const keaParsed = JSON.parse(keaFile!.content);
+    expect(keaParsed.Dhcp4['interfaces-config'].interfaces).toEqual(['eth2']);
+    expect(keaParsed.Dhcp4.subnet4).toHaveLength(1);
+    expect(keaParsed.Dhcp4.subnet4[0].subnet).toBe('192.168.10.0/24');
+  });
 });
+

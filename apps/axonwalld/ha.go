@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -14,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/axonwall/monorepo/apps/axonwalld/engine"
+	"github.com/axonwall/axonwall/apps/axonwalld/engine"
 )
 
 type VRRPInstanceConfig struct {
@@ -111,23 +112,31 @@ func (e *HAEngine) handleNotificationConn(conn net.Conn) {
 	// Verify peer credentials: only root (UID 0) is allowed to send transitions
 	if uconn, ok := conn.(*net.UnixConn); ok {
 		raw, err := uconn.SyscallConn()
-		if err == nil {
-			var credErr error
-			_ = raw.Control(func(fd uintptr) {
-				ucred, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-				if err != nil {
-					credErr = err
-					return
-				}
-				if ucred.Uid != 0 {
-					credErr = fmt.Errorf("unauthorized caller uid %d, expected 0", ucred.Uid)
-				}
-			})
-			if credErr != nil {
-				slog.Warn("Rejecting HA socket connection from unauthorized peer", "error", credErr)
-				_, _ = conn.Write([]byte("ERR: unauthorized\n"))
+		if err != nil {
+			slog.Warn("Rejecting HA socket connection: failed to access raw conn", "error", err)
+			_, _ = conn.Write([]byte("ERR: unauthorized\n"))
+			return
+		}
+		var credErr error
+		authorized := false
+		if ctrlErr := raw.Control(func(fd uintptr) {
+			ucred, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+			if err != nil {
+				credErr = err
 				return
 			}
+			if ucred.Uid != 0 {
+				credErr = fmt.Errorf("unauthorized caller uid %d, expected 0", ucred.Uid)
+				return
+			}
+			authorized = true
+		}); ctrlErr != nil && credErr == nil {
+			credErr = ctrlErr
+		}
+		if credErr != nil || !authorized {
+			slog.Warn("Rejecting HA socket connection from unauthorized peer", "error", credErr)
+			_, _ = conn.Write([]byte("ERR: unauthorized\n"))
+			return
 		}
 	}
 
@@ -150,6 +159,16 @@ func (e *HAEngine) OnTransition(state string) {
 	defer e.mu.Unlock()
 
 	slog.Info("HAEngine handling transition", "state", state)
+	if state == "BACKUP" || state == "FAULT" {
+		if err := engine.SetEdgeWanPortGate("tap-edge-wan", false); err != nil {
+			slog.Debug("HA WAN port gate disable skipped or failed", "error", err)
+		}
+	} else if state == "MASTER" {
+		if err := engine.SetEdgeWanPortGate("tap-edge-wan", true); err != nil {
+			slog.Debug("HA WAN port gate enable skipped or failed", "error", err)
+		}
+	}
+
 	e.sqliteSync.OnStateChange(state)
 	if e.directoryManager != nil {
 		serverID := 1
@@ -184,9 +203,8 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	e.config = cfg
-
 	if !cfg.Enabled {
+		e.config = cfg
 		slog.Info("High Availability is disabled. Stopping Keepalived, Conntrackd, and SQLite sync.")
 		_, _ = stopSystemService("keepalived")
 		_, _ = stopSystemService("conntrackd")
@@ -220,10 +238,29 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 		cfg.ConntrackSync.Interface = cfg.SyncInterface
 	}
 
+	devMap := loadInterfaceDeviceMap()
+	if cfg.SyncInterface != "" {
+		cfg.SyncInterface = resolveInterfaceDevice(cfg.SyncInterface, devMap)
+	}
+	if cfg.ConntrackSync.Interface != "" {
+		cfg.ConntrackSync.Interface = resolveInterfaceDevice(cfg.ConntrackSync.Interface, devMap)
+	}
+	for i := range cfg.VRRPInstances {
+		if cfg.VRRPInstances[i].Interface != "" {
+			cfg.VRRPInstances[i].Interface = resolveInterfaceDevice(cfg.VRRPInstances[i].Interface, devMap)
+		}
+	}
+
 	for _, field := range []string{cfg.SyncInterface, cfg.PeerIp, cfg.SyncPassword, cfg.ConntrackSync.Interface, cfg.ConntrackSync.PeerAddress} {
-		if strings.ContainsAny(field, "\n\r\"'{};#") {
+		if strings.ContainsAny(field, "\n\r\"'{};#! \t") {
 			return fmt.Errorf("invalid characters in HA configuration: %q", field)
 		}
+	}
+	if cfg.PeerIp != "" && net.ParseIP(cfg.PeerIp) == nil {
+		return fmt.Errorf("invalid HA peer IP address: %q", cfg.PeerIp)
+	}
+	if cfg.ConntrackSync.PeerAddress != "" && net.ParseIP(cfg.ConntrackSync.PeerAddress) == nil {
+		return fmt.Errorf("invalid conntrack sync peer IP address: %q", cfg.ConntrackSync.PeerAddress)
 	}
 
 	if err := e.generateKeepalived(cfg); err != nil {
@@ -234,13 +271,23 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 		return fmt.Errorf("conntrackd: %w", err)
 	}
 
+	e.config = cfg
+
+	// A-M3: HA component failures are returned, not merely logged.
+	// ApplyBundle fails the bundle on this error instead of entering
+	// pending-confirm and promoting a configuration whose VRRP,
+	// syncrepl, or sync daemon never actually applied.
+	var applyErrs []error
+
 	slog.Info("Restarting HA services (Keepalived & Conntrackd)")
 	if out, err := reloadOrRestartService("keepalived"); err != nil {
 		slog.Warn("Failed to reload keepalived", "error", err, "output", string(out))
+		applyErrs = append(applyErrs, fmt.Errorf("keepalived reload: %w (output: %s)", err, strings.TrimSpace(string(out))))
 	}
 
 	if out, err := reloadOrRestartService("conntrackd"); err != nil {
 		slog.Warn("Failed to reload conntrackd", "error", err, "output", string(out))
+		applyErrs = append(applyErrs, fmt.Errorf("conntrackd reload: %w (output: %s)", err, strings.TrimSpace(string(out))))
 	}
 
 	// Configure Chrony NTP peering with HA peer to keep CSN clocks strictly synchronized
@@ -269,6 +316,7 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 		baseDN, _, _ := engine.ResolveOrCreateBaseDN("axonwall.local")
 		if err := engine.ConfigureMultiProviderSyncrepl(serverID, cfg.PeerIp, baseDN); err != nil {
 			slog.Warn("Failed to configure OpenLDAP multi-provider syncrepl", "error", err)
+			applyErrs = append(applyErrs, fmt.Errorf("syncrepl: %w", err))
 		}
 	}
 
@@ -283,11 +331,17 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 		}
 		if err := e.sqliteSync.ApplyConfig(cfg.SqliteSync); err != nil {
 			slog.Error("Failed to apply SQLite sync config", "error", err)
+			applyErrs = append(applyErrs, fmt.Errorf("sqlite sync: %w", err))
 		}
 	} else {
 		e.sqliteSync.Stop()
 	}
 
+	// The chrony NTP peering reload above stays best-effort: a stale
+	// NTP peer does not invalidate the HA configuration itself.
+	if len(applyErrs) > 0 {
+		return errors.Join(applyErrs...)
+	}
 	return nil
 }
 
@@ -382,7 +436,7 @@ func (e *HAEngine) generateKeepalived(cfg HAConfig) error {
 		if pass == "" {
 			pass = cfg.SyncPassword
 		}
-		if strings.ContainsAny(iface+pass, "\n\r\"'{};#") {
+		if strings.ContainsAny(iface+pass, "\n\r\"'{};#! \t") {
 			return fmt.Errorf("invalid characters in VRRP instance %s", instName)
 		}
 
@@ -479,14 +533,15 @@ func (e *HAEngine) generateConntrackd(cfg HAConfig) error {
 	}
 
 	for _, field := range []string{syncIface, peerIp} {
-		if strings.ContainsAny(field, "\n\r\"'{};# \t") {
+		if strings.ContainsAny(field, "\n\r\"'{};#! \t") {
 			return fmt.Errorf("invalid characters in conntrackd configuration: %q", field)
 		}
 	}
 
 	localIP := resolveInterfaceIPv4(syncIface)
-	if localIP == "" {
-		localIP = peerIp
+	ipv4IfaceLine := ""
+	if localIP != "" {
+		ipv4IfaceLine = fmt.Sprintf("        IPv4_interface %s\n", localIP)
 	}
 
 	conf := fmt.Sprintf(`Sync {
@@ -498,8 +553,7 @@ func (e *HAEngine) generateConntrackd(cfg HAConfig) error {
     
     Multicast {
         IPv4_address 225.0.0.50
-        IPv4_interface %s
-        Interface %s
+%s        Interface %s
         SndSocketBuffer 1249280
         RcvSocketBuffer 1249280
         Checksum on
@@ -529,7 +583,7 @@ General {
         }
     }
 }
-`, localIP, syncIface)
+`, ipv4IfaceLine, syncIface)
 
 	if err := os.MkdirAll("/etc/conntrackd", 0755); err != nil {
 		return err

@@ -19,15 +19,17 @@ import (
 )
 
 const (
-	LDAPBaseDir       = "/var/lib/axonwall/ldap"
-	LDAPConfigDir     = "/var/lib/axonwall/ldap/config"
-	LDAPDataDir       = "/var/lib/axonwall/ldap/data"
-	LDAPAccessLogDir  = "/var/lib/axonwall/ldap/accesslog"
-	LDAPBackupsDir    = "/var/lib/axonwall/ldap/backups"
-	LDAPBaseDNFile    = "/var/lib/axonwall/ldap/BASE_DN"
-	LDAPSecretsDir    = "/var/lib/axonwall/secrets/ldap"
-	LDAPAdminPassFile = "/var/lib/axonwall/secrets/ldap/admin.pw"
-	LDAPReplPassFile  = "/var/lib/axonwall/secrets/ldap/repl.pw"
+	LDAPBaseDir          = "/var/lib/axonwall/ldap"
+	LDAPConfigDir        = "/var/lib/axonwall/ldap/config"
+	LDAPDataDir          = "/var/lib/axonwall/ldap/data"
+	LDAPAccessLogDir     = "/var/lib/axonwall/ldap/accesslog"
+	LDAPBackupsDir       = "/var/lib/axonwall/ldap/backups"
+	LDAPBaseDNFile       = "/var/lib/axonwall/ldap/BASE_DN"
+	LDAPSecretsDir       = "/var/lib/axonwall/secrets/ldap"
+	LDAPAdminPassFile    = "/var/lib/axonwall/secrets/ldap/admin.pw"
+	LDAPReplPassFile     = "/var/lib/axonwall/secrets/ldap/repl.pw"
+	LDAPPluginClientsDir = "/etc/axonwall/ldap-plugins"
+	LDAPPluginSecretsDir = "/var/lib/axonwall/secrets/ldap/plugins"
 )
 
 var validDomainLabelRegex = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -136,7 +138,7 @@ func chownOpenLDAPRecursive(path string) {
 	gid, _ := strconv.Atoi(u.Gid)
 	_ = filepath.Walk(path, func(p string, info os.FileInfo, err error) error {
 		if err == nil {
-			_ = os.Chown(p, uid, gid)
+			_ = os.Lchown(p, uid, gid)
 		}
 		return nil
 	})
@@ -282,7 +284,7 @@ olcDbIndex: uidNumber,gidNumber eq
 olcDbIndex: member,memberUid eq
 olcDbIndex: entryCSN,entryUUID eq
 olcAccess: {0}to attrs=userPassword,shadowLastChange by self write by dn.regex=".*uidNumber=0,cn=peercred,cn=external,cn=auth$" manage by dn.exact="cn=replicator,%s" read by anonymous auth by * none
-olcAccess: {1}to * by dn.regex=".*uidNumber=0,cn=peercred,cn=external,cn=auth$" manage by dn.exact="cn=replicator,%s" read by users read by anonymous read
+olcAccess: {1}to * by dn.regex=".*uidNumber=0,cn=peercred,cn=external,cn=auth$" manage by dn.exact="cn=replicator,%s" read by users read by * none
 
 dn: olcOverlay={0}syncprov,olcDatabase={1}mdb,cn=config
 objectClass: olcOverlayConfig
@@ -328,6 +330,11 @@ dn: ou=groups,%s
 objectClass: top
 objectClass: organizationalUnit
 ou: groups
+
+dn: ou=services,%s
+objectClass: top
+objectClass: organizationalUnit
+ou: services
 
 dn: ou=policies,%s
 objectClass: top
@@ -397,7 +404,7 @@ objectClass: posixGroup
 cn: adm
 gidNumber: 10004
 description: System Monitoring Logs Group
-`, baseDN, firstDC, baseDN, baseDN, baseDN, baseDN, baseDN, replHash, baseDN,
+`, baseDN, firstDC, baseDN, baseDN, baseDN, baseDN, baseDN, baseDN, replHash, baseDN,
 		policy.MinLength, policy.HistoryCount, policy.MaxFailures, policy.LockoutDurationSeconds, maxAgeSeconds,
 		baseDN, baseDN, baseDN, baseDN, baseDN)
 }
@@ -428,8 +435,8 @@ func EnsureOpenLDAPBootstrapped(domain string, serverID int, policy PasswordPoli
 		return "", fmt.Errorf("slapd binary not installed: %w", err)
 	}
 
-	// Ensure /var/lib/axonwall is traversable by openldap and SSSD/SSH users
-	_ = os.Chmod("/var/lib/axonwall", 0755)
+	// Ensure /var/lib/axonwall is traversable by openldap and SSSD/SSH users while keeping group write for axonwall-api
+	_ = os.Chmod("/var/lib/axonwall", 0775|os.ModeSetgid)
 	for _, dir := range []string{LDAPBaseDir, LDAPConfigDir, LDAPDataDir, LDAPAccessLogDir, LDAPBackupsDir} {
 		if err := os.MkdirAll(dir, 0750); err != nil {
 			return "", fmt.Errorf("failed to create %s: %w", dir, err)
@@ -438,6 +445,8 @@ func EnsureOpenLDAPBootstrapped(domain string, serverID int, policy PasswordPoli
 	if err := os.MkdirAll(LDAPSecretsDir, 0700); err != nil {
 		return "", fmt.Errorf("failed to create %s: %w", LDAPSecretsDir, err)
 	}
+	_ = os.MkdirAll(LDAPPluginClientsDir, 0755)
+	_ = os.MkdirAll(LDAPPluginSecretsDir, 0700)
 
 	baseDN, firstDC, err := ResolveOrCreateBaseDN(domain)
 	if err != nil {
@@ -481,6 +490,13 @@ func EnsureOpenLDAPBootstrapped(domain string, serverID int, policy PasswordPoli
 	}
 
 	chownOpenLDAPRecursive(LDAPBaseDir)
+	// Ownership without mode is not enough: re-assert 0750 on the ldap
+	// directories so slapd (running as the unprivileged slapd user) can
+	// always read its own config tree, even on images whose shipped
+	// directory modes were looser or tighter than intended.
+	for _, dir := range []string{LDAPBaseDir, LDAPConfigDir, LDAPDataDir, LDAPAccessLogDir, LDAPBackupsDir} {
+		_ = os.Chmod(dir, 0750)
+	}
 	for _, rdir := range []string{"/run/slapd", "/run/openldap", "/var/lib/openldap/run"} {
 		_ = os.MkdirAll(rdir, 0755)
 		chownOpenLDAPRecursive(rdir)
