@@ -1064,10 +1064,11 @@ export async function getDesiredStateFingerprint(): Promise<{ fingerprint: strin
 // C2: state-version precondition, shared by applyDesiredState and the
 // server actions that persist desired state without going through it
 // (save/deleteInterfaceAssignment). When the caller passes the
-// fingerprint the page loaded with, refuse to persist over newer
-// on-disk state instead of silently overwriting another operator's
-// (or tab's) change.
-export function assertDesiredStateFingerprint(expectedFingerprint?: string): void {
+// Refuse to persist over newer on-disk state instead of silently
+// overwriting another operator's (or tab's) change. Internal-only:
+// NOT exported — a non-async export in this 'use server' file breaks
+// `next build` ("Server Actions must be async functions"; C-C2 follow-up).
+function assertDesiredStateFingerprint(expectedFingerprint?: string): void {
   if (!expectedFingerprint) return;
   const { fingerprint: currentFingerprint } = readAllYamlConfigFiles();
   if (currentFingerprint !== expectedFingerprint) {
