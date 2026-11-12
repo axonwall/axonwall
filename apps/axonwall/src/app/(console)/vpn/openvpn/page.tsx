@@ -3,10 +3,12 @@
 import { useState, useEffect } from 'react';
 import { KeyRound, Terminal, Download, Cpu, CheckCircle2, Copy, Plus, Trash2 } from 'lucide-react';
 import { compileOpenVpn, generateClientOvpnProfile } from '@axonwall/lib/compile/openvpn';
-import { getCurrentDesiredState, applyDesiredState } from '@/server/agent';
+import { getCurrentDesiredState } from '@/server/agent';
+import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
 import type { DesiredState, OpenVpnServer } from '@axonwall/lib/schemas';
 
 export default function OpenVpnPage() {
+  const { applyState } = useDesiredStateApply();
   const [fullState, setFullState] = useState<DesiredState | null>(null);
   const [servers, setServers] = useState<OpenVpnServer[]>([]);
   const [copied, setCopied] = useState(false);
@@ -18,6 +20,7 @@ export default function OpenVpnPage() {
   const [newPort, setNewPort] = useState(1194);
   const [newProto, setNewProto] = useState<'udp' | 'tcp'>('udp');
   const [newTunnelNet, setNewTunnelNet] = useState('10.8.0.0/24');
+  const [newDcoEnabled, setNewDcoEnabled] = useState(true);
 
   useEffect(() => {
     getCurrentDesiredState()
@@ -46,7 +49,7 @@ export default function OpenVpnPage() {
         },
       };
       setFullState(nextState);
-      const res = await applyDesiredState(nextState);
+      const res = await applyState(nextState);
       setStatusMsg(res.message || 'Saved OpenVPN configuration to /etc/axonwall/vpn.yaml');
     } catch (err: any) {
       setServers(prevServers);
@@ -68,8 +71,8 @@ export default function OpenVpnPage() {
         protocol: newProto,
         port: Number(newPort) || 1194,
         deviceType: 'tun',
-        devName: `ovpn-dco${servers.length}`,
-        dcoEnabled: true,
+        devName: newDcoEnabled ? `ovpn-dco${servers.length}` : `tun${servers.length}`,
+        dcoEnabled: newDcoEnabled,
         tunnelNetwork: newTunnelNet.trim() || '10.8.0.0/24',
         cipher: 'AES-256-GCM',
         authDigest: 'SHA256',
@@ -90,18 +93,42 @@ export default function OpenVpnPage() {
     servers,
   });
 
-  const clientProfile = selectedServer
-    ? generateClientOvpnProfile({
-        serverHost: 'vpn.axonwall.example.com',
-        serverPort: selectedServer.port || 1194,
-        protocol: selectedServer.protocol || 'udp',
-        cipher: selectedServer.cipher || 'AES-256-GCM',
-        caCert: '-----BEGIN CERTIFICATE-----\n# Provisioned CA Certificate\n-----END CERTIFICATE-----',
-      })
-    : '# No OpenVPN server instance selected or configured.';
+  // G5: the exported profile used to carry a hardcoded example host and a
+  // fake CA block, so it could never connect. Derive the host from the
+  // appliance hostname and embed the server's real provisioned CA
+  // certificate; when either is missing, refuse the export with an
+  // explanation instead of emitting a dead profile.
+  const ovpnHost = (fullState as any)?.system?.hostname
+    ? `${(fullState as any).system.hostname}.${(fullState as any).system?.domain || 'axonwall.local'}`
+    : '';
+  const ovpnCaCert =
+    selectedServer?.caCert &&
+    selectedServer.caCert.includes('-----BEGIN CERTIFICATE-----') &&
+    !selectedServer.caCert.includes('Provisioned CA Certificate')
+      ? selectedServer.caCert
+      : '';
+  const clientProfileAvailable = Boolean(selectedServer && ovpnHost && ovpnCaCert);
+  const clientProfile = !selectedServer
+    ? '# No OpenVPN server instance selected or configured.'
+    : !clientProfileAvailable
+      ? '# Client profile unavailable: ' +
+        (!ovpnHost
+          ? 'the appliance hostname is not configured, so no server host can be derived. '
+          : '') +
+        (!ovpnCaCert
+          ? 'no provisioned CA certificate is stored for this server instance — provision one before exporting a client profile. '
+          : '') +
+        'No .ovpn file is emitted rather than a profile that could never connect.'
+      : generateClientOvpnProfile({
+          serverHost: ovpnHost,
+          serverPort: selectedServer.port || 1194,
+          protocol: selectedServer.protocol || 'udp',
+          cipher: selectedServer.cipher || 'AES-256-GCM',
+          caCert: ovpnCaCert,
+        });
 
   const handleCopy = () => {
-    if (!selectedServer) return;
+    if (!selectedServer || !clientProfileAvailable) return;
     navigator.clipboard.writeText(clientProfile);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
@@ -166,13 +193,26 @@ export default function OpenVpnPage() {
                       </td>
                       <td className="px-4 py-3 font-mono text-xs">{s.tunnelNetwork}</td>
                       <td className="px-4 py-3">
-                        {s.dcoEnabled ? (
-                          <span className="inline-flex items-center gap-1 text-xs text-emerald-400 font-mono">
-                            <Cpu className="w-3.5 h-3.5" /> Kernel DCO
-                          </span>
-                        ) : (
-                          <span className="text-xs text-slate-500">Userspace tun</span>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            persistServers(
+                              servers.map((x) =>
+                                x.name === s.name ? { ...x, dcoEnabled: !x.dcoEnabled } : x
+                              )
+                            )
+                          }
+                          className="cursor-pointer"
+                          title="Click to toggle Kernel ovpn-dco vs Userspace tun"
+                        >
+                          {s.dcoEnabled ? (
+                            <span className="inline-flex items-center gap-1 text-xs text-emerald-400 font-mono">
+                              <Cpu className="w-3.5 h-3.5" /> Kernel DCO
+                            </span>
+                          ) : (
+                            <span className="text-xs text-slate-500 font-mono">Userspace tun</span>
+                          )}
+                        </button>
                       </td>
                       <td className="px-4 py-3 text-right">
                         <button
@@ -190,7 +230,7 @@ export default function OpenVpnPage() {
             )}
 
             {/* Add Server Form */}
-            <form onSubmit={handleAddServer} className="p-4 border-t border-slate-800 grid grid-cols-1 md:grid-cols-5 gap-2">
+            <form onSubmit={handleAddServer} className="p-4 border-t border-slate-800 grid grid-cols-1 md:grid-cols-6 gap-2 items-center">
               <input
                 type="text"
                 value={newName}
@@ -221,6 +261,15 @@ export default function OpenVpnPage() {
                 placeholder="10.8.0.0/24"
                 className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-white font-mono"
               />
+              <label className="flex items-center gap-1.5 text-xs text-slate-300 font-mono px-2">
+                <input
+                  type="checkbox"
+                  checked={newDcoEnabled}
+                  onChange={(e) => setNewDcoEnabled(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                ovpn-dco
+              </label>
               <button
                 type="submit"
                 disabled={saving}
@@ -246,7 +295,9 @@ export default function OpenVpnPage() {
                 <button
                   type="button"
                   onClick={handleCopy}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-white transition flex items-center gap-1.5 border border-slate-700"
+                  disabled={!clientProfileAvailable}
+                  title={clientProfileAvailable ? undefined : 'Client profile unavailable: no appliance hostname or provisioned CA certificate'}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs text-white transition flex items-center gap-1.5 border border-slate-700"
                 >
                   {copied ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                   {copied ? 'Copied!' : 'Copy .ovpn'}

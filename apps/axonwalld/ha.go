@@ -18,6 +18,12 @@ import (
 	"github.com/axonwall/axonwall/apps/axonwalld/engine"
 )
 
+// keepalivedConfPath and conntrackdConfPath are the generated daemon
+// configs. Package variables (not constants) so tests can redirect
+// them into temp dirs; the production values are unchanged.
+var keepalivedConfPath = "/etc/keepalived/keepalived.conf"
+var conntrackdConfPath = "/etc/conntrackd/conntrackd.conf"
+
 type VRRPInstanceConfig struct {
 	Name         string   `json:"name"`
 	Vrid         int      `json:"vrid"`
@@ -60,8 +66,10 @@ type HAEngine struct {
 }
 
 func NewHAEngine(nasMgr *engine.NasManager) *HAEngine {
+	syncMgr := engine.NewSqliteSyncManager()
+	syncMgr.SetNasManager(nasMgr)
 	return &HAEngine{
-		sqliteSync: engine.NewSqliteSyncManager(),
+		sqliteSync: syncMgr,
 		nasManager: nasMgr,
 		sockPath:   "/run/axonwall/ha.sock",
 	}
@@ -239,15 +247,34 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 	}
 
 	devMap := loadInterfaceDeviceMap()
+	// M4: a configured interface that resolves to nothing (a
+	// placeholder name like "auto", or a logical name whose mapping
+	// was deleted/disabled) used to be stored back as "" and then
+	// silently replaced by "eth0" in the generators — VRRP and
+	// conntrackd bound to the wrong interface while Apply returned
+	// nil. Only an UNSET interface may fall back to eth0; a
+	// set-but-unresolvable one fails the apply instead.
 	if cfg.SyncInterface != "" {
-		cfg.SyncInterface = resolveInterfaceDevice(cfg.SyncInterface, devMap)
+		if resolved := resolveInterfaceDevice(cfg.SyncInterface, devMap); resolved == "" {
+			return fmt.Errorf("HA sync interface %q does not resolve to a network device", cfg.SyncInterface)
+		} else {
+			cfg.SyncInterface = resolved
+		}
 	}
 	if cfg.ConntrackSync.Interface != "" {
-		cfg.ConntrackSync.Interface = resolveInterfaceDevice(cfg.ConntrackSync.Interface, devMap)
+		if resolved := resolveInterfaceDevice(cfg.ConntrackSync.Interface, devMap); resolved == "" {
+			return fmt.Errorf("HA conntrack sync interface %q does not resolve to a network device", cfg.ConntrackSync.Interface)
+		} else {
+			cfg.ConntrackSync.Interface = resolved
+		}
 	}
 	for i := range cfg.VRRPInstances {
 		if cfg.VRRPInstances[i].Interface != "" {
-			cfg.VRRPInstances[i].Interface = resolveInterfaceDevice(cfg.VRRPInstances[i].Interface, devMap)
+			if resolved := resolveInterfaceDevice(cfg.VRRPInstances[i].Interface, devMap); resolved == "" {
+				return fmt.Errorf("HA VRRP instance %d interface %q does not resolve to a network device", i, cfg.VRRPInstances[i].Interface)
+			} else {
+				cfg.VRRPInstances[i].Interface = resolved
+			}
 		}
 	}
 
@@ -313,10 +340,39 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 		e.directoryManager.SetHAState(true, haState, serverID, peerURI)
 	}
 	if cfg.PeerIp != "" {
+		localSyncIP := resolveInterfaceIPv4(cfg.SyncInterface)
+		if serverID == 1 {
+			_ = engine.EnsureHAPKICerts("axonwall-ha", localSyncIP, cfg.PeerIp)
+		} else {
+			peerPort := cfg.SqliteSync.PeerPort
+			if peerPort <= 0 {
+				peerPort = cfg.SqliteSync.ListenPort
+			}
+			if peerPort <= 0 {
+				peerPort = 9876
+			}
+			authToken := cfg.SqliteSync.AuthToken
+			if authToken == "" {
+				if cfg.SyncPassword != "" {
+					authToken = cfg.SyncPassword
+				} else if len(cfg.VRRPInstances) > 0 && cfg.VRRPInstances[0].AuthPassword != "" {
+					authToken = cfg.VRRPInstances[0].AuthPassword
+				}
+			}
+			if _, err := os.Stat(engine.HAPKIPeerCertPath); os.IsNotExist(err) {
+				if _, enrollErr := engine.EnrollPKIFromPeer(cfg.PeerIp, peerPort, authToken); enrollErr != nil {
+					slog.Warn("Initial HA PKI enrollment from peer deferred (backup poller will retry)", "peer", cfg.PeerIp, "error", enrollErr)
+				} else {
+					slog.Info("Enrolled HA PKI from primary peer during HA apply", "peer", cfg.PeerIp)
+				}
+			}
+		}
 		baseDN, _, _ := engine.ResolveOrCreateBaseDN("axonwall.local")
-		if err := engine.ConfigureMultiProviderSyncrepl(serverID, cfg.PeerIp, baseDN); err != nil {
-			slog.Warn("Failed to configure OpenLDAP multi-provider syncrepl", "error", err)
-			applyErrs = append(applyErrs, fmt.Errorf("syncrepl: %w", err))
+		if serverID == 1 || engine.HasHAPKI() {
+			if err := engine.ConfigureMultiProviderSyncrepl(serverID, cfg.PeerIp, baseDN); err != nil {
+				slog.Warn("Failed to configure OpenLDAP multi-provider syncrepl", "error", err)
+				applyErrs = append(applyErrs, fmt.Errorf("syncrepl: %w", err))
+			}
 		}
 	}
 
@@ -327,6 +383,16 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 				cfg.SqliteSync.NodeRole = "master"
 			} else {
 				cfg.SqliteSync.NodeRole = "backup"
+			}
+		}
+		if cfg.SqliteSync.PeerAddress == "" && cfg.PeerIp != "" {
+			cfg.SqliteSync.PeerAddress = cfg.PeerIp
+		}
+		if cfg.SqliteSync.AuthToken == "" {
+			if cfg.SyncPassword != "" {
+				cfg.SqliteSync.AuthToken = cfg.SyncPassword
+			} else if len(cfg.VRRPInstances) > 0 && cfg.VRRPInstances[0].AuthPassword != "" {
+				cfg.SqliteSync.AuthToken = cfg.VRRPInstances[0].AuthPassword
 			}
 		}
 		if err := e.sqliteSync.ApplyConfig(cfg.SqliteSync); err != nil {
@@ -485,19 +551,19 @@ func (e *HAEngine) generateKeepalived(cfg HAConfig) error {
 
 		conf.WriteString(fmt.Sprintf(`    }
 
-    notify_master "/bin/sh -c '/usr/sbin/conntrackd -C /etc/conntrackd/conntrackd.conf -c; /usr/local/bin/axonwall-ha-notify MASTER'"
-    notify_backup "/bin/sh -c '/usr/sbin/conntrackd -C /etc/conntrackd/conntrackd.conf -f; /usr/local/bin/axonwall-ha-notify BACKUP'"
-    notify_fault  "/bin/sh -c '/usr/sbin/conntrackd -C /etc/conntrackd/conntrackd.conf -t; /usr/local/bin/axonwall-ha-notify FAULT'"
+    notify_master "/usr/local/bin/axonwall-ha-notify MASTER"
+    notify_backup "/usr/local/bin/axonwall-ha-notify BACKUP"
+    notify_fault  "/usr/local/bin/axonwall-ha-notify FAULT"
 }
 
 `))
 	}
 
-	if err := os.MkdirAll("/etc/keepalived", 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(keepalivedConfPath), 0755); err != nil {
 		return err
 	}
 
-	f, err := os.OpenFile("/etc/keepalived/keepalived.conf", os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
+	f, err := os.OpenFile(keepalivedConfPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to open keepalived.conf safely: %w", err)
 	}
@@ -596,11 +662,11 @@ General {
 }
 `, ipv4IfaceLine, syncIface)
 
-	if err := os.MkdirAll("/etc/conntrackd", 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(conntrackdConfPath), 0755); err != nil {
 		return err
 	}
 
-	f, err := os.OpenFile("/etc/conntrackd/conntrackd.conf", os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
+	f, err := os.OpenFile(conntrackdConfPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to open conntrackd.conf safely: %w", err)
 	}
@@ -636,5 +702,12 @@ func sendHANotification(state string) error {
 		}
 		return fmt.Errorf("server reply: %s", reply)
 	}
-	return nil
+	// L7: a dropped connection (no reply) used to return nil, so the
+	// keepalived notify path exited 0 and the MASTER/BACKUP/FAULT
+	// transition was treated as delivered while the daemon never ran
+	// OnTransition. A missing reply is a delivery failure.
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("no reply from axonwalld ha socket: %w", err)
+	}
+	return fmt.Errorf("no reply from axonwalld ha socket: connection closed without a reply")
 }

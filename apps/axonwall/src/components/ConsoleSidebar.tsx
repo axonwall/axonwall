@@ -86,6 +86,7 @@ export const NAV_SECTIONS: NavSection[] = [
     icon: Settings,
     items: [
       { name: 'Configuration & Revisions', href: '/system', icon: Settings },
+      { name: 'Etckeeper (/etc Audit & Diffs)', href: '/system/etckeeper', icon: GitBranch, badge: 'Git' },
       { name: 'Local Users & Groups', href: '/system/users', icon: Users },
       { name: 'Enterprise SSO', href: '/system/sso', icon: Building2 },
       { name: 'High Availability (HA)', href: '/ha', icon: ArrowRightLeft },
@@ -229,6 +230,7 @@ export const NAV_SECTIONS: NavSection[] = [
     icon: Activity,
     items: [
       { name: 'System Telemetry', href: '/reporting/health', icon: Activity },
+      { name: 'eBPF & K3s Observability', href: '/reporting/ebpf', icon: Cpu, badge: 'eBPF' },
       { name: 'Insight Flow Analytics', href: '/reporting/insight', icon: Compass },
       { name: 'Live Flow Monitor', href: '/reporting/flows', icon: Binary },
     ],
@@ -240,7 +242,7 @@ export const NAV_SECTIONS: NavSection[] = [
     items: [
       { name: 'Network Diagnostics', href: '/diagnostics', icon: Activity },
       { name: 'Live Packet Capture', href: '/diagnostics/packet-capture', icon: Binary },
-      { name: 'Packet Tracer (E5)', href: '/diagnostics/packet-tracer', icon: Layers },
+      { name: 'Packet Tracer', href: '/diagnostics/packet-tracer', icon: Layers },
     ],
   },
   {
@@ -259,18 +261,29 @@ export const NAV_SECTIONS: NavSection[] = [
     icon: BookOpen,
     items: [
       { name: 'Docs Home & Quickstart', href: '/docs', icon: BookOpen },
-      { name: 'Modular Architecture', href: '/docs/modular-architecture', icon: Cpu, badge: 'Core' },
-      { name: 'Multi-Disk RAID & ZFS Install', href: '/docs/installer-raid-zfs', icon: HardDrive },
-      { name: 'ZFS Storage Management', href: '/docs/zfs-nas-storage', icon: Database },
-      { name: 'K3s & OpenEBS', href: '/docs/k3s-kubernetes', icon: Layers },
+      { name: 'Architecture & nftables', href: '/docs/architecture', icon: Cpu },
+      { name: 'Super-Slim Edge UKI', href: '/docs/edge-uki-ngfw', icon: Cpu, badge: 'PID-1' },
+      { name: 'Modular Roles (5 Core)', href: '/docs/modular-architecture', icon: Boxes, badge: 'Core' },
+      { name: 'Multi-Disk RAID & ZBM', href: '/docs/installer-raid-zfs', icon: HardDrive, badge: 'ZBM' },
       { name: 'High Availability (HA)', href: '/docs/high-availability', icon: ArrowRightLeft },
+      { name: 'Ghost in the Ring (LSM)', href: '/docs/ghost-in-the-ring-rootkits', icon: ShieldAlert, badge: 'Ring-0' },
+      { name: 'Post-Quantum Rosenpass', href: '/docs/post-quantum-rosenpass', icon: KeyRound, badge: 'PQ' },
+      { name: 'Identity, OpenLDAP & SSO', href: '/docs/identity-openldap-sso', icon: Users, badge: 'LDAP' },
+      { name: 'ZFS Storage & Vault', href: '/docs/zfs-nas-storage', icon: Database },
+      { name: 'K3s & OpenEBS', href: '/docs/k3s-kubernetes', icon: Layers },
+      { name: 'Vigilant Octo Waffle', href: '/docs/vigilant-octo-waffle', icon: Layers, badge: 'GitOps' },
+      { name: 'KVM & LXC Hypervisor', href: '/docs/kvm-lxc-hypervisor', icon: Boxes, badge: 'KVM' },
+      { name: 'Vigilante Cyber Ops', href: '/docs/vigilante-cyber-ops', icon: Crosshair, badge: 'SOC' },
+      { name: 'MCP Security AI Control', href: '/docs/mcp-ai-control', icon: KeyRound, badge: 'MCP' },
+      { name: 'Eluvix AI Router & DLP', href: '/docs/eluvix-ai-router', icon: Sparkles },
+      { name: 'Neovim & CLI Workstation', href: '/docs/cli-super-configurator', icon: Terminal, badge: 'TUI' },
       { name: 'Threat Defense & RPZ', href: '/docs/threat-defense', icon: ShieldAlert },
-      { name: 'Ghost in the Ring (Rootkits)', href: '/docs/ghost-in-the-ring-rootkits', icon: ShieldAlert, badge: 'Ring-0' },
-      { name: 'Migration Studio', href: '/docs/migration', icon: FileText },
-      { name: 'Observability & eBPF', href: '/docs/observability', icon: Activity },
+      { name: 'Migration Studio (7x)', href: '/docs/migration', icon: FileText },
+      { name: 'Observability & eBPF', href: '/docs/observability', icon: Activity, badge: 'eBPF' },
       { name: 'Hardware & Web Shell', href: '/docs/hardware-telemetry', icon: Terminal },
-      { name: 'GitOps Audit Trail', href: '/docs/gitops-audit', icon: RefreshCw },
-      { name: 'API Reference', href: '/docs/api-reference', icon: Server },
+      { name: 'GitOps & Etckeeper Audit', href: '/docs/gitops-audit', icon: RefreshCw, badge: 'Git' },
+      { name: 'API & Terraform Reference', href: '/docs/api-reference', icon: Server, badge: 'IaC' },
+      { name: 'Theme Engine', href: '/docs/themes', icon: Settings },
     ],
   },
 ];
@@ -426,6 +439,8 @@ export function ConsoleSidebar() {
     capabilities.firewallEnabled ? 'FW' : null,
     capabilities.nasEnabled ? 'ZFS' : null,
     capabilities.k3sEnabled ? 'K3s' : null,
+    capabilities.virtEnabled ? 'Virt' : null,
+    capabilities.vigilanteEnabled ? 'SOC' : null,
   ]
     .filter(Boolean)
     .join(' + ') || 'Host Mode';
@@ -584,7 +599,7 @@ export function ConsoleSidebar() {
 
       {/* Footer Info */}
       <div className="p-3 border-t border-slate-800 text-[11px] text-slate-500 flex items-center justify-between shrink-0">
-        <span className="font-mono">Axonwall v0.11.60</span>
+        <span className="font-mono">Axonwall v0.11.67</span>
         <span className="flex items-center gap-1.5 text-emerald-400 font-medium">
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
           Active

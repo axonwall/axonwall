@@ -5,17 +5,31 @@ export interface CompiledK3s {
   k3sConfigYaml: string;
   openEbsManifestYaml: string;
   workloadsManifestYaml: string;
+  ciliumManifestYaml?: string;
+  serviceLbManifestYaml?: string;
 }
 
 export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s {
   const k3s: K3sConfig = state.k3s ?? {
     enabled: false,
+    profile: 'standard',
+    role: 'server',
     clusterCidr: '10.42.0.0/16',
     serviceCidr: '10.43.0.0/16',
     nodeIpInterface: 'lan',
+    cniPlugin: 'flannel',
     flannelBackend: 'wireguard-native',
+    ciliumKubeProxyReplacement: true,
+    ciliumHubbleEnabled: true,
+    haTopology: 'embedded-etcd',
     disableTraefik: false,
+    disableServiceLb: false,
+    disableLocalStorage: false,
+    disableMetricsServer: false,
+    zfsArcMaxMb: 0,
     autoJoinHaPeer: true,
+    enableUserNamespaces: true,
+    bpfTokenProfiles: [],
     openEbs: {
       enabled: true,
       zfsLocalPvEnabled: true,
@@ -27,60 +41,196 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
     workloads: [],
   };
 
+  const isBarebones = k3s.profile === 'barebones-storage';
+  const nodeRole = k3s.role ?? 'server';
+
   const effectiveRole = state.ha?.role || state.ha?.nodeRole || 'master';
   const effectivePeer = state.ha?.peerIp || state.ha?.peerAddress || '';
+  const hasHaPeer = Boolean(state.ha?.enabled && effectivePeer);
 
   const isSecondaryJoin =
-    Boolean(state.ha?.enabled) &&
+    hasHaPeer &&
     effectiveRole === 'backup' &&
-    Boolean(effectivePeer) &&
     k3s.autoJoinHaPeer !== false;
 
-  const tlsSans = new Set<string>(['127.0.0.1', 'localhost']);
-  if (effectivePeer) {
-    tlsSans.add(effectivePeer);
-  }
-  for (const vip of state.virtualIps ?? []) {
-    const cleanIp = vip.ip.split('/')[0];
-    if (cleanIp) tlsSans.add(cleanIp);
-  }
+  const formattedPeer = effectivePeer
+    ? effectivePeer.includes(':') && !effectivePeer.startsWith('[')
+      ? `[${effectivePeer}]`
+      : effectivePeer
+    : '';
+  const haPeerUrl = formattedPeer ? `https://${formattedPeer}:6443` : '';
+  const safeServerUrl = k3s.serverUrl ? String(k3s.serverUrl).replace(/[\r\n"]/g, '').trim() : '';
+  const safeJoinToken = joinToken ? String(joinToken).replace(/[\r\n"]/g, '').trim() : '';
 
-  const configLines: string[] = [
-    '# Axonwall Auto-Generated K3s Control Plane Configuration',
-    `write-kubeconfig-mode: "0640"`,
-    `cluster-cidr: "${k3s.clusterCidr}"`,
-    `service-cidr: "${k3s.serviceCidr}"`,
-    `flannel-backend: "${k3s.flannelBackend}"`,
-  ];
+  const useCilium = k3s.cniPlugin === 'cilium-ebpf';
+  const effectiveFlannel = useCilium ? 'none' : k3s.flannelBackend;
 
-  // Resolve flannel-iface: prefer the configured nodeIpInterface ('lan' by default),
+  // Resolve flannel-iface / node-ip: prefer the configured nodeIpInterface ('lan' by default),
   // falling back to the first enabled host interface on 1-NIC or Host-Mode nodes
   // where only 'wan' (eth0) exists.
   const ifaceObj =
     state.interfaces.find((i) => i.enabled && i.name === k3s.nodeIpInterface && isValidDevice(i.device)) ||
     state.interfaces.find((i) => i.name === k3s.nodeIpInterface && isValidDevice(i.device)) ||
     state.interfaces.find((i) => i.enabled && isValidDevice(i.device));
+  let primaryNodeIp = '';
   if (isValidDevice(ifaceObj?.device)) {
-    configLines.push(`flannel-iface: "${ifaceObj!.device}"`);
+    const nodeIp = (ifaceObj!.ipv4Address || (ifaceObj as { address?: string }).address || '').split('/')[0];
+    if (nodeIp) {
+      primaryNodeIp = nodeIp;
+    }
   }
 
-  if (isSecondaryJoin && effectivePeer) {
-    const formattedPeer = effectivePeer.includes(':') && !effectivePeer.startsWith('[')
-      ? `[${effectivePeer}]`
-      : effectivePeer;
-    configLines.push(`server: "https://${formattedPeer}:6443"`);
-    if (joinToken) {
-      configLines.push(`token: "${joinToken}"`);
+  const kubeletArgs: string[] = [];
+  if (k3s.enableUserNamespaces || (k3s.bpfTokenProfiles && k3s.bpfTokenProfiles.some((p) => p.enabled))) {
+    kubeletArgs.push('feature-gates=UserNamespacesSupport=true');
+  }
+  const effectiveEvictionHard =
+    k3s.kubeletEvictionHard ?? (isBarebones ? 'memory.available<200Mi,nodefs.available<5%' : undefined);
+  if (effectiveEvictionHard) {
+    const safeEviction = String(effectiveEvictionHard).replace(/[\r\n"]/g, '').trim();
+    if (safeEviction) {
+      kubeletArgs.push(`eviction-hard=${safeEviction}`);
+    }
+  }
+
+  if (nodeRole === 'agent') {
+    const agentLines: string[] = ['# Axonwall Auto-Generated K3s Agent Configuration'];
+    const targetServerUrl = safeServerUrl || haPeerUrl;
+    if (targetServerUrl) {
+      agentLines.push(`server: "${targetServerUrl}"`);
+    }
+    if (safeJoinToken) {
+      agentLines.push(`token: "${safeJoinToken}"`);
+    } else {
+      agentLines.push(`token-file: "/var/lib/axonwall/k3s-join.token"`);
+    }
+    if (isValidDevice(ifaceObj?.device)) {
+      if (!useCilium) {
+        agentLines.push(`flannel-iface: "${ifaceObj!.device}"`);
+      }
+      if (primaryNodeIp) {
+        agentLines.push(`node-ip: "${primaryNodeIp}"`);
+      }
+    }
+    if (kubeletArgs.length > 0) {
+      agentLines.push('kubelet-arg:');
+      for (const arg of kubeletArgs) {
+        agentLines.push(`  - "${arg}"`);
+      }
+    }
+    agentLines.push('');
+
+    return {
+      k3sConfigYaml: agentLines.join('\n'),
+      openEbsManifestYaml: '',
+      workloadsManifestYaml: '',
+    };
+  }
+
+  const datastore = k3s.datastore ?? (isBarebones && !hasHaPeer ? 'sqlite' : 'etcd');
+
+  const tlsSans = new Set<string>(['127.0.0.1', 'localhost']);
+  if (effectivePeer) {
+    tlsSans.add(effectivePeer);
+  }
+  for (const iface of state.interfaces ?? []) {
+    const cleanIp = (iface.ipv4Address || (iface as { address?: string }).address || '').split('/')[0];
+    if (cleanIp) tlsSans.add(cleanIp);
+  }
+  for (const vip of state.virtualIps ?? []) {
+    const cleanIp = vip.ip.split('/')[0];
+    if (cleanIp) tlsSans.add(cleanIp);
+  }
+  for (const vi of state.ha?.vrrpInstances ?? []) {
+    for (const rawVip of vi.virtualIps ?? []) {
+      const cleanIp = rawVip.split('/')[0];
+      if (cleanIp) tlsSans.add(cleanIp);
+    }
+  }
+
+  const configLines: string[] = [
+    '# Axonwall Auto-Generated K3s Control Plane Configuration',
+    `write-kubeconfig-mode: "0640"`,
+    `write-kubeconfig-group: "axonwall-api"`,
+    `cluster-cidr: "${k3s.clusterCidr}"`,
+    `service-cidr: "${k3s.serviceCidr}"`,
+    `flannel-backend: "${effectiveFlannel}"`,
+  ];
+
+  if (useCilium) {
+    configLines.push('disable-network-policy: true');
+    if (k3s.ciliumKubeProxyReplacement !== false) {
+      configLines.push('disable-kube-proxy: true');
+    }
+  }
+
+  if (isValidDevice(ifaceObj?.device)) {
+    if (!useCilium) {
+      configLines.push(`flannel-iface: "${ifaceObj!.device}"`);
+    }
+    if (primaryNodeIp) {
+      configLines.push(`node-ip: "${primaryNodeIp}"`);
+    }
+  }
+
+  const haTopology = k3s.haTopology || 'embedded-etcd';
+  if (haTopology === 'external-datastore' && k3s.externalDatastoreEndpoint) {
+    const safeDs = String(k3s.externalDatastoreEndpoint).replace(/[\r\n"]/g, '').trim();
+    configLines.push(`datastore-endpoint: "${safeDs}"`);
+  } else if (safeServerUrl || (isSecondaryJoin && haPeerUrl)) {
+    configLines.push(`server: "${safeServerUrl || haPeerUrl}"`);
+    if (safeJoinToken) {
+      configLines.push(`token: "${safeJoinToken}"`);
     } else {
       configLines.push(`token-file: "/var/lib/axonwall/k3s-join.token"`);
     }
-  } else {
+  } else if (datastore === 'etcd' && haTopology !== 'single-server-ha-agent') {
     configLines.push('cluster-init: true');
   }
 
-  if (k3s.disableTraefik) {
+  const disabledAddons: string[] = [];
+  if (k3s.disableTraefik || isBarebones) {
+    disabledAddons.push('traefik');
+  }
+  if (k3s.disableServiceLb || isBarebones || (k3s.serviceLbPools ?? []).length > 0 || useCilium) {
+    disabledAddons.push('servicelb');
+  }
+  if (k3s.disableLocalStorage || isBarebones) {
+    disabledAddons.push('local-storage');
+  }
+  if (k3s.disableMetricsServer || isBarebones) {
+    disabledAddons.push('metrics-server');
+  }
+  if (disabledAddons.length > 0) {
     configLines.push('disable:');
-    configLines.push('  - traefik');
+    for (const comp of disabledAddons) {
+      configLines.push(`  - ${comp}`);
+    }
+  }
+
+  if (k3s.etcdSnapshots?.enabled && haTopology === 'embedded-etcd' && datastore === 'etcd') {
+    const snapCron = String(k3s.etcdSnapshots.scheduleCron || '0 */6 * * *').replace(/[\r\n"]/g, '').trim();
+    const snapDir = String(k3s.etcdSnapshots.snapshotDir || '/var/lib/rancher/k3s/server/db/snapshots')
+      .replace(/[\r\n"]/g, '')
+      .trim();
+    configLines.push(`etcd-snapshot-schedule-cron: "${snapCron}"`);
+    configLines.push(`etcd-snapshot-retention: ${k3s.etcdSnapshots.retention ?? 14}`);
+    configLines.push(`etcd-snapshot-dir: "${snapDir}"`);
+    if (k3s.etcdSnapshots.s3Enabled && k3s.etcdSnapshots.s3Bucket) {
+      configLines.push('etcd-s3: true');
+      configLines.push(`etcd-s3-bucket: "${String(k3s.etcdSnapshots.s3Bucket).replace(/[\r\n"]/g, '').trim()}"`);
+      configLines.push(`etcd-s3-region: "${String(k3s.etcdSnapshots.s3Region || 'us-east-1').replace(/[\r\n"]/g, '').trim()}"`);
+      if (k3s.etcdSnapshots.s3Endpoint) {
+        configLines.push(`etcd-s3-endpoint: "${String(k3s.etcdSnapshots.s3Endpoint).replace(/[\r\n"]/g, '').trim()}"`);
+      }
+    }
+  }
+
+  if (kubeletArgs.length > 0) {
+    configLines.push('kubelet-arg:');
+    for (const arg of kubeletArgs) {
+      configLines.push(`  - "${arg}"`);
+    }
   }
 
   configLines.push('tls-san:');
@@ -89,50 +239,70 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
   }
   configLines.push('');
 
-  const zfsPool = k3s.openEbs?.zfsLocalPvPool || 'tank';
+  const defaultZfsPool = isBarebones ? 'tank/k8s' : 'tank';
+  const zfsPool = k3s.openEbs?.zfsLocalPvPool || defaultZfsPool;
+  const zfsLocalPvEnabled = k3s.openEbs?.zfsLocalPvEnabled ?? true;
+  const replicatedStorageEnabled = k3s.openEbs?.replicatedStorageEnabled ?? (isBarebones ? false : true);
   const replicaCount = state.ha?.enabled ? (k3s.openEbs?.defaultReplicaCount ?? 2) : 1;
 
-  const openEbsManifestYaml = [
-    '# Axonwall Auto-Generated OpenEBS StorageClasses (ZFS-LocalPV + Replicated HA)',
-    'apiVersion: v1',
-    'kind: Namespace',
-    'metadata:',
-    '  name: openebs',
-    '---',
-    'apiVersion: storage.k8s.io/v1',
-    'kind: StorageClass',
-    'metadata:',
-    '  name: axonwall-zfs-local',
-    '  annotations:',
-    `    storageclass.kubernetes.io/is-default-class: "${k3s.openEbs?.replicatedStorageEnabled ? 'false' : 'true'}"`,
-    'provisioner: zfs.csi.openebs.io',
-    'allowVolumeExpansion: true',
-    'parameters:',
-    '  fstype: "zfs"',
-    '  compression: "lz4"',
-    '  dedup: "off"',
-    '  recordsize: "128k"',
-    `  poolname: "${zfsPool}"`,
-    'reclaimPolicy: Retain',
-    'volumeBindingMode: WaitForFirstConsumer',
-    '---',
-    'apiVersion: storage.k8s.io/v1',
-    'kind: StorageClass',
-    'metadata:',
-    '  name: axonwall-replicated-ha',
-    '  annotations:',
-    `    storageclass.kubernetes.io/is-default-class: "${k3s.openEbs?.replicatedStorageEnabled ? 'true' : 'false'}"`,
-    'provisioner: io.openebs.csi-mayastor',
-    'allowVolumeExpansion: true',
-    'parameters:',
-    '  protocol: "nvmf"',
-    '  ioTimeout: "30"',
-    `  repl: "${replicaCount}"`,
-    `  backingZfsPool: "${k3s.openEbs?.replicatedBackingPool || `${zfsPool}/openebs-replicated`}"`,
-    'reclaimPolicy: Retain',
-    'volumeBindingMode: Immediate',
-    '',
-  ].join('\n');
+  const openEbsDocs: string[] = [
+    [
+      replicatedStorageEnabled
+        ? '# Axonwall Auto-Generated OpenEBS StorageClasses (ZFS-LocalPV + Replicated HA)'
+        : '# Axonwall Auto-Generated OpenEBS StorageClasses (ZFS-LocalPV)',
+      'apiVersion: v1',
+      'kind: Namespace',
+      'metadata:',
+      '  name: openebs',
+    ].join('\n'),
+  ];
+
+  if (zfsLocalPvEnabled) {
+    openEbsDocs.push(
+      [
+        'apiVersion: storage.k8s.io/v1',
+        'kind: StorageClass',
+        'metadata:',
+        '  name: axonwall-zfs-local',
+        '  annotations:',
+        `    storageclass.kubernetes.io/is-default-class: "${replicatedStorageEnabled ? 'false' : 'true'}"`,
+        'provisioner: zfs.csi.openebs.io',
+        'allowVolumeExpansion: true',
+        'parameters:',
+        '  fstype: "zfs"',
+        '  compression: "lz4"',
+        '  dedup: "off"',
+        '  recordsize: "128k"',
+        `  poolname: "${zfsPool}"`,
+        'reclaimPolicy: Retain',
+        'volumeBindingMode: WaitForFirstConsumer',
+      ].join('\n'),
+    );
+  }
+
+  if (replicatedStorageEnabled) {
+    openEbsDocs.push(
+      [
+        'apiVersion: storage.k8s.io/v1',
+        'kind: StorageClass',
+        'metadata:',
+        '  name: axonwall-replicated-ha',
+        '  annotations:',
+        `    storageclass.kubernetes.io/is-default-class: "true"`,
+        'provisioner: io.openebs.csi-mayastor',
+        'allowVolumeExpansion: true',
+        'parameters:',
+        '  protocol: "nvmf"',
+        '  ioTimeout: "30"',
+        `  repl: "${replicaCount}"`,
+        `  backingZfsPool: "${k3s.openEbs?.replicatedBackingPool || `${zfsPool}/openebs-replicated`}"`,
+        'reclaimPolicy: Retain',
+        'volumeBindingMode: Immediate',
+      ].join('\n'),
+    );
+  }
+
+  const openEbsManifestYaml = openEbsDocs.join('\n---\n') + '\n';
 
   const sanitizeK8sId = (v: string) => v.replace(/[^a-z0-9-.]/gi, '-').toLowerCase();
   const sanitizeScalar = (v: string) => v.replace(/[\r\n]/g, '').trim();
@@ -200,12 +370,191 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
       );
     }
 
+    if (wl.bpfTokenProfileId) {
+      const safeProfId = sanitizeK8sId(wl.bpfTokenProfileId);
+      deployLines.splice(
+        deployLines.indexOf('      containers:'),
+        0,
+        '      hostUsers: false',
+        '      securityContext:',
+        '        seccompProfile:',
+        '          type: RuntimeDefault',
+      );
+      deployLines.push(
+        '          env:',
+        '            - name: LIBBPF_BPF_TOKEN_PATH',
+        '              value: /sys/fs/bpf',
+        '          securityContext:',
+        '            allowPrivilegeEscalation: false',
+        '            capabilities:',
+        '              drop: ["ALL"]',
+        '              add: ["BPF", "NET_ADMIN"]',
+      );
+      if (wl.storageClass === 'none') {
+        deployLines.push(
+          '          volumeMounts:',
+          '            - name: bpf-token-bpffs',
+          '              mountPath: /sys/fs/bpf',
+          '              readOnly: true',
+          '      volumes:',
+          '        - name: bpf-token-bpffs',
+          '          hostPath:',
+          `            path: /run/axonwall/bpf-tokens/${safeProfId}`,
+          '            type: Directory',
+        );
+      }
+    }
+
     workloadDocs.push(deployLines.join('\n'));
+
+    // Service for every enabled workload
+    const svcType = wl.serviceType || 'ClusterIP';
+    workloadDocs.push(
+      [
+        'apiVersion: v1',
+        'kind: Service',
+        'metadata:',
+        `  name: ${safeName}`,
+        `  namespace: ${ns}`,
+        'spec:',
+        `  type: ${svcType}`,
+        '  selector:',
+        `    app: ${safeName}`,
+        '  ports:',
+        `    - name: http`,
+        '      protocol: TCP',
+        `      port: ${wl.port}`,
+        `      targetPort: ${wl.port}`,
+      ].join('\n'),
+    );
+
+    if (wl.ingressHostname) {
+      const safeHost = sanitizeScalar(wl.ingressHostname).replace(/[^a-zA-Z0-9.-]/g, '');
+      if (safeHost) {
+        workloadDocs.push(
+          [
+            'apiVersion: networking.k8s.io/v1',
+            'kind: Ingress',
+            'metadata:',
+            `  name: ${safeName}-ingress`,
+            `  namespace: ${ns}`,
+            '  annotations:',
+            '    axonwall.io/auto-unbound-dns: "true"',
+            'spec:',
+            '  rules:',
+            `    - host: ${safeHost}`,
+            '      http:',
+            '        paths:',
+            '          - path: /',
+            '            pathType: Prefix',
+            '            backend:',
+            '              service:',
+            `                name: ${safeName}`,
+            '                port:',
+            `                  number: ${wl.port}`,
+          ].join('\n'),
+        );
+      }
+    }
+  }
+
+  let ciliumManifestYaml: string | undefined;
+  if (useCilium) {
+    const k8sHost = primaryNodeIp || '127.0.0.1';
+    ciliumManifestYaml = [
+      '# Axonwall Auto-Generated Cilium eBPF CNI + Kube-Proxy Replacement Manifest',
+      'apiVersion: helm.cattle.io/v1',
+      'kind: HelmChart',
+      'metadata:',
+      '  name: cilium',
+      '  namespace: kube-system',
+      'spec:',
+      '  repo: https://helm.cilium.io/',
+      '  chart: cilium',
+      '  targetNamespace: kube-system',
+      '  valuesContent: |-',
+      `    kubeProxyReplacement: "${k3s.ciliumKubeProxyReplacement !== false ? 'true' : 'false'}"`,
+      `    k8sServiceHost: "${k8sHost}"`,
+      '    k8sServicePort: 6443',
+      '    bpf:',
+      '      masquerade: true',
+      '    ipam:',
+      '      operator:',
+      `        clusterPoolIPv4PodCIDRList: ["${k3s.clusterCidr}"]`,
+      '    l2announcements:',
+      '      enabled: true',
+      '    bgpControlPlane:',
+      `      enabled: ${Boolean(state.frr?.bgp?.enabled)}`,
+      '    hubble:',
+      `      enabled: ${k3s.ciliumHubbleEnabled !== false}`,
+      '      relay:',
+      `        enabled: ${k3s.ciliumHubbleEnabled !== false}`,
+      '',
+    ].join('\n');
+  }
+
+  let serviceLbManifestYaml: string | undefined;
+  const lbPools = k3s.serviceLbPools ?? [];
+  if (lbPools.length > 0) {
+    const lbDocs: string[] = ['# Axonwall Bare-Metal LoadBalancer IP Pools (Cilium LB-IPAM + FRR BGP / L2 ARP)'];
+    for (const pool of lbPools) {
+      const safePoolName = sanitizeK8sId(pool.name);
+      lbDocs.push(
+        [
+          'apiVersion: cilium.io/v2alpha1',
+          'kind: CiliumLoadBalancerIPPool',
+          'metadata:',
+          `  name: ${safePoolName}`,
+          'spec:',
+          '  blocks:',
+          `    - cidr: "${sanitizeScalar(pool.cidr)}"`,
+          `  disabled: ${!pool.autoAssign}`,
+        ].join('\n'),
+      );
+      if (pool.mode === 'l2-arp' || pool.mode === 'both') {
+        lbDocs.push(
+          [
+            'apiVersion: cilium.io/v2alpha1',
+            'kind: CiliumL2AnnouncementPolicy',
+            'metadata:',
+            `  name: ${safePoolName}-l2`,
+            'spec:',
+            '  externalIPs: true',
+            '  loadBalancerIPs: true',
+          ].join('\n'),
+        );
+      }
+      if ((pool.mode === 'bgp' || pool.mode === 'both') && state.frr?.bgp?.enabled) {
+        lbDocs.push(
+          [
+            'apiVersion: cilium.io/v2alpha1',
+            'kind: CiliumBGPPeeringPolicy',
+            'metadata:',
+            `  name: ${safePoolName}-bgp`,
+            'spec:',
+            '  virtualRouters:',
+            `    - localASN: ${state.frr.bgp.asNumber}`,
+            '      exportPodCIDR: true',
+            '      serviceSelector:',
+            '        matchExpressions:',
+            '          - key: somekey',
+            '            operator: NotIn',
+            '            values: ["never-used-value"]',
+            '      neighbors:',
+            `        - peerAddress: "${primaryNodeIp || '127.0.0.1'}/32"`,
+            `          peerASN: ${state.frr.bgp.asNumber}`,
+          ].join('\n'),
+        );
+      }
+    }
+    serviceLbManifestYaml = lbDocs.join('\n---\n') + '\n';
   }
 
   return {
     k3sConfigYaml: configLines.join('\n'),
     openEbsManifestYaml,
     workloadsManifestYaml: workloadDocs.join('\n---\n'),
+    ...(ciliumManifestYaml ? { ciliumManifestYaml } : {}),
+    ...(serviceLbManifestYaml ? { serviceLbManifestYaml } : {}),
   };
 }
