@@ -4054,6 +4054,54 @@ func main() {
 			})
 		})
 
+		// C-D14: real listing of the @incident-<id> snapshots of the
+		// evidence vault, from ZFS via the daemon. A daemon error is a
+		// 400, never a silent empty list — an empty "snapshots" means
+		// no incident snapshots exist.
+		mux.HandleFunc("/v1/vigilante/vault/snapshots", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			pool := strings.TrimSpace(r.URL.Query().Get("pool"))
+			dataset := strings.TrimSpace(r.URL.Query().Get("dataset"))
+			snaps, err := vigilanteManager.ListIncidentSnapshots(pool, dataset)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"snapshots": snaps,
+			})
+		})
+
+		// C-D14: real hash/immutability verification of one incident
+		// snapshot — it must exist and be read-only.
+		mux.HandleFunc("/v1/vigilante/vault/snapshots/verify", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Snapshot string `json:"snapshot"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			ver, err := vigilanteManager.VerifyIncidentSnapshot(req.Snapshot)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":      true,
+				"verification": ver,
+			})
+		})
+
 		mux.HandleFunc("/v1/vigilante/telemetry/stream", vigilanteManager.StreamLiveTelemetry)
 
 		// Etckeeper /etc change tracking & configuration APIs
