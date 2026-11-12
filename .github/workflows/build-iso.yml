@@ -255,7 +255,7 @@ jobs:
 
       - name: Build Vault Alpine ISO
         run: |
-          ./packaging/alpine/build-alpine-iso.sh --flavor vault
+          ./packaging/alpine/build-alpine-iso.sh --edition vault
 
       - name: Enforce Cloud Image Size Limit (D2-L2)
         run: |

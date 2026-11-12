@@ -5,6 +5,10 @@
 #   --profile virt   Ultra-compact Virtual/Cloud Appliance (~135 MB)
 #   --profile lts    Bare-Metal & Hardware Appliance with NIC firmware (~165 MB)
 #   --minimal        Exclude heavy IDS/routing packages (Suricata/FRR) (~95 MB)
+#   --edition axonwall|vault|k3s-storage|edge   (alias: --flavor) — one axis;
+#                    the last flag wins. axonwall = full NGFW appliance,
+#                    vault = backup vault, k3s-storage = K3s + OpenZFS host,
+#                    edge = minimal edge node (EFI + kernel + axonwalld).
 # ==============================================================================
 set -euo pipefail
 
@@ -12,26 +16,25 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PROFILE="virt"
 MINIMAL=1
-EDITION="${AXONWALL_EDITION:-axonwall}"
+# --flavor and --edition are synonyms for the same single axis, EDITION.
+# Both flags (and both env vars) select one of axonwall | vault |
+# k3s-storage | edge; the last flag on the command line wins. If both
+# env vars are set and disagree, AXONWALL_EDITION wins.
+EDITION="${AXONWALL_EDITION:-${AXONWALL_FLAVOR:-axonwall}}"
 IN_CONTAINER=0
 
 ARGS=("$@")
-FLAVOR="${AXONWALL_FLAVOR:-axonwall}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile)
       PROFILE="${2:-virt}"
       shift 2
       ;;
-    --flavor)
-      FLAVOR="${2:-axonwall}"
-      shift 2
-      ;;
-    --edition)
+    --flavor|--edition)
       EDITION="${2:-axonwall}"
       shift 2
       ;;
-    --edition=*)
+    --flavor=*|--edition=*)
       EDITION="${1#*=}"
       shift
       ;;
@@ -54,9 +57,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${EDITION}" in
-  axonwall|k3s-storage) ;;
+  axonwall|vault|k3s-storage|edge) ;;
   *)
-    echo "[!] Unknown --edition '${EDITION}' (expected axonwall or k3s-storage)" >&2
+    echo "[!] Unknown --edition '${EDITION}' (expected axonwall, vault, k3s-storage, or edge)" >&2
     exit 1
     ;;
 esac
@@ -71,19 +74,16 @@ if [[ "$IN_CONTAINER" -eq 0 ]] && [[ ! -f /etc/alpine-release ]]; then
     /bin/sh -c 'apk add --no-cache bash >/dev/null && exec /bin/bash /repo/packaging/alpine/build-alpine-iso.sh --in-container "$@"' -- "${ARGS[@]}"
 fi
 
-case "$FLAVOR" in
-  axonwall|vault) ;;
-  *) echo "[!] ERROR: unknown flavor '$FLAVOR' (expected: axonwall, vault)" >&2; exit 1 ;;
-esac
-
 ALPINE_BRANCH="v3.21"
 ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}"
 WORK_DIR="/tmp/axonwall-alpine-build"
 OUTPUT_DIR="${REPO_ROOT}/packaging/alpine/output"
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   ISO_NAME="axonwall-vault-alpine-${PROFILE}-amd64.iso"
 elif [[ "${EDITION}" == "k3s-storage" ]]; then
   ISO_NAME="axonwall-k3s-storage-alpine-${PROFILE}-amd64.iso"
+elif [[ "${EDITION}" == "edge" ]]; then
+  ISO_NAME="axonwall-edge-alpine-${PROFILE}-amd64.iso"
 elif [[ "$MINIMAL" -eq 1 ]]; then
   ISO_NAME="axonwall-alpine-${PROFILE}-minimal-amd64.iso"
 else
@@ -278,7 +278,7 @@ CORE_PKGS=(
   chrony-openrc
 )
 
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   # Vault edition: base OS + storage/admin tooling only. The firewall
   # stack (WireGuard, HA, conntrack), the OpenLDAP/SSO set, the DHCP
   # *server*, and Node.js are absent from the image by design (not
@@ -319,9 +319,50 @@ if [[ "$FLAVOR" == "vault" ]]; then
     chrony
     chrony-openrc
   )
+elif [[ "${EDITION}" == "edge" ]]; then
+  # Edge edition: minimal edge node — EFI boot + Linux kernel + the
+  # axonwalld Go binary. No UI, no controller, no headscale, no
+  # satellite, no k3s, no ZFS, no LDAP/SSO, no vault tools.
+  CORE_PKGS=(
+    alpine-base
+    alpine-conf
+    openrc
+    busybox
+    busybox-openrc
+    busybox-mdev-openrc
+    kmod
+    nftables
+    nftables-openrc
+    iproute2
+    ifupdown-ng
+    dhcpcd
+    wireguard-tools
+    ethtool
+    tcpdump
+    curl
+    jq
+    openssl
+    ca-certificates
+    parted
+    e2fsprogs
+    dosfstools
+    cryptsetup
+    rsync
+    bash
+    syslinux
+    efibootmgr
+    grub
+    grub-bios
+    grub-efi
+    openssh
+    sudo
+    shadow
+    chrony
+    chrony-openrc
+  )
 fi
 
-if [[ "$MINIMAL" -eq 0 && "$FLAVOR" == "axonwall" ]]; then
+if [[ "$MINIMAL" -eq 0 && "${EDITION}" == "axonwall" ]]; then
   CORE_PKGS+=(
     frr
     strongswan
@@ -504,27 +545,36 @@ if [[ -f /bin/busybox ]]; then
 fi
 
 # Symlink Debian OpenLDAP paths (/etc/ldap, /usr/lib/ldap) to Alpine paths (/etc/openldap, /usr/lib/openldap)
-if [[ "$FLAVOR" == "axonwall" ]]; then
+if [[ "${EDITION}" == "axonwall" ]]; then
   ln -sf /etc/openldap "${OVL}/etc/ldap"
   ln -sf /usr/lib/openldap "${OVL}/usr/lib/ldap"
 fi
 
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   # No LDAP/HA state on the vault: drop the skeleton dirs created
   # above for the firewall flavor and add the vault data dir.
   rm -rf "${OVL}/etc/headscale" "${OVL}/opt/axonwall" \
          "${OVL}/var/lib/axonwall/ldap" "${OVL}/var/lib/axonwall/secrets" \
          "${OVL}/var/lib/openldap"
   mkdir -p "${OVL}/var/lib/axonwall/vault"
+elif [[ "${EDITION}" == "edge" ]]; then
+  # No LDAP/HA state on edge either: drop the skeleton dirs created
+  # above for the firewall flavor. Keep var/lib/axonwall/secrets —
+  # the daemon needs it — and add no vault data dir.
+  rm -rf "${OVL}/etc/headscale" "${OVL}/opt/axonwall" \
+         "${OVL}/var/lib/axonwall/ldap" "${OVL}/var/lib/openldap"
 fi
 
 # Write /etc/hostname & firstboot/edition markers
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   echo "axonwall-vault" > "${OVL}/etc/hostname"
   touch "${OVL}/etc/axonwall/.vault-firstboot" "${OVL}/etc/axonwall/.vault-edition"
 elif [[ "${EDITION}" == "k3s-storage" ]]; then
   echo "axonwall-storage" > "${OVL}/etc/hostname"
   touch "${OVL}/etc/axonwall/.k3s-edition" "${OVL}/etc/axonwall/.k3s-firstboot"
+elif [[ "${EDITION}" == "edge" ]]; then
+  echo "axonwall-edge" > "${OVL}/etc/hostname"
+  touch "${OVL}/etc/axonwall/.edge-edition" "${OVL}/etc/axonwall/.edge-firstboot"
 else
   echo "axonwall" > "${OVL}/etc/hostname"
   touch "${OVL}/etc/axonwall/.firstboot"
@@ -536,7 +586,7 @@ printf "%s\n" "${CORE_PKGS[@]}" > "${OVL}/etc/apk/world"
 cp -a "${SCRIPT_DIR}/overlay/"* "${OVL}/"
 chmod +x "${OVL}/etc/init.d/"* "${OVL}/usr/local/bin/"*
 
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   # The stock overlay carries the firewall appliance's services and
   # firstboot; the vault replaces them with its own (installed below
   # from packaging/vault). Kept from stock: inittab/issue/motd, the
@@ -554,12 +604,25 @@ if [[ "$FLAVOR" == "vault" ]]; then
     -e 's|^tty1::respawn:/usr/sbin/axonwall-console|tty1::respawn:/sbin/getty 38400 tty1|' \
     -e 's|^ttyS0::respawn:/usr/sbin/axonwall-console|ttyS0::respawn:/sbin/getty -L ttyS0 115200 vt100|' \
     "${OVL}/etc/inittab"
+elif [[ "${EDITION}" == "edge" ]]; then
+  # Edge ships no console TUI binary either — the stock inittab would
+  # respawn-loop on both consoles. Plain gettys, like the vault.
+  # Kept from stock: the axonwalld service and the standard firstboot
+  # (edge is installed via unattended/zero-touch, not the TUI); only
+  # the firewall-only services edge never ships are pruned.
+  rm -f "${OVL}/etc/init.d/axonwall-controller" \
+        "${OVL}/etc/init.d/axonwall-ui" \
+        "${OVL}/etc/init.d/headscale"
+  sed -i \
+    -e 's|^tty1::respawn:/usr/sbin/axonwall-console|tty1::respawn:/sbin/getty 38400 tty1|' \
+    -e 's|^ttyS0::respawn:/usr/sbin/axonwall-console|ttyS0::respawn:/sbin/getty -L ttyS0 115200 vt100|' \
+    "${OVL}/etc/inittab"
 fi
 # Alpine's stock sshd is built without PAM, so strip UsePAM from sshd_config.d/axonwall.conf
 grep -v '^UsePAM ' "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/ssh/sshd_config.d/axonwall.conf" > "${OVL}/etc/ssh/sshd_config.d/axonwall.conf"
 cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sudoers.d/axonwall" "${OVL}/etc/sudoers.d/axonwall"
 chmod 0440 "${OVL}/etc/sudoers.d/axonwall"
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   # Same ruleset as the Debian vault edition (one source:
   # packaging/vault/nftables.conf); Alpine's nftables service loads
   # /etc/nftables.nft.
@@ -589,6 +652,11 @@ elif [[ "${EDITION}" == "k3s-storage" ]]; then
     chmod 0755 "${OVL}/usr/local/bin/${_kbin}"
   done
   ln -sf /bin/ash "${OVL}/usr/bin/zsh"
+elif [[ "${EDITION}" == "edge" ]]; then
+  # Edge: the shared sysctl tuning only. No NGFW configs, no k3s
+  # configs, no vault nftables — axonwalld owns the nftables ruleset
+  # on the edge node.
+  cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sysctl.d/99-axonwall.conf" "${OVL}/etc/sysctl.d/"
 else
   # Copy shared scripts and configs from Debian/ISO packaging
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sysctl.d/99-axonwall.conf" "${OVL}/etc/sysctl.d/"
@@ -640,10 +708,10 @@ else
   fi
 fi
 
-if [[ "$FLAVOR" == "axonwall" ]]; then
+if [[ "${EDITION}" == "axonwall" ]]; then
   # axonwallctl / axonwall-tui / axonwall-ha-notify / axonwall-import
   # are copied in the edition else-branch above (axonwall edition
-  # only). axonwall-config and axonwall-opshell stay flavor-gated
+  # only). axonwall-config and axonwall-opshell stay edition-gated
   # here so the vault image stays minimal — main ships them
   # unconditionally, which the vault does not take.
   if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-opshell" ]]; then
@@ -656,7 +724,7 @@ fi
 cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-update" "${OVL}/usr/local/bin/"
 chmod +x "${OVL}/usr/local/bin/axonwall"*
 
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   # Vault tooling: the shared Phase 1 tools, the Alpine firstboot
   # script, and the OpenRC services (from packaging/vault, the same
   # directory the Debian flavor installs its systemd units from).
@@ -674,7 +742,7 @@ fi
 VERSION="$(cat "${REPO_ROOT}/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "0.2.2")"
 echo "${VERSION}" > "${OVL}/etc/axonwall/version"
 
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   # SeaweedFS, pinned + sha256-verified (the same pin as the Debian
   # flavor in build-iso.sh — bump both together, and re-run the
   # Phase 0 battery on a version change).
@@ -688,12 +756,15 @@ if [[ "$FLAVOR" == "vault" ]]; then
   rm -f "${WORK_DIR}/seaweedfs.tar.gz" "${WORK_DIR}/weed"
 fi
 
-if [[ "$FLAVOR" == "axonwall" ]]; then
+if [[ "${EDITION}" != "vault" ]]; then
+# Payload for every edition except the vault (which ships no firewall
+# payload at all). Each piece below is gated on the editions that
+# need it; edge takes only the axonwalld binary.
 # Copy compiled Go daemons (axonwalld, axonwall-console, axonwall-satellite)
 # Core payloads are fail-closed, mirroring the console-binary guard in
 # build-iso.sh: an image built without its daemon, UI, or controller
 # boots "successfully" and is only discovered broken at service start.
-if [[ "${EDITION}" == "axonwall" ]]; then
+if [[ "${EDITION}" == "axonwall" || "${EDITION}" == "edge" ]]; then
   if [[ -f "${REPO_ROOT}/apps/axonwalld/bin/axonwalld" ]]; then
     cp "${REPO_ROOT}/apps/axonwalld/bin/axonwalld" "${OVL}/usr/sbin/axonwalld"
     strip "${OVL}/usr/sbin/axonwalld" 2>/dev/null || true
@@ -704,6 +775,7 @@ if [[ "${EDITION}" == "axonwall" ]]; then
   fi
 fi
 
+if [[ "${EDITION}" != "edge" ]]; then
 if [[ -f "${REPO_ROOT}/apps/axonwall-console/bin/axonwall-console" ]]; then
   cp "${REPO_ROOT}/apps/axonwall-console/bin/axonwall-console" "${OVL}/usr/sbin/axonwall-console"
   strip "${OVL}/usr/sbin/axonwall-console" 2>/dev/null || true
@@ -712,7 +784,9 @@ else
   echo "[!] ERROR: apps/axonwall-console/bin/axonwall-console is missing; cannot build Alpine ISO without the console TUI." >&2
   exit 1
 fi
+fi # EDITION != edge: edge ships no console TUI binary
 
+if [[ "${EDITION}" != "edge" ]]; then
 if [[ -f "${REPO_ROOT}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" ]]; then
   cp "${REPO_ROOT}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" "${OVL}/usr/sbin/axonwall-satellite"
   strip "${OVL}/usr/sbin/axonwall-satellite" 2>/dev/null || true
@@ -726,6 +800,7 @@ elif [[ "${EDITION}" == "axonwall" ]]; then
   echo "[!] ERROR: apps/axonwall-satellite/bin/axonwall-satellite-amd64 is missing; cannot build Alpine ISO without the satellite binary." >&2
   exit 1
 fi
+fi # EDITION != edge: edge ships no satellite binary
 
 if [[ "${EDITION}" == "k3s-storage" ]]; then
   K3S_VERSION="${K3S_VERSION:-v1.31.5+k3s1}"
@@ -749,7 +824,7 @@ if [[ "${EDITION}" == "k3s-storage" ]]; then
   ln -sf k3s "${OVL}/usr/local/bin/kubectl"
   ln -sf k3s "${OVL}/usr/local/bin/crictl"
   ln -sf k3s "${OVL}/usr/local/bin/ctr"
-else
+elif [[ "${EDITION}" == "axonwall" ]]; then
   HEADSCALE_VERSION="0.29.4"
   HEADSCALE_SHA256="212ed0a884c0d3541e094c4bebbe94397df6f4e01bd3d7f059c520cb55e0d757"
   if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/sbin/headscale" ]]; then
@@ -769,6 +844,9 @@ else
   fi
 fi
 
+# ZFSBootMenu is ZFS-specific; edge has no ZFS, so the whole UKI
+# fetch/theming block is skipped for edge.
+if [[ "${EDITION}" != "edge" ]]; then
 # Fetch ZFSBootMenu v3.1.0 Unified Kernel Image (UKI) for Root-on-ZFS installations
 ZBM_VERSION="3.1.0"
 ZBM_KVER="linux6.12"
@@ -830,6 +908,7 @@ if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/hook
   cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh" "${OVL}/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh"
   chmod 0755 "${OVL}/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh"
 fi
+fi # EDITION != edge: ZFSBootMenu is ZFS-specific
 
 # Copy Next.js standalone UI & Controller (axonwall NGFW edition only)
 if [[ "${EDITION}" == "axonwall" ]]; then
@@ -888,7 +967,7 @@ if [[ "${EDITION}" == "axonwall" ]]; then
     cp "${REPO_ROOT}/apps/axonwall-controller/dist/axonwall-tui.js" "${OVL}/opt/axonwall/apps/axonwall-controller/dist/"
   fi
 fi
-fi # FLAVOR == axonwall payload (daemons, headscale, UI, controller)
+fi # EDITION != vault payload (daemons, headscale, UI, controller)
 
 # Configure OpenRC runlevel symlinks
 # modloop is required on this diskless image: it mounts the modloop squashfs
@@ -898,7 +977,7 @@ fi # FLAVOR == axonwall payload (daemons, headscale, UI, controller)
 # initramfs stage -- notably af_packet, so every DHCPv4 client (dhcpcd and
 # udhcpc alike) fails with "socket(AF_PACKET): Address family not supported
 # by protocol" and the live system never gets an IPv4 lease.
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   for svc in devfs dmesg mdev hwdrivers modloop; do
     ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/sysinit/${svc}"
   done
@@ -916,6 +995,19 @@ elif [[ "${EDITION}" == "k3s-storage" ]]; then
     ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/boot/${svc}"
   done
   for svc in chronyd crond sshd nftables axonwall-firstboot k3s k3s-agent local; do
+    ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/default/${svc}"
+  done
+elif [[ "${EDITION}" == "edge" ]]; then
+  # Edge: the daemon plus the standard firstboot; axonwalld owns
+  # nftables, so no nftables service, and no headscale/controller/
+  # ui/k3s/seaweedfs.
+  for svc in devfs dmesg mdev hwdrivers modloop; do
+    ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/sysinit/${svc}"
+  done
+  for svc in axonwall-network-setup modules sysctl hostname bootmisc syslog networking; do
+    ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/boot/${svc}"
+  done
+  for svc in chronyd crond sshd axonwall-firstboot axonwalld local; do
     ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/default/${svc}"
   done
 else
@@ -956,7 +1048,7 @@ if [[ -f "${REPO_ROOT}/packaging/iso/branding/splash.png" ]]; then
   cp "${REPO_ROOT}/packaging/iso/branding/splash.png" "${OVL}/etc/axonwall/branding/splash.png"
 fi
 
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   # Never let a build-host umask leak into the image (this packaging
   # once shipped /var, /var/lib and /var/log/axonwall at 0770
   # root:root on the firewall flavor): pin the skeleton modes the
@@ -982,6 +1074,17 @@ if [[ "${EDITION}" == "k3s-storage" ]]; then
   EDITION_KARG="axonwall.edition=k3s-storage "
   ISO_VOL_ID="AXONWALL_K3S_ALP"
   ISO_APP_ID="Axonwall Alpine K3s + ZFS Storage Host"
+elif [[ "${EDITION}" == "edge" ]]; then
+  # Edge has no console TUI: the install entry is the unattended /
+  # cloud-init path, not a TUI installer — the label says so.
+  BOOT_MENU_TITLE="Axonwall Edge Node Boot Menu (Alpine Linux)"
+  BOOT_INSTALL_LABEL="^Install Axonwall Edge Node (Unattended / Cloud-Init)"
+  BOOT_GRUB_INSTALL_LABEL="Install Axonwall Edge Node (Unattended / Cloud-Init)"
+  BOOT_LIVE_LABEL="^Axonwall Edge Node (Live Mode)"
+  BOOT_GRUB_LIVE_LABEL="Axonwall Edge Node (Live Mode)"
+  EDITION_KARG="axonwall.edition=edge "
+  ISO_VOL_ID="AXONWALL_EDGE"
+  ISO_APP_ID="Axonwall Alpine Edge Appliance"
 else
   BOOT_MENU_TITLE="Axonwall Next-Gen Appliance Boot Menu (Alpine Linux)"
   BOOT_INSTALL_LABEL="^Install Axonwall OS — Next-Gen Branded TUI Installer (Recommended)"
@@ -1013,7 +1116,7 @@ for _boot_file in "vmlinuz-${ALPINE_KERNEL_FLAVOR}" "initramfs-${ALPINE_KERNEL_F
   fi
 done
 
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   # The vault overrides the edition-derived boot labels (set in the
   # EDITION block above): its menu entries name the vault, not the
   # firewall appliance. EDITION_KARG is left as set — the vault is an
@@ -1098,7 +1201,7 @@ GRUB_EOF
 # 6. Assemble bootable BIOS + UEFI Hybrid ISO
 echo "[+] Generating hybrid BIOS/UEFI ISO image: ${ISO_NAME}..."
 MBR_BIN="/usr/share/syslinux/isohdpfx.bin"
-if [[ "$FLAVOR" == "vault" ]]; then
+if [[ "${EDITION}" == "vault" ]]; then
   # Override the edition-derived volume/app IDs (set in the EDITION
   # block above) so the vault ISO identifies itself as the vault.
   ISO_VOL_ID="AXONWALL_VAULT"
