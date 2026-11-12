@@ -18,8 +18,8 @@ export default function ZfsSnapshotsPage() {
   // C-B13: the runtime snapshot list was fetched into `snapshots` and
   // then never rendered, so a snapshot created by "Create Snapshot
   // Now" could only be trusted from the banner text. The list is now
-  // shown below (name/dataset/created/size). No delete/rollback server
-  // action exists yet, so this section is read-only.
+  // shown below (name/dataset/created/size) with Rollback and Destroy
+  // wired to the daemon-backed server actions.
   const formatBytes = (bytes: number): string => {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
