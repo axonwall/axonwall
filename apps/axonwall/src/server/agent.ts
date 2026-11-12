@@ -1061,6 +1061,22 @@ export async function getDesiredStateFingerprint(): Promise<{ fingerprint: strin
   return { fingerprint: readAllYamlConfigFiles().fingerprint };
 }
 
+// C2: state-version precondition, shared by applyDesiredState and the
+// server actions that persist desired state without going through it
+// (save/deleteInterfaceAssignment). When the caller passes the
+// fingerprint the page loaded with, refuse to persist over newer
+// on-disk state instead of silently overwriting another operator's
+// (or tab's) change.
+export function assertDesiredStateFingerprint(expectedFingerprint?: string): void {
+  if (!expectedFingerprint) return;
+  const { fingerprint: currentFingerprint } = readAllYamlConfigFiles();
+  if (currentFingerprint !== expectedFingerprint) {
+    throw new Error(
+      'Configuration changed since it was loaded; reload the latest configuration and retry instead of overwriting it.'
+    );
+  }
+}
+
 export async function getYamlConfigFilesSnapshot(): Promise<{
   directory: string;
   files: Record<string, string>;
@@ -1462,14 +1478,7 @@ export async function applyDesiredState(
   // C2: state-version precondition. When the caller passes the fingerprint
   // the page loaded with, refuse to apply over newer on-disk state instead
   // of silently reverting another operator's (or tab's) change.
-  if (options?.expectedFingerprint) {
-    const { fingerprint: currentFingerprint } = readAllYamlConfigFiles();
-    if (currentFingerprint !== options.expectedFingerprint) {
-      throw new Error(
-        'Configuration changed since it was loaded; reload the latest configuration and retry instead of overwriting it.'
-      );
-    }
-  }
+  assertDesiredStateFingerprint(options?.expectedFingerprint);
 
   // C9: snapshot on-disk config before persisting, so a daemon rejection
   // below can roll it back rather than leaving disk ahead of the daemon.
@@ -2761,21 +2770,26 @@ export async function getPhysicalNetworkDevices(): Promise<string[]> {
   return list.length > 0 ? list : ['eth0', 'eth1', 'eth2', 'eth3'];
 }
 
-export async function saveInterfaceAssignment(data: {
-  name: string;
-  originalName?: string;
-  role?: InterfaceRole;
-  device: string;
-  enabled: boolean;
-  type: 'dhcp' | 'static';
-  ipv4Address?: string;
-  ipv4Gateway?: string;
-  description?: string;
-  mtu?: number;
-  dhcpServer?: boolean;
-  dhcpPoolStart?: string;
-  dhcpPoolEnd?: string;
-}): Promise<{ success: boolean; message: string }> {
+export async function saveInterfaceAssignment(
+  data: {
+    name: string;
+    originalName?: string;
+    role?: InterfaceRole;
+    device: string;
+    enabled: boolean;
+    type: 'dhcp' | 'static';
+    ipv4Address?: string;
+    ipv4Gateway?: string;
+    description?: string;
+    mtu?: number;
+    dhcpServer?: boolean;
+    dhcpPoolStart?: string;
+    dhcpPoolEnd?: string;
+  },
+  // C2: fingerprint captured by the calling page at load time; the save
+  // is refused instead of silently overwriting newer on-disk state.
+  options?: { expectedFingerprint?: string }
+): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
@@ -2804,6 +2818,9 @@ export async function saveInterfaceAssignment(data: {
       : false;
 
   const state = await getCurrentDesiredState();
+  // C2: refuse a stale save before any mutation or persist, so a page
+  // loaded before another operator's change cannot overwrite it.
+  assertDesiredStateFingerprint(options?.expectedFingerprint);
   const lookupName = (data.originalName || cleanName).trim().toLowerCase();
   // C18: a create (no originalName) must not silently overwrite an
   // existing interface. The Interfaces page sends no originalName for
@@ -3237,7 +3254,12 @@ export async function saveInterfaceAssignment(data: {
   };
 }
 
-export async function deleteInterfaceAssignment(name: string): Promise<{ success: boolean; message: string }> {
+export async function deleteInterfaceAssignment(
+  name: string,
+  // C2: fingerprint captured by the calling page at load time; the delete
+  // is refused instead of silently overwriting newer on-disk state.
+  options?: { expectedFingerprint?: string }
+): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
@@ -3247,6 +3269,8 @@ export async function deleteInterfaceAssignment(name: string): Promise<{ success
   }
 
   const state = await getCurrentDesiredState();
+  // C2: refuse a stale delete before any mutation or persist.
+  assertDesiredStateFingerprint(options?.expectedFingerprint);
   state.interfaces = state.interfaces.filter((i) => i.name !== cleanName);
   if (state.dhcp?.subnets) {
     state.dhcp.subnets = state.dhcp.subnets.filter((s) => s.interface !== cleanName);

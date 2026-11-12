@@ -16,6 +16,7 @@ import {
   Cpu,
 } from 'lucide-react';
 import { useState, useEffect } from 'react';
+import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
 import {
   getLogicalInterfacesView,
   getPhysicalNetworkDevices,
@@ -101,6 +102,9 @@ function cidrsOverlap(a: string, b: string): boolean {
 }
 
 export default function InterfacesPage() {
+  // C2: fingerprint captured at load; saves/deletes are refused instead
+  // of silently overwriting newer on-disk state.
+  const { refreshFingerprint, getFingerprint } = useDesiredStateApply();
   const [interfaces, setInterfaces] = useState<LogicalInterfaceView[]>([]);
   const [physicalDevs, setPhysicalDevs] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -277,31 +281,36 @@ export default function InterfacesPage() {
     setFeedback(null);
 
     try {
-      const res = await saveInterfaceAssignment({
-        name: editForm.name || editingIface.name,
-        originalName: isCreatingNew ? undefined : editForm.originalName || editingIface.name,
-        role: editForm.role,
-        device: editForm.device,
-        enabled: editForm.enabled,
-        type: editForm.type,
-        dhcpServer: editForm.role === 'lan' && editForm.type === 'static' ? editForm.dhcpServer : false,
-        dhcpPoolStart:
-          editForm.role === 'lan' && editForm.type === 'static' && editForm.dhcpServer
-            ? editForm.dhcpPoolStart
-            : undefined,
-        dhcpPoolEnd:
-          editForm.role === 'lan' && editForm.type === 'static' && editForm.dhcpServer
-            ? editForm.dhcpPoolEnd
-            : undefined,
-        ipv4Address: editForm.type === 'static' ? editForm.ipv4Address : undefined,
-        ipv4Gateway: editForm.type === 'static' ? editForm.ipv4Gateway : undefined,
-        description: editForm.description,
-        mtu: Number(editForm.mtu) || 1500,
-      });
+      const fingerprint = getFingerprint();
+      const res = await saveInterfaceAssignment(
+        {
+          name: editForm.name || editingIface.name,
+          originalName: isCreatingNew ? undefined : editForm.originalName || editingIface.name,
+          role: editForm.role,
+          device: editForm.device,
+          enabled: editForm.enabled,
+          type: editForm.type,
+          dhcpServer: editForm.role === 'lan' && editForm.type === 'static' ? editForm.dhcpServer : false,
+          dhcpPoolStart:
+            editForm.role === 'lan' && editForm.type === 'static' && editForm.dhcpServer
+              ? editForm.dhcpPoolStart
+              : undefined,
+          dhcpPoolEnd:
+            editForm.role === 'lan' && editForm.type === 'static' && editForm.dhcpServer
+              ? editForm.dhcpPoolEnd
+              : undefined,
+          ipv4Address: editForm.type === 'static' ? editForm.ipv4Address : undefined,
+          ipv4Gateway: editForm.type === 'static' ? editForm.ipv4Gateway : undefined,
+          description: editForm.description,
+          mtu: Number(editForm.mtu) || 1500,
+        },
+        fingerprint ? { expectedFingerprint: fingerprint } : undefined
+      );
 
       setFeedback({ type: 'success', message: res.message });
       setEditingIface(null);
       setIsCreatingNew(false);
+      await refreshFingerprint();
       loadData();
     } catch (err: any) {
       setFeedback({ type: 'error', message: err.message || 'Failed to save interface configuration' });
@@ -317,11 +326,16 @@ export default function InterfacesPage() {
     setSaving(true);
     setFeedback(null);
     try {
-      const res = await deleteInterfaceAssignment(iface.name);
+      const fingerprint = getFingerprint();
+      const res = await deleteInterfaceAssignment(
+        iface.name,
+        fingerprint ? { expectedFingerprint: fingerprint } : undefined
+      );
       setFeedback({ type: 'success', message: res.message });
       if (editingIface?.name === iface.name) {
         setEditingIface(null);
       }
+      await refreshFingerprint();
       loadData();
     } catch (err: any) {
       setFeedback({ type: 'error', message: err.message || 'Failed to remove interface' });
