@@ -1095,16 +1095,13 @@ LABEL install-minimal
   INITRD /boot/initramfs-virt
   APPEND modules=loop,squashfs,sd-mod,usb-storage,sr_mod,cdrom,isofs,virtio_blk,virtio_scsi,virtio_pci,nvme,ata_piix,ahci axonwall_edition=minimal axonwall_install=1 quiet console=tty0 console=ttyS0,9600
 SYSLINUX_MINIMAL_EOF
-  if [[ -x "${OVL}/usr/share/axonwall/vault/weed" || -x "${OVL}/usr/sbin/weed" ]]; then
-    cat << 'SYSLINUX_VAULT_EOF' >> "${WORK_DIR}/iso/boot/syslinux/syslinux.cfg"
-
-LABEL install-vault
-  MENU LABEL Install Axonwall ^Vault Edition (Immutable S3 Storage)
-  KERNEL /boot/vmlinuz-virt
-  INITRD /boot/initramfs-virt
-  APPEND modules=loop,squashfs,sd-mod,usb-storage,sr_mod,cdrom,isofs,virtio_blk,virtio_scsi,virtio_pci,nvme,ata_piix,ahci axonwall_edition=vault axonwall_install=1 quiet console=tty0 console=ttyS0,9600
-SYSLINUX_VAULT_EOF
-  fi
+  # R5-E-M1: no Vault menu entry on Alpine. This builder never stages
+  # the SeaweedFS payload (weed binary, seaweedfs.service, vault
+  # firstboot), so a Vault entry could never install a working vault;
+  # Vault is offered from the Debian ISO only. The old entry was gated
+  # on a weed binary nothing in this script ever stages (dead code) and
+  # would silently become live if a weed binary ever landed in the
+  # overlay without the rest of the payload.
   if [[ -x "${OVL}/var/lib/axonwall/core-k3s/bin/k3s" ]]; then
     cat << 'SYSLINUX_K3S_EOF' >> "${WORK_DIR}/iso/boot/syslinux/syslinux.cfg"
 
@@ -1174,15 +1171,9 @@ menuentry "Install Axonwall Minimal Edition (Reduced Attack Surface)" {
   initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
 }
 GRUB_MINIMAL_EOF
-  if [[ -x "${OVL}/usr/share/axonwall/vault/weed" || -x "${OVL}/usr/sbin/weed" ]]; then
-    cat << GRUB_VAULT_EOF >> "${WORK_DIR}/iso/boot/grub/grub.cfg"
-
-menuentry "Install Axonwall Vault Edition (Immutable S3 Storage)" {
-  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} axonwall_edition=vault axonwall_install=1 quiet console=tty0 console=ttyS0,9600
-  initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
-}
-GRUB_VAULT_EOF
-  fi
+  # R5-E-M1: no Vault menu entry on Alpine — see the syslinux note
+  # above. The Alpine builder stages no SeaweedFS payload; Vault is
+  # offered from the Debian ISO only.
   if [[ -x "${OVL}/var/lib/axonwall/core-k3s/bin/k3s" ]]; then
     cat << GRUB_K3S_EOF >> "${WORK_DIR}/iso/boot/grub/grub.cfg"
 

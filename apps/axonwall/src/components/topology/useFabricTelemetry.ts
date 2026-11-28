@@ -47,6 +47,14 @@ export function useFabricTelemetry(options: {
     if (inFlightRef.current) return;
     try {
       const localSnap = await getLocalTopologyProbeAction();
+      // R5-E-L2: a daemon-down local probe must not overwrite the last
+      // good local snapshot with an empty one, nor advance lastUpdated —
+      // the node is unknown, not empty. Surface the error; the next full
+      // fabric probe clears it when the daemon answers again.
+      if (localSnap.daemonDown) {
+        setProbeError(localSnap.error || 'Daemon unreachable');
+        return;
+      }
       setFabric((prev) =>
         prev
           ? { ...prev, timestamp: localSnap.timestamp, local: localSnap }

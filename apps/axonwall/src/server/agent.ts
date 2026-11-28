@@ -8518,6 +8518,12 @@ export async function triggerLibreNmsNetBoxSyncAction(options?: {
 }
 
 export interface TopologyLocalProbeSnapshot {
+  // R5-E-L2: set when the daemon could not be reached at all — the
+  // snapshot's arrays are then empty because nothing was measured, not
+  // because the host has no NICs/VMs. Consumers must not render this as
+  // a healthy empty node. Mirrors TopologyFabricSnapshot.daemonDown.
+  daemonDown?: boolean;
+  error?: string;
   timestamp: string;
   localHostId: string;
   nics: Array<{
@@ -8661,6 +8667,7 @@ export async function getLocalTopologyProbeAction(): Promise<TopologyLocalProbeS
   if (res.kind === 'ok' && res.data) {
     return {
       ...res.data,
+      daemonDown: false,
       nics: Array.isArray(res.data.nics) ? res.data.nics : [],
       tunnels: Array.isArray(res.data.tunnels) ? res.data.tunnels : [],
       transceivers: Array.isArray(res.data.transceivers) ? res.data.transceivers : [],
@@ -8668,7 +8675,13 @@ export async function getLocalTopologyProbeAction(): Promise<TopologyLocalProbeS
       containers: Array.isArray(res.data.containers) ? res.data.containers : [],
     };
   }
+  // R5-E-L2: daemon-down used to collapse to a synthetic empty snapshot
+  // with a fresh timestamp — indistinguishable from a healthy host with
+  // nothing attached. Return the daemonDown flag + error instead, like
+  // the sibling getFabricTopologyAction does; the arrays stay empty
+  // because nothing was measured, not because the host is empty.
   return {
+    daemonDown: true,
     timestamp: new Date().toISOString(),
     localHostId: 'axonwall-local',
     nics: [],
@@ -8676,6 +8689,12 @@ export async function getLocalTopologyProbeAction(): Promise<TopologyLocalProbeS
     transceivers: [],
     vms: [],
     containers: [],
+    error:
+      res.kind === 'http_error'
+        ? res.message
+        : res.kind === 'timeout'
+          ? 'Timed out probing local topology.'
+          : 'axonwalld daemon unreachable.',
   };
 }
 
