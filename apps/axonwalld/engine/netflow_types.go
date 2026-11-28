@@ -96,15 +96,15 @@ type NetFlowClickHousePayload struct {
 }
 
 type NetFlowStoragePayload struct {
-	Mode            string                   `json:"mode"` // local | clickhouse | hybrid
-	DataDir         string                   `json:"dataDir"`
-	RetentionHours  int                      `json:"retentionHours"`
-	MaxDiskMB       int                      `json:"maxDiskMB"`
-	HotRingSize     int                      `json:"hotRingSize"`
-	FlushIntervalSec int                     `json:"flushIntervalSec"`
-	Compression     string                   `json:"compression"` // zstd | gzip | none
-	RollupIntervals []string                 `json:"rollupIntervals"`
-	ClickHouse      NetFlowClickHousePayload `json:"clickhouse"`
+	Mode             string                   `json:"mode"` // local | clickhouse | hybrid
+	DataDir          string                   `json:"dataDir"`
+	RetentionHours   int                      `json:"retentionHours"`
+	MaxDiskMB        int                      `json:"maxDiskMB"`
+	HotRingSize      int                      `json:"hotRingSize"`
+	FlushIntervalSec int                      `json:"flushIntervalSec"`
+	Compression      string                   `json:"compression"` // zstd | gzip | none
+	RollupIntervals  []string                 `json:"rollupIntervals"`
+	ClickHouse       NetFlowClickHousePayload `json:"clickhouse"`
 }
 
 type NetFlowEnrichmentPayload struct {
@@ -167,7 +167,7 @@ type NetFlowTopologyOverlayConfigPayload struct {
 
 type NetFlowConfigPayload struct {
 	Enabled          bool                                `json:"enabled"`
-	Mode             string                              `json:"mode,omitempty"`   // collector | exporter | both
+	Mode             string                              `json:"mode,omitempty"` // collector | exporter | both
 	NodeID           string                              `json:"nodeId,omitempty"`
 	Listeners        []NetFlowListenerPayload            `json:"listeners"`
 	ExporterProfiles []NetFlowExporterProfilePayload     `json:"exporterProfiles"`
@@ -262,27 +262,27 @@ type NetFlowRuntimeBundle struct {
 }
 
 type FlowRecord struct {
-	ID             string  `json:"id"`
-	TimestampMs    int64   `json:"flowEndMs"`
-	Timestamp      string  `json:"timestamp"`
-	FlowStartMs    int64   `json:"flowStartMs,omitempty"`
-	Version        string  `json:"version"` // netflow5 | netflow9 | ipfix | sflow5
-	ExporterIP     string  `json:"exporterIp"`
-	ExporterName   string  `json:"exporterName,omitempty"`
-	SourceID       uint32  `json:"sourceId,omitempty"`
-	SrcIP          string  `json:"srcIp"`
-	DstIP          string  `json:"dstIp"`
-	SrcPort        uint16  `json:"srcPort"`
-	DstPort        uint16  `json:"dstPort"`
-	Protocol       uint8   `json:"protocol"`
-	ProtocolName   string  `json:"protocolName"`
-	AppName        string  `json:"appName,omitempty"`
-	SrcHost        string  `json:"srcHost,omitempty"`
-	DstHost        string  `json:"dstHost,omitempty"`
-	SrcAsn         uint32  `json:"srcAsn,omitempty"`
-	SrcOrg         string  `json:"srcOrg,omitempty"`
-	DstAsn         uint32  `json:"dstAsn,omitempty"`
-	DstOrg         string  `json:"dstOrg,omitempty"`
+	ID             string   `json:"id"`
+	TimestampMs    int64    `json:"flowEndMs"`
+	Timestamp      string   `json:"timestamp"`
+	FlowStartMs    int64    `json:"flowStartMs,omitempty"`
+	Version        string   `json:"version"` // netflow5 | netflow9 | ipfix | sflow5
+	ExporterIP     string   `json:"exporterIp"`
+	ExporterName   string   `json:"exporterName,omitempty"`
+	SourceID       uint32   `json:"sourceId,omitempty"`
+	SrcIP          string   `json:"srcIp"`
+	DstIP          string   `json:"dstIp"`
+	SrcPort        uint16   `json:"srcPort"`
+	DstPort        uint16   `json:"dstPort"`
+	Protocol       uint8    `json:"protocol"`
+	ProtocolName   string   `json:"protocolName"`
+	AppName        string   `json:"appName,omitempty"`
+	SrcHost        string   `json:"srcHost,omitempty"`
+	DstHost        string   `json:"dstHost,omitempty"`
+	SrcAsn         uint32   `json:"srcAsn,omitempty"`
+	SrcOrg         string   `json:"srcOrg,omitempty"`
+	DstAsn         uint32   `json:"dstAsn,omitempty"`
+	DstOrg         string   `json:"dstOrg,omitempty"`
 	SrcCountry     string   `json:"srcCountry,omitempty"`
 	DstCountry     string   `json:"dstCountry,omitempty"`
 	SrcCity        string   `json:"srcCity,omitempty"`
@@ -328,14 +328,14 @@ type FlowRecord struct {
 }
 
 type ExporterInterfaceCounter struct {
-	ExporterIP  string `json:"exporterIp"`
-	IfIndex     uint32 `json:"ifIndex"`
-	IfName      string `json:"ifName,omitempty"`
-	InOctets    uint64 `json:"inOctets"`
-	OutOctets   uint64 `json:"outOctets"`
-	InErrors    uint32 `json:"inErrors"`
-	OutErrors   uint32 `json:"outErrors"`
-	UpdatedAt   string `json:"updatedAt"`
+	ExporterIP string `json:"exporterIp"`
+	IfIndex    uint32 `json:"ifIndex"`
+	IfName     string `json:"ifName,omitempty"`
+	InOctets   uint64 `json:"inOctets"`
+	OutOctets  uint64 `json:"outOctets"`
+	InErrors   uint32 `json:"inErrors"`
+	OutErrors  uint32 `json:"outErrors"`
+	UpdatedAt  string `json:"updatedAt"`
 }
 
 type ExporterRuntimeStats struct {
@@ -381,19 +381,19 @@ type TemplateCacheEntry struct {
 }
 
 type FlowAlertEvent struct {
-	ID           string  `json:"id"`
-	Timestamp    string  `json:"timestamp"`
-	RuleID       string  `json:"ruleId"`
-	RuleName     string  `json:"ruleName"`
-	Kind         string  `json:"kind"`
-	Severity     string  `json:"severity"`
-	CulpritIP    string  `json:"culpritIp"`
-	ExporterIP   string  `json:"exporterIp,omitempty"`
-	MetricValue  float64 `json:"metricValue"`
-	Threshold    float64 `json:"threshold"`
-	Summary      string  `json:"summary"`
+	ID           string   `json:"id"`
+	Timestamp    string   `json:"timestamp"`
+	RuleID       string   `json:"ruleId"`
+	RuleName     string   `json:"ruleName"`
+	Kind         string   `json:"kind"`
+	Severity     string   `json:"severity"`
+	CulpritIP    string   `json:"culpritIp"`
+	ExporterIP   string   `json:"exporterIp,omitempty"`
+	MetricValue  float64  `json:"metricValue"`
+	Threshold    float64  `json:"threshold"`
+	Summary      string   `json:"summary"`
 	ActionsTaken []string `json:"actionsTaken"`
-	Acknowledged bool    `json:"acknowledged"`
+	Acknowledged bool     `json:"acknowledged"`
 }
 
 type FlowQueryRequest struct {
@@ -502,10 +502,10 @@ type FlowConversationEntry struct {
 }
 
 type FlowSankeyLink struct {
-	Source string  `json:"source"`
-	Target string  `json:"target"`
-	Bytes  uint64  `json:"bytes"`
-	Stage  string  `json:"stage"` // src-to-app | app-to-dst
+	Source string `json:"source"`
+	Target string `json:"target"`
+	Bytes  uint64 `json:"bytes"`
+	Stage  string `json:"stage"` // src-to-app | app-to-dst
 }
 
 type FlowQueryResponse struct {
@@ -572,13 +572,15 @@ type NetFlowStatusSnapshot struct {
 	ExportersCount      int                     `json:"exportersCount"`
 	TemplatesCount      int                     `json:"templatesCount"`
 	ActiveAlertsCount   int                     `json:"activeAlertsCount"`
-	GeoIPCityLoaded     bool                    `json:"geoipCityLoaded"`
-	GeoIPAsnLoaded      bool                    `json:"geoipAsnLoaded"`
-	GeoIPUpdatedAt      string                  `json:"geoipUpdatedAt,omitempty"`
-	BaselineEntities    int                     `json:"baselineEntities"`
-	BgpPrefixes         int                     `json:"bgpPrefixes"`
-	K3sWorkloads        int                     `json:"k3sWorkloads"`
-	LastError           string                  `json:"lastError,omitempty"`
+	// R5-C-M3: flows skipped by the alert-window per-IP cap.
+	AlertWindowDropped uint64 `json:"alertWindowDropped,omitempty"`
+	GeoIPCityLoaded    bool   `json:"geoipCityLoaded"`
+	GeoIPAsnLoaded     bool   `json:"geoipAsnLoaded"`
+	GeoIPUpdatedAt     string `json:"geoipUpdatedAt,omitempty"`
+	BaselineEntities   int    `json:"baselineEntities"`
+	BgpPrefixes        int    `json:"bgpPrefixes"`
+	K3sWorkloads       int    `json:"k3sWorkloads"`
+	LastError          string `json:"lastError,omitempty"`
 }
 
 type NetFlowReportRequest struct {

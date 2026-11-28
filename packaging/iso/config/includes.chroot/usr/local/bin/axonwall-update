@@ -6,10 +6,9 @@ set -eu
 
 usage() {
   cat << 'USAGE_EOF'
-Usage: axonwall-update [--slot A|B] [--version <ver>] [--channel <name>] [--rolling] [--zbm|--zfsbootmenu] [--btrfs|--snapper] [--apt|--apt-upgrade] [--allow-unsigned] [--allow-downgrade]
+Usage: axonwall-update [--slot A|B] [--version <ver>] [--rolling] [--zbm|--zfsbootmenu] [--btrfs|--snapper] [--apt|--apt-upgrade] [--allow-unsigned] [--allow-downgrade]
   --slot A|B          Target dual-root slot (default B)
   --version <ver>     Release version to stage (required for ZBM updates)
-  --channel <name>    Release channel (default stable)
   --rolling           In-place rolling update (single-root)
   --zbm               ZFSBootMenu Boot Environment update
   --btrfs             Btrfs + Snapper pre/post snapshot update
@@ -858,7 +857,6 @@ main() {
   TARGET_SLOT="B"
   TARGET_VERSION=""
   VERSION_GIVEN=0
-  UPDATE_CHANNEL="stable"
   FORCE_ROLLING=0
   FORCE_ZBM=0
   FORCE_BTRFS=0
@@ -889,9 +887,15 @@ main() {
         shift 2
         ;;
       --channel)
-        [ $# -ge 2 ] || { echo "[-] Error: --channel requires an argument." >&2; exit 1; }
-        UPDATE_CHANNEL="$2"
-        shift 2
+        # R5-E-M2: --channel used to be accepted, stored, and echoed in
+        # the run banner, but never read again — every update fetched the
+        # stable release whatever channel was named. There is no channel
+        # URL layout anywhere in the repo to implement against (no caller
+        # passes --channel; the daemon invokes only --zbm/--btrfs/
+        # --rolling/--slot with --version), so reject the flag outright
+        # instead of silently fetching stable.
+        echo "[-] Error: --channel is not supported: no release channel layout exists; the updater always fetches the stable release for the requested --version. Remove --channel and retry." >&2
+        exit 1
         ;;
       --rolling)
         FORCE_ROLLING=1
@@ -925,7 +929,7 @@ main() {
         # D-L1: unknown options used to be silently swallowed, so a typo
         # like `--versoin 0.11.68 --slo C` ran a version-less update of
         # the default slot B and exited 0. Fail loudly instead.
-        echo "[-] Error: unknown option '$1'. Valid options: --slot, --version, --channel, --rolling, --zbm, --btrfs, --apt, --allow-unsigned, --allow-downgrade, --help." >&2
+        echo "[-] Error: unknown option '$1'. Valid options: --slot, --version, --rolling, --zbm, --btrfs, --apt, --allow-unsigned, --allow-downgrade, --help." >&2
         exit 1
         ;;
     esac
@@ -1035,7 +1039,6 @@ main() {
     echo "  Install Mode  : Dual-Root A/B (Target: Slot ${TARGET_SLOT})"
   fi
   echo "  Target Version: ${TARGET_VERSION:-latest}"
-  echo "  Channel       : ${UPDATE_CHANNEL}"
   echo "  Edition       : ${EDITION}"
   echo "================================================================================"
 

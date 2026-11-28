@@ -172,6 +172,30 @@ function toPublicInvite(record: StoredInviteRecord, now = Date.now()): PublicInv
   };
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    // ESRCH: no such process — dead. EPERM: process exists but we may not
+    // signal it — treat as alive so we never steal a live holder's lock.
+    return err?.code === 'EPERM';
+  }
+}
+
+// Exported for tests: the lockfile records the holder's pid; a stale mtime
+// alone must never justify stealing a live holder's lock (R5-D-L6).
+export function readInviteLockHolderPidForTests(): number | null {
+  try {
+    const raw = fs.readFileSync(`${getInvitesFilePath()}.lock`, 'utf8').trim();
+    const pid = Number.parseInt(raw, 10);
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
 function withInviteStoreLock<T>(fn: () => T): T {
   const filePath = getInvitesFilePath();
   const lockPath = `${filePath}.lock`;
@@ -188,8 +212,18 @@ function withInviteStoreLock<T>(fn: () => T): T {
       try {
         const st = fs.statSync(lockPath);
         if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          fs.unlinkSync(lockPath);
-          continue;
+          // R5-D-L6 (mirrors the R4-B-L6 DesiredState-lock fix): break a
+          // stale lock only when its holder is dead or its pid is
+          // unreadable. A slow-but-alive holder keeps its lock — stealing
+          // it mid-write would corrupt the store. If the holder is alive
+          // we wait until the deadline and fail closed instead.
+          // Note: the holder runs synchronously, so no heartbeat interval
+          // can fire while the lock is held; pid liveness is the guard.
+          const holderPid = readInviteLockHolderPidForTests();
+          if (holderPid === null || !isPidAlive(holderPid)) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
         }
       } catch {}
       if (Date.now() >= deadline) {
@@ -372,6 +406,26 @@ export function revokeHeadscaleInvite(inviteId: string): PublicInviteRecord {
     }
     return toPublicInvite(rec);
   });
+}
+
+// R5-D-M2: revoke every non-terminal invite for a username (pending, or
+// redeeming which surfaces as pending) as one action, e.g. when the person
+// is removed from the mesh. Expired/redeemed/revoked invites are terminal
+// and left alone. Returns the revoked count plus any per-invite errors.
+export function revokeHeadscaleInvitesForUser(username: string): { revoked: number; errors: string[] } {
+  const clean = validateInviteUsername(username);
+  let revoked = 0;
+  const errors: string[] = [];
+  for (const inv of listHeadscaleInvites()) {
+    if (inv.username !== clean || inv.effectiveStatus !== 'pending') continue;
+    try {
+      revokeHeadscaleInvite(inv.id);
+      revoked += 1;
+    } catch (err: any) {
+      errors.push(err?.message || `Failed to revoke invite ${inv.id}`);
+    }
+  }
+  return { revoked, errors };
 }
 
 export function previewHeadscaleInvite(rawToken: string): {

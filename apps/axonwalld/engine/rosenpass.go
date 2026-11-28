@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,8 +81,17 @@ func rosenpassPluginBinaryPath() string {
 // plugin-dir bundled binary first (the migration from
 // /usr/local/bin), then any rosenpass on the system PATH (e.g. the
 // Alpine apk package at /usr/bin/rosenpass), else "".
+// R5-A-M3: a staged plugin-dir binary is returned only after it
+// verifies against bundled.json and the manifest pin; a tampered
+// binary or a missing record refuses the staged copy ("" — callers
+// treat that as "not installed" and fail closed) instead of
+// executing unverified bytes.
 func resolveRosenpassBinary() string {
 	if p := rosenpassPluginBinaryPath(); isExecutableFile(p) {
+		if err := verifyBundledBinaryFile(filepath.Dir(filepath.Dir(p)), "rosenpass", "rosenpass", filepath.Join("bin", "rosenpass")); err != nil {
+			log.Printf("[Rosenpass] Bundled rosenpass binary failed verification, refusing it: %v", err)
+			return ""
+		}
 		return p
 	}
 	if resolved, err := exec.LookPath("rosenpass"); err == nil && resolved != "" {

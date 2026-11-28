@@ -532,6 +532,10 @@ func TestBtrfsSnapperModeAndSnapshots(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(snap1Boot, "vmlinuz"), []byte("vmlinuz"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	// R5-D-L3: bootable now requires kernel AND initrd (aligned with GRUB sync).
+	if err := os.WriteFile(filepath.Join(snap1Boot, "initrd.img"), []byte("initrd"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	xml1 := `<?xml version="1.0"?><snapshot><type>single</type><num>1</num><date>2026-11-21 08:00:00</date><cleanup>number</cleanup><description>Axonwall Factory Initial</description><userdata><key>important</key><value>yes</value></userdata></snapshot>`
 	if err := os.WriteFile(filepath.Join(snapsDir, "1", "info.xml"), []byte(xml1), 0644); err != nil {
 		t.Fatal(err)

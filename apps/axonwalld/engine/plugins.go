@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/binary"
@@ -19,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -247,6 +249,7 @@ type PluginManager struct {
 	// toggle then fails closed instead of claiming success.
 	harvester         *ThreatHarvesterManager
 	netflow           *NetFlowManager
+	topology          *TopologyManager
 	docsBundleBaseURL string
 	releaseKeyPaths   []string
 }
@@ -272,10 +275,26 @@ func (pm *PluginManager) SetNetFlowManager(nfm *NetFlowManager) {
 	pm.netflow = nfm
 }
 
+// SetTopologyManager wires the live TopologyManager so disabling /
+// uninstalling topology-studio can stop lldpd through it (R5-A-M5)
+// instead of only deleting its config file.
+func (pm *PluginManager) SetTopologyManager(tm *TopologyManager) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.topology = tm
+}
+
 func (pm *PluginManager) netflowManager() *NetFlowManager {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 	return pm.netflow
+}
+
+// topologyManager returns the wired TopologyManager, if any.
+func (pm *PluginManager) topologyManager() *TopologyManager {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return pm.topology
 }
 
 func (pm *PluginManager) setNetFlowEnabled(enabled bool) error {
@@ -338,33 +357,43 @@ func GetCoreVigilanteLDAPSpec() PluginLDAPSpec {
 	}
 }
 
-func (pm *PluginManager) ensurePluginLDAP(pluginID string) {
+// ensurePluginLDAP provisions the plugin's OpenLDAP integration
+// (groups/roles in directory-ldap) when the plugin declares one.
+// It returns nil when LDAP is not applicable (directory-ldap
+// disabled, no directory manager wired, or no LdapIntegration
+// declared) and returns the provisioning error when integration was
+// attempted and failed — R5-A-L11: callers must surface that error
+// in their response instead of logging it and claiming success.
+func (pm *PluginManager) ensurePluginLDAP(pluginID string) error {
 	if pluginID != "directory-ldap" && !pm.IsPluginEnabled("directory-ldap") {
 		log.Printf("[Plugins] Skipping OpenLDAP integration for %s because directory-ldap plugin is disabled.", pluginID)
-		return
+		return nil
 	}
 	pm.mu.RLock()
 	dm := pm.dirMgr
 	pm.mu.RUnlock()
 	if dm == nil {
-		return
+		return nil
 	}
 	if pluginID == "core-vigilante" || pluginID == "vigilante" {
 		spec := GetCoreVigilanteLDAPSpec()
 		if _, err := dm.EnsurePluginLDAPIntegration("core-vigilante", spec); err != nil {
 			log.Printf("[Plugins] Warning: failed to ensure LDAP integration for %s: %v", pluginID, err)
+			return err
 		}
-		return
+		return nil
 	}
 	defs := GetExtensionPluginDefinitions()
 	for _, d := range defs {
 		if d.ID == pluginID && d.LdapIntegration != nil {
 			if _, err := dm.EnsurePluginLDAPIntegration(pluginID, *d.LdapIntegration); err != nil {
 				log.Printf("[Plugins] Warning: failed to ensure LDAP integration for %s: %v", pluginID, err)
+				return err
 			}
 			break
 		}
 	}
+	return nil
 }
 
 // GetCorePluginDefinitions returns the Go-side definitions for the
@@ -494,11 +523,17 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			// CHECKSUM CAVEAT: neovim publishes NO checksum for
 			// this tarball (no .sha256, no SHA256SUMS, no hash in
 			// the release notes — checked for v0.12.6 and the four
-			// releases before it, 2026-11-20). The sha256 below
-			// was computed locally from the bytes GitHub served
-			// for that asset URL on 2026-11-20 (asset size
-			// 11,404,582 bytes; re-verified against the research
-			// scratch copy). Do NOT claim it is an official
+			// releases before it, 2026-11-20, and re-checked
+			// 2026-11-28: the v0.12.6 asset list still contains no
+			// checksum file, and direct fetches of
+			// <asset>.sha256sum 404). The sha256 below was computed
+			// locally from the bytes GitHub served for that asset
+			// URL on 2026-11-20 (asset size 11,404,582 bytes;
+			// re-verified against the research scratch copy) and
+			// re-fetched on 2026-11-28 — same bytes, same size,
+			// same sha256 (R5-A-S1: the pin is anchored to a second
+			// fetch, not to an official checksum). Do NOT claim it
+			// is an official published checksum.
 			// published checksum — it is not published anywhere
 			// upstream. If the release asset were ever replaced,
 			// the pinned hash fails closed, as intended.
@@ -1082,13 +1117,19 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			//
 			// CHECKSUM CAVEAT: rosenpass publishes NO checksum
 			// for this tarball (no .sha256, no SHA256SUMS, no hash
-			// in the release notes — verified 2026-11-20). The
-			// sha256 below was computed locally from the bytes
-			// GitHub served for that asset URL on 2026-11-20
-			// (asset size 4,802,560 bytes). Do NOT claim it is an
-			// official published checksum — it is not published
-			// anywhere upstream. If the release asset were ever
-			// replaced, the pinned hash fails closed, as intended.
+			// in the release notes — verified 2026-11-20, and
+			// re-checked 2026-11-28: the v0.2.3 release asset list
+			// still contains no checksum file, and direct fetches
+			// of <asset>.sha256 / .sha256sum 404). The sha256 below
+			// was computed locally from the bytes GitHub served
+			// for that asset URL on 2026-11-20 (asset size
+			// 4,802,560 bytes) and re-fetched on 2026-11-28 —
+			// same bytes, same size, same sha256 (R5-A-S1: the pin
+			// is anchored to a second fetch, not to an official
+			// checksum). Do NOT claim it is an official published
+			// checksum — it is not published anywhere upstream.
+			// If the release asset were ever replaced, the pinned
+			// hash fails closed, as intended.
 			//
 			// No second entry for `rp`: the tarball also contains
 			// bin/rp (a Bourne shell script), but `rp` is used
@@ -1107,14 +1148,20 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			BinDirs: []string{"bin"},
 		},
 		{
-			ID:               "vigilant-octo-waffle",
-			Name:             "Vigilant Octo Waffle (K8s GitOps & App Platform)",
-			Version:          "1.0.0",
-			Category:         "extension",
-			Description:      "Cloud-native Kubernetes GitOps & App Platform for K3s with dual ArgoCD + FluxCD runners (automatic Argo-to-Flux synthesis), 45+ curated apps (Harbor, Rancher, Keycloak, OpenBao, Supabase, Kubeflow, Ollama, vLLM, Nextcloud), Waffle Blueprints, local mkcert TLS + Unbound DNS auto-zones, and 33-permission CASL authorization.",
-			Author:           "DeployCoop / Axonwall Core",
-			Dependencies:     []string{"core-k3s"},
-			SystemdUnits:     []string{"k3s.service"},
+			ID:           "vigilant-octo-waffle",
+			Name:         "Vigilant Octo Waffle (K8s GitOps & App Platform)",
+			Version:      "1.0.0",
+			Category:     "extension",
+			Description:  "Cloud-native Kubernetes GitOps & App Platform for K3s with dual ArgoCD + FluxCD runners (automatic Argo-to-Flux synthesis), 45+ curated apps (Harbor, Rancher, Keycloak, OpenBao, Supabase, Kubeflow, Ollama, vLLM, Nextcloud), Waffle Blueprints, local mkcert TLS + Unbound DNS auto-zones, and 33-permission CASL authorization.",
+			Author:       "DeployCoop / Axonwall Core",
+			Dependencies: []string{"core-k3s"},
+			// R5-A-M4: VOW must NOT declare k3s.service. It shares
+			// the cluster with core-k3s (and netbox/librenms/
+			// core-vigilante); declaring the unit here meant
+			// disabling VOW ran `systemctl disable --now
+			// k3s.service` and stopped Kubernetes for every other
+			// dependent while core-k3s still showed enabled.
+			// Ownership of the unit lives with core-k3s alone.
 			Privileges:       []string{"k3s.cluster", "services.vow", "security.certificates", "services.dns"},
 			DebianPackages:   []string{"kubectl", "mkcert", "libnss3-tools", "gettext-base", "git", "curl", "jq"},
 			AlpinePackages:   []string{"mkcert", "nss-tools", "gettext", "git", "curl", "jq"},
@@ -1727,31 +1774,103 @@ func NewPluginManager(baseDataDir string) *PluginManager {
 	return pm
 }
 
+// R5-A-L1: a corrupt plugins.json / plugins-disabled.json must be
+// LOUD, never a silent reset of every plugin to uninstalled/disabled.
+// loadState keeps the previous in-memory maps on a parse error and
+// logs the corrupt path, so the next saveState does not overwrite the
+// corrupt file with an empty map before anyone notices.
 func (pm *PluginManager) loadState() {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	if data, err := os.ReadFile(pm.stateFile); err == nil {
 		var saved map[string]string
-		if err := json.Unmarshal(data, &saved); err == nil {
+		if err := json.Unmarshal(data, &saved); err != nil {
+			log.Printf("[PluginManager] ERROR: plugin state file %s is corrupt (%v); keeping in-memory installed map (%d entries) instead of silently resetting all plugins to uninstalled", pm.stateFile, err, len(pm.installedMap))
+		} else if saved != nil {
 			pm.installedMap = saved
 		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("[PluginManager] ERROR: cannot read plugin state file %s: %v", pm.stateFile, err)
 	}
 	if data, err := os.ReadFile(pm.disabledFile); err == nil {
 		var savedDis map[string]bool
-		if err := json.Unmarshal(data, &savedDis); err == nil {
+		if err := json.Unmarshal(data, &savedDis); err != nil {
+			log.Printf("[PluginManager] ERROR: plugin disabled-state file %s is corrupt (%v); keeping in-memory disabled map (%d entries) instead of silently resetting all plugins to enabled", pm.disabledFile, err, len(pm.disabledMap))
+		} else if savedDis != nil {
 			pm.disabledMap = savedDis
 		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("[PluginManager] ERROR: cannot read plugin disabled-state file %s: %v", pm.disabledFile, err)
 	}
 }
 
+// saveState persists both state files atomically (tmp+rename in the
+// same directory, fsync before rename — same shape as
+// mergePreservedPluginsIntoStateFile). The caller MUST hold pm.mu
+// (every call site does — this matches the original saveState, which
+// also assumed the lock). A failure is logged, never swallowed
+// silently: on failure the old file stays in place and the error is
+// visible in the daemon log instead of the state change being
+// reported as persisted.
 func (pm *PluginManager) saveState() {
-	_ = os.MkdirAll(filepath.Dir(pm.stateFile), 0755)
-	if data, err := json.MarshalIndent(pm.installedMap, "", "  "); err == nil {
-		_ = os.WriteFile(pm.stateFile, data, 0644)
+	if err := pm.saveStateLocked(); err != nil {
+		log.Printf("[PluginManager] ERROR: failed to persist plugin state: %v", err)
 	}
-	if data, err := json.MarshalIndent(pm.disabledMap, "", "  "); err == nil {
-		_ = os.WriteFile(pm.disabledFile, data, 0644)
+}
+
+func (pm *PluginManager) saveStateLocked() error {
+	if err := os.MkdirAll(filepath.Dir(pm.stateFile), 0755); err != nil {
+		return err
 	}
+	if err := writeJSONFileAtomic(pm.stateFile, pm.installedMap); err != nil {
+		return err
+	}
+	if err := writeJSONFileAtomic(pm.disabledFile, pm.disabledMap); err != nil {
+		return err
+	}
+	return nil
+}
+
+// writeJSONFileAtomic marshals v and writes it to path via tmp+rename
+// with an fsync before the rename, so a crash mid-write leaves either
+// the old file or the new file, never a torn one.
+func writeJSONFileAtomic(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (pm *PluginManager) IsPluginEnabled(pluginID string) bool {
@@ -1837,6 +1956,17 @@ func hasPluginBinary(osFamily, bin string) bool {
 // the plugin uninstalled while verification fails. A plugin whose
 // manifest still carries SHA256_TODO_* placeholders can never
 // install: validation rejects non-hex digests outright.
+// The exec sites that re-verify (R5-A-M3): resolveK3sBinary,
+// resolveCoreK3sKubectl and resolveKubectlBinary verify the staged
+// k3s/kubectl against bundled.json + the manifest pin before
+// returning the path (runPluginKubectl inherits this through
+// resolveK3sBinary), resolveRosenpassBinary verifies the staged
+// rosenpass binary the same way, and runDoomSync execs through
+// CommandForPlugin. Residual, NOT fixed here: the systemd units'
+// ExecStart lines point straight at plugin-dir binaries, so systemd
+// itself execs without re-verification — a unit-level
+// ExecStartPre verification wrapper would be needed to close that,
+// and is a separate change.
 // ---------------------------------------------------------------------------
 
 var (
@@ -2043,11 +2173,15 @@ func (pm *PluginManager) validateBundledBinaries(def PluginDefinition) error {
 // installed file (relative to the plugin dir), the sha256 of the
 // bytes actually on disk after extraction, and the manifest entry it
 // came from. It is the record verifyBundledBinaries checks on use.
+// LinkTarget is set instead of SHA256 for generated symlinks (R5-A-L2):
+// a symlink has no bytes to hash, so verification checks that the
+// link still points at the recorded target.
 type bundledBinaryRecord struct {
-	Path   string `json:"path"`
-	SHA256 string `json:"sha256"`
-	Entry  string `json:"entry"`
-	Kind   string `json:"kind"`
+	Path       string `json:"path"`
+	SHA256     string `json:"sha256"`
+	Entry      string `json:"entry"`
+	Kind       string `json:"kind"`
+	LinkTarget string `json:"linkTarget,omitempty"`
 }
 
 type bundledBinariesFile struct {
@@ -2083,12 +2217,57 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// testDownloadVerifiedAllowLoopback is false in production and may
+// only be set inside unit tests: the engine tests serve download
+// fixtures from httptest (loopback), which the production client
+// correctly refuses (R5-B-L2).
+var testDownloadVerifiedAllowLoopback bool
+
+// newDownloadVerifiedClient builds the SSRF-hardened client for
+// downloadVerified: the hardening commit's safe transport
+// (engine/http_safe.go) with private addresses blocked, plus
+// redirect following (Go default: max 10, https-only targets) —
+// every in-repo download URL is a github.com/releases/download
+// link that 302-redirects to objects.githubusercontent.com, so the
+// verbatim newSafeHTTPClient (which refuses every redirect) would
+// break all plugin binary, headscale, and docs downloads. Every
+// hop is re-validated by the transport's DialContext (DNS + IP
+// blocklist), so a redirect to a blocked target still fails at
+// dial time.
+func newDownloadVerifiedClient(allowLoopback bool) (*http.Client, *http.Transport) {
+	tr := newSafeHTTPTransport(SafeHTTPClientOptions{
+		Timeout:       5 * time.Minute,
+		BlockPrivate:  true,
+		AllowLoopback: allowLoopback,
+	})
+	client := &http.Client{
+		Timeout:   5 * time.Minute,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("download: too many redirects")
+			}
+			if req.URL.Scheme != "https" {
+				return fmt.Errorf("download: redirect to non-https URL %s refused", req.URL.Redacted())
+			}
+			return nil
+		},
+	}
+	return client, tr
+}
+
 // downloadVerified fetches rawURL with a timeout, streams it to a
 // temp file under tmpDir while hashing, and fails closed unless the
 // bytes' sha256 equals wantSHA256. The temp file is returned on
 // success; the caller removes it. No shell curl: pure net/http.
+//
+// R5-B-L2: the fetch uses the SSRF-hardened transport
+// (newDownloadVerifiedClient above) instead of a plain http.Client,
+// so a redirecting or compromised upstream cannot steer the root
+// daemon at link-local / IMDS / loopback / private targets.
 func downloadVerified(rawURL, wantSHA256, tmpDir string) (string, error) {
-	client := &http.Client{Timeout: 5 * time.Minute}
+	client, tr := newDownloadVerifiedClient(testDownloadVerifiedAllowLoopback)
+	defer tr.CloseIdleConnections()
 	resp, err := client.Get(rawURL)
 	if err != nil {
 		return "", fmt.Errorf("download %s: %w", rawURL, err)
@@ -2211,6 +2390,38 @@ func archiveMemberMatches(member, want string) bool {
 	return false
 }
 
+// R5-A-L3: total decompression cap for archive extraction. The
+// download is capped at 1 GiB (downloadVerified) but extraction was
+// unbounded, so a highly compressed archive inside that cap could
+// expand to many times its size on disk. The cap matches the
+// download cap: 1 GiB of extracted bytes total per archive.
+const maxArchiveExtractBytes = 1 << 30
+
+// extractSizeLimiter counts bytes extracted from one archive across
+// all its members and fails the install once the total exceeds
+// maxArchiveExtractBytes (a decompression bomb).
+type extractSizeLimiter struct {
+	total int64
+}
+
+func (l *extractSizeLimiter) reader(r io.Reader) io.Reader {
+	return &extractCountingReader{r: r, limiter: l}
+}
+
+type extractCountingReader struct {
+	r       io.Reader
+	limiter *extractSizeLimiter
+}
+
+func (c *extractCountingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.limiter.total += int64(n)
+	if c.limiter.total > maxArchiveExtractBytes {
+		return n, fmt.Errorf("archive extraction exceeds %d bytes total; refusing to extract further (possible decompression bomb)", maxArchiveExtractBytes)
+	}
+	return n, err
+}
+
 // extractArchiveBinary extracts exactly one file — the declared
 // binary — from archivePath into <pluginDir>/bin/<name> and returns
 // its relative path. Only that file is written; every other member
@@ -2242,6 +2453,7 @@ func extractArchiveBinary(archivePath, format, want, name, pluginDir string) (st
 		format = "tar"
 	}
 	found := false
+	limiter := &extractSizeLimiter{}
 	switch format {
 	case "zip":
 		zr, err := zip.OpenReader(archivePath)
@@ -2266,7 +2478,7 @@ func extractArchiveBinary(archivePath, format, want, name, pluginDir string) (st
 			if err != nil {
 				return "", fmt.Errorf("extract archive: %w", err)
 			}
-			err = writeMember(rc)
+			err = writeMember(limiter.reader(rc))
 			rc.Close()
 			if err != nil {
 				return "", err
@@ -2312,7 +2524,7 @@ func extractArchiveBinary(archivePath, format, want, name, pluginDir string) (st
 			if found {
 				return "", fmt.Errorf("extract archive: multiple members match %q; refusing ambiguous archive", want)
 			}
-			if err := writeMember(tr); err != nil {
+			if err := writeMember(limiter.reader(tr)); err != nil {
 				return "", err
 			}
 			found = true
@@ -2405,6 +2617,7 @@ func extractArchiveTree(archivePath, format string, strip int, pluginDir string)
 	// file), or fail the install (a link/device, or a regular file
 	// the strip would drop). Returns false when the member is a
 	// directory that was skipped.
+	limiter := &extractSizeLimiter{}
 	placeMember := func(name string, isDir bool, isLink bool, mode os.FileMode, r io.Reader) error {
 		cleaned, ok := safeArchiveName(name)
 		if !ok {
@@ -2423,7 +2636,10 @@ func extractArchiveTree(archivePath, format string, strip int, pluginDir string)
 		if isDir {
 			return os.MkdirAll(filepath.Join(pluginDir, filepath.FromSlash(rel)), 0755)
 		}
-		return writeMember(rel, mode, r)
+		// R5-A-L3: total extracted bytes across all members are
+		// capped (see extractSizeLimiter); a zip/tar bomb fails
+		// the install instead of filling the disk.
+		return writeMember(rel, mode, limiter.reader(r))
 	}
 
 	switch format {
@@ -2533,6 +2749,79 @@ func recordInstalledFiles(pluginDir string, entry PluginBundledBinary, seen map[
 		*records = append(*records, bundledBinaryRecord{Path: rel, SHA256: sum, Entry: entry.Name, Kind: entry.Kind})
 		return nil
 	})
+}
+
+// recordGeneratedBundledFiles adds locally generated files to an
+// existing bundled.json so verifyBundledBinaries covers them (R5-A-L2).
+// Generated launchers (bin/emacs) are hashed like any regular file;
+// generated symlinks (vi/vim, kubectl/crictl/ctr, the emacs .pdmp
+// link) are recorded by link target — a symlink has no bytes to hash
+// and sha256File refuses to follow one. Callers invoke this right
+// after the post-install hook that created the files; a missing
+// bundled.json (nothing was bundled) is an error the caller decides
+// how to treat. Existing records for the same path are replaced, so
+// re-running a hook re-records instead of duplicating.
+func (pm *PluginManager) recordGeneratedBundledFiles(pluginID string, relPaths []string) error {
+	pluginDir, err := pm.pluginDir(pluginID)
+	if err != nil {
+		return err
+	}
+	recPath := bundledRecordPath(pluginDir)
+	data, err := os.ReadFile(recPath)
+	if err != nil {
+		return fmt.Errorf("plugin %q: bundled verification record %s is missing or unreadable: %w; cannot record generated files", pluginID, recPath, err)
+	}
+	var rec bundledBinariesFile
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return fmt.Errorf("plugin %q: bundled verification record is corrupt: %w", pluginID, err)
+	}
+	if rec.PluginID != pluginID {
+		return fmt.Errorf("plugin %q: bundled verification record pluginId %q does not match %q", pluginID, rec.PluginID, pluginID)
+	}
+	for _, rel := range relPaths {
+		rel = filepath.ToSlash(rel)
+		if rel == "" || filepath.IsAbs(rel) || strings.Contains(rel, "..") {
+			return fmt.Errorf("plugin %q: refusing to record unsafe generated path %q", pluginID, rel)
+		}
+		full := filepath.Join(pluginDir, filepath.FromSlash(rel))
+		info, err := os.Lstat(full)
+		if err != nil {
+			return fmt.Errorf("plugin %q: generated file %q is missing: %w", pluginID, rel, err)
+		}
+		var entry bundledBinaryRecord
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(full)
+			if err != nil {
+				return fmt.Errorf("plugin %q: generated symlink %q cannot be read: %w", pluginID, rel, err)
+			}
+			entry = bundledBinaryRecord{Path: rel, LinkTarget: target, Kind: "generated"}
+		} else if info.Mode().IsRegular() {
+			sum, err := sha256File(full)
+			if err != nil {
+				return fmt.Errorf("plugin %q: generated file %q cannot be hashed: %w", pluginID, rel, err)
+			}
+			entry = bundledBinaryRecord{Path: rel, SHA256: sum, Kind: "generated"}
+		} else {
+			return fmt.Errorf("plugin %q: generated file %q is neither a regular file nor a symlink", pluginID, rel)
+		}
+		replaced := false
+		for i := range rec.Files {
+			if rec.Files[i].Path == rel {
+				rec.Files[i] = entry
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			rec.Files = append(rec.Files, entry)
+		}
+	}
+	sort.Slice(rec.Files, func(i, j int) bool { return rec.Files[i].Path < rec.Files[j].Path })
+	out, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomicMode(recPath, out, 0644)
 }
 
 // installRawBinary places a verified raw download at
@@ -3059,6 +3348,28 @@ func (pm *PluginManager) verifyBundledBinaries(def PluginDefinition) error {
 			return fmt.Errorf("plugin %q: bundled verification record has unsafe path %q", def.ID, r.Path)
 		}
 		full := filepath.Join(pluginDir, filepath.FromSlash(r.Path))
+		if r.LinkTarget != "" {
+			// R5-A-L2: generated symlink — verify the link
+			// target, not a hash (a symlink has no bytes).
+			info, err := os.Lstat(full)
+			if err != nil {
+				return fmt.Errorf("plugin %q: bundled symlink %q is missing or unreadable: %w", def.ID, r.Path, err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				return fmt.Errorf("plugin %q: bundled file %q is no longer a symlink (expected link to %q)", def.ID, r.Path, r.LinkTarget)
+			}
+			target, err := os.Readlink(full)
+			if err != nil {
+				return fmt.Errorf("plugin %q: bundled symlink %q cannot be read: %w", def.ID, r.Path, err)
+			}
+			if target != r.LinkTarget {
+				return fmt.Errorf("plugin %q: bundled symlink %q points at %q, want %q; refusing to use tampered bundled binaries", def.ID, r.Path, target, r.LinkTarget)
+			}
+			if r.Entry != "" {
+				entriesPresent[r.Entry] = true
+			}
+			continue
+		}
 		sum, err := sha256File(full)
 		if err != nil {
 			return fmt.Errorf("plugin %q: bundled file %q is missing or unreadable: %w", def.ID, r.Path, err)
@@ -3097,6 +3408,97 @@ func (pm *PluginManager) verifyBundledBinaries(def PluginDefinition) error {
 			rel, _ := filepath.Rel(pluginDir, expected)
 			return fmt.Errorf("plugin %q: expected bundled binary %q is missing or not executable", def.ID, filepath.ToSlash(rel))
 		}
+	}
+	return nil
+}
+
+// errBundledRecordMissing marks a plugin dir with no bundled.json at
+// all. Callers treat a staged binary with no record as unverified and
+// refuse it — a deleted record must never silently downgrade a
+// bundled binary to trust-on-sight.
+var errBundledRecordMissing = errors.New("bundled verification record missing")
+
+// verifyBundledBinaryFile verifies ONE on-disk bundled binary against
+// the plugin's bundled.json and the manifest pin (R5-A-M3). It is the
+// per-binary form of verifyBundledBinaries, for exec sites that hold
+// a single binary path rather than a PluginManager: the k3s/kubectl/
+// rosenpass resolvers call it before returning a staged binary, so a
+// tampered binary or a missing/corrupt record refuses the staged
+// copy outright. Only "binary"-kind entries (and symlinks onto one,
+// e.g. kubectl -> k3s) are verifiable this way: an archive entry's
+// on-disk bytes are the extracted binary, not the pinned tarball, so
+// archive entries must go through verifyBundledBinaries.
+func verifyBundledBinaryFile(pluginDir, pluginID, entryName, relPath string) error {
+	def, ok := lookupPluginDefinition(pluginID)
+	if !ok {
+		return fmt.Errorf("unknown plugin ID %q", pluginID)
+	}
+	wantPin := ""
+	for _, b := range def.Binaries {
+		if b.Name == entryName {
+			wantPin = strings.ToLower(strings.TrimSpace(b.SHA256))
+			break
+		}
+	}
+	if wantPin == "" {
+		return fmt.Errorf("plugin %q: no manifest pin for bundled entry %q", pluginID, entryName)
+	}
+	data, err := os.ReadFile(bundledRecordPath(pluginDir))
+	if err != nil {
+		return fmt.Errorf("plugin %q: %w: %v", pluginID, errBundledRecordMissing, err)
+	}
+	var rec bundledBinariesFile
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return fmt.Errorf("plugin %q: bundled verification record is corrupt: %w", pluginID, err)
+	}
+	if rec.PluginID != pluginID {
+		return fmt.Errorf("plugin %q: bundled verification record pluginId %q does not match %q", pluginID, rec.PluginID, pluginID)
+	}
+	srcPin, hasSrc := rec.Sources[entryName]
+	if !hasSrc || !strings.EqualFold(strings.TrimSpace(srcPin), wantPin) {
+		return fmt.Errorf("plugin %q: bundled verification record source pin mismatch for %q (got %q, want %q); refusing stale or unpinned bundled binary", pluginID, entryName, srcPin, wantPin)
+	}
+	relSlash := filepath.ToSlash(relPath)
+	var found *bundledBinaryRecord
+	for i := range rec.Files {
+		if rec.Files[i].Path == relSlash {
+			found = &rec.Files[i]
+			break
+		}
+	}
+	if found == nil {
+		return fmt.Errorf("plugin %q: bundled file %q is not recorded in bundled.json; refusing to use unrecorded bundled binary", pluginID, relSlash)
+	}
+	targetPath := filepath.Join(pluginDir, filepath.FromSlash(relSlash))
+	if found.LinkTarget != "" {
+		// A generated symlink: the link itself must still point
+		// at the recorded target, then the target's bytes are
+		// hashed against the pin.
+		info, err := os.Lstat(targetPath)
+		if err != nil {
+			return fmt.Errorf("plugin %q: bundled symlink %q is missing: %w", pluginID, relSlash, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("plugin %q: bundled file %q is no longer a symlink (expected link to %q)", pluginID, relSlash, found.LinkTarget)
+		}
+		actual, err := os.Readlink(targetPath)
+		if err != nil {
+			return fmt.Errorf("plugin %q: bundled symlink %q cannot be read: %w", pluginID, relSlash, err)
+		}
+		if actual != found.LinkTarget {
+			return fmt.Errorf("plugin %q: bundled symlink %q points at %q, want %q", pluginID, relSlash, actual, found.LinkTarget)
+		}
+		targetPath = filepath.Join(filepath.Dir(targetPath), filepath.FromSlash(found.LinkTarget))
+	}
+	sum, err := sha256File(targetPath)
+	if err != nil {
+		return fmt.Errorf("plugin %q: bundled binary %q is missing or unreadable: %w", pluginID, relSlash, err)
+	}
+	if sum != wantPin {
+		return fmt.Errorf("plugin %q: bundled binary %q sha256 mismatch: got %s, want %s; refusing to use tampered bundled binary", pluginID, relSlash, sum, wantPin)
+	}
+	if found.SHA256 != "" && !strings.EqualFold(found.SHA256, sum) {
+		return fmt.Errorf("plugin %q: bundled binary %q sha256 %s does not match its bundled.json record %s", pluginID, relSlash, sum, found.SHA256)
 	}
 	return nil
 }
@@ -3428,6 +3830,22 @@ func (pm *PluginManager) EnablePlugin(pluginID string) PluginActionResponse {
 			}
 		}
 	}
+	// R5-A-M4: core roles own their units too. Enabling core-k3s
+	// must actually start k3s.service — the reverse of the disable
+	// path below — or the enable/disable round-trip leaves the
+	// cluster stopped while the role reports enabled.
+	if def, ok := findPluginDefinition(pluginID); ok && strings.HasPrefix(pluginID, "core-") && len(def.SystemdUnits) > 0 {
+		if err := enablePluginUnits(def); err != nil {
+			pm.mu.Lock()
+			pm.disabledMap[pluginID] = true
+			pm.saveState()
+			pm.mu.Unlock()
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to enable plugin %s: %v", pluginID, err),
+			}
+		}
+	}
 
 	pm.mu.Lock()
 	delete(pm.disabledMap, pluginID)
@@ -3442,6 +3860,39 @@ func (pm *PluginManager) EnablePlugin(pluginID string) PluginActionResponse {
 		log.Printf("[PluginManager] Warning: failed to sync shell PATH for plugin %s: %v", pluginID, err)
 	}
 	return resp
+}
+
+// undeployK3sManifest deletes the resources described by a manifest
+// file from the cluster (kubectl delete -f) and then removes the file
+// from the k3s server manifests dir (R5-A-M5). Removing the file
+// alone does NOT undeploy: k3s auto-applies manifests placed in that
+// dir but never removes resources when the file disappears, so the
+// old code left NetBox/LibreNMS serving after a "successful" disable.
+// When no k3s/kubectl binary resolves anywhere, there is no cluster
+// to delete from, so the file removal alone suffices. When the
+// cluster is reachable and the delete fails, the error is returned
+// and the file is left in place so the disable can be retried —
+// reporting success while the workload keeps serving would be the
+// old bug.
+func undeployK3sManifest(filename string) error {
+	path := filepath.Join(k3sServerManifestDir, filename)
+	if _, err := os.Lstat(path); err != nil {
+		return nil // nothing staged, nothing deployed from it
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := runPluginKubectl(ctx, nil, "delete", "-f", path, "--ignore-not-found=true")
+	if err != nil {
+		if len(out) == 0 && strings.Contains(err.Error(), "executable file not found in $PATH") {
+			log.Printf("[PluginManager] No k3s/kubectl binary resolves; removing staged manifest %s without a cluster delete (no cluster to undeploy from)", path)
+			return removeFileIfExists(path)
+		}
+		return fmt.Errorf("kubectl delete -f %s failed: %w (output: %s)", path, err, strings.TrimSpace(string(out)))
+	}
+	if err := removeFileIfExists(path); err != nil {
+		return fmt.Errorf("failed to remove staged manifest %s after kubectl delete: %w", path, err)
+	}
+	return nil
 }
 
 func (pm *PluginManager) DisablePlugin(pluginID string) PluginActionResponse {
@@ -3484,6 +3935,21 @@ func (pm *PluginManager) DisablePlugin(pluginID string) PluginActionResponse {
 			}
 		}
 	}
+	// R5-A-M4: core roles are not extension plugins, so the block
+	// above never runs for them — disabling core-k3s used to only
+	// flip disabledMap while k3s kept running (paper-only disable).
+	// A core role's units are stopped for real here, failing closed
+	// like the extension path. (The dependency guard above already
+	// refuses this while VOW/netbox/librenms/core-vigilante are
+	// enabled, so stopping the unit cannot strand a dependent.)
+	if def, ok := findPluginDefinition(pluginID); ok && strings.HasPrefix(pluginID, "core-") && len(def.SystemdUnits) > 0 {
+		if err := disablePluginUnits(def); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to disable plugin %s: %v", pluginID, err),
+			}
+		}
+	}
 
 	// R4-A-M4: disabling the harvester plugin stops the harvester —
 	// the toggle must actually stop collection, not just flip state.
@@ -3496,13 +3962,39 @@ func (pm *PluginManager) DisablePlugin(pluginID string) PluginActionResponse {
 		}
 	}
 	if pluginID == "netbox" {
-		_ = removeFileIfExists(filepath.Join(k3sServerManifestDir, "axonwall-netbox.yaml"))
+		// R5-A-M5: kubectl delete first, then remove the staged
+		// file — deleting the file alone leaves NetBox serving.
+		// A delete failure fails the disable honestly.
+		if err := undeployK3sManifest("axonwall-netbox.yaml"); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to disable plugin %s: %v", pluginID, err),
+			}
+		}
 	}
 	if pluginID == "librenms" {
-		_ = removeFileIfExists(filepath.Join(k3sServerManifestDir, "axonwall-librenms.yaml"))
+		if err := undeployK3sManifest("axonwall-librenms.yaml"); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to disable plugin %s: %v", pluginID, err),
+			}
+		}
 	}
 	if pluginID == "topology-studio" {
-		_ = removeFileIfExists("/etc/lldpd.d/axonwall.conf")
+		// R5-A-M5: stop lldpd through the TopologyManager (or
+		// directly when none is wired) — deleting the config file
+		// alone leaves lldpd advertising with its in-memory config.
+		if tm := pm.topologyManager(); tm != nil {
+			if err := tm.DisableLLDP(); err != nil {
+				return PluginActionResponse{
+					Success: false,
+					Message: fmt.Sprintf("Failed to disable plugin %s: %v", pluginID, err),
+				}
+			}
+		} else {
+			_ = removeFileIfExists("/etc/lldpd.d/axonwall.conf")
+			log.Printf("[PluginManager] Warning: disabling topology-studio without a wired TopologyManager; removed lldpd config but could not stop lldpd — wire SetTopologyManager to stop it")
+		}
 	}
 	if pluginID == "netflow-collector" {
 		if err := pm.setNetFlowEnabled(false); err != nil {
@@ -3584,8 +4076,29 @@ func findExtensionPluginDefinition(pluginID string) (PluginDefinition, bool) {
 // (and the UI toggle reported success while the service kept running
 // or never started). A daemon-reload runs first so units written by
 // ReconfigurePlugin are visible to systemd.
+//
+// R5-A-L7: on a host without systemctl the old code returned nil —
+// enable reported success while no unit was ever started. There is
+// now an OpenRC equivalent (rc-service, via engineRunServiceAction /
+// isSystemdServiceActive, which already handle both inits), and when
+// neither init is available the enable FAILS with a message naming
+// the units that were not started, instead of claiming success.
 func enablePluginUnits(def PluginDefinition) error {
+	if len(def.SystemdUnits) == 0 {
+		return nil
+	}
 	if !systemctlAvailable() {
+		if _, err := exec.LookPath("rc-service"); err != nil {
+			return fmt.Errorf("cannot start units %s: neither systemctl nor rc-service is available on this host; the plugin was not enabled", strings.Join(def.SystemdUnits, ", "))
+		}
+		for _, unit := range def.SystemdUnits {
+			if out, err := engineRunServiceAction("restart", unit); err != nil {
+				return fmt.Errorf("failed to start unit %s via OpenRC: %w (output: %s)", unit, err, strings.TrimSpace(string(out)))
+			}
+			if !isSystemdServiceActive(unit) {
+				return fmt.Errorf("unit %s is not active after OpenRC start", unit)
+			}
+		}
 		return nil
 	}
 	_ = exec.Command("systemctl", "--no-ask-password", "daemon-reload").Run()
@@ -3605,9 +4118,34 @@ func enablePluginUnits(def PluginDefinition) error {
 // for a unit that is not loaded is tolerated — what matters is that the
 // service is actually stopped; a unit still active after the disable
 // attempt is a failure.
+//
+// R5-A-L7: same OpenRC equivalent and same honest failure as
+// enablePluginUnits — without systemctl the old code returned nil
+// and disable reported success while the service kept running.
 func disablePluginUnits(def PluginDefinition) error {
-	if !systemctlAvailable() {
+	if len(def.SystemdUnits) == 0 {
 		return nil
+	}
+	if !systemctlAvailable() {
+		if _, err := exec.LookPath("rc-service"); err != nil {
+			return fmt.Errorf("cannot stop units %s: neither systemctl nor rc-service is available on this host; the plugin was not disabled", strings.Join(def.SystemdUnits, ", "))
+		}
+		var errs []error
+		for _, unit := range def.SystemdUnits {
+			if out, err := engineRunServiceAction("stop", unit); err != nil {
+				// A stop error for a unit that is not running is
+				// tolerated — what matters is that it is not
+				// active afterwards.
+				if isSystemdServiceActive(unit) {
+					errs = append(errs, fmt.Errorf("failed to stop unit %s via OpenRC: %w (output: %s)", unit, err, strings.TrimSpace(string(out))))
+				}
+				continue
+			}
+			if isSystemdServiceActive(unit) {
+				errs = append(errs, fmt.Errorf("unit %s is still active after OpenRC stop", unit))
+			}
+		}
+		return errors.Join(errs...)
 	}
 	var errs []error
 	for _, unit := range def.SystemdUnits {
@@ -3876,19 +4414,26 @@ func verifyAndCollectOfflinePackages(cacheDir, osFamily string, pkgs []string) (
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, false, fmt.Errorf("failed reading offline cache manifest %s: %w", manifestPath, err)
 	} else {
-		entries, err := os.ReadDir(osDir)
-		if err != nil {
+		// R5-A-H1: a cache directory holding package archives but no
+		// manifest.json must FAIL CLOSED. The old code fell through
+		// to a directory scan that collected every *.deb/*.apk with
+		// no hash, no signature, no error, and installOSPackages
+		// then logged them as "verified". An absent manifest now
+		// refuses the offline install outright (the caller falls
+		// back to the online package install only when the cache
+		// directory holds no archives at all — i.e. there is no
+		// cache to trust). Generate a manifest with
+		// packaging/generate-plugin-cache-manifest.sh.
+		entries, readErr := os.ReadDir(osDir)
+		if readErr != nil {
 			return nil, false, nil
 		}
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ext) {
-				continue
-			}
-			fullPath := filepath.Join(osDir, e.Name())
-			if fi, statErr := os.Lstat(fullPath); statErr == nil && fi.Mode().IsRegular() {
-				verifiedEntries = append(verifiedEntries, offlineCacheManifestFile{Filename: e.Name()})
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ext) {
+				return nil, false, fmt.Errorf("offline plugin cache %s holds package archives but no manifest.json; refusing to install unverified packages (generate manifest.json with packaging/generate-plugin-cache-manifest.sh)", osDir)
 			}
 		}
+		return nil, false, nil
 	}
 
 	if len(verifiedEntries) == 0 {
@@ -3947,7 +4492,24 @@ func verifyAndCollectOfflinePackages(cacheDir, osFamily string, pkgs []string) (
 	return resolvedPaths, true, nil
 }
 
-func (pm *PluginManager) installOSPackages(pkgs []string, output *strings.Builder) error {
+// optionalPackageBinaries maps an optional OS package to the binary
+// it provides, so a failed optional install can be checked against
+// the plugin's RequiredBinaries (R5-A-L12). kubectl is the live
+// case: it is optional in pluginOptionalPackages yet listed in
+// vigilant-octo-waffle's RequiredBinaries, so a failed kubectl
+// install used to succeed silently while the plugin's required
+// binary was missing.
+var optionalPackageBinaries = map[string]string{
+	"kubectl":      "kubectl",
+	"python3-drgn": "drgn",
+	"bpftrace":     "bpftrace",
+	"linux-perf":   "perf",
+	"bpftool":      "bpftool",
+	"perf":         "perf",
+	"starship":     "starship",
+}
+
+func (pm *PluginManager) installOSPackages(pkgs []string, output *strings.Builder, requiredBinaries []string) error {
 	if len(pkgs) == 0 {
 		return nil
 	}
@@ -4040,6 +4602,19 @@ func (pm *PluginManager) installOSPackages(pkgs []string, output *strings.Builde
 
 	for _, optPkg := range optionalPkgs {
 		if out, err := runInstall([]string{optPkg}); err != nil {
+			// R5-A-L12: an optional package that backs a
+			// RequiredBinary is not optional for this plugin —
+			// a failed install with the binary still missing
+			// fails the install instead of succeeding silently
+			// while a required binary is absent. (If the binary
+			// already resolves on PATH from another source, the
+			// failed package install is harmless and stays a
+			// note, as before.)
+			if bin, ok := optionalPackageBinaries[optPkg]; ok && slices.Contains(requiredBinaries, bin) {
+				if _, lookErr := exec.LookPath(bin); lookErr != nil {
+					return fmt.Errorf("optional package %s failed to install and required binary %s is not available on PATH: %v (%s)", optPkg, bin, err, string(out))
+				}
+			}
 			log.Printf("[PluginManager] Note: optional package %s not installed via repo: %v (%s)", optPkg, err, string(out))
 		} else if output != nil {
 			output.WriteString(string(out))
@@ -4105,8 +4680,39 @@ ExecStart=/var/lib/axonwall/core-k3s/bin/k3s server --prefer-bundled-bin
 	return nil
 }
 
+// verifyHeadscaleBinary hashes the headscale binary at path (following
+// symlinks — a system PATH copy may be a link) and compares it to the
+// pinned SHA-256 (R5-A-L6). A mismatch fails closed: the binary must
+// be replaced by a verified reinstall, never trusted as-is.
+func verifyHeadscaleBinary(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("cannot open existing headscale binary %s for verification: %w", path, err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return fmt.Errorf("cannot hash existing headscale binary %s: %w", path, err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != headscalePinnedSHA256 {
+		return fmt.Errorf("existing headscale binary at %s does not match pinned sha256 (got %s, want %s); refusing to use an unverified headscale binary", path, got, headscalePinnedSHA256)
+	}
+	return nil
+}
+
 func ensureHeadscaleInstalled(osFamily string, output *strings.Builder) error {
-	if _, err := exec.LookPath("headscale"); err != nil {
+	// R5-A-L6: a headscale binary that already resolves on PATH is
+	// re-verified against the pinned SHA on every install/re-enable,
+	// not just trusted on first sight. A replaced or stale binary
+	// fails closed instead of being trusted forever.
+	if existing, err := exec.LookPath("headscale"); err == nil {
+		if err := verifyHeadscaleBinary(existing); err != nil {
+			return err
+		}
+		if output != nil {
+			output.WriteString("[+] Existing headscale binary at " + existing + " verified against pinned sha256\n")
+		}
+	} else {
 		tmpDir, err := os.MkdirTemp("", "axonwall-headscale-*")
 		if err != nil {
 			return err
@@ -4490,8 +5096,21 @@ func parseOpenPGPPublicKeyFingerprints(data []byte) ([]string, error) {
 }
 
 func verifyTailscaleKeyring(data []byte, pinnedFingerprint string, pinnedSHA256s []string) error {
+	if strings.TrimSpace(pinnedFingerprint) == "" {
+		pinnedFingerprint = tailscaleArchiveKeyFingerprintV4
+	}
+	return verifyOpenPGPKeyring(data, pinnedFingerprint, pinnedSHA256s, "Tailscale")
+}
+
+// verifyOpenPGPKeyring checks downloaded keyring bytes against a
+// pinned GPG fingerprint (required) and an optional SHA-256 allowlist
+// of the keyring bytes. Every key packet in the keyring must match
+// the pinned fingerprint, so an appended rogue key fails the check
+// instead of silently joining the trust root. label names the keyring
+// in error messages (e.g. "Tailscale", "ntop").
+func verifyOpenPGPKeyring(data []byte, pinnedFingerprint string, pinnedSHA256s []string, label string) error {
 	if len(data) == 0 || len(data) > 1<<20 {
-		return fmt.Errorf("invalid Tailscale keyring payload size (%d bytes)", len(data))
+		return fmt.Errorf("invalid %s keyring payload size (%d bytes)", label, len(data))
 	}
 	if len(pinnedSHA256s) > 0 {
 		sum := sha256.Sum256(data)
@@ -4504,20 +5123,20 @@ func verifyTailscaleKeyring(data []byte, pinnedFingerprint string, pinnedSHA256s
 			}
 		}
 		if !matched {
-			return fmt.Errorf("Tailscale keyring SHA-256 mismatch (got %s)", gotHex)
+			return fmt.Errorf("%s keyring SHA-256 mismatch (got %s)", label, gotHex)
 		}
 	}
 	wantFP := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(pinnedFingerprint), " ", ""))
 	if wantFP == "" {
-		wantFP = tailscaleArchiveKeyFingerprintV4
+		return fmt.Errorf("%s keyring has no pinned GPG fingerprint configured; refusing to trust an unpinned key", label)
 	}
 	fps, err := parseOpenPGPPublicKeyFingerprints(data)
 	if err != nil {
-		return fmt.Errorf("invalid Tailscale OpenPGP keyring: %w", err)
+		return fmt.Errorf("invalid %s OpenPGP keyring: %w", label, err)
 	}
 	for _, fp := range fps {
 		if fp != wantFP {
-			return fmt.Errorf("Tailscale keyring GPG fingerprint mismatch: got %s, expected %s", fp, wantFP)
+			return fmt.Errorf("%s keyring GPG fingerprint mismatch: got %s, expected %s", label, fp, wantFP)
 		}
 	}
 	return nil
@@ -4638,7 +5257,71 @@ func prepareTailscaleAptRepoWithOptions(opts tailscaleRepoOptions) error {
 	return nil
 }
 
+const (
+	// ntop GPG signing key (R5-A-M6): pinned exactly like the
+	// Tailscale flow above. Fingerprint of the primary key in
+	// https://packages.ntop.org/apt/ntop.key, verified by fetching
+	// the key on 2026-11-28 (rsa4096, created 2022-07-25, uid "Luca
+	// Deri <deri@ntop.org>"):
+	//   8E07 231F 0575 7F56 FECE 3977 3D84 C955 924F 7599
+	// ntopArchiveKeySHA256 is the sha256 of the dearmored keyring
+	// bytes as served that day (dearmor is a deterministic base64
+	// decode, so a re-armored copy of the same key still matches).
+	// A key rotation by ntop fails this check loudly — that is the
+	// point: the pin must be updated deliberately, never silently.
+	ntopArchiveKeyURL         = "https://packages.ntop.org/apt/ntop.key"
+	ntopArchiveKeyFingerprint = "8E07231F05757F56FECE39773D84C955924F7599"
+	ntopArchiveKeySHA256      = "beb94cc505029f22825404d22a7a28f74610dbebd8844cc3354d4caa26b46058"
+	ntopKeyringPath           = "/usr/share/keyrings/ntop-archive-keyring.gpg"
+	ntopSourcesListPath       = "/etc/apt/sources.list.d/ntop.list"
+)
+
+type ntopRepoOptions struct {
+	osReleasePath     string
+	keyURL            string
+	keyringPath       string
+	listPath          string
+	pinnedFingerprint string
+	pinnedSHA256s     []string
+	httpClient        *http.Client
+	skipAptUpdate     bool
+	skipPrereqs       bool
+}
+
 func prepareNtopAptRepo() error {
+	return prepareNtopAptRepoWithOptions(ntopRepoOptions{})
+}
+
+func prepareNtopAptRepoWithOptions(opts ntopRepoOptions) error {
+	if opts.osReleasePath == "" {
+		opts.osReleasePath = "/etc/os-release"
+	}
+	if opts.keyURL == "" {
+		opts.keyURL = ntopArchiveKeyURL
+	}
+	if opts.keyringPath == "" {
+		opts.keyringPath = ntopKeyringPath
+	}
+	if opts.listPath == "" {
+		opts.listPath = ntopSourcesListPath
+	}
+	if opts.pinnedFingerprint == "" {
+		opts.pinnedFingerprint = ntopArchiveKeyFingerprint
+	}
+	if len(opts.pinnedSHA256s) == 0 {
+		opts.pinnedSHA256s = []string{ntopArchiveKeySHA256}
+	}
+
+	// R5-A-M6: use the validated codename helper instead of
+	// hardcoding "trixie" — a non-trixie host got a 404ing repo.
+	codename, err := readValidatedDebianCodename(opts.osReleasePath)
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(strings.ToLower(opts.keyURL), "https://") {
+		return fmt.Errorf("ntop key URL must use https://")
+	}
+
 	tmpDir, err := os.MkdirTemp("", "axonwall-ntop-*")
 	if err != nil {
 		return err
@@ -4647,13 +5330,24 @@ func prepareNtopAptRepo() error {
 	if err := os.Chmod(tmpDir, 0700); err != nil {
 		return err
 	}
-	prereqCmd := exec.Command("apt-get", "install", "-y", "--no-install-recommends", "-o", "Dpkg::Options::=--force-unsafe-io", "gnupg", "ca-certificates")
-	prereqCmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	if out, err := prereqCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("install gnupg/ca-certificates failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	if !opts.skipPrereqs {
+		prereqCmd := exec.Command("apt-get", "install", "-y", "--no-install-recommends", "-o", "Dpkg::Options::=--force-unsafe-io", "gnupg", "ca-certificates")
+		prereqCmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+		if out, err := prereqCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("install gnupg/ca-certificates failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get("https://packages.ntop.org/apt/ntop.key")
+
+	client := opts.httpClient
+	if client == nil {
+		var tr *http.Transport
+		client, tr = newSafeHTTPClient(SafeHTTPClientOptions{
+			Timeout:      30 * time.Second,
+			BlockPrivate: true,
+		})
+		defer tr.CloseIdleConnections()
+	}
+	resp, err := client.Get(opts.keyURL)
 	if err != nil {
 		return fmt.Errorf("download ntop GPG key: %w", err)
 	}
@@ -4674,10 +5368,6 @@ func prepareNtopAptRepo() error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := os.MkdirAll("/usr/share/keyrings", 0755); err != nil {
-		return err
-	}
-	keyringPath := "/usr/share/keyrings/ntop-archive-keyring.gpg"
 	stagedKeyring := filepath.Join(tmpDir, "ntop-archive-keyring.gpg")
 	if out, err := exec.Command("gpg", "--dearmor", "--batch", "--yes", "-o", stagedKeyring, keyPath).CombinedOutput(); err != nil {
 		return fmt.Errorf("dearmor ntop GPG key failed: %w (%s)", err, strings.TrimSpace(string(out)))
@@ -4686,18 +5376,28 @@ func prepareNtopAptRepo() error {
 	if err != nil || len(keyringBytes) == 0 {
 		return fmt.Errorf("dearmored ntop keyring is empty or unreadable: %v", err)
 	}
-	if err := os.WriteFile(keyringPath, keyringBytes, 0644); err != nil {
+	// R5-A-M6: verify the dearmored keyring against the pinned
+	// fingerprint (and the pinned SHA-256 allowlist) BEFORE it
+	// becomes an apt trust root — the old code trusted the key on
+	// TLS alone, so a TLS MITM or a compromise of packages.ntop.org
+	// could install an attacker's signing key.
+	if err := verifyOpenPGPKeyring(keyringBytes, opts.pinnedFingerprint, opts.pinnedSHA256s, "ntop"); err != nil {
 		return err
 	}
-	repoList := fmt.Sprintf("deb [signed-by=%s] https://packages.ntop.org/apt-stable/trixie/ x64/\ndeb [signed-by=%s] https://packages.ntop.org/apt-stable/trixie/ all/\n", keyringPath, keyringPath)
-	if err := os.WriteFile("/etc/apt/sources.list.d/ntop.list", []byte(repoList), 0644); err != nil {
-		return err
+	if err := writeFileAtomicMode(opts.keyringPath, keyringBytes, 0644); err != nil {
+		return fmt.Errorf("write ntop keyring: %w", err)
 	}
-	updCmd := exec.Command("apt-get", "update")
-	updCmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-	if out, err := updCmd.CombinedOutput(); err != nil {
-		_ = os.Remove("/etc/apt/sources.list.d/ntop.list")
-		return fmt.Errorf("apt-get update for ntop repo failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	repoList := fmt.Sprintf("deb [signed-by=%s] https://packages.ntop.org/apt-stable/%s/ x64/\ndeb [signed-by=%s] https://packages.ntop.org/apt-stable/%s/ all/\n", opts.keyringPath, codename, opts.keyringPath, codename)
+	if err := writeFileAtomicMode(opts.listPath, []byte(repoList), 0644); err != nil {
+		return fmt.Errorf("write ntop apt source list: %w", err)
+	}
+	if !opts.skipAptUpdate {
+		updCmd := exec.Command("apt-get", "update")
+		updCmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+		if out, err := updCmd.CombinedOutput(); err != nil {
+			_ = os.Remove(opts.listPath)
+			return fmt.Errorf("apt-get update for ntop repo failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
 	}
 	return nil
 }
@@ -4724,7 +5424,7 @@ func (pm *PluginManager) InstallPlugin(pluginID string) PluginActionResponse {
 			missing := missingPackagesForOS(pm.osFamily, coreRoleOSPackages(pm.osFamily, pluginID))
 			if len(missing) > 0 {
 				pm.actionMu.Lock()
-				err := pm.installOSPackages(missing, &pkgOut)
+				err := pm.installOSPackages(missing, &pkgOut, nil)
 				pm.actionMu.Unlock()
 				if err != nil {
 					return PluginActionResponse{
@@ -4803,7 +5503,7 @@ func (pm *PluginManager) InstallPlugin(pluginID string) PluginActionResponse {
 		}
 	}
 
-	if err := pm.installOSPackages(pkgs, &output); err != nil {
+	if err := pm.installOSPackages(pkgs, &output, target.RequiredBinaries); err != nil {
 		return PluginActionResponse{
 			Success: false,
 			Message: err.Error(),
@@ -4859,6 +5559,13 @@ func (pm *PluginManager) InstallPlugin(pluginID string) PluginActionResponse {
 			return failEmacsInstall(err)
 		}
 		if err := pm.provisionEmacsPluginFiles(); err != nil {
+			return failEmacsInstall(err)
+		}
+		// R5-A-L2: the generated bin/emacs launcher and the .pdmp
+		// symlink are part of the installed tree — record them in
+		// bundled.json so verification hashes/checks them instead
+		// of only checking that bin/emacs exists.
+		if err := pm.recordGeneratedBundledFiles(pluginID, []string{"bin/emacs", filepath.Join("usr", "bin", "emacs-nox.pdmp")}); err != nil {
 			return failEmacsInstall(err)
 		}
 	}
@@ -4943,13 +5650,31 @@ func (pm *PluginManager) InstallPlugin(pluginID string) PluginActionResponse {
 			if err := pm.ensureWorkstationNvimSymlinks(); err != nil {
 				return failWorkstationNvimInstall(err)
 			}
+			// R5-A-L2: record the generated vi/vim symlinks in
+			// bundled.json so verification checks their targets.
+			if err := pm.recordGeneratedBundledFiles(pluginID, []string{filepath.Join("bin", "vi"), filepath.Join("bin", "vim")}); err != nil {
+				return failWorkstationNvimInstall(err)
+			}
 		}
 		_ = os.Remove("/etc/axonwall/workstation.disabled")
 		pm.mu.Lock()
 		delete(pm.disabledMap, pluginID)
 		pm.mu.Unlock()
+		// R5-A-L8: fail closed like EnablePlugin does on the same
+		// call — the old code only logged the provisioning error
+		// and reported a successful install with broken shell
+		// configs. On failure the plugin is recorded disabled,
+		// like the harvester/netflow install failure paths.
 		if err := pm.provisionWorkstationConfigs(); err != nil {
-			log.Printf("[PluginManager] Warning provisioning workstation configs: %v", err)
+			pm.mu.Lock()
+			pm.disabledMap[pluginID] = true
+			pm.saveState()
+			pm.mu.Unlock()
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to provision workstation shell environment for plugin %s: %v", pluginID, err),
+				Output:  output.String(),
+			}
 		}
 		// On Debian/Alpine, keep /etc/shells and SSSD cache in sync with real zsh presence
 		if pm.osFamily == "alpine" {
@@ -4980,8 +5705,21 @@ func (pm *PluginManager) InstallPlugin(pluginID string) PluginActionResponse {
 		// into <plugindir>/bin/) — the old unverified
 		// `curl | tar` into /usr/local/bin is deleted. Only the
 		// keypair/unit provisioning remains here.
-		if err := ProvisionRosenpassEnvironment(DefaultRosenpassDir); err != nil {
-			log.Printf("[PluginManager] Warning provisioning Rosenpass PQ keys: %v", err)
+		// R5-A-L8: fail closed like ReconfigurePlugin does on the
+		// same call (including its errNoSupportedInit carve-out
+		// for hosts with no supported init) — the old code only
+		// logged the error and reported a successful install with
+		// missing PQ keys/unit.
+		if err := ProvisionRosenpassEnvironment(DefaultRosenpassDir); err != nil && (!errors.Is(err, errNoSupportedInit) || systemctlAvailable()) {
+			pm.mu.Lock()
+			pm.disabledMap[pluginID] = true
+			pm.saveState()
+			pm.mu.Unlock()
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to provision Rosenpass environment for plugin %s: %v", pluginID, err),
+				Output:  output.String(),
+			}
 		}
 	}
 	if pluginID == "vigilant-octo-waffle" {
@@ -5044,8 +5782,14 @@ func (pm *PluginManager) InstallPlugin(pluginID string) PluginActionResponse {
 	pm.saveState()
 	pm.mu.Unlock()
 
-	// Ensure LDAP integration is provisioned if declared by the plugin
-	go pm.ensurePluginLDAP(pluginID)
+	// Ensure LDAP integration is provisioned if declared by the plugin.
+	// R5-A-L11: this was fire-and-forget (`go pm.ensurePluginLDAP`),
+	// so a failed LDAP provisioning was invisible and the install
+	// reported full success with no groups/roles in directory-ldap.
+	// It now runs synchronously and its error is reported in the
+	// install response below (the plugin itself is installed; only
+	// its LDAP integration failed — the message says so).
+	ldapErr := pm.ensurePluginLDAP(pluginID)
 
 	// Shell PATH (soft-fail): the bundled dirs exist now and the plugin
 	// is recorded installed, so interactive shells can use its binaries.
@@ -5055,6 +5799,17 @@ func (pm *PluginManager) InstallPlugin(pluginID string) PluginActionResponse {
 		}
 	} else if err := SyncPluginShellPaths(pm, pluginID); err != nil {
 		log.Printf("[PluginManager] Warning: failed to sync shell PATH for plugin %s: %v", pluginID, err)
+	}
+
+	// R5-A-L11: do not claim a fully successful install when the
+	// LDAP integration failed — the plugin is installed, but its
+	// directory groups/roles are not configured.
+	if ldapErr != nil {
+		return PluginActionResponse{
+			Success: false,
+			Message: fmt.Sprintf("Plugin %s installed, but LDAP integration provisioning failed: %v — fix directory-ldap and re-run reconfigure", pluginID, ldapErr),
+			Output:  output.String(),
+		}
 	}
 
 	return PluginActionResponse{
@@ -5137,6 +5892,18 @@ func (pm *PluginManager) UninstallPlugin(pluginID string) PluginActionResponse {
 		}
 	}
 	if strings.HasPrefix(pluginID, "core-") {
+		// R5-A-M4: uninstalling a core role must actually stop its
+		// units, like the extension path below — the old code only
+		// marked the role disabled and removed the shell snippet
+		// while the service kept running.
+		if def, ok := findPluginDefinition(pluginID); ok && len(def.SystemdUnits) > 0 {
+			if err := disablePluginUnits(def); err != nil {
+				return PluginActionResponse{
+					Success: false,
+					Message: fmt.Sprintf("Failed to stop core role plugin %s services: %v", pluginID, err),
+				}
+			}
+		}
 		pm.mu.Lock()
 		pm.disabledMap[pluginID] = true
 		delete(pm.installedMap, pluginID)
@@ -5231,22 +5998,29 @@ func (pm *PluginManager) UninstallPlugin(pluginID string) PluginActionResponse {
 	// pluginDir, so the joined path cannot escape baseDataDir; a
 	// symlink at that path is removed as a link, never followed
 	// (os.RemoveAll does not follow the root symlink, and the Lstat
-	// check makes that explicit). A removal failure is logged, not
-	// fatal: the packages are already gone and the plugin record is
-	// cleared below either way. Core-role plugins never reach here.
+	// check makes that explicit). A removal failure fails the
+	// uninstall (R5-A-L9): the old code only logged it and cleared
+	// the installed record anyway, leaving a half-present plugin
+	// the daemon believed was gone — its binaries still on disk,
+	// a later reinstall colliding with the leftover tree.
+	// Core-role plugins never reach here.
+	var dirRemoveErr error
 	if len(target.Binaries) > 0 || len(target.BinDirs) > 0 {
 		if dir, err := pm.pluginDir(pluginID); err == nil {
 			if info, err := os.Lstat(dir); err == nil {
-				var rmErr error
 				if info.Mode()&os.ModeSymlink != 0 {
-					rmErr = os.Remove(dir)
+					dirRemoveErr = os.Remove(dir)
 				} else {
-					rmErr = os.RemoveAll(dir)
-				}
-				if rmErr != nil {
-					log.Printf("[PluginManager] Warning: failed to remove bundled-binary directory %s for plugin %s: %v", dir, pluginID, rmErr)
+					dirRemoveErr = os.RemoveAll(dir)
 				}
 			}
+		}
+	}
+	if dirRemoveErr != nil {
+		return PluginActionResponse{
+			Success: false,
+			Message: fmt.Sprintf("Failed to remove plugin directory for %s: %v", pluginID, dirRemoveErr),
+			Output:  output.String(),
 		}
 	}
 
@@ -5310,17 +6084,55 @@ func (pm *PluginManager) UninstallPlugin(pluginID string) PluginActionResponse {
 	}
 
 	if pluginID == "netbox" {
-		_ = removeFileIfExists(filepath.Join(k3sServerManifestDir, "axonwall-netbox.yaml"))
+		// R5-A-M5: kubectl delete first, then remove the staged
+		// file — deleting the file alone leaves NetBox serving.
+		// A delete failure fails the uninstall honestly.
+		if err := undeployK3sManifest("axonwall-netbox.yaml"); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to uninstall plugin %s: %v", pluginID, err),
+				Output:  output.String(),
+			}
+		}
 	}
 	if pluginID == "librenms" {
-		_ = removeFileIfExists(filepath.Join(k3sServerManifestDir, "axonwall-librenms.yaml"))
+		if err := undeployK3sManifest("axonwall-librenms.yaml"); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to uninstall plugin %s: %v", pluginID, err),
+				Output:  output.String(),
+			}
+		}
 	}
 	if pluginID == "topology-studio" {
-		_ = removeFileIfExists("/etc/lldpd.d/axonwall.conf")
+		// R5-A-M5: stop lldpd through the TopologyManager (or
+		// directly when none is wired) — deleting the config file
+		// alone leaves lldpd advertising with its in-memory config.
+		if tm := pm.topologyManager(); tm != nil {
+			if err := tm.DisableLLDP(); err != nil {
+				return PluginActionResponse{
+					Success: false,
+					Message: fmt.Sprintf("Failed to uninstall plugin %s: %v", pluginID, err),
+					Output:  output.String(),
+				}
+			}
+		} else {
+			_ = removeFileIfExists("/etc/lldpd.d/axonwall.conf")
+			log.Printf("[PluginManager] Warning: uninstalling topology-studio without a wired TopologyManager; removed lldpd config but could not stop lldpd — wire SetTopologyManager to stop it")
+		}
 	}
 	if pluginID == "netflow-collector" {
 		if err := pm.setNetFlowEnabled(false); err != nil {
 			log.Printf("[PluginManager] Warning: disabling netflow-collector did not stop collector cleanly: %v", err)
+		}
+	}
+	// R5-A-M2: uninstalling the harvester must stop collection, like
+	// netflow-collector's uninstall does above and DisablePlugin
+	// does for this plugin — otherwise the eBPF hooks keep
+	// collecting with no plugin record left to stop them.
+	if pluginID == "ebpf-threat-harvester" {
+		if err := pm.setHarvesterEnabled(false); err != nil {
+			log.Printf("[PluginManager] Warning: uninstalling ebpf-threat-harvester did not stop the harvester: %v", err)
 		}
 	}
 
@@ -5419,6 +6231,12 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 		}
 		if err := pm.ensureCoreK3sBinSymlinks(); err != nil {
 			log.Printf("[PluginManager] Warning: failed to create core-k3s multicall symlinks: %v", err)
+		} else if err := pm.recordGeneratedBundledFiles(pluginID, []string{filepath.Join("bin", "kubectl"), filepath.Join("bin", "crictl"), filepath.Join("bin", "ctr")}); err != nil {
+			// R5-A-L2: soft-fail like the symlinks themselves — a
+			// pre-existing staged tree has no bundled.json to
+			// amend until its next reinstall, and the symlinks
+			// still resolve; the gap is logged, not hidden.
+			log.Printf("[PluginManager] Warning: failed to record core-k3s multicall symlinks in bundled.json: %v", err)
 		}
 		if os.Geteuid() == 0 {
 			if err := ensureCoreK3sSystemdUnit(); err != nil {
@@ -5457,6 +6275,10 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 		if pm.osFamily == "debian" {
 			if err := pm.ensureWorkstationNvimSymlinks(); err != nil {
 				log.Printf("[PluginManager] Warning: failed to create cli-workstation vi/vim symlinks: %v", err)
+			} else if err := pm.recordGeneratedBundledFiles(pluginID, []string{filepath.Join("bin", "vi"), filepath.Join("bin", "vim")}); err != nil {
+				// R5-A-L2: soft-fail like the symlinks — logged,
+				// not hidden; the next reinstall records them.
+				log.Printf("[PluginManager] Warning: failed to record cli-workstation vi/vim symlinks in bundled.json: %v", err)
 			}
 		}
 		if err := pm.provisionWorkstationConfigs(); err != nil {
@@ -5516,7 +6338,14 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 		}
 		pm.saveState()
 		pm.mu.Unlock()
-		pm.ensurePluginLDAP(pluginID)
+		// R5-A-L11: report an LDAP provisioning failure instead of
+		// claiming a fully successful enable.
+		if err := pm.ensurePluginLDAP(pluginID); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Plugin %s enabled, but LDAP integration provisioning failed: %v — fix directory-ldap and re-run reconfigure", pluginID, err),
+			}
+		}
 		return PluginActionResponse{
 			Success: true,
 			Message: "Vigilant Octo Waffle (K8s GitOps & App Platform) enabled; K3s configuration provisioned (Dependency: core-k3s).",
@@ -5527,7 +6356,14 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 		_ = os.MkdirAll("/var/lib/axonwall/vigilante", 0755)
 		_ = os.MkdirAll("/etc/rancher/k3s", 0755)
 		_ = os.MkdirAll("/var/lib/rancher/k3s/server/manifests", 0755)
-		pm.ensurePluginLDAP("core-vigilante")
+		// R5-A-L11: report an LDAP provisioning failure instead of
+		// claiming a fully successful enable.
+		if err := pm.ensurePluginLDAP("core-vigilante"); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Plugin %s enabled, but LDAP integration provisioning failed: %v — fix directory-ldap and re-run reconfigure", pluginID, err),
+			}
+		}
 		return PluginActionResponse{
 			Success: true,
 			Message: "Vigilante Cyber Defense, SOAR & Autonomous SOC OpenLDAP integration and in-house K3s runtime configured (Dependency: core-k3s).",
@@ -5555,7 +6391,14 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 		}
 		pm.saveState()
 		pm.mu.Unlock()
-		pm.ensurePluginLDAP(pluginID)
+		// R5-A-L11: report an LDAP provisioning failure instead of
+		// claiming a fully successful enable.
+		if err := pm.ensurePluginLDAP(pluginID); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Plugin %s enabled, but LDAP integration provisioning failed: %v — fix directory-ldap and re-run reconfigure", pluginID, err),
+			}
+		}
 		return PluginActionResponse{
 			Success: true,
 			Message: "Eluvix Sovereign AI Router, Enterprise Tokenomics & Prompt/PII Guard enabled; configuration provisioned.",
@@ -5572,7 +6415,14 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 		}
 		pm.saveState()
 		pm.mu.Unlock()
-		pm.ensurePluginLDAP(pluginID)
+		// R5-A-L11: report an LDAP provisioning failure instead of
+		// claiming a fully successful enable.
+		if err := pm.ensurePluginLDAP(pluginID); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Plugin %s enabled, but LDAP integration provisioning failed: %v — fix directory-ldap and re-run reconfigure", pluginID, err),
+			}
+		}
 		return PluginActionResponse{
 			Success: true,
 			Message: "NetBox DCIM & IPAM OpenLDAP integration and K3s manifest staging directory provisioned (Dependency: core-k3s).",
@@ -5589,7 +6439,14 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 		}
 		pm.saveState()
 		pm.mu.Unlock()
-		pm.ensurePluginLDAP(pluginID)
+		// R5-A-L11: report an LDAP provisioning failure instead of
+		// claiming a fully successful enable.
+		if err := pm.ensurePluginLDAP(pluginID); err != nil {
+			return PluginActionResponse{
+				Success: false,
+				Message: fmt.Sprintf("Plugin %s enabled, but LDAP integration provisioning failed: %v — fix directory-ldap and re-run reconfigure", pluginID, err),
+			}
+		}
 		return PluginActionResponse{
 			Success: true,
 			Message: "LibreNMS monitoring OpenLDAP integration and K3s manifest staging directory provisioned (Dependency: core-k3s).",
@@ -5757,7 +6614,14 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 			Message: fmt.Sprintf("Enabled plugin %s.", pluginID),
 		}
 	}
-	pm.ensurePluginLDAP(pluginID)
+	// R5-A-L11: report an LDAP provisioning failure instead of
+	// claiming a fully successful enable.
+	if err := pm.ensurePluginLDAP(pluginID); err != nil {
+		return PluginActionResponse{
+			Success: false,
+			Message: fmt.Sprintf("Plugin %s enabled, but LDAP integration provisioning failed: %v — fix directory-ldap and re-run reconfigure", pluginID, err),
+		}
+	}
 	return PluginActionResponse{
 		Success: true,
 		Message: fmt.Sprintf("Plugin %s is already up-to-date.", pluginID),
@@ -6139,5 +7003,21 @@ set -g status-left "#[fg=#0f172a,bg=#10b981,bold] AXONWALL #[default] "
 `
 	_ = os.WriteFile("/etc/tmux.conf", []byte(tmuxConf), 0644)
 
+	// R5-A-L8: this function used to return nil unconditionally —
+	// every write above is `_ =`, so a failed write was invisible
+	// and InstallPlugin (which only logged the error) reported
+	// success with broken shell configs. Verify the essential
+	// configs actually landed, and fail loudly if any is missing or
+	// empty, so both the install and the enable paths fail closed
+	// on the same provisioning failure.
+	var missing []string
+	for _, p := range []string{"/etc/axonwall/starship.toml", "/etc/zsh/axonwall.zsh", "/etc/zsh/zshenv", "/etc/skel/.zshrc", "/etc/vim/vimrc.local", "/etc/tmux.conf"} {
+		if info, err := os.Stat(p); err != nil || info.Size() == 0 {
+			missing = append(missing, p)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("workstation configs missing or empty after provisioning: %s", strings.Join(missing, ", "))
+	}
 	return nil
 }

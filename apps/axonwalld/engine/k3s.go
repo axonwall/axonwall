@@ -156,8 +156,16 @@ func coreK3sBinaryPath() string {
 // pre-migration /usr/local/bin install, or a dev machine). The
 // daemon's own PATH never contains the plugin bin dir, so a plain
 // LookPath would miss the bundled binary entirely after the move.
+// R5-A-M3: a staged binary is returned only after it verifies
+// against bundled.json and the manifest pin (verifyBundledBinaryFile);
+// a tampered binary, a stale record, or a missing record refuses the
+// staged copy outright — the PATH fallback is a different,
+// system-provided binary, never these bytes.
 func resolveK3sBinary() (string, error) {
 	if p := coreK3sBinaryPath(); isExecutableFile(p) {
+		if err := verifyBundledBinaryFile(filepath.Dir(filepath.Dir(p)), "core-k3s", "k3s", filepath.Join("bin", "k3s")); err != nil {
+			return "", fmt.Errorf("bundled k3s binary failed verification: %w", err)
+		}
 		return p, nil
 	}
 	return exec.LookPath("k3s")
@@ -170,8 +178,14 @@ func resolveK3sBinary() (string, error) {
 // one, matching CommandForPlugin. (Named core-K3s-... because the
 // K9s explorer already owns resolveKubectlBinary in
 // k3s_explorer.go, with a different signature.)
+// R5-A-M3: the symlink's target (k3s) is verified against
+// bundled.json and the manifest pin before the path is returned,
+// exactly like resolveK3sBinary.
 func resolveCoreK3sKubectl() (string, error) {
 	if p := filepath.Join(coreK3sBinDir(), "kubectl"); isExecutableFile(p) {
+		if err := verifyBundledBinaryFile(filepath.Dir(coreK3sBinDir()), "core-k3s", "k3s", filepath.Join("bin", "kubectl")); err != nil {
+			return "", fmt.Errorf("bundled kubectl failed verification: %w", err)
+		}
 		return p, nil
 	}
 	return exec.LookPath("kubectl")

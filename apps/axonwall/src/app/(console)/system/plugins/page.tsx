@@ -533,7 +533,13 @@ export default function PluginManagerPage() {
           (plugin.packages.alpine && plugin.packages.alpine.length > 0) ||
           (plugin.packages.arch && plugin.packages.arch.length > 0))
     );
-    return hasManifestPkgs || Boolean(live?.packages && live.packages.length > 0);
+    // R5-A-L5: a plugin whose payload is entirely bundled binaries
+    // (archive/binary/distroPackage) with no OS packages still needs
+    // the daemon install — otherwise it would be enabled in
+    // DesiredState only, with its binaries never downloaded and the
+    // daemon reporting it not installed.
+    const hasBundledBinaries = Boolean(plugin.binaries && plugin.binaries.length > 0);
+    return hasManifestPkgs || Boolean(live?.packages && live.packages.length > 0) || hasBundledBinaries;
   };
 
   const installAndEnablePack = async (packId: string) => {

@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +106,124 @@ func TestScrubThreatPayloadCookieAndBareAuth(t *testing.T) {
 		if count != 1 {
 			t.Errorf("%s: expected exactly 1 redaction, got %d", tc.name, count)
 		}
+	}
+}
+
+// R5-B-M1 (hunt repro, now permanent): a generic opaque
+// X-Api-Key leaked with 0 redactions — no rule matched the header
+// name and the known-prefix rule only fires for vendor prefixes.
+// R5-B-L1 (same run): `Authorization: Bearer abc` redacted the
+// scheme word as "the token" (n=1) while the real 3-char token
+// leaked.
+func TestScrubThreatPayloadGenericApiKeyAndShortBearer(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		secret string
+	}{
+		{"generic opaque x-api-key", "GET / HTTP/1.1\nX-Api-Key: a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3\nHost: x", "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3"},
+		{"lowercase x-api-key header", "X-Api-Key: 0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef"},
+		{"api-key kv hyphen", "api-key=abcdef0123456789abcdef0123456789&other=1", "abcdef0123456789abcdef0123456789"},
+		{"short bearer token", "GET / HTTP/1.1\nAuthorization: Bearer abc\nHost: x", "abc"},
+		{"short basic token", "Authorization: Basic xyz", "xyz"},
+	}
+	for _, tc := range cases {
+		scrubbed, count := ScrubThreatPayload(tc.raw)
+		if count < 1 {
+			t.Errorf("%s: expected >=1 redaction, got %d; scrubbed:\n%s", tc.name, count, scrubbed)
+		}
+		if strings.Contains(scrubbed, tc.secret) {
+			t.Errorf("%s: secret %q leaked into scrubbed payload:\n%s", tc.name, tc.secret, scrubbed)
+		}
+	}
+	// The short-bearer case must redact exactly once: the old
+	// pattern redacted the word "Bearer" and counted it, so a
+	// count of 1 alone did not prove the token was gone.
+	if scrubbed, count := ScrubThreatPayload("Authorization: Bearer abc"); count != 1 || strings.Contains(scrubbed, "abc") || strings.Contains(scrubbed, "Bearer abc") {
+		t.Errorf("short bearer: expected exactly 1 redaction with no token left, got count=%d scrubbed=%q", count, scrubbed)
+	}
+	// Controls from the hunt run: these already redacted and must
+	// keep redacting exactly once each.
+	controls := []struct {
+		name string
+		raw  string
+	}{
+		{"sk- prefix x-api-key", "X-Api-Key: sk-abcdefghij1234567890"},
+		{"api_key kv", "api_key: 0123456789abcdef0123456789abcdef"},
+		{"cookie sessionid", "Cookie: sessionid=abc123def456"},
+		{"schemeless authorization", "Authorization: s3cret-t0ken-value"},
+		{"long bearer token", "Authorization: Bearer abcdefghij1234567890"},
+	}
+	for _, tc := range controls {
+		scrubbed, count := ScrubThreatPayload(tc.raw)
+		if count != 1 {
+			t.Errorf("%s: expected exactly 1 redaction, got %d; scrubbed:\n%s", tc.name, count, scrubbed)
+		}
+	}
+}
+
+// R5-B-L3: on-disk SFT/parquet shards were written with
+// anon=nil, so raw IPs/SNI sat in the spool even though the
+// export path anonymizes. Shards must now carry the same
+// Crypto-PAn anonymization as the export.
+func TestWriteEpisodeShardLockedAnonymizes(t *testing.T) {
+	t.Setenv("AXONWALL_RUNTIME_MODE", "dev")
+	spool := t.TempDir()
+	mgr := NewThreatHarvesterManager(nil, nil, nil, nil)
+	cfg := DefaultThreatHarvesterConfig()
+	cfg.Enabled = true
+	cfg.SpoolDir = spool
+	cfg.AnonymizationSalt = "unit-test-salt-r5-b-l3"
+	if err := mgr.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+	ep := &ThreatEpisode{
+		ID: "ep-r5-b-l3-test", LabelTier: "silver_malicious",
+		ReviewStatus: "pending", SrcIP: "192.168.50.10", DstIP: "10.0.0.9",
+		SrcPort: 44444, DstPort: 443, Proto: 6, ProtoName: "tcp",
+		SNI:            "secret.internal.example",
+		CausalDsl:      "flow 192.168.50.10:44444 -> 10.0.0.9:443 sni=secret.internal.example",
+		ReasoningTrace: "saw 192.168.50.10 reach secret.internal.example",
+	}
+	if err := mgr.writeEpisodeShardLocked(ep); err != nil {
+		t.Fatalf("writeEpisodeShardLocked failed: %v", err)
+	}
+	zstBytes, err := os.ReadFile(filepath.Join(spool, "episodes", "ep-r5-b-l3-test.jsonl.zst"))
+	if err != nil {
+		t.Fatalf("shard zst missing: %v", err)
+	}
+	zr, err := zstd.NewReader(bytes.NewReader(zstBytes))
+	if err != nil {
+		t.Fatalf("zstd reader failed: %v", err)
+	}
+	plain, err := io.ReadAll(zr)
+	zr.Close()
+	if err != nil {
+		t.Fatalf("zstd read failed: %v", err)
+	}
+	for _, leaked := range []string{"192.168.50.10", "10.0.0.9", "secret.internal.example"} {
+		if strings.Contains(string(plain), leaked) {
+			t.Fatalf("on-disk SFT shard leaked raw value %q:\n%s", leaked, plain)
+		}
+	}
+	anon, err := NewCryptoPanAnonymizer("unit-test-salt-r5-b-l3", "")
+	if err != nil {
+		t.Fatalf("anonymizer failed: %v", err)
+	}
+	if want := anon.AnonymizeIP("192.168.50.10"); !strings.Contains(string(plain), want) {
+		t.Fatalf("on-disk SFT shard does not carry the anonymized source IP %q:\n%s", want, plain)
+	}
+	pqBytes, err := os.ReadFile(filepath.Join(spool, "episodes", "ep-r5-b-l3-test.parquet"))
+	if err != nil {
+		t.Fatalf("shard parquet missing: %v", err)
+	}
+	for _, leaked := range []string{"192.168.50.10", "10.0.0.9", "secret.internal.example"} {
+		if strings.Contains(string(pqBytes), leaked) {
+			t.Fatalf("on-disk parquet shard leaked raw value %q", leaked)
+		}
+	}
+	if meta, err := ReadThreatParquetMetadata(pqBytes); err != nil || meta.NumRows != 1 {
+		t.Fatalf("expected 1 row in shard features.parquet, got meta=%+v err=%v", meta, err)
 	}
 }
 

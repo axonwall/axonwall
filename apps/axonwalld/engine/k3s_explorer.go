@@ -203,10 +203,20 @@ func resolveKubectlBinary() (bin string, baseArgs []string, env []string, err er
 		}
 	}
 	// Match k3s.go resolution precedence: bundled core-k3s plugin binaries shadow PATH binaries.
+	// R5-A-M3: a staged binary is returned only after it verifies
+	// against bundled.json and the manifest pin; a tampered binary
+	// or a missing record fails the resolution outright instead of
+	// executing unverified bytes.
 	if path := filepath.Join(coreK3sBinDir(), "kubectl"); isExecutableFile(path) {
+		if err := verifyBundledBinaryFile(filepath.Dir(coreK3sBinDir()), "core-k3s", "k3s", filepath.Join("bin", "kubectl")); err != nil {
+			return "", nil, nil, fmt.Errorf("bundled kubectl failed verification: %w", err)
+		}
 		return path, nil, env, nil
 	}
 	if path := coreK3sBinaryPath(); isExecutableFile(path) {
+		if err := verifyBundledBinaryFile(filepath.Dir(filepath.Dir(path)), "core-k3s", "k3s", filepath.Join("bin", "k3s")); err != nil {
+			return "", nil, nil, fmt.Errorf("bundled k3s binary failed verification: %w", err)
+		}
 		return path, []string{"kubectl"}, env, nil
 	}
 	if path, kErr := resolveCoreK3sKubectl(); kErr == nil {

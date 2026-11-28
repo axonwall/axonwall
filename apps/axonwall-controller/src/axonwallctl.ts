@@ -2407,8 +2407,17 @@ async function cmdPlugin(args: string[]) {
         const entries = fs.readdirSync(osDir);
         const archiveFiles = entries.filter((f) => f.endsWith(ext)).sort();
         const manifestPath = path.join(osDir, 'manifest.json');
-        let manifestBadge = `${cYellow}NO MANIFEST${cReset}`;
-        let verifiedFiles: string[] = archiveFiles;
+        // R5-A-H1: a manifest-less cache is NOT pack-ready and NOT
+        // verified. The old code defaulted verifiedFiles to every
+        // archive on disk with badge "NO MANIFEST" and exit 0, while
+        // the daemon now refuses to install from such a cache at
+        // all — cache-status must say so (exit 1) instead of
+        // reporting the unverified archives as verified.
+        let manifestBadge = `${cRed}NOT VERIFIED${cReset} (no manifest.json — run packaging/generate-plugin-cache-manifest.sh)`;
+        let verifiedFiles: string[] = [];
+        if (!fs.existsSync(manifestPath)) {
+          anyTampered = true;
+        }
 
         if (fs.existsSync(manifestPath)) {
           try {

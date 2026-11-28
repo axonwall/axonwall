@@ -2202,6 +2202,15 @@ emit_phase 4 8 "Configuring fstab, LUKS2/TPM2, Cloud-Init & administrator creden
 mkdir -p /mnt/data/home /mnt/data/ldap /mnt/data/secrets /mnt/data/etc-axonwall /mnt/slot_a/home /mnt/slot_a/etc/axonwall
 echo "${INSTALL_MODE}" > /mnt/slot_a/etc/axonwall/install-mode
 echo "${INSTALL_MODE}" > /mnt/data/install-mode
+# R5-E-M1: fail closed when the SeaweedFS payload was never staged
+# (the Alpine builder cannot supply it): never stamp the box "vault"
+# or strip the firewall stack without the weed binary. On Debian the
+# builder always stages the payload, so this only fires where the
+# payload cannot exist.
+if [ "${INSTALL_EDITION:-axonwall}" = "vault" ] && [ ! -f /mnt/slot_a/usr/share/axonwall/vault/weed ]; then
+  echo "[!] ERROR: Axonwall Vault Edition requires the SeaweedFS 'weed' payload at /usr/share/axonwall/vault/weed, but it is missing from this install media (the Alpine builder never stages a vault payload). Refusing to install a vault with no storage daemon." >&2
+  exit 1
+fi
 # D-M9 (marker): the canonical edition file for the installed slot.
 # INSTALL_EDITION is final here (detection + any interactive choice
 # are done); the updater trusts this file first at update time.
@@ -2286,6 +2295,16 @@ if [ "${INSTALL_EDITION:-axonwall}" = "vault" ]; then
   fi
 elif [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ]; then
   ui_echo "[+] Configuring target as Axonwall K3s + ZFS Storage Host (role=${K3S_ROLE:-server})..."
+  # R5-C-M5: fail closed when no k3s binary is available from either
+  # source — the dedicated flavor ISO stages it into the plugin dir,
+  # the unified ISO stages it nowhere since commit 812155692. There is
+  # no rescue download (the daemon's on-demand download needs
+  # axonwalld, which k3s-storage targets strip), so a binary-less box
+  # must abort here, before any marker is stamped or service enabled.
+  if [ ! -x /mnt/slot_a/var/lib/axonwall/core-k3s/bin/k3s ] && [ ! -f /mnt/slot_a/usr/share/axonwall/k3s-storage/k3s ]; then
+    echo "[!] ERROR: k3s-storage install requires the k3s binary, but it is missing: the unified ISO no longer stages it (see R5-C-M5) and no staged copy was found at /var/lib/axonwall/core-k3s/bin/k3s or /usr/share/axonwall/k3s-storage/k3s. Install the dedicated k3s-storage flavor ISO instead. Refusing to install a binary-less k3s-storage box." >&2
+    exit 1
+  fi
   mkdir -p /mnt/slot_a/etc/axonwall \
            /mnt/slot_a/etc/modprobe.d \
            /mnt/slot_a/etc/sysctl.d \
@@ -2330,10 +2349,15 @@ elif [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ]; then
   # Stage k3s-storage payload from /usr/share/axonwall/k3s-storage if installing from unified ISO
   if [ -d /mnt/slot_a/usr/share/axonwall/k3s-storage ]; then
     KSTAGE="/mnt/slot_a/usr/share/axonwall/k3s-storage"
-    # k3s lives in the core-k3s plugin dir now. On unified ISO builds,
-    # the pinned k3s binary is staged into /usr/share/axonwall/k3s-storage
-    # (just like SeaweedFS under /usr/share/axonwall/vault) and copied into
-    # /var/lib/axonwall/core-k3s/bin/k3s on k3s-storage installs.
+    # k3s lives in the core-k3s plugin dir now. R5-C-M5: commit
+    # 812155692 removed the pinned k3s binary from the unified ISO
+    # (to stay under the 1.9 GiB limit), so /usr/share/axonwall/k3s-storage
+    # on a unified ISO carries the units/configs but NO k3s binary — the
+    # old claim that the unified ISO stages it is false. The binary
+    # reaches the plugin dir only from the dedicated k3s-storage flavor
+    # ISO (staged by the builder) or from ${KSTAGE}/k3s below. There is
+    # no rescue download: the daemon's on-demand download needs
+    # axonwalld, which k3s-storage targets strip.
     # A staged bundled.json comes along when present so the daemon's
     # verifyBundledBinaries passes without a re-download; when it is
     # absent (k3s copied without k9s) no record is written and the
@@ -2343,6 +2367,14 @@ elif [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ]; then
       cp -f "${KSTAGE}/k3s" /mnt/slot_a/var/lib/axonwall/core-k3s/bin/k3s
       chmod 0755 /mnt/slot_a/var/lib/axonwall/core-k3s/bin/k3s
       [ -f "${KSTAGE}/bundled.json" ] && cp -f "${KSTAGE}/bundled.json" /mnt/slot_a/var/lib/axonwall/core-k3s/bundled.json
+    fi
+    # R5-C-M5: verify the k3s binary actually landed before enabling
+    # k3s.service / k3s-agent.service / firstboot / verify below. A
+    # binary-less box must fail loudly here, like the d-i hook — never
+    # complete the install with the services enabled and no binary.
+    if [ ! -x /mnt/slot_a/var/lib/axonwall/core-k3s/bin/k3s ]; then
+      echo "[!] ERROR: k3s-storage install requires the k3s binary at /var/lib/axonwall/core-k3s/bin/k3s, but it is missing after staging (unified ISO no longer stages it, see R5-C-M5). Install the dedicated k3s-storage flavor ISO instead. Refusing to complete a binary-less k3s-storage box." >&2
+      exit 1
     fi
     if [ "$OS_FAMILY" != "alpine" ]; then
       mkdir -p /mnt/slot_a/etc/systemd/system/multi-user.target.wants

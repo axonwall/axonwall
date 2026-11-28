@@ -687,10 +687,11 @@ var nftApplyTimeout = 120 * time.Second
 // bound here a hung subsystem wedged the agent API and the
 // auto-rollback timer behind s.mu. A variable so tests can shrink it.
 // On timeout the bundle fails and rolls back; the timed-out apply
-// keeps running in the background and its late result is logged and
-// discarded — it can no longer wedge the API, but it may still land
-// its own side effects after the rollback, which only restores the
-// nft script and the LKG config files.
+// keeps running in the background (Go cannot kill it), but it is
+// reported as an orphan and watchOrphanedSubsystemApply re-applies
+// the rolled-back subsystem state once it lands, so its late side
+// effects do not stand (R5-B-M2). An apply that never returns is
+// never re-converged — see watchOrphanedSubsystemApply.
 var subsystemApplyTimeout = 120 * time.Second
 
 // autoRollbackDeferDelay is how long a commit-confirm timer callback
@@ -710,6 +711,12 @@ type validatedBundleFile struct {
 // testBundleAllowedPrefixes is empty in production and may only be set
 // inside unit tests to redirect bundle writes into an isolated TempDir.
 var testBundleAllowedPrefixes []string
+
+// testOrphanReconverged is nil in production and may only be set
+// inside unit tests to observe the orphan watcher's terminal
+// decision (R5-B-M2): called with the orphan name, whether the
+// re-convergence was skipped as superseded, and any re-apply error.
+var testOrphanReconverged func(name string, skipped bool, err error)
 
 // validateBundleFiles checks every file in a bundle — allowed prefix,
 // protected credential/PKI paths, leaf and intermediate symlinks, and
@@ -961,22 +968,127 @@ func stopNgfwDaemons() error {
 // agent lock. The manager pointers and file contents are captured
 // while s.mu is held, so the applies themselves touch no AgentServer
 // state.
+//
+// R5-B-M2: apply takes the request ctx (via a per-apply timeout
+// child). An apply that has not started yet never starts once the
+// ctx is done, and an apply that honours ctx stops promptly; a
+// manager apply that ignores ctx still runs to completion in the
+// background — Go cannot kill it — so runSubsystemApplies reports
+// it as an orphan and the caller re-converges subsystem state once
+// it lands (watchOrphanedSubsystemApply).
 type pendingSubsystemApply struct {
 	name  string
-	apply func() error
+	apply func(ctx context.Context) error
+}
+
+// applyWithCtx runs fn unless ctx is already done (timed out or
+// client-abandoned). The check is the entry gate every subsystem
+// apply goes through; mid-flight cancellation depends on the
+// manager honouring ctx, and the orphan watcher covers managers
+// that do not (R5-B-M2).
+func applyWithCtx(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+// orphanedSubsystemApply is a subsystem apply that outlived its
+// timeout (or its request ctx) and is still running in the
+// background. Its late result arrives on done; the caller must
+// re-converge subsystem state once it lands — see
+// watchOrphanedSubsystemApply. cancel releases the per-apply
+// timeout context and must be called once the late result is read.
+type orphanedSubsystemApply struct {
+	name   string
+	done   chan error
+	cancel context.CancelFunc
 }
 
 // runSubsystemApplies runs each queued subsystem apply in file order,
 // stopping at the first failure, with each apply bounded by
-// subsystemApplyTimeout (A-M14).
-func runSubsystemApplies(applies []pendingSubsystemApply) error {
+// subsystemApplyTimeout (A-M14) and by ctx (R5-B-M2: the ApplyBundle
+// request ctx, so a client disconnect abandons the bundle instead
+// of letting applies run on). On timeout or parent cancellation it
+// returns the orphan alongside the error: the timed-out apply keeps
+// running in the background, and the caller rolls back and watches
+// it so its late side effects are reverted once it lands.
+func runSubsystemApplies(ctx context.Context, applies []pendingSubsystemApply) (error, *orphanedSubsystemApply) {
 	for _, a := range applies {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%s: apply abandoned: %w", a.name, err), nil
+		}
 		log.Printf("[Agent] Applying %s", a.name)
-		if err := runWithTimeout(a.apply, subsystemApplyTimeout); err != nil {
-			return fmt.Errorf("%s: %w", a.name, err)
+		applyCtx, cancel := context.WithTimeout(ctx, subsystemApplyTimeout)
+		done := make(chan error, 1)
+		go func() {
+			done <- a.apply(applyCtx)
+		}()
+		select {
+		case err := <-done:
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%s: %w", a.name, err), nil
+			}
+		case <-applyCtx.Done():
+			orphan := &orphanedSubsystemApply{name: a.name, done: done, cancel: cancel}
+			if ctx.Err() != nil {
+				return fmt.Errorf("%s: apply abandoned: %w", a.name, ctx.Err()), orphan
+			}
+			return fmt.Errorf("%s: timed out after %s", a.name, subsystemApplyTimeout), orphan
 		}
 	}
-	return nil
+	return nil, nil
+}
+
+// watchOrphanedSubsystemApply waits for a timed-out or abandoned
+// subsystem apply to finish, then re-converges subsystem state to
+// the rolled-back bundle (R5-B-M2). The orphan's late side effects
+// would otherwise stand after rollback — rollback only restores
+// files — so the watcher re-applies the restored (LKG) subsystem
+// configs once the orphan lands, mirroring rollback's own
+// re-apply. It runs under applyMu so it serialises with any later
+// bundle, and it skips the re-apply (with a loud log) if a newer
+// bundle has since landed, since re-applying LKG over a newer
+// bundle would be a second divergence; the orphan is then logged
+// as a residual risk for the operator. An orphan that never
+// returns cannot be killed and is never re-converged — that case
+// is logged by the timeout itself and the goroutine stays parked,
+// as before; killing it would require ctx-plumbing every manager's
+// ApplyConfig (out of scope for this fix, which is main.go only).
+func (s *AgentServer) watchOrphanedSubsystemApply(orphan *orphanedSubsystemApply, rolledBackHash string) {
+	go func() {
+		err := <-orphan.done
+		orphan.cancel()
+		if err != nil {
+			log.Printf("[Agent] WARNING: timed-out subsystem apply %q finished late with error: %v; re-applying rolled-back subsystem state", orphan.name, err)
+		} else {
+			log.Printf("[Agent] WARNING: timed-out subsystem apply %q finished late (success) after the bundle already failed and rolled back; re-applying rolled-back subsystem state so its side effects do not stand", orphan.name)
+		}
+		s.applyMu.Lock()
+		defer s.applyMu.Unlock()
+		s.mu.Lock()
+		superseded := s.activeHash != rolledBackHash || s.pendingConfirm || s.applyInProgress
+		s.mu.Unlock()
+		if superseded {
+			log.Printf("[Agent] WARNING: skipping late-apply re-convergence for %q: a newer bundle has landed since the rollback; the orphan's side effects may diverge from live state — re-apply the current bundle to re-converge", orphan.name)
+			if testOrphanReconverged != nil {
+				testOrphanReconverged(orphan.name, true, nil)
+			}
+			return
+		}
+		if rerr := s.reapplyRestoredSubsystemsImpl(false); rerr != nil {
+			log.Printf("[Agent] WARNING: late-apply re-convergence for %q failed: %v; subsystem state may diverge from the rolled-back bundle", orphan.name, rerr)
+			if testOrphanReconverged != nil {
+				testOrphanReconverged(orphan.name, false, rerr)
+			}
+			return
+		}
+		log.Printf("[Agent] Late subsystem apply %q re-converged: rolled-back subsystem state re-applied", orphan.name)
+		if testOrphanReconverged != nil {
+			testOrphanReconverged(orphan.name, false, nil)
+		}
+	}()
 }
 
 // runWithTimeout runs fn and returns its error, or a timeout error if
@@ -1125,6 +1237,13 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 	var subsystemErr error
 	var pendingApplies []pendingSubsystemApply
 	var applyWarnings []string
+	// R5-A-M1: capture the plugin manager once for the subsystem
+	// gates below — a DesiredState apply must not (re)start the
+	// harvester or the NetFlow collector while its plugin is
+	// disabled.
+	s.mu.Lock()
+	bundlePM := s.pluginManager
+	s.mu.Unlock()
 	hostModeStopNgfw := false
 
 	for _, vf := range validatedFiles {
@@ -1185,63 +1304,90 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		if filepath.Base(cleanPath) == "zero_trust_apps.json" {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "IAP config",
-				apply: func() error { return s.iapManager.ApplyConfig(content) },
+				name: "IAP config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.iapManager.ApplyConfig(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "sdwan_config.json" {
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "SD-WAN config",
-				apply: func() error { return s.sdwanProber.ReloadConfig(cleanPath) },
+				name: "SD-WAN config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.sdwanProber.ReloadConfig(cleanPath) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "ha_config.json" {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "HA config",
-				apply: func() error { return s.haEngine.ApplyFromJSON(content) },
+				name: "HA config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.haEngine.ApplyFromJSON(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "nas_config.json" && s.nasManager != nil {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "NAS config",
-				apply: func() error { return s.nasManager.ApplyConfig(content) },
+				name: "NAS config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.nasManager.ApplyConfig(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "k3s_config.json" && s.k3sManager != nil {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "K3s config",
-				apply: func() error { return s.k3sManager.ApplyConfig(content) },
+				name: "K3s config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.k3sManager.ApplyConfig(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "vigilante_config.json" && s.vigilanteManager != nil {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Vigilante config",
-				apply: func() error { return s.vigilanteManager.ApplyConfig(content) },
+				name: "Vigilante config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.vigilanteManager.ApplyConfig(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "threat_harvester_config.json" && s.threatHarvesterManager != nil {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "eBPF Threat Harvester config",
-				apply: func() error { return s.threatHarvesterManager.ApplyConfig(content) },
+				name: "eBPF Threat Harvester config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error {
+						// R5-A-M1: a DesiredState apply must not
+						// start the Ring-0 harvester while its
+						// plugin is disabled — force the config
+						// disabled instead of applying
+						// enabled:true from the bundle.
+						c := content
+						if bundlePM != nil && !bundlePM.IsPluginEnabled("ebpf-threat-harvester") {
+							c = forceConfigDisabled(c)
+						}
+						return s.threatHarvesterManager.ApplyConfig(c)
+					})
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "vow_config.json" && s.k3sManager != nil {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "VOW config",
-				apply: func() error { return s.k3sManager.ApplyVowConfig(content) },
+				name: "VOW config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.k3sManager.ApplyVowConfig(content) })
+				},
 			})
 		}
 
@@ -1249,8 +1395,10 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			nm := s.netboxManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "NetBox config",
-				apply: func() error { return nm.ApplyConfig(content) },
+				name: "NetBox config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return nm.ApplyConfig(content) })
+				},
 			})
 		}
 
@@ -1258,8 +1406,10 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			lm := s.librenmsManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "LibreNMS config",
-				apply: func() error { return lm.ApplyConfig(content) },
+				name: "LibreNMS config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return lm.ApplyConfig(content) })
+				},
 			})
 		}
 
@@ -1267,8 +1417,10 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			tm := s.topologyManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Topology Studio config",
-				apply: func() error { return tm.ApplyConfig(content) },
+				name: "Topology Studio config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return tm.ApplyConfig(content) })
+				},
 			})
 		}
 
@@ -1276,8 +1428,18 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			nfm := s.netflowManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "NetFlow Collector config",
-				apply: func() error { return nfm.ApplyConfig(content) },
+				name: "NetFlow Collector config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error {
+						// R5-A-M1: same gate as the harvester
+						// above, for netflow-collector.
+						c := content
+						if bundlePM != nil && !bundlePM.IsPluginEnabled("netflow-collector") {
+							c = forceConfigDisabled(c)
+						}
+						return nfm.ApplyConfig(c)
+					})
+				},
 			})
 		}
 
@@ -1285,16 +1447,20 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			om := s.observabilityManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Observability & Offload config",
-				apply: func() error { return om.ApplyConfig(content) },
+				name: "Observability & Offload config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return om.ApplyConfig(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "netdev_config.json" {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Netdev topology config",
-				apply: func() error { return engine.ApplyNetdevBundleJSON(content, json.Unmarshal) },
+				name: "Netdev topology config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return engine.ApplyNetdevBundleJSON(content, json.Unmarshal) })
+				},
 			})
 		}
 
@@ -1302,8 +1468,10 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			vm := s.virtManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Virt hypervisor config",
-				apply: func() error { return vm.ApplyVirtBundleJSON(content) },
+				name: "Virt hypervisor config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return vm.ApplyVirtBundleJSON(content) })
+				},
 			})
 		}
 
@@ -1311,8 +1479,10 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			dm := s.ddnsManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Dynamic DNS config",
-				apply: func() error { return dm.ApplyConfigJSON(content) },
+				name: "Dynamic DNS config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return dm.ApplyConfigJSON(content) })
+				},
 			})
 		}
 
@@ -1320,8 +1490,10 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			hwm := s.headscaleWanGateManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Headscale WAN invite gate config",
-				apply: func() error { return hwm.ApplyConfig(content) },
+				name: "Headscale WAN invite gate config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return hwm.ApplyConfig(content) })
+				},
 			})
 		}
 	}
@@ -1332,14 +1504,22 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		}
 	}
 
+	// R5-B-M2: thread the request ctx into the subsystem applies
+	// and watch any orphan a timeout/cancel leaves behind.
+	var orphanApply *orphanedSubsystemApply
 	if subsystemErr == nil && len(pendingApplies) > 0 {
-		subsystemErr = runSubsystemApplies(pendingApplies)
+		subsystemErr, orphanApply = runSubsystemApplies(ctx, pendingApplies)
 	}
 
 	if subsystemErr != nil {
 		log.Printf("[Agent] Subsystem apply failed (%v); rolling back", subsystemErr)
 		if rbErr := s.rollbackUnlocked("subsystem apply failed", &muHeld); rbErr != nil {
 			log.Printf("[Agent] Rollback after subsystem failure also failed: %v", rbErr)
+		}
+		if orphanApply != nil {
+			// muHeld is true here (rollbackUnlocked leaves it
+			// held), so activeHash is the rolled-back hash.
+			s.watchOrphanedSubsystemApply(orphanApply, s.activeHash)
 		}
 		return &pb.ApplyBundleResponse{
 			Success: false,
@@ -1735,6 +1915,27 @@ func (s *AgentServer) executeRollback(reason string) error {
 	return err
 }
 
+// forceConfigDisabled returns rawJSON with its top-level "enabled"
+// forced to false (R5-A-M1). Subsystem configs carry their own
+// "enabled" flag (threat_harvester_config.json, netflow_config.json);
+// when the owning plugin is disabled, callers apply the forced
+// payload instead of the on-disk config so a reboot, DesiredState
+// apply, or rollback cannot restart a collector the operator turned
+// off. An empty or unparseable payload yields {"enabled":false}.
+func forceConfigDisabled(rawJSON []byte) []byte {
+	disabled := []byte(`{"enabled":false}`)
+	var m map[string]any
+	if err := json.Unmarshal(rawJSON, &m); err != nil {
+		return disabled
+	}
+	m["enabled"] = false
+	out, err := json.Marshal(m)
+	if err != nil {
+		return disabled
+	}
+	return out
+}
+
 // reapplyRestoredSubsystems re-applies the subsystem configs that
 // restoreLkgConfig just put back, from the restored files on disk,
 // mirroring the subsystem applies in ApplyBundle.
@@ -1809,7 +2010,14 @@ func (s *AgentServer) reapplyRestoredSubsystemsImpl(includeNetdev bool) error {
 		applyOrDisable("topology_config.json", func(b []byte) error { return s.topologyManager.ApplyConfig(b) }, nil)
 	}
 	if s.netflowManager != nil {
-		applyOrDisable("netflow_config.json", func(b []byte) error { return s.netflowManager.ApplyConfig(b) }, disabledJSON)
+		applyOrDisable("netflow_config.json", func(b []byte) error {
+			// R5-A-M1: a restored config must not restart the
+			// collector while its plugin is disabled.
+			if s.pluginManager != nil && !s.pluginManager.IsPluginEnabled("netflow-collector") {
+				b = forceConfigDisabled(b)
+			}
+			return s.netflowManager.ApplyConfig(b)
+		}, disabledJSON)
 	}
 	if s.observabilityManager != nil {
 		applyOrDisable("observability_config.json", func(b []byte) error { return s.observabilityManager.ApplyConfig(b) }, nil)
@@ -1818,7 +2026,18 @@ func (s *AgentServer) reapplyRestoredSubsystemsImpl(includeNetdev bool) error {
 		applyOrDisable("vigilante_config.json", func(b []byte) error { return s.vigilanteManager.ApplyConfig(b) }, disabledJSON)
 	}
 	if s.threatHarvesterManager != nil {
-		applyOrDisable("threat_harvester_config.json", func(b []byte) error { return s.threatHarvesterManager.ApplyConfig(b) }, nil)
+		// R5-A-M1: pass the disabled payload, not nil — the old
+		// nil left a running harvester running after a rollback
+		// to a bundle without a harvester config, while netflow
+		// next door correctly got {"enabled":false}. A present
+		// config is likewise forced disabled while the plugin is
+		// off, so a restored enabled:true cannot restart it.
+		applyOrDisable("threat_harvester_config.json", func(b []byte) error {
+			if s.pluginManager != nil && !s.pluginManager.IsPluginEnabled("ebpf-threat-harvester") {
+				b = forceConfigDisabled(b)
+			}
+			return s.threatHarvesterManager.ApplyConfig(b)
+		}, disabledJSON)
 	}
 	if s.ddnsManager != nil {
 		applyOrDisable("ddns_config.json", func(b []byte) error { return s.ddnsManager.ApplyConfigJSON(b) }, disabledJSON)
@@ -3762,6 +3981,10 @@ func main() {
 	topologyManager.SetNetFlowManager(netflowManager)
 	netflowManager.SetTopologyManager(topologyManager)
 	pluginManager.SetNetFlowManager(netflowManager)
+	// R5-A-M5: wire the TopologyManager into the plugin manager so
+	// disabling/uninstalling topology-studio stops lldpd through it
+	// instead of only deleting its config file.
+	pluginManager.SetTopologyManager(topologyManager)
 
 	observabilityManager := engine.NewObservabilityManager(ebpfManager, hardwareMgr, nasManager, netflowManager, sdwanProber.Snapshot)
 	agentServer.SetObservabilityManager(observabilityManager)
@@ -3782,6 +4005,14 @@ func main() {
 		loadedNetFlow := false
 		if data, err := readManagedOrRootConfig(etcDir, "netflow_config.json"); err == nil && len(data) > 0 {
 			loadedNetFlow = true
+			// R5-A-M1: the on-disk config must not restart the
+			// collector after a reboot while its plugin is
+			// disabled — force it disabled (settings are kept,
+			// collection stays off).
+			if !pluginManager.IsPluginEnabled("netflow-collector") {
+				data = forceConfigDisabled(data)
+				log.Printf("[Agent] Startup NetFlow Collector config: netflow-collector plugin is disabled; applying config with collection disabled")
+			}
 			if err := netflowManager.ApplyConfig(data); err != nil {
 				log.Printf("[Agent] Startup NetFlow Collector config warning: %v", err)
 			}
@@ -3803,6 +4034,12 @@ func main() {
 			filepath.Join(etcDir, "threat_harvester_config.json"),
 		} {
 			if data, err := os.ReadFile(cand); err == nil && len(data) > 0 {
+				// R5-A-M1: same gate as NetFlow above — a reboot
+				// must not re-attach a disabled Ring-0 harvester.
+				if !pluginManager.IsPluginEnabled("ebpf-threat-harvester") {
+					data = forceConfigDisabled(data)
+					log.Printf("[Agent] Startup Threat Harvester config: ebpf-threat-harvester plugin is disabled; applying config with collection disabled")
+				}
 				if err := threatHarvesterManager.ApplyConfig(data); err != nil {
 					log.Printf("[Agent] Startup Threat Harvester config warning (%s): %v", cand, err)
 				}
@@ -6543,8 +6780,13 @@ func main() {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
+			// R5-A-L4: bound the request body like the rest of the
+			// daemon API (e.g. 16 KiB for episodes/review) —
+			// PluginActionRequest is two short strings, so an
+			// unbounded body only lets a token-holder force the
+			// daemon to scan arbitrarily large input.
 			var req engine.PluginActionRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&req); err != nil {
 				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
 				return
 			}
@@ -7162,6 +7404,21 @@ func main() {
 			if err != nil {
 				http.Error(w, "Failed to read config body", http.StatusBadRequest)
 				return
+			}
+			// R5-A-M1: the config endpoint must not (re)start the
+			// Ring-0 harvester while its plugin is disabled — the
+			// same requirePluginEnabled gate the /v1/mcp/*
+			// endpoints use. A config that disables collection
+			// (enabled:false, or no enabled field) is still
+			// accepted: turning the collector OFF must never
+			// require the plugin to be on.
+			var enableCheck struct {
+				Enabled *bool `json:"enabled"`
+			}
+			if json.Unmarshal(bodyBytes, &enableCheck) == nil && enableCheck.Enabled != nil && *enableCheck.Enabled {
+				if !requirePluginEnabled(w, "ebpf-threat-harvester") {
+					return
+				}
 			}
 			if err := threatHarvesterManager.ApplyConfig(bodyBytes); err != nil {
 				w.Header().Set("Content-Type", "application/json")

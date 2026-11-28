@@ -1619,8 +1619,13 @@ export default function SystemUpdatesPage() {
                         <button
                           type="button"
                           onClick={() => handleRollbackBtrfsSnapshot(snap.id)}
-                          disabled={isBtrfsActionLoading}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+                          disabled={isBtrfsActionLoading || !snap.bootable}
+                          title={
+                            snap.bootable
+                              ? `Atomically promote Snapshot #${snap.id} to subvolume @`
+                              : `Snapshot #${snap.id} is not bootable (missing kernel or initrd) and cannot be rolled back to`
+                          }
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span>Rollback</span>

@@ -26,8 +26,10 @@ import {
   getActivePendingInviteWindow,
   listHeadscaleInvites,
   previewHeadscaleInvite,
+  readInviteLockHolderPidForTests,
   resetInviteRateLimitForTests,
   revokeHeadscaleInvite,
+  revokeHeadscaleInvitesForUser,
   validateInviteUsername,
 } from '../headscale-invites';
 import { buildPortKnockCommands } from '../headscale-network';
@@ -279,6 +281,82 @@ describe('Headscale invite store lifecycle & rate limiting', () => {
     expect(tcp.unix).toContain('20111 30222');
     expect(tcp.powershell).toContain('TcpClient');
   });
+
+  // R5-D-M1: an empty sequence yields empty knock commands, never the
+  // publicly-known default.
+  it('returns empty knock commands when no sequence is configured', () => {
+    const empty = buildPortKnockCommands('join.example.com', 'udp', []);
+    expect(empty.unix).toBe('');
+    expect(empty.powershell).toBe('');
+  });
+
+  // R5-D-M2: removing a person revokes their pending invites; other users'
+  // invites and already-redeemed invites are untouched.
+  it('revokes all pending invites for a user and only that user', async () => {
+    const { rawToken: malloryTok } = await createHeadscaleInvite({
+      username: 'mallory',
+      createdBy: 'admin',
+    });
+    const { rawToken: oscarTok } = await createHeadscaleInvite({
+      username: 'oscar',
+      createdBy: 'admin',
+    });
+    const { rawToken: redeemedTok } = await createHeadscaleInvite({
+      username: 'peggy',
+      createdBy: 'admin',
+    });
+    await consumeHeadscaleInvite(redeemedTok, async () => 'ok');
+
+    const { revoked, errors } = revokeHeadscaleInvitesForUser('mallory');
+    expect(errors).toEqual([]);
+    expect(revoked).toBe(1);
+    expect(previewHeadscaleInvite(malloryTok).status).toBe('revoked');
+    expect(previewHeadscaleInvite(oscarTok).status).toBe('valid');
+    expect(previewHeadscaleInvite(redeemedTok).status).toBe('used');
+
+    // Second call finds nothing left to revoke.
+    expect(revokeHeadscaleInvitesForUser('mallory')).toEqual({ revoked: 0, errors: [] });
+    // Redeemed invite is terminal: nothing to revoke for peggy either.
+    expect(revokeHeadscaleInvitesForUser('peggy')).toEqual({ revoked: 0, errors: [] });
+  });
+
+  // R5-D-L6: a stale lock is broken only when its holder is dead; a live
+  // holder's lock is never stolen, even past the mtime threshold.
+  it('breaks a stale invite lock only for a dead holder pid', async () => {
+    await createHeadscaleInvite({ username: 'trent', createdBy: 'admin' });
+    const lockPath = `${invitesPath}.lock`;
+
+    // Dead holder: spawn a process, reap it, reuse its pid.
+    const { spawnSync } = await import('node:child_process');
+    const dead = spawnSync('true', [], { encoding: 'utf8' });
+    const deadPid = dead.pid;
+    expect(typeof deadPid).toBe('number');
+    fs.writeFileSync(lockPath, `${deadPid}\n`);
+    const stale = new Date(Date.now() - 60_000);
+    fs.utimesSync(lockPath, stale, stale);
+    expect(readInviteLockHolderPidForTests()).toBe(deadPid);
+
+    // Lock is broken and the store is usable again.
+    expect(listHeadscaleInvites().some((x) => x.username === 'trent')).toBe(true);
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it('never steals a stale lock held by a live process', async () => {
+    await createHeadscaleInvite({ username: 'victor', createdBy: 'admin' });
+    const lockPath = `${invitesPath}.lock`;
+    try {
+      fs.writeFileSync(lockPath, `${process.pid}\n`);
+      const stale = new Date(Date.now() - 60_000);
+      fs.utimesSync(lockPath, stale, stale);
+      expect(readInviteLockHolderPidForTests()).toBe(process.pid);
+
+      // Fails closed after the lock timeout instead of stealing the lock.
+      expect(() => listHeadscaleInvites()).toThrow(/Timed out acquiring invite store lock/);
+      expect(fs.existsSync(lockPath)).toBe(true);
+    } finally {
+      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+    }
+  }, 15000);
 });
 
 describe('Least-privilege RBAC isolation, ownership checks & per-user session revocation', () => {

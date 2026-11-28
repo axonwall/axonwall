@@ -68,8 +68,11 @@ export async function resolveHeadscaleNetworkInfo(
       ? `https://${wanHostname}${wanBindPort === 443 ? '' : `:${wanBindPort}`}`
       : '';
   const knock = wan?.portKnocking;
+  // R5-D-M1: no fallback to the publicly-known default sequence. Absent
+  // means no sequence configured; knocking reports disabled until the
+  // console stores a (randomly generated) one.
   const knockSequence =
-    knock?.sequence && knock.sequence.length >= 2 ? knock.sequence : [41821, 52913, 38477];
+    knock?.sequence && knock.sequence.length >= 2 ? knock.sequence : [];
 
   return {
     enabled,
@@ -87,7 +90,7 @@ export async function resolveHeadscaleNetworkInfo(
       autoWindow: wan?.autoWindow !== false,
       requirePin: Boolean(wan?.requirePin),
       portKnocking: {
-        enabled: Boolean(wanEnabled && knock?.enabled),
+        enabled: Boolean(wanEnabled && knock?.enabled && knockSequence.length >= 2),
         protocol: knock?.protocol === 'tcp' ? 'tcp' : 'udp',
         sequence: knockSequence,
         stepTimeoutSec: knock?.stepTimeoutSec ?? 15,
@@ -173,9 +176,12 @@ export function buildPortKnockCommands(
   sequence: number[]
 ): { unix: string; powershell: string } {
   const cleanHost = sanitizeHaProxyHostname(hostname) || '<INVITE_HOST>';
-  const ports = (sequence.length > 0 ? sequence : [41821, 52913, 38477]).filter(
+  // R5-D-M1: no fallback to the publicly-known default sequence. An empty
+  // sequence yields empty commands rather than a knock anyone can guess.
+  const ports = (sequence.length > 0 ? sequence : []).filter(
     (p) => Number.isInteger(p) && p >= 1 && p <= 65535
   );
+  if (ports.length === 0) return { unix: '', powershell: '' };
   const portsSpace = ports.join(' ');
   const portsComma = ports.join(',');
 

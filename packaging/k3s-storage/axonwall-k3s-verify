@@ -20,7 +20,27 @@ if [ ! -x "$K3S_BIN" ]; then
     K3S_BIN="$(command -v k3s 2>/dev/null || echo /var/lib/axonwall/core-k3s/bin/k3s)"
 fi
 
+K3S_AGENT_CONFIG="/etc/rancher/k3s/config.yaml"
+
 log() { echo "[axonwall-k3s-verify] $*"; }
+
+# R5-E-S1: the agent's Kubernetes node name is the configured `node-name`
+# in the agent's k3s config.yaml when one is set — it is NOT necessarily
+# the box hostname. The compiler and firstboot never emit node-name
+# today, but an operator can still set it (hand-edited config.yaml, or a
+# bundle-supplied K3sConfigYaml — the validator explicitly allows the key),
+# and then `get node $(hostname)` fails forever even though the agent
+# joined. Prefer the configured name; fall back to hostname.
+agent_node_name() {
+    if [ -s "$K3S_AGENT_CONFIG" ]; then
+        _cfg_name="$(sed -n 's/^[[:space:]]*node-name[[:space:]]*:[[:space:]]*//p' "$K3S_AGENT_CONFIG" 2>/dev/null | head -n 1 | awk '{print $1}' | tr -d "\"'")"
+        if [ -n "$_cfg_name" ]; then
+            printf '%s' "$_cfg_name"
+            return 0
+        fi
+    fi
+    hostname 2>/dev/null || echo ""
+}
 
 # D-M4: membership proof for the agent branch. Liveness alone is not a
 # join proof — with `Restart=always`, a misconfigured agent (wrong or
@@ -28,9 +48,10 @@ log() { echo "[axonwall-k3s-verify] $*"; }
 # without ever joining. The kubelet kubeconfig (system:node credentials)
 # can read exactly this node's own Node object, and the API server only
 # returns it once the kubelet has registered — so a successful lookup
-# proves the agent joined the cluster.
+# proves the agent joined the cluster. The lookup uses agent_node_name()
+# (configured node-name when set, else hostname) — see R5-E-S1.
 agent_node_joined() {
-    _node="$(hostname 2>/dev/null || echo "")"
+    _node="$(agent_node_name)"
     [ -n "$_node" ] || return 1
     [ -x "$K3S_BIN" ] || return 1
     [ -s "$KUBELET_KUBECONFIG" ] || return 1
@@ -76,7 +97,7 @@ if [ -f "$AGENT_FLAG" ]; then
                 _logged_live=1
             fi
             if agent_node_joined; then
-                _node="$(hostname 2>/dev/null || echo "?")"
+                _node="$(agent_node_name)"
                 log "node '${_node}' is registered with the cluster"
                 # Ready status is informative, not gating: a registered node
                 # can legitimately be NotReady while the CNI comes up.

@@ -176,10 +176,10 @@ type KernelMemoryPressureTelemetry struct {
 }
 
 type KernelRcaTelemetry struct {
-	Timestamp string                         `json:"timestamp"`
-	Tcp       KernelTcpSnmpTelemetry         `json:"tcp"`
-	Udp       KernelUdpSnmpTelemetry         `json:"udp"`
-	CgroupCpu KernelCgroupThrottleTelemetry  `json:"cgroupCpu"`
+	Timestamp string                        `json:"timestamp"`
+	Tcp       KernelTcpSnmpTelemetry        `json:"tcp"`
+	Udp       KernelUdpSnmpTelemetry        `json:"udp"`
+	CgroupCpu KernelCgroupThrottleTelemetry `json:"cgroupCpu"`
 	Memory    KernelMemoryPressureTelemetry `json:"memory"`
 }
 
@@ -481,6 +481,10 @@ func CollectKernelBpfInventory() KernelBpfInventory {
 		Links:          []BpfLinkInventoryItem{},
 	}
 
+	// R5-C-L5: only this proc-file read may set StatsEnabled. Historical
+	// run counts must NOT infer it: a program that ran while stats were
+	// enabled keeps RunCount > 0 after the operator disables the knob,
+	// and the old inference reported statsEnabled: true with the knob off.
 	if raw, err := os.ReadFile("/proc/sys/kernel/bpf_stats_enabled"); err == nil {
 		inv.StatsEnabled = strings.TrimSpace(string(raw)) == "1"
 	}
@@ -504,9 +508,6 @@ func CollectKernelBpfInventory() KernelBpfInventory {
 		}
 		lastProgID = nextID
 		if item, ok := inspectBpfProgram(nextID); ok {
-			if item.RunCount > 0 || item.RunTimeNs > 0 {
-				inv.StatsEnabled = true
-			}
 			progs = append(progs, item)
 		}
 	}

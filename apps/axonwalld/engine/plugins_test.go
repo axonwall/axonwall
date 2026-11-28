@@ -417,6 +417,7 @@ func writeTestRSAPubkeyPEM(t *testing.T, dir string, priv *rsa.PrivateKey) strin
 }
 
 func TestDocsPortalPluginLifecycleAndVerification(t *testing.T) {
+	withLoopbackDownloadClient(t)
 	def, ok := findExtensionPluginDefinition("docs-portal")
 	if !ok {
 		t.Fatalf("docs-portal extension plugin definition missing")

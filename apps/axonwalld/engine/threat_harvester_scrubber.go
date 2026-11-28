@@ -17,12 +17,15 @@ import (
 )
 
 var (
-	// R4-A-M6: the scheme group is optional so a schemeless
-	// `Authorization: <token>` is redacted too. A bare token is
-	// still a credential; the old pattern only matched Bearer /
-	// Basic / Token and let raw tokens through to the spool, the
-	// teacher LLM, and the S3 export.
-	reAuthHeader = regexp.MustCompile(`(?i)(Authorization:\s*(?:(?:Bearer|Basic|Token)\s+)?)([A-Za-z0-9._~+/=-]{6,})`)
+	// R5-B-L1: the scheme group is a separate alternative from the
+	// schemeless token, so a short token after a scheme can no
+	// longer be missed while the scheme word itself is redacted
+	// as "the token". Scheme form takes any non-empty token
+	// (e.g. `Bearer abc`); schemeless form still needs >=6 chars
+	// so a bare short word is not treated as a credential.
+	// Groups: 1 = "Authorization: " prefix, 2 = scheme word,
+	// 3 = token after a scheme, 4 = schemeless token.
+	reAuthHeader = regexp.MustCompile(`(?i)(Authorization:\s*)(?:(Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=-]+)|([A-Za-z0-9._~+/=-]{6,}))`)
 	reJwtToken   = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b`)
 	reApiKey     = regexp.MustCompile(`\b(?:AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b`)
 	// R4-A-M6: `sessionid` and `session` are secret keys too — the
@@ -30,17 +33,26 @@ var (
 	// sessionid=...` and `session=...` leaked. `sessionid` must
 	// precede `session` in the alternation or `sessionid=...`
 	// would match `session` and leave `id=...` behind.
-	reSecretKV = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|api_key|apikey|access_token|refresh_token|sessionid|session|session_id|sid)(\s*[=:]\s*)([^\s&"';,}{<>]+)`)
+	// R5-B-M1: `api-key` (hyphen) matches neither `api_key` nor
+	// `apikey`, so a generic opaque key under that name leaked.
+	// `api[-_]?key` covers all three spellings.
+	reSecretKV = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|api_key|apikey|api-key|access_token|refresh_token|sessionid|session|session_id|sid)(\s*[=:]\s*)([^\s&"';,}{<>]+)`)
 	// R4-A-M6: Cookie / Set-Cookie header values are redacted as a
 	// whole — a session cookie is a credential regardless of the
 	// key name inside it.
 	reCookieHeader    = regexp.MustCompile(`(?im)^(Cookie:[ \t]*)[^\r\n]*`)
 	reSetCookieHeader = regexp.MustCompile(`(?im)^(Set-Cookie:[ \t]*)[^\r\n]*`)
-	rePemPrivKey      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)`)
-	reEmailAddr       = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b`)
-	reCardCand        = regexp.MustCompile(`\b(?:\d[ -]*?){13,19}\b`)
-	reEmbeddedV4      = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b`)
-	reEmbeddedV6      = regexp.MustCompile(`(?i)(?:[a-f0-9]{0,4}:){2,7}[a-f0-9]{0,4}`)
+	// R5-B-M1: the `X-Api-Key` header name itself is a credential
+	// marker regardless of the key's format — the known-prefix
+	// rule (reApiKey) only redacts keys it recognises, so a
+	// generic opaque vendor key passed through untouched.
+	// Redact the whole header value, like the Cookie rules.
+	reApiKeyHeader = regexp.MustCompile(`(?im)^(X-Api-Key:[ \t]*)[^\r\n]*`)
+	rePemPrivKey   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)`)
+	reEmailAddr    = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b`)
+	reCardCand     = regexp.MustCompile(`\b(?:\d[ -]*?){13,19}\b`)
+	reEmbeddedV4   = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b`)
+	reEmbeddedV6   = regexp.MustCompile(`(?i)(?:[a-f0-9]{0,4}:){2,7}[a-f0-9]{0,4}`)
 )
 
 func passesLuhnCheck(digits string) bool {
@@ -83,10 +95,16 @@ func ScrubThreatPayload(raw string) (string, int) {
 
 	out = reAuthHeader.ReplaceAllStringFunc(out, func(m string) string {
 		sub := reAuthHeader.FindStringSubmatch(m)
-		if len(sub) < 3 {
+		if len(sub) < 5 {
 			return m
 		}
 		count++
+		// R5-B-L1: preserve the scheme word when one was present;
+		// the token is group 3 (after a scheme) or group 4
+		// (schemeless). Either way the whole token is gone.
+		if sub[2] != "" {
+			return sub[1] + sub[2] + " <REDACTED:AUTH_TOKEN>"
+		}
 		return sub[1] + "<REDACTED:AUTH_TOKEN>"
 	})
 
@@ -115,6 +133,19 @@ func ScrubThreatPayload(raw string) (string, int) {
 		}
 		count++
 		return sub[1] + "<REDACTED:COOKIE>"
+	})
+
+	// R5-B-M1: redact the X-Api-Key header value as a whole, before
+	// the known-prefix pass, so a generic opaque key is redacted
+	// even though no vendor prefix matches it. Runs before the KV
+	// pass so the key is not double-counted as a secret param.
+	out = reApiKeyHeader.ReplaceAllStringFunc(out, func(m string) string {
+		sub := reApiKeyHeader.FindStringSubmatch(m)
+		if len(sub) < 2 {
+			return m
+		}
+		count++
+		return sub[1] + "<REDACTED:API_KEY>"
 	})
 
 	out = reApiKey.ReplaceAllStringFunc(out, func(_ string) string {

@@ -671,7 +671,14 @@ func (pm *PluginManager) runDoomSync() error {
 		"EMACS="+filepath.Join(emacsBinDir, "emacs"),
 		"PATH="+emacsBinDir+":"+os.Getenv("PATH"),
 	)
-	cmd := exec.Command(doomBin, "sync")
+	// R5-A-M3: exec through CommandForPlugin (its first production
+	// caller) instead of a bare exec.Command on a plugin-dir path:
+	// the doom script resolves under the plugin dir only, with the
+	// plugin's environment, and a missing binary yields the
+	// descriptive failing command instead of execing the wrong
+	// thing. The pre-flight check above keeps the clear
+	// "clone is incomplete" error for the common case.
+	cmd := pm.CommandForPlugin(doomEmacsPluginID, filepath.Join("doom", "bin", "doom"), "sync")
 	cmd.Env = env
 	cmd.Stdin = nil
 	out, err := cmd.CombinedOutput()
