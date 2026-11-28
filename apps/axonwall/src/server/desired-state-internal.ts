@@ -34,7 +34,73 @@ function getYamlConfigDirs(): string[] {
 }
 const DESIRED_STATE_LOCK_STALE_MS = 30_000;
 const DESIRED_STATE_LOCK_TIMEOUT_MS = 5_000;
+// R4-B-L6 (follow-up): heartbeat interval, mirroring
+// apps/axonwall-controller/src/mcp/lockfile.ts (stale threshold / 3,
+// clamped to [250ms, 2s]). NOTE: persistDesiredStateToDisk is fully
+// synchronous, so the event loop is blocked while the lock is held
+// and this timer cannot fire mid-persist today. It is ported for
+// parity with the controller and for any future yielding holder;
+// the operative protection in the synchronous path is the waiter's
+// pid veto below, not the heartbeat.
+const DESIRED_STATE_LOCK_HEARTBEAT_MS = Math.max(
+  250,
+  Math.min(2000, Math.floor(DESIRED_STATE_LOCK_STALE_MS / 3))
+);
+const DESIRED_STATE_LOCK_MAX_BYTES = 65536;
 const DESIRED_STATE_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+type DesiredStateLockContent = {
+  pid: number;
+  createdAt: string;
+  token: string;
+};
+
+// Mirrors readLockContentSafe in apps/axonwall-controller/src/mcp/lockfile.ts:
+// a symlinked lockfile is refused (fail closed) instead of followed.
+function readDesiredStateLockContentSafe(lockPath: string): { raw: string; stat: fs.Stats } {
+  const stat = fs.lstatSync(lockPath);
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked lockfile ${lockPath}`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Lockfile ${lockPath} is not a regular file`);
+  }
+  if (stat.size > DESIRED_STATE_LOCK_MAX_BYTES) {
+    throw new Error(`Lockfile ${lockPath} exceeds maximum size (${stat.size} bytes)`);
+  }
+  return { raw: fs.readFileSync(lockPath, 'utf8'), stat };
+}
+
+// Mirrors the controller's liveness probe: ESRCH means the holder is
+// gone; any other error (e.g. EPERM — the process exists but cannot
+// be signalled) means it is alive. Our own pid is always alive:
+// breaking our own lock would admit a second holder in this process.
+function isDesiredStateLockHolderAlive(pid: number): boolean {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'ESRCH') return false;
+    return true;
+  }
+}
+
+// Extracts the holder pid from a lock file's parsed content: the
+// JSON {pid, ...} shape both writers use, or the pre-fix UI format,
+// a bare pid (`${pid}\n`) — which JSON.parse yields as a number.
+// Deliberate strengthening over the controller (which treats a bare
+// number as pid-less and breaks it on mtime alone): the controller
+// never wrote that format, but the UI did, so the UI parses its own
+// legacy format and applies the same live-pid veto to it.
+function desiredStateLockParsedPid(parsed: unknown): number | null {
+  if (typeof parsed === 'number') return parsed;
+  if (parsed !== null && typeof parsed === 'object') {
+    const pid = (parsed as { pid?: unknown }).pid;
+    return typeof pid === 'number' ? pid : null;
+  }
+  return null;
+}
 
 function withDesiredStateLock<T>(fn: () => T): T {
   const statePath = getStateJsonPath();
@@ -43,20 +109,149 @@ function withDesiredStateLock<T>(fn: () => T): T {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o775 });
   }
+  // R4-B-L6: refuse a symlinked lockfile up front. openSync('wx')
+  // follows a dangling symlink and would create/write the target,
+  // so the EEXIST-path check alone cannot catch it.
+  try {
+    if (fs.lstatSync(lockPath).isSymbolicLink()) {
+      throw new Error(`Refusing symlinked lockfile ${lockPath}`);
+    }
+  } catch (err: any) {
+    if (err?.message?.startsWith('Refusing symlinked lockfile')) throw err;
+    // ENOENT (no lock yet): proceed to acquire.
+  }
   const deadline = Date.now() + DESIRED_STATE_LOCK_TIMEOUT_MS;
   let fd: number | null = null;
+  let token: string | null = null;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let warnedLiveHolder = false;
   while (fd === null) {
     try {
       fd = fs.openSync(lockPath, 'wx', 0o600);
+      // Same lock-file format as the controller's acquireMcpLockFile —
+      // JSON {pid, createdAt, token} — so the two writers interoperate
+      // on the shared state.json.lock path: each parses the other's
+      // pid/token and vetoes on a live pid. The pre-fix plain-pid
+      // format (`${process.pid}\n`) is gone: the controller's
+      // JSON.parse throws on it, so a UI lock in that format could
+      // never be broken by the controller even when dead.
+      token = `${process.pid}:${Date.now()}:${crypto.randomBytes(8).toString('hex')}`;
+      try {
+        fs.writeSync(
+          fd,
+          JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString(), token } satisfies DesiredStateLockContent)
+        );
+      } catch {
+        // Lock content is diagnostic only.
+      }
+      // R4-B-L6: heartbeat — refresh the lockfile mtime while holding
+      // (stopping if the on-disk token no longer matches, i.e. we no
+      // longer own the lock), so a live holder never looks stale.
+      // Unref'd so it cannot keep a Next.js server process alive.
+      heartbeat = setInterval(() => {
+        try {
+          const { raw } = readDesiredStateLockContentSafe(lockPath);
+          if (JSON.parse(raw)?.token !== token) {
+            if (heartbeat) clearInterval(heartbeat);
+            return;
+          }
+          fs.utimesSync(lockPath, new Date(), new Date());
+        } catch {
+          // A failed beat must never throw out of the holder; the
+          // next beat retries, and the waiter still needs the pid
+          // to be dead before breaking (see below).
+        }
+      }, DESIRED_STATE_LOCK_HEARTBEAT_MS);
+      if (
+        typeof heartbeat === 'object' &&
+        heartbeat !== null &&
+        typeof (heartbeat as any).unref === 'function'
+      ) {
+        (heartbeat as any).unref();
+      }
     } catch (err: any) {
       if (err?.code !== 'EEXIST') throw err;
+      // Fail closed if an existing lockPath is a symlink rather than a regular lockfile.
       try {
-        const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > DESIRED_STATE_LOCK_STALE_MS) {
-          fs.unlinkSync(lockPath);
-          continue;
+        if (fs.lstatSync(lockPath).isSymbolicLink()) {
+          throw new Error(`Refusing symlinked lockfile ${lockPath}`);
         }
-      } catch {}
+      } catch (lstatErr: any) {
+        if (lstatErr?.message?.startsWith('Refusing symlinked lockfile')) {
+          throw lstatErr;
+        }
+      }
+      // Lock is held. Break it only when the holder is actually
+      // gone: R4-B-L6 — mtime staleness alone is NOT enough, because
+      // a live-but-slow holder has a stale mtime while still holding
+      // the lock. A live holder pid vetoes the break; the waiter
+      // keeps waiting until its own deadline and then fails closed
+      // (timeout) instead of admitting a second holder. An empty
+      // lock file (no pid to check) still breaks on mtime alone.
+      // A non-empty, non-JSON lock (genuinely unparseable content)
+      // fails closed: without a pid we cannot confirm the holder is
+      // dead, so the waiter spins until its deadline. Remove such a
+      // stale lockfile by hand if one is ever left behind.
+      let stale = false;
+      let holderPid: number | null = null;
+      let holderPidAlive: boolean | null = null;
+      let observedMtimeMs = 0;
+      try {
+        const { raw, stat } = readDesiredStateLockContentSafe(lockPath);
+        observedMtimeMs = stat.mtimeMs;
+        const mtimeStale = Date.now() - stat.mtimeMs > DESIRED_STATE_LOCK_STALE_MS;
+        if (stat.size > 0) {
+          const parsed = JSON.parse(raw);
+          const pid = desiredStateLockParsedPid(parsed);
+          if (typeof pid === 'number' && pid > 0) {
+            holderPid = pid;
+            holderPidAlive = isDesiredStateLockHolderAlive(pid);
+          }
+        }
+        // Break immediately when a holder PID is confirmed dead
+        // (ESRCH); keep mtimeStale for empty lockfiles (and for
+        // JSON locks with no usable pid) without a holder PID.
+        stale =
+          (holderPid !== null && holderPidAlive === false) ||
+          (mtimeStale && holderPid === null);
+        if (mtimeStale && holderPid !== null && holderPidAlive === true && !warnedLiveHolder) {
+          warnedLiveHolder = true;
+          console.warn(
+            `[desired-state lock] Lock ${lockPath} looks mtime-stale (${Math.round((Date.now() - observedMtimeMs) / 1000)}s old) but holder pid ${holderPid} is still alive; not breaking it.`
+          );
+        }
+      } catch {
+        // Lock vanished, unreadable, or unparseable between attempts; retry below.
+      }
+      if (stale) {
+        // Re-verify the lock is still the same stale one before
+        // breaking it — a fresh holder may have acquired it since
+        // we read it. Re-check the pid liveness too: a holder that
+        // came alive (or a new holder with a live pid) since the
+        // first read vetoes the break.
+        let stillStale = true;
+        try {
+          const { raw, stat: restat } = readDesiredStateLockContentSafe(lockPath);
+          if (restat.mtimeMs !== observedMtimeMs) stillStale = false;
+          if (stillStale && holderPid !== null && restat.size > 0) {
+            const parsed = JSON.parse(raw);
+            const pid = desiredStateLockParsedPid(parsed);
+            if (pid !== holderPid) stillStale = false;
+            if (stillStale && typeof pid === 'number' && pid > 0) {
+              if (isDesiredStateLockHolderAlive(pid)) stillStale = false;
+            }
+          }
+        } catch {
+          // Lock vanished; retry below.
+          stillStale = false;
+        }
+        if (stillStale) {
+          try {
+            fs.unlinkSync(lockPath);
+          } catch {}
+        }
+        continue;
+      }
       if (Date.now() >= deadline) {
         throw new Error('Timed out acquiring desired-state persistence lock');
       }
@@ -64,15 +259,30 @@ function withDesiredStateLock<T>(fn: () => T): T {
     }
   }
   try {
-    fs.writeSync(fd, `${process.pid}\n`);
     return fn();
   } finally {
+    try {
+      if (heartbeat) clearInterval(heartbeat);
+    } catch {}
     try {
       fs.closeSync(fd);
     } catch {}
     try {
-      fs.unlinkSync(lockPath);
-    } catch {}
+      // Compare-and-delete: unlink only if the file on disk still
+      // carries our token. A slow holder past the stale threshold
+      // used to unlink the lock a second holder had just acquired,
+      // admitting two holders at once.
+      const { raw } = readDesiredStateLockContentSafe(lockPath);
+      if (JSON.parse(raw)?.token === token) {
+        fs.unlinkSync(lockPath);
+      } else {
+        console.warn(
+          `[desired-state lock] Not unlinking ${lockPath}: lock is now held by another owner (expected our token, found a different one).`
+        );
+      }
+    } catch {
+      // Lock already gone, or unreadable: nothing to unlink.
+    }
   }
 }
 
