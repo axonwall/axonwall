@@ -1031,7 +1031,8 @@ function resolveMcpStateDirs(): { stateDir: string; persistDir: string; etcDir: 
 // self-contained (it cannot import the controller's atomic-config
 // helper), so the canonical read/write below mirrors that helper's
 // semantics: atomic write, loud failure, newest-mirror adoption
-// only when the canonical file is missing entirely.
+// only when the canonical file is missing entirely — and, since
+// R5-B-S1, never adoption of a mirror that would re-enable MCP.
 export function resolveMcpSettingsPath(): string {
   if (process.env.AXONWALL_MCP_SETTINGS_PATH) {
     return process.env.AXONWALL_MCP_SETTINGS_PATH;
@@ -1082,8 +1083,13 @@ function parseMcpSettingsFile(raw: string): McpSettings | null {
 /**
  * Read the settings from the canonical path only. When the canonical
  * file is missing, adopt the newest parseable mirror into it (loud
- * warning). When it exists but is unusable, fail closed (null) —
- * never fall back to a mirror.
+ * warning) — but never a mirror that would re-enable MCP (R5-B-S1):
+ * a disable whose mirror writes failed leaves stale `enabled: true`
+ * mirrors behind, and adopting one after the canonical file is
+ * lost would silently undo the kill-switch. An enabled mirror is
+ * therefore refused and the read fails closed to disabled, exactly
+ * like a corrupt-but-present canonical file. When it exists but is
+ * unusable, fail closed (null) — never fall back to a mirror.
  */
 function readCanonicalMcpSettings(): McpSettings | null {
   const canonicalPath = resolveMcpSettingsPath();
@@ -1113,6 +1119,19 @@ function readCanonicalMcpSettings(): McpSettings | null {
     } catch {}
   }
   if (!newest) return null;
+  const newestParsed = parseMcpSettingsFile(newest.raw);
+  if (newestParsed !== null && newestParsed.enabled) {
+    // R5-B-S1: the newest mirror says enabled, but the canonical
+    // file is gone — that is exactly the stale-mirror shape left
+    // behind by a disable whose mirror writes failed. Adopting it
+    // would resurrect a disabled kill-switch, so refuse it and
+    // fail closed to disabled. The mirror is left in place for
+    // operator inspection; nothing is written to the canonical path.
+    console.error(
+      `[MCP Settings] Canonical file ${canonicalPath} is missing and the newest mirror (${newest.source}) says enabled:true; refusing to adopt it (a stale mirror must never re-enable MCP). Failing closed to disabled.`
+    );
+    return null;
+  }
   console.warn(
     `[MCP Settings] Canonical file ${canonicalPath} is missing; adopting the newest mirror copy (${newest.source}) as the canonical file. ` +
       `Mirror copies are migration-only from here on.`

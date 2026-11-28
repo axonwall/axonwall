@@ -404,8 +404,12 @@ type ThreatHarvesterStatusSnapshot struct {
 	ActiveHooks           []string              `json:"activeHooks"`
 	ExcludedUprobeDaemons []string              `json:"excludedUprobeDaemons"`
 	BpfLoadError          string                `json:"bpfLoadError,omitempty"`
-	Stats                 ThreatHarvesterStats  `json:"stats"`
-	Timestamp             string                `json:"timestamp"`
+	// R5-C-L1: attach failures tolerated at initial attach (see
+	// ThreatHarvesterManager.attachErrors). Empty means the initial
+	// attach was complete.
+	AttachErrors []string             `json:"attachErrors,omitempty"`
+	Stats        ThreatHarvesterStats `json:"stats"`
+	Timestamp    string               `json:"timestamp"`
 }
 
 type pendingFlowRecord struct {
@@ -449,6 +453,11 @@ type ThreatHarvesterManager struct {
 	bpfLoadErr  string
 	attachedIfs []string
 	activeHooks []string
+	// R5-C-L1: attach failures tolerated at initial attach (a single
+	// bad interface / tracepoint must not fail the whole harvester
+	// start) are recorded here and surfaced in SnapshotStatus instead
+	// of being swallowed silently.
+	attachErrors []string
 
 	// R4-A-M3: per-interface / per-binary attach bookkeeping so a
 	// config change can detach removed interfaces (and uprobes) and
@@ -911,12 +920,28 @@ func (m *ThreatHarvesterManager) attachTcxLocked(ifName string) error {
 	} else {
 		errs = append(errs, fmt.Errorf("tcx egress on %s: %w", ifName, errEg))
 	}
+	// R5-C-L1: a one-direction attach still succeeds overall, but the
+	// failed direction is recorded for status instead of vanishing.
+	// (The both-directions-failed case is recorded too; the reconcile
+	// path additionally returns it as an error.)
+	for _, e := range errs {
+		m.recordAttachErrorLocked(e)
+	}
 	if len(attached) == 0 {
 		return errors.Join(errs...)
 	}
 	m.tcxLinks[ifName] = attached
 	m.attachedIfs = append(m.attachedIfs, ifName)
 	return nil
+}
+
+// recordAttachErrorLocked records a tolerated attach failure for
+// status reporting (R5-C-L1). Caller must hold m.mu.
+func (m *ThreatHarvesterManager) recordAttachErrorLocked(err error) {
+	if err == nil {
+		return
+	}
+	m.attachErrors = append(m.attachErrors, err.Error())
 }
 
 // detachTcxLocked closes the TCX links for one interface and drops all
@@ -1197,23 +1222,40 @@ func (m *ThreatHarvesterManager) syncOrAttachBpfLocked() error {
 		}
 		m.objs = objs
 		m.bpfLoaded = true
+		// R5-C-L1: a fresh initial attach recomputes the tolerated
+		// failure record. The tolerance itself is unchanged (a single
+		// bad interface / tracepoint must not fail the whole
+		// harvester start) — but the failure is now logged and kept
+		// in m.attachErrors for SnapshotStatus instead of vanishing.
+		m.attachErrors = nil
 
 		// Attach sched_process_exec & sys_enter_memfd_create tracepoints
 		if tpExec, err := link.Tracepoint("sched", "sched_process_exec", m.objs.TpHarvesterExec, nil); err == nil {
 			m.links = append(m.links, tpExec)
 			m.activeHooks = append(m.activeHooks, "tracepoint/sched/sched_process_exec")
+		} else {
+			log.Printf("[threat-harvester] initial attach: tracepoint sched/sched_process_exec failed (exec context unavailable): %v", err)
+			m.recordAttachErrorLocked(fmt.Errorf("tracepoint sched/sched_process_exec: %w", err))
 		}
 		if tpMemfd, err := link.Tracepoint("syscalls", "sys_enter_memfd_create", m.objs.TpHarvesterMemfd, nil); err == nil {
 			m.links = append(m.links, tpMemfd)
 			m.activeHooks = append(m.activeHooks, "tracepoint/syscalls/sys_enter_memfd_create")
+		} else {
+			log.Printf("[threat-harvester] initial attach: tracepoint syscalls/sys_enter_memfd_create failed: %v", err)
+			m.recordAttachErrorLocked(fmt.Errorf("tracepoint syscalls/sys_enter_memfd_create: %w", err))
 		}
 
 		// Attach TCX ingress + egress across active/watched interfaces
 		for _, ifName := range m.resolveAttachInterfacesLocked() {
 			// Initial-attach tolerance: a single bad interface
 			// must not fail the whole harvester start (the
-			// reconcile path below is strict instead).
-			_ = m.attachTcxLocked(ifName)
+			// reconcile path below is strict instead). A
+			// both-directions failure is logged and recorded;
+			// a one-direction failure is recorded inside
+			// attachTcxLocked (R5-C-L1).
+			if err := m.attachTcxLocked(ifName); err != nil {
+				log.Printf("[threat-harvester] initial attach: TCX attach on %s failed: %v", ifName, err)
+			}
 		}
 
 		// Guarded optional TLS uprobe attachment (only allowlisted binaries, never control-plane daemons)
@@ -1955,7 +1997,18 @@ func (m *ThreatHarvesterManager) writeEpisodeShardLocked(ep *ThreatEpisode) erro
 		return err
 	}
 
-	sftRec := episodeToSftExample(*ep, nil)
+	// R5-B-L3: shards are written with the same Crypto-PAn
+	// anonymizer as the export path (and the teacher-LLM path),
+	// not anon=nil. The export regenerates from in-memory
+	// episodes, so no reader depends on raw shards; nothing
+	// reads shard bytes back at all. Fail closed if the
+	// anonymizer cannot be built, like the export/teacher paths.
+	anon, err := NewCryptoPanAnonymizer(m.cfg.AnonymizationSalt, filepath.Join(m.cfg.SpoolDir, ".anon_salt"))
+	if err != nil {
+		return fmt.Errorf("threat harvester anonymizer unavailable: %w", err)
+	}
+
+	sftRec := episodeToSftExample(*ep, anon)
 	sftJSON, err := json.Marshal(sftRec)
 	if err != nil {
 		return err
@@ -1974,7 +2027,7 @@ func (m *ThreatHarvesterManager) writeEpisodeShardLocked(ep *ThreatEpisode) erro
 	}
 
 	var pqBuf bytes.Buffer
-	row := episodeToParquetRow(*ep, nil)
+	row := episodeToParquetRow(*ep, anon)
 	if err := WriteThreatFeatureParquet(&pqBuf, []ThreatParquetRow{row}); err != nil {
 		return err
 	}
@@ -2946,6 +2999,7 @@ func (m *ThreatHarvesterManager) SnapshotStatus() ThreatHarvesterStatusSnapshot 
 		ActiveHooks:           activeHooks,
 		ExcludedUprobeDaemons: excludedList,
 		BpfLoadError:          m.bpfLoadErr,
+		AttachErrors:          append([]string{}, m.attachErrors...),
 		Stats:                 stats,
 		Timestamp:             time.Now().UTC().Format(time.RFC3339),
 	}

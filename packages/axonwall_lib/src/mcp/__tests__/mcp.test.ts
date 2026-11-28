@@ -249,6 +249,58 @@ describe('Axonwall MCP Safety Guard & Blast-Radius Validator', () => {
     }
   });
 
+  it('does not resurrect a disabled MCP from a stale enabled mirror after the canonical file is lost (R5-B-S1)', async () => {
+    const { getMcpServerStatus, saveMcpSettings, resolveMcpSettingsPath } = await import('../index.js');
+    const prevEnabled = process.env.AXONWALL_MCP_ENABLED;
+    const prevDisabled = process.env.AXONWALL_DISABLE_MCP;
+    const prevSettingsPath = process.env.AXONWALL_MCP_SETTINGS_PATH;
+    const prevStateDir = process.env.AXONWALL_STATE_DIR;
+    const prevPersistDir = process.env.AXONWALL_PERSIST_YAML_DIR;
+    const prevEtcDir = process.env.AXONWALL_CONFIG_DIR;
+    delete process.env.AXONWALL_MCP_ENABLED;
+    delete process.env.AXONWALL_DISABLE_MCP;
+    delete process.env.AXONWALL_MCP_SETTINGS_PATH;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'axonwall-lib-mcp-s1-test-'));
+    const stateDir = path.join(tmpDir, 'var');
+    const persistDir = path.join(tmpDir, 'persist');
+    const etcDir = path.join(tmpDir, 'etc');
+    for (const d of [stateDir, persistDir, etcDir]) fs.mkdirSync(d, { recursive: true });
+    process.env.AXONWALL_STATE_DIR = stateDir;
+    process.env.AXONWALL_PERSIST_YAML_DIR = persistDir;
+    process.env.AXONWALL_CONFIG_DIR = etcDir;
+    try {
+      // (a) Disable MCP: canonical write lands, mirrors in sync.
+      expect(saveMcpSettings({ enabled: false, disabledReason: 'Disabled in test' }).ok).toBe(true);
+      expect(getMcpServerStatus().enabled).toBe(false);
+      // (b) Mirror writes of that disable fail / go stale: the
+      // mirrors still say enabled:true (the double failure in the
+      // finding — canonical landed, mirrors did not).
+      fs.writeFileSync(path.join(etcDir, 'mcp-settings.json'), JSON.stringify({ enabled: true }));
+      fs.writeFileSync(path.join(persistDir, 'mcp-settings.json'), JSON.stringify({ enabled: true }));
+      expect(getMcpServerStatus().enabled).toBe(false);
+      // (c) The canonical file is then deleted/lost.
+      fs.unlinkSync(resolveMcpSettingsPath());
+      // The kill-switch must stay off: a stale enabled mirror must
+      // never re-enable MCP. Fail-closed (disabled) is the only
+      // acceptable outcome here.
+      expect(getMcpServerStatus().enabled).toBe(false);
+    } finally {
+      if (prevEnabled !== undefined) process.env.AXONWALL_MCP_ENABLED = prevEnabled;
+      else delete process.env.AXONWALL_MCP_ENABLED;
+      if (prevDisabled !== undefined) process.env.AXONWALL_DISABLE_MCP = prevDisabled;
+      else delete process.env.AXONWALL_DISABLE_MCP;
+      if (prevSettingsPath !== undefined) process.env.AXONWALL_MCP_SETTINGS_PATH = prevSettingsPath;
+      else delete process.env.AXONWALL_MCP_SETTINGS_PATH;
+      if (prevStateDir !== undefined) process.env.AXONWALL_STATE_DIR = prevStateDir;
+      else delete process.env.AXONWALL_STATE_DIR;
+      if (prevPersistDir !== undefined) process.env.AXONWALL_PERSIST_YAML_DIR = prevPersistDir;
+      else delete process.env.AXONWALL_PERSIST_YAML_DIR;
+      if (prevEtcDir !== undefined) process.env.AXONWALL_CONFIG_DIR = prevEtcDir;
+      else delete process.env.AXONWALL_CONFIG_DIR;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('validates Linux 6.9+ BPF_TOKEN_CREATE delegation masks and rejects Ring-0 tracing programs', async () => {
     const {
       validateBpfTokenDelegationInput,

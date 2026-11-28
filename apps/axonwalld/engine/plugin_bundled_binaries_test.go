@@ -48,6 +48,19 @@ func newBundledTestPM(t *testing.T) *PluginManager {
 	return NewPluginManager(dir)
 }
 
+// withLoopbackDownloadClient lets downloadVerified fetch fixtures
+// from this test's httptest server: the production client blocks
+// loopback (R5-B-L2), so tests that serve downloads locally set
+// the loopback allowance for the test only (restored on cleanup).
+// The client is otherwise identical — private/link-local/IMDS
+// stays blocked and redirects stay https-only.
+func withLoopbackDownloadClient(t *testing.T) {
+	t.Helper()
+	orig := testDownloadVerifiedAllowLoopback
+	testDownloadVerifiedAllowLoopback = true
+	t.Cleanup(func() { testDownloadVerifiedAllowLoopback = orig })
+}
+
 func shOnlyPATH(t *testing.T) string {
 	t.Helper()
 	binDir := t.TempDir()
@@ -635,6 +648,7 @@ func rosenpassStyleDef(t *testing.T, srv *httptest.Server, sha string) PluginDef
 }
 
 func TestInstallBundledBinaries_RosenpassStyleArchiveHappyPath(t *testing.T) {
+	withLoopbackDownloadClient(t)
 	tarBytes := buildTar(t, []tarMember{
 		{name: "bin/rosenpass", content: "#!/bin/sh\necho rosenpass-fake \"$@\"\n", mode: 0755},
 		{name: "bin/rp", content: "#!/bin/sh\necho rp-fake\n", mode: 0755},
@@ -683,6 +697,7 @@ func TestInstallBundledBinaries_RosenpassStyleArchiveHappyPath(t *testing.T) {
 }
 
 func TestInstallBundledBinaries_RosenpassStyleArchiveWrongSHARefuses(t *testing.T) {
+	withLoopbackDownloadClient(t)
 	tarBytes := buildTar(t, []tarMember{
 		{name: "bin/rosenpass", content: "#!/bin/sh\necho rosenpass-fake\n", mode: 0755},
 	})
@@ -1224,6 +1239,7 @@ func TestCoreK3s_BundledBinariesResolveWithoutSystemBinaries(t *testing.T) {
 }
 
 func TestEnsureBundledBinaries_NoNetworkWhenHealthyRedownloadsWhenMissing(t *testing.T) {
+	withLoopbackDownloadClient(t)
 	k3sBytes := []byte("#!/bin/sh\necho fake-k3s \"$@\"\n")
 	k9sBytes := []byte("#!/bin/sh\necho fake-k9s \"$@\"\n")
 	k9sTar := buildTarGz(t, []tarMember{{name: "k9s", content: string(k9sBytes), mode: 0755}})
@@ -1772,6 +1788,7 @@ func TestExtractArchiveTree_ZipSymlinkRefused(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestInstallBundledBinaries_OsesGateSkips(t *testing.T) {
+	withLoopbackDownloadClient(t)
 	pm := newBundledTestPM(t)
 	if pm.osFamily != "debian" {
 		t.Skipf("this test needs a debian host, this host is %q", pm.osFamily)
@@ -1879,5 +1896,50 @@ func TestDebianPoolURL(t *testing.T) {
 	}
 	if _, err := debianPoolURL(PluginBundledBinary{Name: "bad", Package: "bad", Version: "1:", Arch: "amd64"}); err == nil {
 		t.Fatalf("debianPoolURL should fail on a version that is only an epoch")
+	}
+}
+
+// R5-B-L2: downloadVerified must use the SSRF-hardened transport —
+// a fetch aimed at cloud metadata or a loopback service is refused
+// at dial time instead of reaching the target. (A successful-fetch
+// test cannot run here: the hardened transport blocks loopback, so
+// no httptest server is fetchable; the redirect-following half is
+// covered by the transport's own test, which proves each hop is
+// re-validated at dial time.)
+// R5-B-L2 (redirect policy): the download client follows
+// redirects — every in-repo download URL is a github.com
+// 302 to objects.githubusercontent.com — but only to https
+// targets, so a downgrade redirect is refused.
+func TestNewDownloadVerifiedClientRedirectPolicy(t *testing.T) {
+	client, tr := newDownloadVerifiedClient(false)
+	defer tr.CloseIdleConnections()
+	if client.CheckRedirect == nil {
+		t.Fatal("download client must set CheckRedirect (redirects are policy-checked)")
+	}
+	httpsReq, _ := http.NewRequest("GET", "https://objects.githubusercontent.com/foo", nil)
+	if err := client.CheckRedirect(httpsReq, []*http.Request{{}}); err != nil {
+		t.Fatalf("https redirect must be followed, got: %v", err)
+	}
+	httpReq, _ := http.NewRequest("GET", "http://objects.githubusercontent.com/foo", nil)
+	if err := client.CheckRedirect(httpReq, []*http.Request{{}}); err == nil {
+		t.Fatal("http redirect target must be refused (downgrade)")
+	}
+	if err := client.CheckRedirect(httpsReq, make([]*http.Request, 10)); err == nil {
+		t.Fatal("10-hop redirect chain must be refused")
+	}
+}
+
+func TestDownloadVerifiedBlocksSSRFTargets(t *testing.T) {
+	dir := t.TempDir()
+	for _, target := range []string{
+		"https://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1:9/secret",
+		"https://metadata.google.internal/",
+	} {
+		if _, err := downloadVerified(target, "0000000000000000000000000000000000000000000000000000000000000000", dir); err == nil {
+			t.Fatalf("downloadVerified(%q) succeeded; expected the SSRF-hardened transport to refuse it", target)
+		} else if !strings.Contains(err.Error(), "disallowed") {
+			t.Fatalf("downloadVerified(%q) failed without naming the block, got: %v", target, err)
+		}
 	}
 }
