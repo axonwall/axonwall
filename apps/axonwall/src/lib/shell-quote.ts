@@ -241,7 +241,10 @@ export function buildPortKnockPreviewCommand(
 ): string {
   const cleanHost = sanitizeHostname(hostname) || '<INVITE_HOST>';
   const ports = sanitizeKnockPorts(sequenceInput, 1, 5);
-  const portList = (ports.length > 0 ? ports : [41821, 52913, 38477]).join(' ');
+  // R5-D-M1: no fallback to the publicly-known default sequence. With no
+  // ports entered yet there is no command to preview.
+  if (ports.length === 0) return '';
+  const portList = ports.join(' ');
   const probe = protocol === 'tcp' ? 'nc -z -w 1' : "printf 'knock' | nc -u -w 1";
   return `for p in ${portList}; do ${probe} ${posixShellQuote(cleanHost)} "$p" >/dev/null 2>&1 || true; sleep 0.25; done`;
 }

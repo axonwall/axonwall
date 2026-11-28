@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { DesiredStateSchema } from '../schemas/index.js';
+import {
+  DesiredStateSchema,
+  WELL_KNOWN_KNOCK_SEQUENCE,
+  generateRandomKnockSequence,
+  isWellKnownKnockSequence,
+} from '../schemas/index.js';
 import { compileHaProxy } from './haproxy/index.js';
 import { compileNftables } from './nft/index.js';
 import { parseDesiredStateFromYamlFiles, serializeDesiredStateToYamlFiles } from '../yaml/index.js';
@@ -343,5 +348,98 @@ describe('Headscale WAN Invite Access & Port Knocking compilation', () => {
     expect(parsed.headscale?.wanInvite?.enabled).toBe(true);
     expect(parsed.headscale?.wanInvite?.requirePin).toBe(true);
     expect(parsed.headscale?.wanInvite?.portKnocking?.sequence).toEqual([41821, 52913, 38477]);
+  });
+
+  // R5-D-M1: no silent fallback to the publicly-known default sequence.
+  it('never substitutes the publicly-known knock default and warns when it is used', () => {
+    expect(WELL_KNOWN_KNOCK_SEQUENCE).toEqual([41821, 52913, 38477]);
+    expect(isWellKnownKnockSequence([41821, 52913, 38477])).toBe(true);
+    expect(isWellKnownKnockSequence([41821, 52913, 38478])).toBe(false);
+    expect(isWellKnownKnockSequence(undefined)).toBe(false);
+
+    // Random per-box sequences are distinct, in range, and (essentially
+    // certainly) not the well-known default.
+    for (let i = 0; i < 20; i += 1) {
+      const seq = generateRandomKnockSequence();
+      expect(seq).toHaveLength(3);
+      expect(new Set(seq).size).toBe(3);
+      for (const p of seq) {
+        expect(p).toBeGreaterThanOrEqual(1024);
+        expect(p).toBeLessThanOrEqual(65535);
+      }
+      expect(isWellKnownKnockSequence(seq)).toBe(false);
+    }
+
+    // Knocking enabled with NO sequence: rules disabled, no default used.
+    const noSeqState = makeBaseState({
+      headscale: {
+        enabled: true,
+        wanInvite: {
+          enabled: true,
+          hostname: 'join.corp.example',
+          bindPort: 8443,
+          autoWindow: true,
+          portKnocking: { enabled: true, protocol: 'udp', stepTimeoutSec: 15, openDurationSec: 900 },
+        },
+      },
+    });
+    expect(noSeqState.headscale?.wanInvite?.portKnocking?.sequence).toBeUndefined();
+    const noSeq = compileNftables(noSeqState);
+    expect(noSeq.nftScript).not.toContain('41821');
+    expect(noSeq.nftScript).not.toContain('52913');
+    expect(noSeq.nftScript).not.toContain('38477');
+    expect(noSeq.nftScript).not.toContain('headscale_knock_s1_v4');
+    expect(noSeq.warnings.some((w) => w.includes('requires 2 to 5 distinct ports'))).toBe(true);
+
+    // Explicit well-known sequence: compiles, but warns loudly.
+    const defaultState = makeBaseState({
+      headscale: {
+        enabled: true,
+        wanInvite: {
+          enabled: true,
+          hostname: 'join.corp.example',
+          bindPort: 8443,
+          autoWindow: true,
+          portKnocking: {
+            enabled: true,
+            protocol: 'udp',
+            sequence: [41821, 52913, 38477],
+            stepTimeoutSec: 15,
+            openDurationSec: 900,
+          },
+        },
+      },
+    });
+    const defaultRes = compileNftables(defaultState);
+    expect(defaultRes.warnings.some((w) => w.includes('publicly-known default'))).toBe(true);
+  });
+
+  // R5-D-L5: first-knock packets are capped globally so spoofed sources
+  // cannot jointly fill the 1024-entry stage sets.
+  it('caps first-knock packets with a global rate limit (R5-D-L5)', () => {
+    const state = makeBaseState({
+      headscale: {
+        enabled: true,
+        wanInvite: {
+          enabled: true,
+          hostname: 'join.corp.example',
+          bindPort: 8443,
+          autoWindow: true,
+          portKnocking: {
+            enabled: true,
+            protocol: 'udp',
+            sequence: [20111, 30222, 40333],
+            stepTimeoutSec: 15,
+            openDurationSec: 900,
+          },
+        },
+      },
+    });
+    const compiled = compileNftables(state);
+    expect(compiled.nftScript).toContain('headscale-knock-s1-global-rate-v4');
+    expect(compiled.nftScript).toContain('headscale-knock-s1-global-rate-v6');
+    expect(compiled.nftScript).toContain('limit rate over 20/second drop');
+    // The per-source stage meters are still present underneath the cap.
+    expect(compiled.nftScript).toContain('headscale-knock-s1-v4');
   });
 });

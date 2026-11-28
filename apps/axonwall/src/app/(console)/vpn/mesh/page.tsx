@@ -35,6 +35,7 @@ import {
   sanitizeHostname,
 } from '@/lib/shell-quote';
 import type { DesiredState } from '@axonwall/lib/schemas';
+import { generateRandomKnockSequence, isWellKnownKnockSequence } from '@axonwall/lib/schemas';
 
 type Tab = 'people' | 'machines' | 'keys';
 
@@ -116,7 +117,10 @@ export default function MeshVpnPage() {
   const [wanExposeControl, setWanExposeControl] = useState(false);
   const [knockEnabled, setKnockEnabled] = useState(false);
   const [knockProtocol, setKnockProtocol] = useState<'udp' | 'tcp'>('udp');
-  const [knockSequenceInput, setKnockSequenceInput] = useState('41821, 52913, 38477');
+  // R5-D-M1: no pre-filled knock sequence. The field starts empty; saving
+  // with knocking enabled and no (or the publicly-known default) sequence
+  // generates a fresh random per-box sequence instead.
+  const [knockSequenceInput, setKnockSequenceInput] = useState('');
   const [knockStepTimeoutSec, setKnockStepTimeoutSec] = useState(15);
   const [knockOpenDurationSec, setKnockOpenDurationSec] = useState(900);
   const [wanWindowStatus, setWanWindowStatus] = useState<WanWindowStatus | null>(null);
@@ -330,7 +334,22 @@ export default function MeshVpnPage() {
         .map((s) => Number.parseInt(s.trim(), 10))
         .filter((n) => Number.isInteger(n) && n >= 1024 && n <= 65535)
         .slice(0, 5);
-      const effectiveKnockSeq = parsedKnockSeq.length >= 2 ? parsedKnockSeq : [41821, 52913, 38477];
+      // R5-D-M1: never save a missing or publicly-known-default sequence
+      // when knocking is enabled. Blank input or the published default
+      // both generate a fresh random per-box sequence at first enable;
+      // the admin sees what was saved. When knocking is disabled the
+      // stored sequence is left as entered.
+      let effectiveKnockSeq = parsedKnockSeq;
+      let knockSequenceNote: string | null = null;
+      if (knockEnabled) {
+        if (parsedKnockSeq.length < 2) {
+          effectiveKnockSeq = generateRandomKnockSequence();
+          knockSequenceNote = `No knock sequence entered — generated a random per-box sequence (${effectiveKnockSeq.join(', ')}).`;
+        } else if (isWellKnownKnockSequence(parsedKnockSeq)) {
+          effectiveKnockSeq = generateRandomKnockSequence();
+          knockSequenceNote = `The entered sequence is the publicly-known default — replaced with a generated random sequence (${effectiveKnockSeq.join(', ')}).`;
+        }
+      }
 
       const current = await getCurrentDesiredState();
       const nextState: DesiredState = {
@@ -386,8 +405,11 @@ export default function MeshVpnPage() {
         window.dispatchEvent(new Event('axonwall-capabilities-updated'));
       }
       setStatusMsg(
-        (res.message || 'Saved Headscale configuration to /etc/axonwall/vpn.yaml') + syncSuffix
+        (res.message || 'Saved Headscale configuration to /etc/axonwall/vpn.yaml') +
+          syncSuffix +
+          (knockSequenceNote ? ` ${knockSequenceNote}` : '')
       );
+      if (knockSequenceNote) setKnockSequenceInput(effectiveKnockSeq.join(', '));
       void fetchTabData();
       void fetchWanWindowStatus();
     } catch (err: any) {
@@ -552,11 +574,19 @@ export default function MeshVpnPage() {
         }),
       });
       const json = await res.json().catch(() => null);
-      if (!res.ok || json?.status !== 'ok') {
+      if (!res.ok || (json?.status !== 'ok' && json?.status !== 'partial')) {
         throw new Error(json?.error || `Failed to remove '${removingPerson.name}'`);
       }
       setRemovingPerson(null);
-      setStatusMsg(`Removed '${removingPerson.name}' from Headscale.`);
+      // R5-D-M2/L2: the API reports how many pending invites were revoked
+      // and names anything skipped (e.g. Headscale unreachable) instead of
+      // a bare success.
+      const removed = json?.data;
+      const revoked = typeof removed?.revokedInvites === 'number' ? removed.revokedInvites : 0;
+      const partialNote = json?.status === 'partial' ? ` ${json?.error || 'Partial removal.'}` : '';
+      setStatusMsg(
+        `Removed '${removingPerson.name}' from Headscale.${revoked > 0 ? ` Revoked ${revoked} pending invite(s).` : ''}${partialNote}`
+      );
       void fetchTabData();
     } catch (err: any) {
       setError(err?.message || 'Removal failed');
@@ -1157,9 +1187,20 @@ export default function MeshVpnPage() {
                         type="text"
                         value={knockSequenceInput}
                         onChange={(e) => setKnockSequenceInput(e.target.value)}
-                        placeholder="41821, 52913, 38477"
+                        placeholder="Leave blank to generate a random sequence"
                         className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-amber-200 font-mono"
                       />
+                      {isWellKnownKnockSequence(
+                        knockSequenceInput
+                          .split(/[,\s]+/)
+                          .map((s) => Number.parseInt(s.trim(), 10))
+                          .filter((n) => Number.isInteger(n))
+                      ) && (
+                        <p className="mt-1 text-[11px] text-amber-300">
+                          Warning: this is the publicly-known default sequence — saving will
+                          replace it with a generated random sequence.
+                        </p>
+                      )}
                     </div>
                     <div>
                       <label className="block text-[11px] font-medium text-slate-400 mb-1">

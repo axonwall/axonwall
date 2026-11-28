@@ -2314,21 +2314,84 @@ func (we *WatchdogEngine) getSnapshotsDir() string {
 	return "/.snapshots"
 }
 
+// snapshotBootable reports whether a snapshot can actually boot: the GRUB
+// snapshot menu requires a kernel AND an initrd (resolve_kernel_initrd in
+// axonwall-btrfs-grub), so checking vmlinuz alone (R5-D-L3) could flag a
+// snapshot bootable that GRUB omits.
 func snapshotBootable(snapshotsDir string, id int) bool {
 	bootDir := filepath.Join(snapshotsDir, strconv.Itoa(id), "snapshot", "boot")
+	hasKernel := false
 	if _, err := os.Stat(filepath.Join(bootDir, "vmlinuz")); err == nil {
-		return true
-	}
-	entries, err := os.ReadDir(bootDir)
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "vmlinuz-") && !strings.HasSuffix(entry.Name(), ".old") {
-			return true
+		hasKernel = true
+	} else if entries, err := os.ReadDir(bootDir); err == nil {
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "vmlinuz-") && !strings.HasSuffix(entry.Name(), ".old") {
+				hasKernel = true
+				break
+			}
 		}
 	}
-	return false
+	if !hasKernel {
+		return false
+	}
+	hasInitrd := false
+	if _, err := os.Stat(filepath.Join(bootDir, "initrd.img")); err == nil {
+		hasInitrd = true
+	} else if entries, err := os.ReadDir(bootDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if (strings.HasPrefix(name, "initramfs-") || strings.HasPrefix(name, "initrd.img-")) && !strings.HasSuffix(name, ".old") {
+				hasInitrd = true
+				break
+			}
+		}
+	}
+	return hasInitrd
+}
+
+// bootedBtrfsSnapshotID parses /proc/cmdline (we.cmdlinePath) for a
+// rootflags=subvol=@snapshots/<N>/snapshot boot, i.e. the box is currently
+// running from snapshot N. It returns (0, true) when the box is booted from
+// the normal @ root, and (0, false) when the booted subvolume cannot be
+// determined (cmdline unreadable or no subvol flag).
+func (we *WatchdogEngine) bootedBtrfsSnapshotID() (int, bool) {
+	if we.cmdlinePath == "" {
+		return 0, false
+	}
+	raw, err := os.ReadFile(we.cmdlinePath)
+	if err != nil {
+		return 0, false
+	}
+	seenSubvol := false
+	for _, field := range strings.Fields(string(raw)) {
+		for _, prefix := range []string{"rootflags=subvol=@snapshots/", "subvol=@snapshots/"} {
+			if !strings.HasPrefix(field, prefix) {
+				continue
+			}
+			seenSubvol = true
+			rest := strings.TrimPrefix(field, prefix)
+			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+				rest = rest[:idx]
+			}
+			if idx := strings.IndexByte(rest, ','); idx >= 0 {
+				rest = rest[:idx]
+			}
+			id, err := strconv.Atoi(rest)
+			if err != nil || id < 1 {
+				return 0, false
+			}
+			return id, true
+		}
+		if strings.HasPrefix(field, "rootflags=subvol=@") || field == "subvol=@" {
+			seenSubvol = true
+			return 0, true
+		}
+	}
+	if !seenSubvol {
+		// No subvol flag at all: the box is not booted from any snapshot.
+		return 0, true
+	}
+	return 0, false
 }
 
 func (we *WatchdogEngine) detectBtrfsTopologyLocked() string {
@@ -2431,7 +2494,16 @@ func (we *WatchdogEngine) listBtrfsSnapshotsLocked() []BtrfsSnapperSnapshot {
 		}
 	}
 
-	if len(results) == 0 {
+	// R5-D-L4: always merge the info.xml scan with the snapper CSV results
+	// (dedupe by id, CSV wins on conflict) instead of using the fallback
+	// only when the CSV is empty — a fallback-created snapshot (e.g. after
+	// a transient snapper failure) is real, appears in GRUB, and must show
+	// in the UI list alongside snapper's rows.
+	{
+		seen := make(map[int]bool, len(results))
+		for _, r := range results {
+			seen[r.ID] = true
+		}
 		entries, err := os.ReadDir(snapDir)
 		if err == nil {
 			for _, ent := range entries {
@@ -2453,6 +2525,10 @@ func (we *WatchdogEngine) listBtrfsSnapshotsLocked() []BtrfsSnapperSnapshot {
 				if parsed.Num > 0 {
 					id = parsed.Num
 				}
+				if seen[id] {
+					continue
+				}
+				seen[id] = true
 				important := false
 				for _, ud := range parsed.Userdata {
 					if strings.EqualFold(strings.TrimSpace(ud.Key), "important") && strings.EqualFold(strings.TrimSpace(ud.Value), "yes") {
@@ -2549,13 +2625,27 @@ func (we *WatchdogEngine) CreateBtrfsSnapshot(description string, important bool
 }
 
 // DeleteBtrfsSnapshot removes a Snapper snapshot by numeric ID and refreshes the GRUB snapshot menu.
+//
+// R5-D-S1: the raw-btrfs fallback must never run when snapper refused for a
+// safety reason. Snapper's refusal reason cannot be distinguished reliably
+// from its output, so the fallback is gated on the booted snapshot instead:
+// deleting the currently-booted snapshot is refused outright, and when the
+// booted snapshot cannot be determined (cmdline unreadable) the fallback is
+// refused as well — the target could be the booted snapshot. The fallback
+// still runs when snapper is absent entirely (runSnapperCmd == nil, e.g.
+// Alpine) and the target is known not to be the booted snapshot.
 func (we *WatchdogEngine) DeleteBtrfsSnapshot(id int) error {
 	if id < 1 {
 		return fmt.Errorf("invalid snapshot ID %d: must be >= 1", id)
 	}
+	if bootedID, known := we.bootedBtrfsSnapshotID(); known && bootedID == id {
+		return fmt.Errorf("refusing to delete snapshot #%d: it is the currently-booted snapshot", id)
+	}
 	deleted := false
 	var lastErr error
+	snapperAttempted := false
 	if we.runSnapperCmd != nil {
+		snapperAttempted = true
 		out, err := we.runSnapperCmd("-c", "root", "delete", "--sync", strconv.Itoa(id))
 		if err == nil {
 			deleted = true
@@ -2564,6 +2654,19 @@ func (we *WatchdogEngine) DeleteBtrfsSnapshot(id int) error {
 		}
 	}
 	if !deleted {
+		if snapperAttempted {
+			// Snapper was present and refused (or errored) for an unknown
+			// reason — it may have been a safety refusal. Only fall back
+			// to raw btrfs delete when the booted snapshot is known and
+			// is not the target; otherwise refuse rather than risk
+			// deleting the running root.
+			if _, known := we.bootedBtrfsSnapshotID(); !known {
+				if lastErr != nil {
+					return fmt.Errorf("%v; refusing raw btrfs fallback: booted snapshot unknown, target could be the running root", lastErr)
+				}
+				return fmt.Errorf("refusing raw btrfs fallback for snapshot #%d: booted snapshot unknown, target could be the running root", id)
+			}
+		}
 		snapDir := we.getSnapshotsDir()
 		entryDir := filepath.Join(snapDir, strconv.Itoa(id))
 		subvolPath := filepath.Join(entryDir, "snapshot")
@@ -2593,9 +2696,16 @@ func (we *WatchdogEngine) DeleteBtrfsSnapshot(id int) error {
 }
 
 // RollbackBtrfsSnapshot atomically promotes @snapshots/<id>/snapshot to @ for next reboot.
+//
+// R5-D-L3: the daemon rejects a rollback target with no kernel+initrd — the
+// UI Rollback button is gated on the same `bootable` flag, but the API must
+// not accept a non-bootable id from any caller.
 func (we *WatchdogEngine) RollbackBtrfsSnapshot(id int) (string, error) {
 	if id < 1 {
 		return "", fmt.Errorf("invalid snapshot ID %d: must be >= 1", id)
+	}
+	if !snapshotBootable(we.getSnapshotsDir(), id) {
+		return "", fmt.Errorf("refusing rollback to snapshot #%d: it has no kernel+initrd and cannot boot", id)
 	}
 	if we.runBtrfsGrubCmd == nil {
 		return "", fmt.Errorf("axonwall-btrfs-grub runner is not configured")

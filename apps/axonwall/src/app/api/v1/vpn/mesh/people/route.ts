@@ -17,6 +17,7 @@ import {
   createHeadscaleInvite,
   listHeadscaleInvites,
   revokeHeadscaleInvite,
+  revokeHeadscaleInvitesForUser,
   syncHeadscaleWanWindow,
   validateInviteUsername,
 } from '@/server/headscale-invites';
@@ -496,7 +497,15 @@ export async function POST(req: NextRequest) {
       const removeMachines = Boolean(body?.deleteMachines);
       const removeDirectoryUser = Boolean(body?.deleteDirectoryUser);
 
-      if (isHeadscaleSocketReady()) {
+      // R5-D-L2: track what actually happened so a no-op is never reported
+      // as success. Headscale being unreachable used to return {status:'ok'}
+      // while the person kept every account, device, and session.
+      const headscaleReachable = isHeadscaleSocketReady();
+      let headscaleRemoved = false;
+      let directoryUserRemoved = false;
+      const skipped: string[] = [];
+
+      if (headscaleReachable) {
         const hsUsers = await listUsers();
         const hsUser = hsUsers.find((u) => u.name === username);
         if (hsUser) {
@@ -514,7 +523,10 @@ export async function POST(req: NextRequest) {
             await deleteMachine(m.id);
           }
           await deleteUser(hsUser.name);
+          headscaleRemoved = true;
         }
+      } else {
+        skipped.push('headscale user and machines (Headscale unreachable)');
       }
 
       if (removeDirectoryUser) {
@@ -546,11 +558,56 @@ export async function POST(req: NextRequest) {
               { status: 400 }
             );
           }
+          directoryUserRemoved = true;
         }
       }
 
+      // R5-D-M2: removing a person must revoke their pending invites as
+      // part of the same action — a pending invite otherwise still redeems
+      // afterwards and re-creates the account, namespace, and session.
+      const { revoked: revokedInvites, errors: inviteErrors } = revokeHeadscaleInvitesForUser(username);
+      if (inviteErrors.length > 0) skipped.push(`invite revocation (${inviteErrors.join('; ')})`);
+
       bumpUserSessionEpoch(username);
-      return NextResponse.json({ status: 'ok' });
+
+      if (!headscaleRemoved && !directoryUserRemoved && revokedInvites === 0) {
+        // Nothing was removed: the person was not found anywhere, or
+        // headscale was unreachable and no directory removal was asked
+        // for. Never report that as success.
+        if (skipped.length > 0) {
+          return NextResponse.json(
+            {
+              status: 'error',
+              error: `No removal performed for '${username}': skipped ${skipped.join('; ')}.`,
+            },
+            { status: 503 }
+          );
+        }
+        return NextResponse.json(
+          {
+            status: 'error',
+            error: `No removal performed for '${username}': no Headscale user, directory account, or pending invite found.`,
+          },
+          { status: 404 }
+        );
+      }
+      if (skipped.length > 0) {
+        return NextResponse.json({
+          status: 'partial',
+          data: {
+            username,
+            headscaleRemoved,
+            directoryUserRemoved,
+            revokedInvites,
+            skipped,
+          },
+          error: `Partial removal for '${username}': skipped ${skipped.join('; ')}.`,
+        });
+      }
+      return NextResponse.json({
+        status: 'ok',
+        data: { username, headscaleRemoved, directoryUserRemoved, revokedInvites },
+      });
     }
 
     return NextResponse.json(

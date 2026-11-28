@@ -449,9 +449,16 @@ if [ ! -s /target/etc/axonwall/certs/hub.crt ] || [ ! -s /target/etc/axonwall/ce
   in-target chmod 0644 /etc/axonwall/certs/hub.crt 2>/dev/null || true
 fi
 
+# R5-D-M3: purge outcome is recorded in PURGE_REMAINING (space-separated
+# list of packages still installed afterwards). The function itself always
+# returns 0 so the vault/k3s call sites keep their existing behaviour; the
+# minimal block checks PURGE_REMAINING and aborts the install instead of
+# stamping the box minimal with NGFW packages still on disk.
+PURGE_REMAINING=""
 purge_debian_packages() {
   _p_root="$1"
   shift
+  PURGE_REMAINING=""
   [ -x "${_p_root}/usr/bin/dpkg" ] || return 0
   _to_purge=""
   for _p_name in "$@"; do
@@ -461,14 +468,30 @@ purge_debian_packages() {
     esac
   done
   [ -n "$_to_purge" ] || return 0
+  _purge_rc=0
   if [ -x "${_p_root}/usr/bin/apt-get" ]; then
     # shellcheck disable=SC2086
-    DEBIAN_FRONTEND=noninteractive chroot "$_p_root" /usr/bin/apt-get purge -y --auto-remove $_to_purge </dev/null >/dev/null 2>&1 || \
-      chroot "$_p_root" /usr/bin/dpkg --purge $_to_purge </dev/null >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive chroot "$_p_root" /usr/bin/apt-get purge -y --auto-remove $_to_purge </dev/null >/dev/null 2>&1 || _purge_rc=$?
+    if [ "$_purge_rc" -ne 0 ]; then
+      echo "[-] WARNING: apt-get purge failed (rc=$_purge_rc) for:${_to_purge}; falling back to dpkg --purge"
+      # shellcheck disable=SC2086
+      chroot "$_p_root" /usr/bin/dpkg --purge $_to_purge </dev/null >/dev/null 2>&1 || _purge_rc=$?
+    fi
   else
     # shellcheck disable=SC2086
-    chroot "$_p_root" /usr/bin/dpkg --purge $_to_purge </dev/null >/dev/null 2>&1 || true
+    chroot "$_p_root" /usr/bin/dpkg --purge $_to_purge </dev/null >/dev/null 2>&1 || _purge_rc=$?
   fi
+  # Verify: re-check every package the purge was asked to remove.
+  for _p_name in $_to_purge; do
+    _p_st="$(chroot "$_p_root" /usr/bin/dpkg-query -W -f='${Status}' "$_p_name" 2>/dev/null || true)"
+    case "$_p_st" in
+      *"install ok installed"*) PURGE_REMAINING="${PURGE_REMAINING} ${_p_name}" ;;
+    esac
+  done
+  if [ -n "$PURGE_REMAINING" ]; then
+    echo "[-] WARNING: purge failed (rc=$_purge_rc); still installed:${PURGE_REMAINING}"
+  fi
+  return 0
 }
 
 # 2a. Apply Vault Edition target staging & package isolation before Slot B sync
@@ -744,8 +767,9 @@ elif [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ]; then
 elif [ "${INSTALL_EDITION:-axonwall}" = "minimal" ]; then
   echo "[+] Configuring /target as Axonwall Minimal Edition (reduced attack surface host)..."
   mkdir -p /target/etc/axonwall /target/var/lib/axonwall /target/var/lib/axonwall/etc-axonwall
-  printf 'minimal\n' > /target/etc/axonwall/edition
-  touch /target/etc/axonwall/.minimal-edition /target/etc/axonwall/.firstboot
+  # R5-D-M3: the edition stamp is written only AFTER the purge below is
+  # verified — stamping first meant a failed purge still produced a box
+  # that claimed to be minimal with NGFW packages installed.
   printf 'disabled=true\n' > /target/etc/axonwall/workstation.disabled
   printf 'disabled=true\n' > /target/var/lib/axonwall/etc-axonwall/workstation.disabled
   rm -f /target/etc/axonwall/.vault-edition \
@@ -778,7 +802,22 @@ elif [ "${INSTALL_EDITION:-axonwall}" = "minimal" ]; then
       nmap bind9-dnsutils bind9-host net-tools btop htop sysstat iotop iftop slurm mtr-tiny tcpdump \
       kubectl mkcert starship zoxide \
       rkhunter chkrootkit yara unhide lynis debsums bpftool python3-drgn linux-perf
+    # R5-D-M3: fail the install when any purge-list package remains — a
+    # box stamped minimal with NGFW packages still installed would pass
+    # every later "is this minimal?" check while carrying the full
+    # attack surface (and a later apt upgrade could resurrect the units
+    # removed above). Chosen over a firstboot warning: the edition claim
+    # must not be written on a box that is not minimal.
+    if [ -n "$PURGE_REMAINING" ]; then
+      echo "[-] ERROR: Minimal NGFW package purge failed; still installed:${PURGE_REMAINING}. Aborting the install rather than stamping a non-minimal box minimal."
+      exit 1
+    fi
+    echo "[+] Minimal purge verified: no purge-list package remains installed."
   fi
+
+  # R5-D-M3: stamp the edition only now, after the purge is verified.
+  printf 'minimal\n' > /target/etc/axonwall/edition
+  touch /target/etc/axonwall/.minimal-edition /target/etc/axonwall/.firstboot
 
   rm -rf /target/usr/sbin/headscale \
          /target/usr/sbin/litestream \

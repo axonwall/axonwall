@@ -5,7 +5,7 @@ import { DEFAULT_ROLES, type UserSession } from '@axonwall/lib/rbac';
 import { callAgentApiDetailed, callAgentApiResponse } from '@/server/agent-client';
 import { getJwtSecret, SESSION_COOKIE } from '@/server/auth-constants';
 import { getDesiredStateInternal } from '@/server/desired-state-internal';
-import { createPreAuthKey, ensureUser, isHeadscaleSocketReady } from '@/server/headscale';
+import { createPreAuthKey, ensureUser, expirePreAuthKey, isHeadscaleSocketReady } from '@/server/headscale';
 import {
   checkInviteRateLimit,
   consumeHeadscaleInvite,
@@ -40,6 +40,15 @@ export async function POST(req: NextRequest) {
       { status: 429 }
     );
   }
+
+  // R5-D-L1: track what this attempt created so a provisioning failure
+  // can clean it up instead of leaving an orphan login-able directory
+  // account (and starter key) behind while the invite reverts to pending.
+  // Only a just-created account is ever deleted — a pre-existing account
+  // whose password was merely updated is left alone. Declared outside
+  // the try block so the catch below can see them.
+  let createdDirectoryAccount: string | null = null;
+  let createdStarterKeyId: string | number | null = null;
 
   try {
     const body = await req.json().catch(() => ({}));
@@ -139,6 +148,7 @@ export async function POST(req: NextRequest) {
           if (!createRes || !createRes.success) {
             throw new Error(createRes?.error || createRes?.message || 'Failed to provision directory account');
           }
+          createdDirectoryAccount = inv.username;
         }
 
         let starterKey: { id: string | number; key: string; expiration?: string } | null = null;
@@ -160,6 +170,7 @@ export async function POST(req: NextRequest) {
                 key: created.key,
                 expiration: created.expiration,
               };
+              createdStarterKeyId = created.id;
             }
           } catch (hsErr: any) {
             const msg = hsErr?.message || 'Unable to provision Headscale starter key';
@@ -215,6 +226,23 @@ export async function POST(req: NextRequest) {
       { headers: { 'Cache-Control': 'no-store' } }
     );
   } catch (err: any) {
+    // R5-D-L1: on any provisioning failure, remove what this attempt
+    // created so a failed redeem leaves no orphan login-able account or
+    // usable starter key behind. Best-effort: cleanup failures must not
+    // mask the original provisioning error.
+    if (createdStarterKeyId !== null) {
+      try {
+        await expirePreAuthKey(createdDirectoryAccount || '', createdStarterKeyId);
+      } catch {}
+    }
+    if (createdDirectoryAccount) {
+      try {
+        await callAgentApiResponse<{ success?: boolean }>(
+          `/v1/system/users/${encodeURIComponent(createdDirectoryAccount)}?removeHome=false`,
+          'DELETE'
+        );
+      } catch {}
+    }
     const code = err?.code;
     const status =
       typeof err?.statusCode === 'number'

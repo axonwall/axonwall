@@ -8,6 +8,7 @@ import {
   type UpnpConfig,
   type HaProxyFrontend,
   ThreatHarvesterConfigSchema,
+  isWellKnownKnockSequence,
   normalizeAntiLockoutInterfaces,
   inferInterfaceRole,
   isValidFirewallEndpoint,
@@ -143,10 +144,12 @@ function resolveHeadscaleWanInviteSettings(
   const rawKnock = wan?.portKnocking;
   let knockEnabled = Boolean(enabled && rawKnock?.enabled);
   const knockProtocol: 'tcp' | 'udp' = rawKnock?.protocol === 'tcp' ? 'tcp' : 'udp';
-  const candidateSeq = (rawKnock?.sequence && rawKnock.sequence.length > 0
-    ? rawKnock.sequence
-    : [41821, 52913, 38477]
-  ).filter((p) => Number.isInteger(p) && p >= 1024 && p <= 65535);
+  // R5-D-M1: no fallback sequence. A missing/empty sequence disables
+  // knocking with a warning instead of substituting the publicly-known
+  // default; an explicit sequence equal to that default compiles but warns.
+  const candidateSeq = (rawKnock?.sequence ?? []).filter(
+    (p) => Number.isInteger(p) && p >= 1024 && p <= 65535,
+  );
   const distinctSeq = new Set(candidateSeq);
 
   if (knockEnabled) {
@@ -160,6 +163,10 @@ function resolveHeadscaleWanInviteSettings(
         `Headscale WAN invite knock sequence cannot include the HTTPS invite port (${bindPort}); knocking rules disabled.`,
       );
       knockEnabled = false;
+    } else if (isWellKnownKnockSequence(candidateSeq)) {
+      warnings.push(
+        'Headscale WAN invite port-knock sequence is the publicly-known default (41821, 52913, 38477); anyone who has read the repository knows it. Generate a new random sequence before relying on knocking.',
+      );
     }
   }
 
@@ -312,6 +319,20 @@ function buildHeadscaleWanInviteNft(
         );
         chainLines.push(`    ${pDrop} drop comment "headscale-knock-s${nextStage}-drop"`);
       } else {
+        // R5-D-L5: the per-source meters below are per-IP, so spoofed
+        // sources each get their own 10/s budget and can jointly fill the
+        // 1024-entry stage sets, evicting legitimate knockers. A global
+        // cap on first-knock packets (20/s across all sources) bounds new
+        // stage-1 entries to ~300 per 15s step timeout — below the set
+        // size — so a flood cannot fill the sets. Legitimate knocking is
+        // a handful of packets per second at most; this is a DoS guard,
+        // not a bypass fix.
+        chainLines.push(
+          `    meta nfproto ipv4 ${pMatch} limit rate over 20/second drop comment "headscale-knock-s1-global-rate-v4"`,
+        );
+        chainLines.push(
+          `    meta nfproto ipv6 ${pMatch} limit rate over 20/second drop comment "headscale-knock-s1-global-rate-v6"`,
+        );
         chainLines.push(
           `    meta nfproto ipv4 ${pMatch} meter headscale_knock_rl_s1_v4 size 1024 { ip saddr limit rate 10/second } update @headscale_knock_s1_v4 { ip saddr timeout ${cfg.knockStepTimeoutSec}s } comment "headscale-knock-s1-v4"`,
         );

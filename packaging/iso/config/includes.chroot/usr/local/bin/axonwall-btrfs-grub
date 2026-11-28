@@ -363,12 +363,44 @@ cmd_rollback() {
     exit 1
   }
 
-  _backup_ts="$(date -u '+%Y%m%d-%H%M%S' 2>/dev/null || echo 'backup')"
-  if btrfs subvolume show "${_top}/@" >/dev/null 2>&1; then
-    mv "${_top}/@" "${_top}/@_pre_rollback_${_backup_ts}"
-  fi
+  # R5-D-H2 / R5-D-L3: refuse a rollback target with no kernel+initrd — the
+  # GRUB snapshot menu only lists such snapshots, and promoting one would
+  # leave a root that cannot boot.
+  _pair="$(resolve_kernel_initrd "${_src_snap}/boot" || true)"
+  [ -n "$_pair" ] || {
+    echo "[!] Snapshot #${_snap_id} is not bootable (no kernel+initrd under @snapshots/${_snap_id}/snapshot/boot); refusing rollback." >&2
+    exit 1
+  }
 
-  btrfs subvolume snapshot "$_src_snap" "${_top}/@" >/dev/null
+  _backup_ts="$(date -u '+%Y%m%d-%H%M%S' 2>/dev/null || echo 'backup')"
+  _new_subvol="${_top}/@_rollback_new_${_backup_ts}"
+  _pre_subvol="${_top}/@_pre_rollback_${_backup_ts}"
+  # R5-D-H2: create the replacement FIRST under a temporary name and verify
+  # it before moving the current @ away. A failed snapshot (ENOSPC, or the
+  # target deleted between list and rollback) used to exit under `set -e`
+  # with no @ at all; now the old @ survives untouched.
+  btrfs subvolume snapshot "$_src_snap" "$_new_subvol" >/dev/null || {
+    echo "[!] Failed to snapshot #${_snap_id}; current @ left untouched." >&2
+    exit 1
+  }
+  btrfs subvolume show "$_new_subvol" >/dev/null 2>&1 || {
+    echo "[!] Replacement subvolume failed verification; current @ left untouched." >&2
+    btrfs subvolume delete "$_new_subvol" >/dev/null 2>&1 || true
+    exit 1
+  }
+  if btrfs subvolume show "${_top}/@" >/dev/null 2>&1; then
+    mv "${_top}/@" "$_pre_subvol" || {
+      echo "[!] Failed to preserve current @; aborting before swap." >&2
+      btrfs subvolume delete "$_new_subvol" >/dev/null 2>&1 || true
+      exit 1
+    }
+  fi
+  mv "$_new_subvol" "${_top}/@" || {
+    echo "[!] Failed to promote replacement; restoring previous @." >&2
+    mv "$_pre_subvol" "${_top}/@" >/dev/null 2>&1 || true
+    btrfs subvolume delete "$_new_subvol" >/dev/null 2>&1 || true
+    exit 1
+  }
   mkdir -p "${_top}/@/.snapshots" "${_top}/@/var/log" "${_top}/@/var/lib/axonwall" "${_top}/@/boot/efi"
   cmd_sync --root "${_top}/@" --snapshots-dir "${_top}/@snapshots" >/dev/null 2>&1 || true
 
