@@ -1,0 +1,174 @@
+name: D-M9 updater sims
+
+# Fast, self-contained checks for the D-M9 edition-aware updater and the
+# flavor .deb builds (scripts/dm9-sim/). Runs on pull requests touching
+# the updater, the .deb builder, the daemon, the Next.js app, or the
+# harness itself, so a regression is caught before merge -- the release
+# pipeline in build-iso.yml only runs on main/tags and takes ~25 minutes.
+# No network is touched by the sims: both scripts serve every download
+# from a stub curl backed by local fixtures, and the updater runs in an
+# unprivileged mount namespace (unshare -rm) with a fake /etc/axonwall.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'scripts/dm9-sim/**'
+      - 'packaging/iso/config/includes.chroot/usr/local/bin/axonwall-update'
+      - 'packaging/debian/**'
+      - 'apps/axonwalld/**'
+      - 'apps/axonwall/**'
+      - 'package.json'
+      - '.github/workflows/dm9-sim.yml'
+  pull_request:
+    paths:
+      - 'scripts/dm9-sim/**'
+      - 'packaging/iso/config/includes.chroot/usr/local/bin/axonwall-update'
+      - 'packaging/debian/**'
+      - 'apps/axonwalld/**'
+      - 'apps/axonwall/**'
+      - 'package.json'
+      - '.github/workflows/dm9-sim.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dm9-sim:
+    name: D-M9 updater sims (59) + .deb build test (71)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Setup PNPM
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Compute pnpm lock hash
+        id: pnpm-lock-hash
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Look for any pnpm lockfiles (root and subdirectories)
+          if ! git ls-files 'pnpm-lock.yaml' '**/pnpm-lock.yaml' | grep -q .; then
+            # No lockfiles found — use stable sentinel to keep cache key stable
+            echo "hash=nopnpmlock" >> "$GITHUB_OUTPUT"
+          else
+            # Compute deterministic combined sha256 of all lock files
+            sha=$(git ls-files -z 'pnpm-lock.yaml' '**/pnpm-lock.yaml' | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
+            echo "hash=$sha" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.pnpm-store
+            node_modules/.pnpm
+          key: ${{ runner.os }}-pnpm-${{ steps.pnpm-lock-hash.outputs.hash }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install JS deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          cache: 'true'
+          cache-dependency-path: |
+            go.sum
+            apps/**/go.sum
+
+      - name: Pin Go toolchain to local installation
+        run: echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
+
+      - name: Verify Go
+        run: go version
+
+      # The build test's NGFW leg only builds -- and only then runs its 5
+      # ngfw-deb content checks -- when apps/axonwall/.next/standalone
+      # exists; without it the harness takes its documented ui-gate
+      # outcome and those 5 checks do not run. Building the JS apps
+      # first -- the same step build-iso.yml runs -- keeps all 71 checks
+      # live instead of silently dropping the NGFW leg.
+      - name: Build JavaScript/TypeScript apps
+        run: pnpm build
+
+      # The .deb builder fails closed without the real daemon binary
+      # (section 4 of packaging/debian/build-deb.sh), so the build test
+      # needs it built first -- same command as build-iso.yml.
+      - name: Compile Axonwalld Core Daemon
+        run: |
+          cd apps/axonwalld
+          CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/axonwalld .
+
+      # The sims run axonwall-update inside an unprivileged user+mount
+      # namespace (unshare -rm). GitHub-hosted ubuntu-24.04 runners
+      # should allow that, but Ubuntu 24.04's AppArmor restriction on
+      # unprivileged user namespaces
+      # (kernel.apparmor_restrict_unprivileged_userns) can block it; the
+      # runners grant sudo, so relax that one sysctl for this job only
+      # when the probe fails. If namespaces are still unavailable the job
+      # fails closed here instead of running a weakened sim. Whether a
+      # GitHub-hosted runner allows unshare -rm outright has NOT been
+      # verified -- no CI run has happened yet.
+      - name: Check unprivileged user namespaces
+        run: |
+          set -euo pipefail
+          if unshare -rm true 2>/dev/null; then
+            echo "unprivileged user+mount namespaces work"
+            exit 0
+          fi
+          echo "::warning::unshare -rm failed; trying the Ubuntu 24.04 AppArmor allowance (kernel.apparmor_restrict_unprivileged_userns=0)"
+          if sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null; then
+            unshare -rm true
+            echo "unprivileged user+mount namespaces work after relaxing the AppArmor restriction"
+          else
+            echo "::error::unprivileged user+mount namespaces are unavailable on this runner and the AppArmor restriction could not be relaxed -- the D-M9 sims cannot run here."
+            exit 1
+          fi
+
+      # The exact-count grep is deliberate: the scripts exit non-zero on
+      # any FAIL, but only the count proves no check silently stopped
+      # running (e.g. the NGFW leg dropping to its ui-gate outcome).
+      # Bump the numbers here when a check is intentionally added or
+      # removed, and say so in the PR.
+      - name: Run D-M9 updater sims (59 checks)
+        env:
+          DM9_SIM_OUTDIR: ${{ runner.temp }}/dm9-sim/run-sim
+        run: |
+          set -euo pipefail
+          mkdir -p "$DM9_SIM_OUTDIR"
+          ./scripts/dm9-sim/run-sim.sh | tee "$DM9_SIM_OUTDIR/run-sim-console.log"
+          grep -q '^PASS: 59  FAIL: 0$' "$DM9_SIM_OUTDIR/results.txt"
+
+      - name: Run D-M9 .deb build test (71 checks)
+        env:
+          DM9_SIM_OUTDIR: ${{ runner.temp }}/dm9-sim/run-build
+        run: |
+          set -euo pipefail
+          mkdir -p "$DM9_SIM_OUTDIR"
+          ./scripts/dm9-sim/run-build-test.sh | tee "$DM9_SIM_OUTDIR/run-build-console.log"
+          grep -q '^PASS: 71  FAIL: 0$' "$DM9_SIM_OUTDIR/build-results.txt"
+
+      - name: Upload sim outputs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dm9-sim-outputs
+          path: ${{ runner.temp }}/dm9-sim/
+          retention-days: 7
