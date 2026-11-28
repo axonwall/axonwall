@@ -813,7 +813,11 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     description:
       'Cloud-native Kubernetes GitOps & App Platform for K3s with dual ArgoCD + FluxCD runners (automatic Argo-to-Flux synthesis), 45+ curated apps (Harbor, Rancher, Keycloak, OpenBao, Supabase, Kubeflow, Ollama, vLLM, Nextcloud), Waffle Blueprints, local mkcert TLS + Unbound DNS auto-zones, and 33-permission CASL authorization.',
     author: 'DeployCoop / Axonwall Core',
-    systemdUnits: ['k3s.service'],
+    // R5-A-M4: VOW must NOT declare k3s.service (mirrors the Go
+    // definition). It shares the cluster with core-k3s; declaring the
+    // unit here meant disabling VOW stopped Kubernetes for every
+    // other dependent. Ownership of the unit lives with core-k3s alone.
+    systemdUnits: [],
     privileges: ['k3s.cluster', 'services.vow', 'security.certificates', 'services.dns'],
     menuEntry: {
       title: 'Vigilant Octo Waffle',
