@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -295,5 +297,101 @@ func TestTopologyPeerClientBlocksLoopbackIMDSAndRedirects(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusFound || targetHits != 0 {
 		t.Fatalf("expected redirect not followed (status=%d, targetHits=%d)", resp.StatusCode, targetHits)
+	}
+}
+
+// R5-E-L1: a peer over plaintext http:// must warn loudly — the peer API
+// token travels unencrypted — both in the daemon log (once per peer) and
+// surfaced on the probe result, while an https peer carries no warning.
+func TestTopologyPeerPlaintextHTTPWarns(t *testing.T) {
+	probeHandler := func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if auth != "Bearer peer-tok-http" && auth != "Bearer peer-tok-https" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path != "/api/v1/topology/probe" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "ok",
+			"data": LocalTopologyProbe{
+				LocalHostID: "peer-01",
+				NICs: []HostNicProbe{
+					{HostID: "peer-01", Device: "eth0", AdminUp: true, CarrierUp: true},
+				},
+			},
+		})
+	}
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(probeHandler))
+	defer httpSrv.Close()
+	httpsSrv := httptest.NewTLSServer(http.HandlerFunc(probeHandler))
+	defer httpsSrv.Close()
+	leafSum := sha256.Sum256(httpsSrv.Certificate().Raw)
+	certPin := hex.EncodeToString(leafSum[:])
+
+	tm := NewTopologyManager(t.TempDir(), nil, nil, nil, nil, nil)
+	tm.SetAllowLoopbackForTest(true)
+
+	// The plaintext warning must be logged (once per peer) when the peer
+	// client is built. Capture the default slog output for the assertion.
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+	if _, err := tm.BuildPeerHTTPClient(TopologyPeerHostPayload{ID: "http-peer", Name: "HTTP Peer", APIURL: httpSrv.URL}); err != nil {
+		t.Fatalf("BuildPeerHTTPClient http: %v", err)
+	}
+	if _, err := tm.BuildPeerHTTPClient(TopologyPeerHostPayload{ID: "http-peer", Name: "HTTP Peer", APIURL: httpSrv.URL}); err != nil {
+		t.Fatalf("BuildPeerHTTPClient http (2nd): %v", err)
+	}
+	if got := strings.Count(logBuf.String(), "plaintext HTTP"); got != 1 {
+		t.Fatalf("expected exactly 1 plaintext-HTTP log warning for the http peer, got %d: %q", got, logBuf.String())
+	}
+	if _, err := tm.BuildPeerHTTPClient(TopologyPeerHostPayload{ID: "https-peer", Name: "HTTPS Peer", APIURL: httpsSrv.URL, TLSCertSha256: certPin}); err != nil {
+		t.Fatalf("BuildPeerHTTPClient https: %v", err)
+	}
+	if got := strings.Count(logBuf.String(), "plaintext HTTP"); got != 1 {
+		t.Fatalf("https peer must not add a plaintext-HTTP warning, got %d total: %q", got, logBuf.String())
+	}
+
+	rawCfg, _ := json.Marshal(TopologyRuntimeBundle{
+		Enabled: true,
+		Config: TopologyConfigPayload{
+			Enabled: true,
+			Peers: []TopologyPeerHostPayload{
+				{ID: "http-peer", Name: "HTTP Peer", Role: "peer", APIURL: httpSrv.URL, APIToken: "peer-tok-http", Enabled: true},
+				{ID: "https-peer", Name: "HTTPS Peer", Role: "peer", APIURL: httpsSrv.URL, APIToken: "peer-tok-https", TLSCertSha256: certPin, Enabled: true},
+			},
+		},
+	})
+	if err := tm.ApplyConfig(rawCfg); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	snap := tm.ProbeFabric(context.Background())
+	if len(snap.Peers) != 2 {
+		t.Fatalf("expected 2 peer results, got %d", len(snap.Peers))
+	}
+	byID := map[string]PeerHostProbeResult{}
+	for _, p := range snap.Peers {
+		byID[p.PeerID] = p
+	}
+	httpPeer := byID["http-peer"]
+	if !httpPeer.Reachable {
+		t.Fatalf("expected http peer reachable, got error %q", httpPeer.Error)
+	}
+	if httpPeer.PlaintextWarning == "" || !strings.Contains(httpPeer.PlaintextWarning, "plaintext HTTP") {
+		t.Fatalf("expected plaintext warning surfaced on http peer result, got %q", httpPeer.PlaintextWarning)
+	}
+	httpsPeer := byID["https-peer"]
+	if !httpsPeer.Reachable {
+		t.Fatalf("expected https peer reachable, got error %q", httpsPeer.Error)
+	}
+	if httpsPeer.PlaintextWarning != "" {
+		t.Fatalf("expected no plaintext warning on https peer result, got %q", httpsPeer.PlaintextWarning)
 	}
 }

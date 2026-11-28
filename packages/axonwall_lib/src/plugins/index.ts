@@ -458,7 +458,10 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     // it is skipped at install and ignored by verification.
     // CHECKSUM CAVEAT: neovim publishes NO checksum for this tarball;
     // the sha256 below was computed locally from the bytes GitHub
-    // served on 2026-11-20 (asset size 11,404,582 bytes). Do NOT claim
+    // served on 2026-11-20 (asset size 11,404,582 bytes) and re-fetched
+    // on 2026-11-28 — same bytes, same size, same sha256 (R5-A-S1:
+    // the pin is anchored to a second fetch; the v0.12.6 asset list
+    // still contains no checksum file as of 2026-11-28). Do NOT claim
     // it is an official published checksum. TREE extraction: the
     // tarball wraps everything under 'nvim-linux-x86_64/', so
     // stripComponents 1 lands bin/nvim, lib/... and share/... at the
@@ -776,7 +779,10 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     // CHECKSUM CAVEAT: rosenpass publishes NO checksum for this
     // tarball — the sha256 below was computed locally from the bytes
     // GitHub served for that asset URL on 2026-11-20 (asset size
-    // 4,802,560 bytes). Do NOT claim it is an official published
+    // 4,802,560 bytes) and re-fetched on 2026-11-28 — same bytes, same
+    // size, same sha256 (R5-A-S1: the pin is anchored to a second
+    // fetch; the v0.2.3 asset list still contains no checksum file as
+    // of 2026-11-28). Do NOT claim it is an official published
     // checksum. No second entry for `rp`: the tarball also contains
     // bin/rp, but `rp` is used nowhere in the codebase, so it is not
     // bundled.

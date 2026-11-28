@@ -238,7 +238,26 @@ func (pm *PluginManager) acquireVerifiedDocsArchive(tmpDir string, logOut *strin
 		if wantHash != "" && actualHash != wantHash {
 			return "", "", fmt.Errorf("local docs bundle sha256 mismatch: got %s, want %s", actualHash, wantHash)
 		}
-		if sigBytes, sigErr := os.ReadFile(localPath + ".sha256.sig"); sigErr == nil && len(pubkeys) > 0 && len(shaBytes) > 0 {
+		// R5-A-M7: Path A must fail closed like Path B when signing
+		// keys are configured. The old code checked the signature
+		// only inside `if sigErr == nil && ...`, so a missing
+		// .sha256 file (hash supplied via env instead) or a missing
+		// .sig silently downgraded the install from signed to
+		// hash-only — and the .sha256 file itself is unauthenticated
+		// in that case, so anyone who can write the cache/drop-in
+		// dir can write a matching bundle + .sha256 pair. The
+		// AXONWALL_DOCS_ALLOW_UNVERIFIED_LOCAL=1 opt-in is
+		// unchanged: it is a deliberate, named choice to install
+		// with no hash at all (requiredLocalSHA == false), not
+		// this silent downgrade, so it still bypasses this check.
+		if len(pubkeys) > 0 && requiredLocalSHA {
+			if len(shaBytes) == 0 {
+				return "", "", fmt.Errorf("release signing key configured but checksum file %s is unavailable; refusing to install a hash-only local docs bundle", localPath+".sha256")
+			}
+			sigBytes, sigErr := os.ReadFile(localPath + ".sha256.sig")
+			if sigErr != nil {
+				return "", "", fmt.Errorf("release signing key configured but signature %s unavailable: %v", localPath+".sha256.sig", sigErr)
+			}
 			if err := verifyDetachedReleaseSignature(shaBytes, sigBytes, pubkeys); err != nil {
 				return "", "", err
 			}
@@ -349,7 +368,12 @@ func (pm *PluginManager) installDocsPortal() PluginActionResponse {
 	}
 
 	// Ensure unprivileged axonwall-ui user (User=axonwall) can read extracted files.
-	_ = filepath.WalkDir(stageDir, func(path string, d os.DirEntry, walkErr error) error {
+	// R5-A-L10: a failed walk/chmod fails the install — the old
+	// `_ =` discarded the error and reported success, leaving a
+	// docs site the UI user cannot read (a "successful" install
+	// that serves 403s). The staging dir is cleaned up by the
+	// deferred remove, so nothing half-promoted is left behind.
+	if err := filepath.WalkDir(stageDir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -357,7 +381,13 @@ func (pm *PluginManager) installDocsPortal() PluginActionResponse {
 			return os.Chmod(path, 0755)
 		}
 		return os.Chmod(path, 0644)
-	})
+	}); err != nil {
+		return PluginActionResponse{
+			Success: false,
+			Message: fmt.Sprintf("Failed to fix docs site permissions under %s: %v", stageDir, err),
+			Output:  out.String(),
+		}
+	}
 
 	siteDir := filepath.Join(docsDir, "site")
 	prevDir := filepath.Join(docsDir, "site.prev")

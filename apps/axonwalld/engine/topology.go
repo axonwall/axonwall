@@ -197,14 +197,18 @@ type LocalTopologyProbe struct {
 }
 
 type PeerHostProbeResult struct {
-	PeerID    string            `json:"peerId"`
-	Name      string            `json:"name"`
-	Role      string            `json:"role"`
-	Reachable bool              `json:"reachable"`
-	AuthError string            `json:"authError,omitempty"`
-	Error     string            `json:"error,omitempty"`
-	NICs      []HostNicProbe    `json:"nics"`
-	Tunnels   []HostTunnelProbe `json:"tunnels"`
+	PeerID    string `json:"peerId"`
+	Name      string `json:"name"`
+	Role      string `json:"role"`
+	Reachable bool   `json:"reachable"`
+	AuthError string `json:"authError,omitempty"`
+	Error     string `json:"error,omitempty"`
+	// R5-E-L1: set when the peer API URL is plaintext http:// — the peer
+	// API token is sent unencrypted. Surfaced so the Topology Studio UI
+	// can show the warning alongside the peer's probe result.
+	PlaintextWarning string            `json:"plaintextWarning,omitempty"`
+	NICs             []HostNicProbe    `json:"nics"`
+	Tunnels          []HostTunnelProbe `json:"tunnels"`
 }
 
 type TopologyFabricSnapshot struct {
@@ -264,21 +268,25 @@ type TopologyApplyResult struct {
 }
 
 type TopologyManager struct {
-	mu              sync.Mutex
-	configDir       string
-	k3sManager      *K3sManager
-	virtManager     *VirtManager
-	hardwareManager *HardwareManager
-	netboxManager   *NetBoxManager
-	librenmsManager *LibreNMSManager
-	netflowManager  *NetFlowManager
-	sysfsNetDir     string
-	kubectlRunner   func(ctx context.Context, args ...string) ([]byte, error)
-	lldpRunner      func(ctx context.Context) ([]byte, error)
-	wgRunner        func(ctx context.Context) ([]byte, error)
+	mu                 sync.Mutex
+	configDir          string
+	k3sManager         *K3sManager
+	virtManager        *VirtManager
+	hardwareManager    *HardwareManager
+	netboxManager      *NetBoxManager
+	librenmsManager    *LibreNMSManager
+	netflowManager     *NetFlowManager
+	sysfsNetDir        string
+	kubectlRunner      func(ctx context.Context, args ...string) ([]byte, error)
+	lldpRunner         func(ctx context.Context) ([]byte, error)
+	wgRunner           func(ctx context.Context) ([]byte, error)
 	svcRunner          func(ctx context.Context, action string) error
 	haTlsLoader        func() (*tls.Config, error)
 	allowLoopbackPeers bool
+	// R5-E-L1: peer IDs already warned about plaintext HTTP, so the
+	// "token travels unencrypted" warning is logged once per peer per
+	// daemon lifetime instead of on every 10 s probe/apply.
+	warnedPlaintextPeers map[string]struct{}
 }
 
 // SetAllowLoopbackForTest enables or disables loopback peer connections for unit tests.
@@ -393,12 +401,59 @@ func (m *TopologyManager) ApplyConfig(rawJSON []byte) error {
 		}
 	} else {
 		_ = removeFileIfExists(lldpdConfPath)
-		if m.svcRunner != nil && !bundle.Enabled {
+		// R5-A-M5: a bundle that does not want LLDP running must
+		// actually stop lldpd, not just delete its config file —
+		// the daemon keeps running with its in-memory config
+		// otherwise. The svcRunner path only fired when a runner
+		// was wired (nil in production, so this never stopped
+		// anything); stopLLDPService covers the direct case.
+		if m.svcRunner != nil {
 			_ = m.svcRunner(context.Background(), "stop")
+		} else {
+			_ = m.stopLLDPService()
 		}
 	}
 
 	return nil
+}
+
+// stopLLDPService stops the lldpd daemon if it is running (R5-A-M5).
+// It is a no-op when lldpd is not installed or not active, so a box
+// that never ran lldpd is not failed for lacking it; when lldpd IS
+// active and the stop fails, the error is returned so the caller can
+// report the disable honestly instead of claiming the service
+// stopped.
+func (m *TopologyManager) stopLLDPService() error {
+	if _, err := exec.LookPath("lldpd"); err != nil {
+		return nil
+	}
+	if !isSystemdServiceActive("lldpd") {
+		return nil
+	}
+	if out, err := engineRunServiceAction("stop", "lldpd"); err != nil {
+		return fmt.Errorf("failed to stop lldpd: %w (output: %s)", err, strings.TrimSpace(string(out)))
+	}
+	if isSystemdServiceActive("lldpd") {
+		return fmt.Errorf("lldpd is still active after stop")
+	}
+	return nil
+}
+
+// DisableLLDP removes the Axonwall lldpd config and stops the lldpd
+// daemon (R5-A-M5). It is the disable/uninstall path for the
+// topology-studio plugin: deleting the config file alone leaves
+// lldpd advertising/discovering with its in-memory config.
+func (m *TopologyManager) DisableLLDP() error {
+	if err := removeFileIfExists(lldpdConfPath); err != nil {
+		return fmt.Errorf("failed to remove lldpd config %s: %w", lldpdConfPath, err)
+	}
+	if m.svcRunner != nil {
+		if err := m.svcRunner(context.Background(), "stop"); err != nil {
+			return fmt.Errorf("failed to stop lldpd via service runner: %w", err)
+		}
+		return nil
+	}
+	return m.stopLLDPService()
 }
 
 func (m *TopologyManager) loadBundleAndPeerTokens() (*TopologyRuntimeBundle, map[string]string) {
@@ -1005,6 +1060,30 @@ func (m *TopologyManager) ListEnabledPeersWithTokens() ([]TopologyPeerHostPayloa
 }
 
 func (m *TopologyManager) buildPeerHTTPClient(peer TopologyPeerHostPayload) (*http.Client, error) {
+	// R5-E-L1: a plain-http peer URL sends the peer API token as
+	// `Authorization: Bearer <token>` in cleartext on every probe, state
+	// fetch, apply, and confirm. The HA-mTLS / TLS-CA / cert-pin paths
+	// below are sound, but none of them applies to an http:// URL (no TLS
+	// handshake happens at all), so warn loudly. Plaintext LAN peers stay
+	// permitted — they are a deliberate common setup — but the operator
+	// must see the exposure. Logged once per peer per daemon lifetime
+	// (probes run every 10 s); the probe result carries the same warning
+	// for the UI (see ProbeFabric).
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(peer.APIURL)), "http://") {
+		key := peer.ID
+		if key == "" {
+			key = strings.TrimSpace(peer.APIURL)
+		}
+		m.mu.Lock()
+		if m.warnedPlaintextPeers == nil {
+			m.warnedPlaintextPeers = make(map[string]struct{})
+		}
+		if _, warned := m.warnedPlaintextPeers[key]; !warned {
+			m.warnedPlaintextPeers[key] = struct{}{}
+			slog.Warn("Topology peer uses plaintext HTTP; the peer API token is sent unencrypted over the LAN — use https with a pinned certificate, a TLS CA, or HA mTLS", "peer", peer.Name, "peerId", peer.ID, "apiUrl", peer.APIURL)
+		}
+		m.mu.Unlock()
+	}
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if peer.UseHaMtls && m.haTlsLoader != nil {
 		haCfg, err := m.haTlsLoader()
@@ -1116,6 +1195,13 @@ func (m *TopologyManager) ProbeFabric(ctx context.Context) *TopologyFabricSnapsh
 				res.Error = urlErr.Error()
 				peerResults[idx] = res
 				return
+			}
+			// R5-E-L1: surface the plaintext-token warning on the probe
+			// result itself (the daemon log carries it too, via
+			// buildPeerHTTPClient). The peer stays probed — http is
+			// permitted, just warned about.
+			if strings.HasPrefix(strings.ToLower(validURL), "http://") {
+				res.PlaintextWarning = "Peer API URL uses plaintext HTTP: the peer API token is sent unencrypted over the LAN. Use https with a pinned certificate, a TLS CA, or HA mTLS."
 			}
 			client, cliErr := m.buildPeerHTTPClient(p)
 			if cliErr != nil {
