@@ -823,13 +823,13 @@ func validateSafeQemuArgs(args []string) error {
 
 func validateSafeQemuArgsForVM(args []string, vmid int) error {
 	standaloneFlags := map[string]bool{
-		"-enable-kvm":    true,
-		"-daemonize":     true,
-		"-nodefaults":    true,
+		"-enable-kvm":     true,
+		"-daemonize":      true,
+		"-nodefaults":     true,
 		"-no-user-config": true,
-		"-nographic":     true,
-		"-no-reboot":     true,
-		"-no-shutdown":   true,
+		"-nographic":      true,
+		"-no-reboot":      true,
+		"-no-shutdown":    true,
 	}
 	valueFlags := map[string]bool{
 		"-name":            true,
@@ -1486,9 +1486,18 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 		return "", fmt.Errorf("VM %d has no registered spec; refusing to boot a generic fallback VM (register a spec first)", vmid)
 	}
 
-	if pid := readPidFile(pidFile); pid > 0 && isPidRunning(pid) {
+	// R5-C-L4: verify the pidfile PID is really QEMU for this VM
+	// (cmdline check, like StopVM) instead of a bare kill(pid, 0) —
+	// a recycled PID made StartVM refuse to boot a VM that was not
+	// running. Fall back to a /proc scan so a QEMU orphaned from its
+	// pidfile is still detected.
+	if pid := readPidFile(pidFile); pid > 0 && isQemuProcessForVM(pid, vmid) {
 		clearStarting()
 		return "", fmt.Errorf("VM %d is already running (PID %d)", vmid, pid)
+	}
+	if scanned := findQemuPidForVM(vmid); scanned > 0 {
+		clearStarting()
+		return "", fmt.Errorf("VM %d is already running (PID %d)", vmid, scanned)
 	}
 
 	upid := m.taskMgr.StartTask("qmstart", strconv.Itoa(vmid), user, func(logger func(format string, args ...any)) error {
@@ -1756,27 +1765,58 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 	return upid, nil
 }
 
-// StopVM initiates graceful shutdown via QMP or immediate termination
+// StopVM initiates graceful shutdown via QMP or immediate termination.
+// R5-C-M4: the stop is verified before it is reported. The pidfile PID
+// is signalled only when its cmdline proves it is QEMU for this VM;
+// when the pidfile is missing, stale, or recycled, a /proc scan
+// locates the QEMU process instead. After signalling, StopVM re-checks
+// that no QEMU for the VM remains — and only then deletes the
+// pidfile/socket and returns success. If the QEMU cannot be verified
+// dead, the task returns an error and the pidfile is left in place, so
+// StartVM cannot double-boot the same VMID on the same ZVOL.
 func (m *VirtManager) StopVM(vmid int, force bool, user string) (string, error) {
 	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	pidFile := filepath.Join(virtPidDir, fmt.Sprintf("vm-%d.pid", vmid))
 	pid := readPidFile(pidFile)
 
 	upid := m.taskMgr.StartTask("qmstop", strconv.Itoa(vmid), user, func(logger func(format string, args ...any)) error {
-		verifiedPid := pid > 0 && isQemuProcessForVM(pid, vmid)
-		if pid > 0 && !verifiedPid {
-			logger("Warning: PID %d in %s does not match QEMU cmdline for VM %d; refusing to signal recycled PID.", pid, pidFile, vmid)
-		}
-		if force {
-			logger("Force terminating VM %d (PID %d)...", vmid, pid)
-			_, _ = SendQMPCommand(qmpSock, "quit", nil)
-			if verifiedPid {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+		// Resolve the process to signal: the verified pidfile PID,
+		// else a QEMU for this VM found by a /proc scan.
+		targetPid := 0
+		if pid > 0 && isQemuProcessForVM(pid, vmid) {
+			targetPid = pid
+		} else {
+			if pid > 0 {
+				logger("Warning: PID %d in %s does not match QEMU cmdline for VM %d; refusing to signal recycled PID.", pid, pidFile, vmid)
 			}
+			if scanned := findQemuPidForVM(vmid); scanned > 0 {
+				targetPid = scanned
+				logger("Found QEMU for VM %d via /proc scan (PID %d); pidfile is missing or stale.", vmid, scanned)
+			}
+		}
+		cleanup := func() {
 			m.stopVirtiofsForVM(vmid)
 			m.stopSwtpmForVM(vmid)
 			_ = os.Remove(pidFile)
 			_ = os.Remove(qmpSock)
+		}
+		verifyStopped := func() error {
+			if err := waitForQemuGone(vmid, targetPid, 5*time.Second); err != nil {
+				logger("Stop verification failed for VM %d: %v. Leaving pidfile %s in place so the VM cannot be double-booted.", vmid, err, pidFile)
+				return err
+			}
+			return nil
+		}
+		if force {
+			logger("Force terminating VM %d (PID %d)...", vmid, targetPid)
+			_, _ = SendQMPCommand(qmpSock, "quit", nil)
+			if targetPid > 0 {
+				_ = syscall.Kill(targetPid, syscall.SIGKILL)
+			}
+			if err := verifyStopped(); err != nil {
+				return err
+			}
+			cleanup()
 			logger("VM %d force killed.", vmid)
 			return nil
 		}
@@ -1784,35 +1824,37 @@ func (m *VirtManager) StopVM(vmid int, force bool, user string) (string, error) 
 		logger("Sending ACPI powerdown to VM %d...", vmid)
 		if _, err := SendQMPCommand(qmpSock, "system_powerdown", nil); err != nil {
 			logger("QMP powerdown failed: %v. Falling back to SIGTERM...", err)
-			if verifiedPid {
-				_ = syscall.Kill(pid, syscall.SIGTERM)
+			if targetPid > 0 {
+				_ = syscall.Kill(targetPid, syscall.SIGTERM)
 			}
 		}
 
-		if verifiedPid {
-			// Wait up to 10 seconds for clean exit
-			for i := 0; i < 20; i++ {
-				time.Sleep(500 * time.Millisecond)
-				if !isPidRunning(pid) || !isQemuProcessForVM(pid, vmid) {
-					logger("VM %d shut down cleanly.", vmid)
-					m.stopVirtiofsForVM(vmid)
-					m.stopSwtpmForVM(vmid)
-					_ = os.Remove(pidFile)
-					_ = os.Remove(qmpSock)
-					return nil
-				}
-			}
-
-			logger("VM %d still running after 10s. Issuing force quit...", vmid)
-			_, _ = SendQMPCommand(qmpSock, "quit", nil)
-			if isQemuProcessForVM(pid, vmid) {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+		// Wait up to 10 seconds for clean exit (whether the QEMU was
+		// located via the pidfile or the /proc scan).
+		for i := 0; i < 20; i++ {
+			time.Sleep(500 * time.Millisecond)
+			if !qemuStillRunning(vmid, targetPid) {
+				logger("VM %d shut down cleanly.", vmid)
+				cleanup()
+				return nil
 			}
 		}
-		m.stopVirtiofsForVM(vmid)
-		m.stopSwtpmForVM(vmid)
-		_ = os.Remove(pidFile)
-		_ = os.Remove(qmpSock)
+
+		// Still running: re-resolve the process (the pidfile PID may
+		// have been recycled, or the QEMU may only be findable by
+		// scan now) and force-quit it.
+		if targetPid <= 0 || !isQemuProcessForVM(targetPid, vmid) {
+			targetPid = findQemuPidForVM(vmid)
+		}
+		logger("VM %d still running after 10s. Issuing force quit...", vmid)
+		_, _ = SendQMPCommand(qmpSock, "quit", nil)
+		if targetPid > 0 && isQemuProcessForVM(targetPid, vmid) {
+			_ = syscall.Kill(targetPid, syscall.SIGKILL)
+		}
+		if err := verifyStopped(); err != nil {
+			return err
+		}
+		cleanup()
 		logger("VM %d stopped.", vmid)
 		return nil
 	})
@@ -1851,7 +1893,22 @@ func (m *VirtManager) ListVMs() []VMStatus {
 	for vmid, spec := range m.vmSpecs {
 		pidFile := filepath.Join(virtPidDir, fmt.Sprintf("vm-%d.pid", vmid))
 		pid := readPidFile(pidFile)
-		running := pid > 0 && isPidRunning(pid)
+		// R5-C-L4: verify the pidfile PID is really QEMU for this
+		// VM instead of a bare kill(pid, 0) — a recycled PID made
+		// ListVMs report a stopped VM as "running". Fall back to a
+		// /proc scan so a QEMU orphaned from its pidfile still
+		// shows as running, under its real PID.
+		runningPid := 0
+		if pid > 0 && isQemuProcessForVM(pid, vmid) {
+			runningPid = pid
+		} else if scanned := findQemuPidForVM(vmid); scanned > 0 {
+			runningPid = scanned
+		}
+		running := runningPid > 0
+		displayPid := pid
+		if running {
+			displayPid = runningPid
+		}
 
 		status := "stopped"
 		uptime := int64(0)
@@ -1876,7 +1933,7 @@ func (m *VirtManager) ListVMs() []VMStatus {
 			VMID:          vmid,
 			Name:          spec.Name,
 			Status:        status,
-			PID:           pid,
+			PID:           displayPid,
 			Cores:         spec.Cores,
 			MemoryMb:      spec.MemoryMb,
 			UptimeSeconds: uptime,
@@ -2725,6 +2782,61 @@ func isQemuProcessForVM(pid, vmid int) bool {
 		}
 	}
 	return isQemu && hasVmProcessMarker(args, vmid)
+}
+
+// findQemuPidForVM scans /proc for a QEMU process belonging to the VM
+// (R5-C-M4): the fallback when the pidfile is missing, stale, or holds
+// a recycled non-QEMU PID, so a stop never concludes "no QEMU" from
+// the pidfile alone. Returns 0 when no such process exists.
+func findQemuPidForVM(vmid int) int {
+	entries, err := os.ReadDir(procRootDir)
+	if err != nil {
+		return 0
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if isQemuProcessForVM(pid, vmid) {
+			return pid
+		}
+	}
+	return 0
+}
+
+// qemuStillRunning reports whether any QEMU process for the VM is
+// alive — the pidfile PID when it is a verified QEMU for the VM, or
+// any QEMU for the VM found by a /proc scan (R5-C-M4).
+func qemuStillRunning(vmid, pid int) bool {
+	if pid > 0 && isQemuProcessForVM(pid, vmid) {
+		return true
+	}
+	return findQemuPidForVM(vmid) > 0
+}
+
+// waitForQemuGone polls until no QEMU process for the VM remains (or
+// the timeout expires). A D-state/unkillable QEMU still shows its
+// cmdline in /proc, so this is the post-stop re-check: it must pass
+// before StopVM deletes the pidfile/socket and reports success.
+func waitForQemuGone(vmid, pid int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !qemuStillRunning(vmid, pid) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			still := pid
+			if still <= 0 || !isQemuProcessForVM(still, vmid) {
+				still = findQemuPidForVM(vmid)
+			}
+			return fmt.Errorf("QEMU for VM %d still running (PID %d) after stop; refusing to report success", vmid, still)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func isSwtpmProcessForVM(pid, vmid int) bool {

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net"
 	"sort"
 	"strings"
@@ -34,6 +35,10 @@ const (
 	maxDecoderTemplates   = 4096
 	maxDecoderMetaEntries = 4096
 	maxDecoderIfNames     = 16384
+	// R5-C-M1: per-exporter template quota. A single exporter may hold
+	// at most this many templates; the global 4096 cap is shared, but
+	// no exporter may evict another exporter's templates to make room.
+	maxTemplatesPerExporter = 512
 )
 
 type cachedNodeMeta struct {
@@ -51,16 +56,32 @@ type FlowDecoder struct {
 	ifNames      map[ifAliasKey]string     // key: (exporterIP, ifIndex)
 	ifNamesSeen  map[ifAliasKey]int64      // monotonic access/update order
 	metaSeq      int64
+	// R5-C-H1/R5-C-M1 (defense-in-depth): last sequence number seen per
+	// exporter|observation-domain|version, for exact-replay detection.
+	// NetFlow/IPFIX sequence numbers increment once per datagram, so a
+	// second datagram with the same sequence is a replay (or a spoofed
+	// copy of a captured packet), not legitimate traffic.
+	lastSeq     map[string]uint32
+	lastSeqSeen map[string]bool
+	// R5-C-S1: per-exporter template counts, maintained alongside
+	// d.templates so the M1 quota check is O(1). The previous
+	// implementation scanned the whole template map per new
+	// definition, so one 5000-definition flood datagram cost ~74ms
+	// of the single-threaded UDP read loop.
+	templateCountByExporter map[string]int
 }
 
 func NewFlowDecoder() *FlowDecoder {
 	return &FlowDecoder{
-		templates:    make(map[netflowTemplateKey]*cachedTemplate),
-		samplingRate: make(map[string]uint32),
-		samplingSeen: make(map[string]int64),
-		nodeMeta:     make(map[string]cachedNodeMeta),
-		ifNames:      make(map[ifAliasKey]string),
-		ifNamesSeen:  make(map[ifAliasKey]int64),
+		templates:               make(map[netflowTemplateKey]*cachedTemplate),
+		samplingRate:            make(map[string]uint32),
+		samplingSeen:            make(map[string]int64),
+		nodeMeta:                make(map[string]cachedNodeMeta),
+		ifNames:                 make(map[ifAliasKey]string),
+		ifNamesSeen:             make(map[ifAliasKey]int64),
+		lastSeq:                 make(map[string]uint32),
+		lastSeqSeen:             make(map[string]bool),
+		templateCountByExporter: make(map[string]int),
 	}
 }
 
@@ -115,6 +136,38 @@ func (d *FlowDecoder) DecodePacket(exporterIP string, raw []byte, recvTime time.
 	ver16 := binary.BigEndian.Uint16(raw[0:2])
 	ver32 := binary.BigEndian.Uint32(raw[0:4])
 
+	// R5-C-H1/R5-C-M1 (defense-in-depth): reject exact sequence replays.
+	// A conforming v5/v9/IPFIX exporter increments its sequence number
+	// once per datagram, so a second datagram carrying the same sequence
+	// from the same exporter|domain is a replayed or spoofed copy. Only
+	// exact duplicates are rejected: forward jumps, backward jumps
+	// (exporter restart) and out-of-order delivery are all accepted, so
+	// a wrong guess cannot desync legitimate traffic. sFlow has no
+	// comparable per-datagram sequence and is exempt.
+	if ver32 != 5 {
+		var seq uint32
+		var domain uint32
+		version := ""
+		switch {
+		case ver16 == 5 && len(raw) >= 20:
+			seq = binary.BigEndian.Uint32(raw[16:20])
+			version = "netflow5"
+		case ver16 == 9 && len(raw) >= 20:
+			seq = binary.BigEndian.Uint32(raw[12:16])
+			domain = binary.BigEndian.Uint32(raw[16:20])
+			version = "netflow9"
+		case ver16 == 10 && len(raw) >= 16:
+			seq = binary.BigEndian.Uint32(raw[8:12])
+			domain = binary.BigEndian.Uint32(raw[12:16])
+			version = "ipfix"
+		}
+		if version != "" {
+			if err := d.checkFlowSequence(exporterIP, domain, version, seq); err != nil {
+				return "", nil, nil, err
+			}
+		}
+	}
+
 	switch {
 	case ver32 == 5:
 		flows, counters, err := d.decodeSFlowV5(exporterIP, raw, recvTime)
@@ -131,6 +184,40 @@ func (d *FlowDecoder) DecodePacket(exporterIP string, raw []byte, recvTime time.
 	default:
 		return "", nil, nil, fmt.Errorf("unrecognized flow header version (u16=%d, u32=%d)", ver16, ver32)
 	}
+}
+
+// checkFlowSequence records the sequence number of a datagram and
+// rejects an exact duplicate of the immediately preceding sequence
+// from the same exporter|domain|version (R5-C-H1/R5-C-M1). It accepts
+// every other sequence value, so exporter restarts (sequence resets to
+// 0/1) and out-of-order UDP delivery are never dropped.
+func (d *FlowDecoder) checkFlowSequence(exporterIP string, domainID uint32, version string, seq uint32) error {
+	key := fmt.Sprintf("%s|%d|%s", exporterIP, domainID, version)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.lastSeq == nil {
+		d.lastSeq = make(map[string]uint32)
+	}
+	if d.lastSeqSeen == nil {
+		d.lastSeqSeen = make(map[string]bool)
+	}
+	if d.lastSeqSeen[key] && d.lastSeq[key] == seq {
+		return fmt.Errorf("duplicate %s sequence %d from exporter %s (possible replay)", version, seq, exporterIP)
+	}
+	d.lastSeq[key] = seq
+	d.lastSeqSeen[key] = true
+	return nil
+}
+
+// mul64Saturating multiplies a 64-bit counter by a 32-bit sampling
+// rate, saturating at math.MaxUint64 instead of wrapping mod 2^64
+// (R5-C-M2). A wrapped product made a huge transfer decode as ~0 bytes.
+func mul64Saturating(a uint64, b uint32) uint64 {
+	hi, lo := bits.Mul64(a, uint64(b))
+	if hi != 0 {
+		return ^uint64(0)
+	}
+	return lo
 }
 
 func (d *FlowDecoder) decodeNetFlowV5(exporterIP string, raw []byte, recvTime time.Time) ([]FlowRecord, error) {
@@ -397,6 +484,9 @@ func (d *FlowDecoder) touchMetaMapsLocked() {
 	if d.templates == nil {
 		d.templates = make(map[netflowTemplateKey]*cachedTemplate)
 	}
+	if d.templateCountByExporter == nil {
+		d.templateCountByExporter = make(map[string]int)
+	}
 	if d.samplingRate == nil {
 		d.samplingRate = make(map[string]uint32)
 	}
@@ -545,16 +635,21 @@ func (d *FlowDecoder) withdrawIPFIXTemplates(exporterIP string, domainID uint32,
 		for k, tmpl := range d.templates {
 			if k.exporterIP == exporterIP && k.sourceID == domainID && k.version == "ipfix" && tmpl.isOptions == wantOptions {
 				delete(d.templates, k)
+				d.templateCountByExporter[k.exporterIP]--
 			}
 		}
 		return
 	}
-	delete(d.templates, netflowTemplateKey{
+	key := netflowTemplateKey{
 		exporterIP: exporterIP,
 		sourceID:   domainID,
 		version:    "ipfix",
 		templateID: tid,
-	})
+	}
+	if _, ok := d.templates[key]; ok {
+		delete(d.templates, key)
+		d.templateCountByExporter[exporterIP]--
+	}
 }
 
 func (d *FlowDecoder) parseIPFIXTemplates(exporterIP string, domainID uint32, body []byte, isOptions bool, now time.Time) {
@@ -648,24 +743,46 @@ func (d *FlowDecoder) storeTemplate(t *cachedTemplate) {
 	d.touchMetaMapsLocked()
 	if prev, ok := d.templates[t.key]; ok {
 		t.packetsUsing = prev.packetsUsing
-	} else if len(d.templates) >= maxDecoderTemplates {
-		var oldestKey netflowTemplateKey
-		var oldestTime time.Time
-		first := true
-		for k, cur := range d.templates {
-			ts := cur.lastUsedAt
-			if ts.IsZero() {
-				ts = cur.updatedAt
-			}
-			if first || ts.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = ts
-				first = false
-			}
+	} else {
+		// R5-C-M1: per-exporter quota + origin-bound eviction. A
+		// template is keyed by its originating exporter, and an
+		// exporter may hold at most maxTemplatesPerExporter templates.
+		// When the global cap is reached, only this exporter's own
+		// oldest template may be evicted — never another exporter's —
+		// so one spoofed packet carrying thousands of definitions
+		// cannot flush the whole cache. If this exporter has no
+		// template to evict, the new definition is refused instead.
+		// The count is maintained alongside the map (R5-C-S1) so
+		// this check is O(1): scanning the map per definition made
+		// one flood datagram cost ~74ms on the read loop.
+		if d.templateCountByExporter[t.key.exporterIP] >= maxTemplatesPerExporter {
+			return
 		}
-		if !first {
+		if len(d.templates) >= maxDecoderTemplates {
+			var oldestKey netflowTemplateKey
+			var oldestTime time.Time
+			first := true
+			for k, cur := range d.templates {
+				if k.exporterIP != t.key.exporterIP {
+					continue
+				}
+				ts := cur.lastUsedAt
+				if ts.IsZero() {
+					ts = cur.updatedAt
+				}
+				if first || ts.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = ts
+					first = false
+				}
+			}
+			if first {
+				return
+			}
 			delete(d.templates, oldestKey)
+			d.templateCountByExporter[oldestKey.exporterIP]--
 		}
+		d.templateCountByExporter[t.key.exporterIP]++
 	}
 	d.templates[t.key] = t
 }
@@ -923,9 +1040,11 @@ func applyFieldSlices(
 		}
 	}
 
+	// R5-C-M2: saturating multiply — a wrapping product made a huge
+	// transfer decode as ~0 bytes and vanish from analytics.
 	if out.SamplingRate > 1 {
-		out.Bytes *= uint64(out.SamplingRate)
-		out.Packets *= uint64(out.SamplingRate)
+		out.Bytes = mul64Saturating(out.Bytes, out.SamplingRate)
+		out.Packets = mul64Saturating(out.Packets, out.SamplingRate)
 	}
 	if startMs > 0 && endMs > 0 {
 		out.FlowStartMs = startMs
@@ -943,7 +1062,9 @@ func applyFieldSlices(
 	if durSec < 1 {
 		durSec = 1
 	}
-	out.Bps = float64(out.Bytes*8) / durSec
+	// R5-C-M2: float64(out.Bytes)*8, not float64(out.Bytes*8) — the
+	// uint64 product wrapped a second time for saturated counters.
+	out.Bps = float64(out.Bytes) * 8 / durSec
 	out.Pps = float64(out.Packets) / durSec
 	out.ProtocolName = netflowProtocolName(out.Protocol)
 	out.TCPFlagsStr = formatTCPFlags(out.TCPFlags)
@@ -1364,7 +1485,7 @@ func EncodeIPFIXOptionsPacket(domainID uint32, seq uint32, nodeID, hostname stri
 		binary.BigEndian.PutUint16(hdr[2:4], 3) // fieldCount
 		binary.BigEndian.PutUint16(hdr[4:6], 1) // scopeFieldCount
 		optTmplBody = append(optTmplBody, hdr[:]...)
-		appendFieldSpec(&optTmplBody, 149, 4, 0)          // observationDomainId (scope)
+		appendFieldSpec(&optTmplBody, 149, 4, 0)              // observationDomainId (scope)
 		appendFieldSpec(&optTmplBody, 5, 0xFFFF, axonwallPEN) // axonwallNodeId
 		appendFieldSpec(&optTmplBody, 6, 0xFFFF, axonwallPEN) // axonwallNodeHostname
 	}

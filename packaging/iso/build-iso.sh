@@ -638,10 +638,13 @@ chmod +x config/includes.chroot/usr/share/axonwall/vault/axonwall-vault-provisio
     cp "${SCRIPT_DIR}/branding/splash-vault.png" config/includes.chroot/usr/share/axonwall/vault/splash-vault.png
   fi
 
-  # Stage K3s + ZFS Storage Host payload into /usr/share/axonwall/k3s-storage/
-  # and OpenEBS manifest into /usr/share/axonwall/k3s/zfs-operator.yaml so the
-  # unified ISO can install axonwall, vault, OR k3s-storage while keeping NGFW
-  # Lean Core clean and staying under the 1.9 GiB release asset limit.
+  # Stage K3s + ZFS Storage Host payload (units/configs, but NO k3s
+  # binary since 812155692) into /usr/share/axonwall/k3s-storage/
+  # and OpenEBS manifest into /usr/share/axonwall/k3s/zfs-operator.yaml
+  # while keeping NGFW Lean Core clean and staying under the 1.9 GiB
+  # release asset limit. R5-C-M5: the unified ISO can NO LONGER install
+  # k3s-storage — axonwall-install fails closed when the binary is
+  # absent; use the dedicated k3s-storage flavor ISO for that edition.
   mkdir -p config/includes.chroot/usr/share/axonwall/k3s-storage \
            config/includes.chroot/usr/share/axonwall/k3s
   cp "${SCRIPT_DIR}/../k3s-storage/nftables.conf" \

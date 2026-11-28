@@ -30,18 +30,18 @@ import (
 )
 
 type listenerRuntime struct {
-	cfg           NetFlowListenerPayload
-	listening     atomic.Bool
-	pktsReceived  atomic.Uint64
-	decodeErrs    atomic.Uint64
-	droppedUnkT   atomic.Uint64
-	lastErrMu     sync.Mutex
-	lastError     string
-	udpConn       net.PacketConn
-	udpConns      []net.PacketConn
-	tcpListener   net.Listener
-	allowedCidrs  []netip.Prefix
-	stopCh        chan struct{}
+	cfg          NetFlowListenerPayload
+	listening    atomic.Bool
+	pktsReceived atomic.Uint64
+	decodeErrs   atomic.Uint64
+	droppedUnkT  atomic.Uint64
+	lastErrMu    sync.Mutex
+	lastError    string
+	udpConn      net.PacketConn
+	udpConns     []net.PacketConn
+	tcpListener  net.Listener
+	allowedCidrs []netip.Prefix
+	stopCh       chan struct{}
 }
 
 type exporterCounterState struct {
@@ -50,18 +50,18 @@ type exporterCounterState struct {
 }
 
 type exporterTracker struct {
-	ip          string
-	lastSeenMs  int64
-	versions    map[string]bool
-	packets     uint64
-	flows       uint64
-	bytes       uint64
-	winStartMs  int64
-	winFlows    uint64
-	winBytes    uint64
-	fps         float64
-	bps         float64
-	interfaces  map[uint32]ExporterInterfaceCounter
+	ip         string
+	lastSeenMs int64
+	versions   map[string]bool
+	packets    uint64
+	flows      uint64
+	bytes      uint64
+	winStartMs int64
+	winFlows   uint64
+	winBytes   uint64
+	fps        float64
+	bps        float64
+	interfaces map[uint32]ExporterInterfaceCounter
 }
 
 type alertWindowTrack struct {
@@ -73,15 +73,43 @@ type alertWindowTrack struct {
 	dstsByIP      map[string]map[string]struct{}
 	egressByIP    map[string]uint64
 	flowsByPair   map[string]int
+	// R5-C-H1: set when a flow from an exporter that is NOT on an
+	// explicit allowlist contributed to this window. A tainted window
+	// may still raise log-only alerts, but it must never drive a
+	// blocking action: the aggregate could have been inflated by
+	// spoofed flows.
+	untrustedSeen bool
+}
+
+// R5-C-M3: cap on every alert-window per-IP map (and per-pair map),
+// modelled on the sibling alertCooldown cap of 4096 with eviction.
+// A flow whose SrcIP is not yet tracked once a map is at the cap is
+// not added to the window (and alertWindowDropped counts it) instead
+// of growing collector memory for the whole window.
+const maxAlertWindowEntries = 4096
+
+// R5-C-L3: how long a replicator spoof target's DNS resolution is
+// cached before it is re-resolved.
+const spoofDNSCacheTTL = 5 * time.Minute
+
+// spoofTargetCache is one replicator spoof target's cached resolution
+// plus its reusable raw socket (R5-C-L3): resolving + opening a socket
+// per datagram stalled the UDP read loop behind the resolver.
+type spoofTargetCache struct {
+	host       string
+	port       int
+	dstIP      net.IP
+	fd         int
+	resolvedAt time.Time
 }
 
 type NetFlowManager struct {
-	mu           sync.RWMutex
-	baseDir      string
-	bundle       *NetFlowRuntimeBundle
-	running      bool
-	stopCh       chan struct{}
-	wg           sync.WaitGroup
+	mu      sync.RWMutex
+	baseDir string
+	bundle  *NetFlowRuntimeBundle
+	running bool
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
 
 	ebpf      *EBPFManager
 	vigilante *VigilanteManager
@@ -96,18 +124,18 @@ type NetFlowManager struct {
 	baselines *BaselineEngine
 	spoofWarn atomic.Bool
 
-	listeners  []*listenerRuntime
-	exporters  map[string]*exporterTracker
+	listeners   []*listenerRuntime
+	exporters   map[string]*exporterTracker
 	exportersMu sync.RWMutex
 
-	selfPrevByTarget map[string]map[string]exporterCounterState
-	selfSeq          atomic.Uint32
-	selfLastTmpl     map[string]time.Time
-	targetConnsMu    sync.Mutex
-	targetConns      map[string]net.Conn
-	inboundMu        sync.Mutex
-	inboundClosed    bool
-	inboundConns     map[net.Conn]struct{}
+	selfPrevByTarget  map[string]map[string]exporterCounterState
+	selfSeq           atomic.Uint32
+	selfLastTmpl      map[string]time.Time
+	targetConnsMu     sync.Mutex
+	targetConns       map[string]net.Conn
+	inboundMu         sync.Mutex
+	inboundClosed     bool
+	inboundConns      map[net.Conn]struct{}
 	metaMu            sync.Mutex
 	metaClient        *http.Client
 	metaTransport     *http.Transport
@@ -133,7 +161,13 @@ type NetFlowManager struct {
 	totalReplicated  atomic.Uint64
 	totalSelfExport  atomic.Uint64
 	totalDecodeErrs  atomic.Uint64
-	lastErr          atomic.Value
+	// R5-C-M3: flows skipped by the alert-window per-IP cap.
+	alertWindowDropped atomic.Uint64
+	// R5-C-L3: cached DNS resolutions + raw sockets for replicator
+	// spoof targets, keyed by replicator target ID.
+	spoofMu    sync.Mutex
+	spoofCache map[string]*spoofTargetCache
+	lastErr    atomic.Value
 }
 
 type replRateBucket struct {
@@ -153,15 +187,15 @@ func NewNetFlowManager(
 		baseDir = "/etc/axonwall/netflow"
 	}
 	return &NetFlowManager{
-		baseDir:       baseDir,
-		ebpf:          ebpf,
-		vigilante:     vigilante,
-		k3s:           k3s,
-		netbox:        netbox,
-		librenms:      librenms,
-		decoder:       NewFlowDecoder(),
-		enricher:      NewFlowEnricher(k3s, netbox, librenms),
-		store:         NewFlowStore(NetFlowStoragePayload{}),
+		baseDir:          baseDir,
+		ebpf:             ebpf,
+		vigilante:        vigilante,
+		k3s:              k3s,
+		netbox:           netbox,
+		librenms:         librenms,
+		decoder:          NewFlowDecoder(),
+		enricher:         NewFlowEnricher(k3s, netbox, librenms),
+		store:            NewFlowStore(NetFlowStoragePayload{}),
 		baselines:        NewBaselineEngine("/var/lib/axonwall/netflow"),
 		exporters:        make(map[string]*exporterTracker),
 		selfPrevByTarget: make(map[string]map[string]exporterCounterState),
@@ -170,10 +204,11 @@ func NewNetFlowManager(
 		inboundConns:     make(map[net.Conn]struct{}),
 		exportQueue:      NewTelemetryQueue("netflow-export", 24, false, "/var/lib/axonwall/telemetry-spool", 256),
 		replConns:        make(map[string]*net.UDPConn),
-		replRate:      make(map[string]*replRateBucket),
-		alertCooldown: make(map[string]int64),
-		alertWindows:  make(map[string]*alertWindowTrack),
-		sseSubs:       make(map[chan FlowRecord]struct{}),
+		replRate:         make(map[string]*replRateBucket),
+		spoofCache:       make(map[string]*spoofTargetCache),
+		alertCooldown:    make(map[string]int64),
+		alertWindows:     make(map[string]*alertWindowTrack),
+		sseSubs:          make(map[chan FlowRecord]struct{}),
 	}
 }
 
@@ -273,6 +308,13 @@ func (m *NetFlowManager) SetEnabled(enabled bool) error {
 						Port:               2055,
 						SocketRecvBufferKB: 8192,
 						Workers:            2,
+						// R5-C-H1: no explicit exporter allowlist by
+						// default. Collection accepts any exporter,
+						// but blocking alert actions (xdp_block /
+						// vigilante_soar) can never fire until the
+						// operator allowlists exporters — an empty
+						// allowlist is "allow all for collection",
+						// not trust to enforce on.
 					},
 				},
 				Storage: NetFlowStoragePayload{
@@ -389,6 +431,7 @@ func (m *NetFlowManager) Stop() {
 		delete(m.replConns, k)
 	}
 	m.replMu.Unlock()
+	m.closeSpoofCache()
 	m.closeAllTargetConns()
 	m.closeAllInboundConns()
 	m.closeMetaHTTPClient()
@@ -588,6 +631,31 @@ func (rt *listenerRuntime) exporterAllowed(ip string) bool {
 	return false
 }
 
+// blockingAllowedFor reports whether flows from this exporter may drive
+// enforcement (R5-C-H1). Blocking actions (xdp_block, vigilante_soar,
+// remote edge mitigation) fire ONLY for exporters on an explicit
+// allowlist: an empty allowlist means "allow all for collection", and
+// collection is not trust — so with no allowlist configured, no
+// blocking action can fire at all. Alert logging is unaffected.
+func (rt *listenerRuntime) blockingAllowedFor(ip string) bool {
+	return len(rt.allowedCidrs) > 0 && rt.exporterAllowed(ip)
+}
+
+// exporterBlockingAllowed is the manager-wide form of
+// blockingAllowedFor, for alert paths that are not tied to one listener
+// (e.g. silent-exporter alerts): true when any listener's explicit
+// allowlist contains the exporter.
+func (m *NetFlowManager) exporterBlockingAllowed(ip string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, rt := range m.listeners {
+		if rt.blockingAllowedFor(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *NetFlowManager) serveUDP(rt *listenerRuntime, conn net.PacketConn) {
 	defer m.wg.Done()
 	buf := make([]byte, 65535)
@@ -750,13 +818,37 @@ func (m *NetFlowManager) processPacket(rt *listenerRuntime, exporterIP string, r
 		return
 	}
 
+	// R5-C-L2: sFlow flows must not be attributed to the packet-claimed
+	// agent IP without a cross-check. The decoder stamps the agent
+	// address from inside the datagram; anyone who can send UDP to the
+	// listener can therefore inject flows attributed to a real
+	// switch/router. Attribute to the UDP source unless the agent IP
+	// matches it or the UDP source itself is on an explicit allowlist
+	// (the H1 trust signal — the decoder has no access to listener
+	// allowlists, so the rewrite lives here, where the UDP source is
+	// known). NetFlow v5/v9/IPFIX already use the UDP source.
+	if ver == "sflow5" {
+		for i := range flows {
+			if flows[i].ExporterIP != exporterIP && !rt.blockingAllowedFor(exporterIP) {
+				flows[i].ExporterIP = exporterIP
+			}
+		}
+		for i := range counters {
+			if counters[i].ExporterIP != exporterIP && !rt.blockingAllowedFor(exporterIP) {
+				counters[i].ExporterIP = exporterIP
+			}
+		}
+	}
+
 	var totalBytes uint64
 	for i := range flows {
 		if expProfile != nil {
 			flows[i].ExporterName = expProfile.Name
 			if expProfile.SamplingRateOverride > 1 && flows[i].SamplingRate <= 1 {
-				flows[i].Bytes *= uint64(expProfile.SamplingRateOverride)
-				flows[i].Packets *= uint64(expProfile.SamplingRateOverride)
+				// R5-C-M2: saturating multiply — a wrapping product
+				// made a huge transfer decode as ~0 bytes.
+				flows[i].Bytes = mul64Saturating(flows[i].Bytes, uint32(expProfile.SamplingRateOverride))
+				flows[i].Packets = mul64Saturating(flows[i].Packets, uint32(expProfile.SamplingRateOverride))
 				flows[i].SamplingRate = uint32(expProfile.SamplingRateOverride)
 			}
 		}
@@ -771,7 +863,7 @@ func (m *NetFlowManager) processPacket(rt *listenerRuntime, exporterIP string, r
 		m.totalBytesIngest.Add(totalBytes)
 		m.store.Ingest(flows)
 		m.broadcastSSE(flows)
-		m.evaluateAlerts(flows)
+		m.evaluateAlerts(flows, exporterIP, rt.blockingAllowedFor(exporterIP))
 	}
 }
 
@@ -904,7 +996,7 @@ func (m *NetFlowManager) replicateDatagram(exporterIP, ver string, raw []byte) {
 		}
 
 		if tgt.SpoofSourceIP {
-			if err := sendSpoofedUDP(exporterIP, tgt.DestinationHost, tgt.DestinationPort, raw); err == nil {
+			if err := m.sendSpoofedUDPForTarget(exporterIP, tgt, raw); err == nil {
 				m.totalReplicated.Add(1)
 				continue
 			} else if !m.spoofWarn.Swap(true) {
@@ -936,10 +1028,6 @@ func (m *NetFlowManager) replicateDatagram(exporterIP, ver string, raw []byte) {
 }
 
 func sendSpoofedUDP(srcIPStr, dstHost string, dstPort int, payload []byte) error {
-	srcIP := net.ParseIP(srcIPStr).To4()
-	if srcIP == nil {
-		return errors.New("source spoof requires IPv4 exporter address")
-	}
 	ips, err := net.LookupIP(dstHost)
 	if err != nil || len(ips) == 0 {
 		return fmt.Errorf("resolving replicator target %s: %w", dstHost, err)
@@ -954,9 +1042,116 @@ func sendSpoofedUDP(srcIPStr, dstHost string, dstPort int, payload []byte) error
 	if dstIP == nil {
 		return errors.New("replicator destination has no IPv4 address")
 	}
+	pkt, err := buildSpoofedUDPPacket(srcIPStr, dstIP, dstPort, payload)
+	if err != nil {
+		return err
+	}
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_RAW, unix.IPPROTO_RAW)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if err := unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_HDRINCL, 1); err != nil {
+		return err
+	}
+	var sa4 unix.SockaddrInet4
+	sa4.Port = dstPort
+	copy(sa4.Addr[:], dstIP)
+	return unix.Sendto(fd, pkt, 0, &sa4)
+}
+
+// sendSpoofedUDPForTarget is the replicator spoof path with the
+// per-target DNS resolution and raw socket cached (R5-C-L3). The
+// uncached path resolved + opened a socket per datagram, synchronously
+// in the UDP read loop. A cached entry is re-resolved after
+// spoofDNSCacheTTL or when the target host/port changes; a send error
+// invalidates the entry so the next datagram re-resolves and re-opens.
+func (m *NetFlowManager) sendSpoofedUDPForTarget(srcIPStr string, tgt NetFlowReplicatorTargetPayload, payload []byte) error {
+	m.spoofMu.Lock()
+	if m.spoofCache == nil {
+		m.spoofCache = make(map[string]*spoofTargetCache)
+	}
+	ent := m.spoofCache[tgt.ID]
+	if ent == nil || ent.host != tgt.DestinationHost || ent.port != tgt.DestinationPort || time.Since(ent.resolvedAt) > spoofDNSCacheTTL {
+		if ent != nil && ent.fd > 0 {
+			_ = unix.Close(ent.fd)
+		}
+		ips, err := net.LookupIP(tgt.DestinationHost)
+		if err != nil || len(ips) == 0 {
+			m.spoofMu.Unlock()
+			return fmt.Errorf("resolving replicator target %s: %w", tgt.DestinationHost, err)
+		}
+		var dstIP net.IP
+		for _, cand := range ips {
+			if v4 := cand.To4(); v4 != nil {
+				dstIP = v4
+				break
+			}
+		}
+		if dstIP == nil {
+			m.spoofMu.Unlock()
+			return errors.New("replicator destination has no IPv4 address")
+		}
+		ent = &spoofTargetCache{host: tgt.DestinationHost, port: tgt.DestinationPort, dstIP: dstIP, resolvedAt: time.Now()}
+		m.spoofCache[tgt.ID] = ent
+	}
+	if ent.fd <= 0 {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_RAW, unix.IPPROTO_RAW)
+		if err != nil {
+			m.spoofMu.Unlock()
+			return err
+		}
+		if err := unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_HDRINCL, 1); err != nil {
+			_ = unix.Close(fd)
+			m.spoofMu.Unlock()
+			return err
+		}
+		ent.fd = fd
+	}
+	fd := ent.fd
+	dstIP := ent.dstIP
+	dstPort := ent.port
+	m.spoofMu.Unlock()
+
+	pkt, err := buildSpoofedUDPPacket(srcIPStr, dstIP, dstPort, payload)
+	if err != nil {
+		return err
+	}
+	var sa4 unix.SockaddrInet4
+	sa4.Port = dstPort
+	copy(sa4.Addr[:], dstIP)
+	if err := unix.Sendto(fd, pkt, 0, &sa4); err != nil {
+		m.spoofMu.Lock()
+		if cur := m.spoofCache[tgt.ID]; cur == ent {
+			_ = unix.Close(ent.fd)
+			delete(m.spoofCache, tgt.ID)
+		}
+		m.spoofMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// closeSpoofCache closes cached replicator spoof sockets.
+func (m *NetFlowManager) closeSpoofCache() {
+	m.spoofMu.Lock()
+	defer m.spoofMu.Unlock()
+	for k, ent := range m.spoofCache {
+		if ent != nil && ent.fd > 0 {
+			_ = unix.Close(ent.fd)
+		}
+		delete(m.spoofCache, k)
+	}
+}
+
+func buildSpoofedUDPPacket(srcIPStr string, dstIP net.IP, dstPort int, payload []byte) ([]byte, error) {
+	srcIP := net.ParseIP(srcIPStr).To4()
+	if srcIP == nil {
+		return nil, errors.New("source spoof requires IPv4 exporter address")
+	}
 	totalLen := 20 + 8 + len(payload)
 	if totalLen > 65535 {
-		return errors.New("spoofed UDP packet too large")
+		return nil, errors.New("spoofed UDP packet too large")
 	}
 	pkt := make([]byte, totalLen)
 	pkt[0] = 0x45
@@ -973,19 +1168,7 @@ func sendSpoofedUDP(srcIPStr, dstHost string, dstPort int, payload []byte) error
 	binary.BigEndian.PutUint16(udp[2:4], uint16(dstPort))
 	binary.BigEndian.PutUint16(udp[4:6], uint16(8+len(payload)))
 	copy(udp[8:], payload)
-
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_RAW, unix.IPPROTO_RAW)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(fd)
-	if err := unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_HDRINCL, 1); err != nil {
-		return err
-	}
-	var sa4 unix.SockaddrInet4
-	sa4.Port = dstPort
-	copy(sa4.Addr[:], dstIP)
-	return unix.Sendto(fd, pkt, 0, &sa4)
+	return pkt, nil
 }
 
 func ipChecksum(hdr []byte) uint16 {
@@ -1060,6 +1243,9 @@ func (m *NetFlowManager) evaluateSilentExporters() {
 					float64((nowMs-lastMs)/1000),
 					fmt.Sprintf("Configured exporter %s (%s) silent for %ds", prof.Name, prof.IP, (nowMs-lastMs)/1000),
 					nowMs,
+					// R5-C-H1: a silent-exporter alert may only
+					// block when that exporter is allowlisted.
+					m.exporterBlockingAllowed(prof.IP),
 				)
 			}
 		}
@@ -1719,7 +1905,9 @@ func (m *NetFlowManager) IngestExternalBatch(nodeID, hostname, exporterIP string
 	m.totalBytesIngest.Add(totalBytes)
 	m.store.Ingest(flows)
 	m.broadcastSSE(flows)
-	m.evaluateAlerts(flows)
+	// R5-C-H1: externally ingested batches may only drive blocking
+	// actions when their exporter is on an explicit allowlist.
+	m.evaluateAlerts(flows, exporterIP, m.exporterBlockingAllowed(exporterIP))
 	return len(flows)
 }
 
@@ -1846,7 +2034,15 @@ func parseConntrackLine(line string, now time.Time) (rec FlowRecord, hasNat bool
 
 // --- Real-Time Anomaly & Alert Engine ---
 
-func (m *NetFlowManager) evaluateAlerts(flows []FlowRecord) {
+// evaluateAlerts aggregates flows into per-rule windows and fires
+// alerts. exporterTrusted says whether the exporter that produced
+// these flows is on an explicit allowlist (R5-C-H1): only then may a
+// fired alert drive a blocking action. Untrusted flows still
+// contribute to analytics and log-only alerts, but they taint the
+// window (see alertWindowTrack.untrustedSeen) so a later trusted
+// datagram cannot be made to block on an aggregate the attacker
+// inflated.
+func (m *NetFlowManager) evaluateAlerts(flows []FlowRecord, exporterIP string, exporterTrusted bool) {
 	m.mu.RLock()
 	bundle := m.bundle
 	m.mu.RUnlock()
@@ -1890,86 +2086,112 @@ func (m *NetFlowManager) evaluateAlerts(flows []FlowRecord) {
 			if fqlNode != nil && !fqlNode.Eval(f) {
 				continue
 			}
-			tr.bytesByIP[f.SrcIP] += f.Bytes
-			tr.pktsByIP[f.SrcIP] += f.Packets
-			if f.TCPFlags&0x02 != 0 && f.TCPFlags&0x10 == 0 {
-				tr.synByIP[f.SrcIP] += f.Packets
+			// R5-C-H1: flows from a non-allowlisted exporter taint
+			// this rule's window for blocking purposes.
+			if !exporterTrusted {
+				tr.untrustedSeen = true
 			}
-			pm := tr.portsByIP[f.SrcIP]
-			if pm == nil {
-				pm = make(map[uint16]struct{})
-				tr.portsByIP[f.SrcIP] = pm
+			// R5-C-M3: cap the per-IP window maps. A flow whose
+			// SrcIP is not yet tracked once a map is at the cap is
+			// not added (its per-flow triggers below still run).
+			trackIP := true
+			if _, ok := tr.bytesByIP[f.SrcIP]; !ok && len(tr.bytesByIP) >= maxAlertWindowEntries {
+				trackIP = false
+				m.alertWindowDropped.Add(1)
 			}
-			if f.DstPort > 0 {
-				pm[f.DstPort] = struct{}{}
+			if trackIP {
+				tr.bytesByIP[f.SrcIP] += f.Bytes
+				tr.pktsByIP[f.SrcIP] += f.Packets
+				if f.TCPFlags&0x02 != 0 && f.TCPFlags&0x10 == 0 {
+					tr.synByIP[f.SrcIP] += f.Packets
+				}
+				pm := tr.portsByIP[f.SrcIP]
+				if pm == nil {
+					pm = make(map[uint16]struct{})
+					tr.portsByIP[f.SrcIP] = pm
+				}
+				if f.DstPort > 0 {
+					pm[f.DstPort] = struct{}{}
+				}
+				dm := tr.dstsByIP[f.SrcIP]
+				if dm == nil {
+					dm = make(map[string]struct{})
+					tr.dstsByIP[f.SrcIP] = dm
+				}
+				if f.DstIP != "" && len(dm) < maxAlertWindowEntries {
+					dm[f.DstIP] = struct{}{}
+				}
+				if f.Direction == "egress" {
+					tr.egressByIP[f.SrcIP] += f.Bytes
+				}
 			}
-			dm := tr.dstsByIP[f.SrcIP]
-			if dm == nil {
-				dm = make(map[string]struct{})
-				tr.dstsByIP[f.SrcIP] = dm
+			pairKey := f.SrcIP + "|" + f.DstIP
+			if _, ok := tr.flowsByPair[pairKey]; !ok && len(tr.flowsByPair) >= maxAlertWindowEntries {
+				m.alertWindowDropped.Add(1)
+			} else {
+				tr.flowsByPair[pairKey]++
 			}
-			if f.DstIP != "" {
-				dm[f.DstIP] = struct{}{}
-			}
-			if f.Direction == "egress" {
-				tr.egressByIP[f.SrcIP] += f.Bytes
-			}
-			tr.flowsByPair[f.SrcIP+"|"+f.DstIP]++
 
+			// R5-C-H1: per-flow triggers may only block for a
+			// trusted exporter in an untainted window.
+			blockingAllowed := exporterTrusted && !tr.untrustedSeen
 			if rule.Kind == "threat_ioc" && f.ThreatMatch != "" {
-				m.triggerRuleAlertLocked(rule, f.SrcIP, f.ExporterIP, 1, fmt.Sprintf("Threat IOC match (%s) between %s and %s", f.ThreatMatch, f.SrcIP, f.DstIP), nowMs)
+				m.triggerRuleAlertLocked(rule, f.SrcIP, f.ExporterIP, 1, fmt.Sprintf("Threat IOC match (%s) between %s and %s", f.ThreatMatch, f.SrcIP, f.DstIP), nowMs, blockingAllowed)
 			}
 			if rule.Kind == "custom_fql" && fqlNode != nil && tr.flowsByPair[f.SrcIP+"|"+f.DstIP] >= maxInt(1, int(rule.Threshold)) {
-				m.triggerRuleAlertLocked(rule, f.SrcIP, f.ExporterIP, float64(tr.flowsByPair[f.SrcIP+"|"+f.DstIP]), fmt.Sprintf("Custom FQL alert matched for %s -> %s", f.SrcIP, f.DstIP), nowMs)
+				m.triggerRuleAlertLocked(rule, f.SrcIP, f.ExporterIP, float64(tr.flowsByPair[f.SrcIP+"|"+f.DstIP]), fmt.Sprintf("Custom FQL alert matched for %s -> %s", f.SrcIP, f.DstIP), nowMs, blockingAllowed)
 			}
 		}
 
 		winSec := float64(maxInt(10, rule.WindowSec))
+		// R5-C-H1: window-aggregate triggers may only block for a
+		// trusted exporter in an untainted window.
+		blockingAllowed := exporterTrusted && !tr.untrustedSeen
 		switch rule.Kind {
 		case "volumetric_bps":
 			for ip, b := range tr.bytesByIP {
 				bps := float64(b*8) / winSec
 				if rule.Threshold > 0 && bps >= rule.Threshold {
-					m.triggerRuleAlertLocked(rule, ip, "", bps, fmt.Sprintf("Volumetric traffic from %s reached %.1f Mbps", ip, bps/1e6), nowMs)
+					m.triggerRuleAlertLocked(rule, ip, "", bps, fmt.Sprintf("Volumetric traffic from %s reached %.1f Mbps", ip, bps/1e6), nowMs, blockingAllowed)
 				}
 			}
 		case "volumetric_pps":
 			for ip, pk := range tr.pktsByIP {
 				pps := float64(pk) / winSec
 				if rule.Threshold > 0 && pps >= rule.Threshold {
-					m.triggerRuleAlertLocked(rule, ip, "", pps, fmt.Sprintf("Packet flood from %s reached %.0f pps", ip, pps), nowMs)
+					m.triggerRuleAlertLocked(rule, ip, "", pps, fmt.Sprintf("Packet flood from %s reached %.0f pps", ip, pps), nowMs, blockingAllowed)
 				}
 			}
 		case "syn_flood":
 			for ip, sy := range tr.synByIP {
 				pps := float64(sy) / winSec
 				if rule.Threshold > 0 && pps >= rule.Threshold {
-					m.triggerRuleAlertLocked(rule, ip, "", pps, fmt.Sprintf("SYN flood suspected from %s (%.0f SYN/s)", ip, pps), nowMs)
+					m.triggerRuleAlertLocked(rule, ip, "", pps, fmt.Sprintf("SYN flood suspected from %s (%.0f SYN/s)", ip, pps), nowMs, blockingAllowed)
 				}
 			}
 		case "port_scan":
 			for ip, pm := range tr.portsByIP {
 				if rule.Threshold > 0 && float64(len(pm)) >= rule.Threshold {
-					m.triggerRuleAlertLocked(rule, ip, "", float64(len(pm)), fmt.Sprintf("Port scan detected from %s (%d unique destination ports)", ip, len(pm)), nowMs)
+					m.triggerRuleAlertLocked(rule, ip, "", float64(len(pm)), fmt.Sprintf("Port scan detected from %s (%d unique destination ports)", ip, len(pm)), nowMs, blockingAllowed)
 				}
 			}
 		case "host_sweep":
 			for ip, dm := range tr.dstsByIP {
 				if rule.Threshold > 0 && float64(len(dm)) >= rule.Threshold {
-					m.triggerRuleAlertLocked(rule, ip, "", float64(len(dm)), fmt.Sprintf("Host sweep detected from %s (%d unique destination hosts)", ip, len(dm)), nowMs)
+					m.triggerRuleAlertLocked(rule, ip, "", float64(len(dm)), fmt.Sprintf("Host sweep detected from %s (%d unique destination hosts)", ip, len(dm)), nowMs, blockingAllowed)
 				}
 			}
 		case "exfiltration":
 			for ip, eb := range tr.egressByIP {
 				if rule.Threshold > 0 && float64(eb) >= rule.Threshold {
-					m.triggerRuleAlertLocked(rule, ip, "", float64(eb), fmt.Sprintf("Large egress transfer from %s (%d MB in %ds)", ip, eb/(1024*1024), rule.WindowSec), nowMs)
+					m.triggerRuleAlertLocked(rule, ip, "", float64(eb), fmt.Sprintf("Large egress transfer from %s (%d MB in %ds)", ip, eb/(1024*1024), rule.WindowSec), nowMs, blockingAllowed)
 				}
 			}
 		case "c2_beacon":
 			for pair, cnt := range tr.flowsByPair {
 				if rule.Threshold > 0 && float64(cnt) >= rule.Threshold {
 					parts := strings.SplitN(pair, "|", 2)
-					m.triggerRuleAlertLocked(rule, parts[0], "", float64(cnt), fmt.Sprintf("Periodic C2 beaconing pattern %s (%d connections in %ds)", pair, cnt, rule.WindowSec), nowMs)
+					m.triggerRuleAlertLocked(rule, parts[0], "", float64(cnt), fmt.Sprintf("Periodic C2 beaconing pattern %s (%d connections in %ds)", pair, cnt, rule.WindowSec), nowMs, blockingAllowed)
 				}
 			}
 		case "baseline_zscore":
@@ -1990,7 +2212,7 @@ func (m *NetFlowManager) evaluateAlerts(flows []FlowRecord) {
 					zMax = zPps
 				}
 				if zMax >= zLimit {
-					m.triggerRuleAlertLocked(rule, ip, "", zMax, fmt.Sprintf("Adaptive baseline spike on %s (Z=%.2f, %.1f Mbps)", ip, zMax, bps/1e6), nowMs)
+					m.triggerRuleAlertLocked(rule, ip, "", zMax, fmt.Sprintf("Adaptive baseline spike on %s (Z=%.2f, %.1f Mbps)", ip, zMax, bps/1e6), nowMs, blockingAllowed)
 				}
 			}
 		case "first_seen_pair":
@@ -2014,7 +2236,7 @@ func (m *NetFlowManager) evaluateAlerts(flows []FlowRecord) {
 					}
 					pairKey := srcSub + "->" + dstKey
 					if m.baselines.CheckPair(pairKey, nowSec) {
-						m.triggerRuleAlertLocked(rule, f.SrcIP, f.ExporterIP, float64(f.Bytes), fmt.Sprintf("First-seen traffic pair %s (%d bytes to %s)", pairKey, f.Bytes, f.DstIP), nowMs)
+						m.triggerRuleAlertLocked(rule, f.SrcIP, f.ExporterIP, float64(f.Bytes), fmt.Sprintf("First-seen traffic pair %s (%d bytes to %s)", pairKey, f.Bytes, f.DstIP), nowMs, blockingAllowed)
 					}
 				}
 			}
@@ -2022,7 +2244,16 @@ func (m *NetFlowManager) evaluateAlerts(flows []FlowRecord) {
 	}
 }
 
-func (m *NetFlowManager) triggerRuleAlertLocked(rule NetFlowAlertRulePayload, culpritIP, exporterIP string, metricVal float64, summary string, nowMs int64) {
+// displayExporterIP renders an exporter IP for refusal logs; window
+// aggregates carry no single exporter.
+func displayExporterIP(exporterIP string) string {
+	if strings.TrimSpace(exporterIP) == "" {
+		return "unattributed (window aggregate)"
+	}
+	return exporterIP
+}
+
+func (m *NetFlowManager) triggerRuleAlertLocked(rule NetFlowAlertRulePayload, culpritIP, exporterIP string, metricVal float64, summary string, nowMs int64, blockingAllowed bool) {
 	cdKey := rule.ID + "|" + culpritIP
 	cdMs := int64(maxInt(30, rule.CooldownSec)) * 1000
 	if expMs, ok := m.alertCooldown[cdKey]; ok && nowMs < expMs {
@@ -2064,7 +2295,15 @@ func (m *NetFlowManager) triggerRuleAlertLocked(rule NetFlowAlertRulePayload, cu
 				go postAlertWebhook(u, rule, culpritIP, summary)
 			}
 		case "vigilante_soar":
-			if rule.RemoteEdgeMitigation && exporterIP != "" && exporterIP != "127.0.0.1" && exporterIP != "::1" && m.topology != nil {
+			// R5-C-H1: blocking actions fire only for flows from
+			// exporters on an explicit allowlist. Anything else is
+			// refused (the log-only alert below still fires) — a
+			// spoofed flow must never drive an nftables block, and
+			// neither may a remote edge dispatch.
+			if !blockingAllowed {
+				actionsTaken = append(actionsTaken, "vigilante_soar_refused: exporter not allowlisted")
+				log.Printf("[NetFlow] Refusing vigilante_soar block of %s from rule %s: exporter %s is not on an explicit allowlist", culpritIP, rule.ID, displayExporterIP(exporterIP))
+			} else if rule.RemoteEdgeMitigation && exporterIP != "" && exporterIP != "127.0.0.1" && exporterIP != "::1" && m.topology != nil {
 				actionsTaken = append(actionsTaken, "remote_soar_queued")
 				go m.dispatchRemoteEdgeMitigation(exporterIP, culpritIP, ttl, "NetFlow SOAR: "+rule.Name)
 			} else if m.vigilante != nil && culpritIP != "" {
@@ -2075,7 +2314,12 @@ func (m *NetFlowManager) triggerRuleAlertLocked(rule NetFlowAlertRulePayload, cu
 				}
 			}
 		case "xdp_block":
-			if rule.RemoteEdgeMitigation && exporterIP != "" && exporterIP != "127.0.0.1" && exporterIP != "::1" && m.topology != nil {
+			// R5-C-H1: same gate as vigilante_soar — no XDP block
+			// (local or remote) from a non-allowlisted exporter.
+			if !blockingAllowed {
+				actionsTaken = append(actionsTaken, "xdp_block_refused: exporter not allowlisted")
+				log.Printf("[NetFlow] Refusing xdp_block of %s from rule %s: exporter %s is not on an explicit allowlist", culpritIP, rule.ID, displayExporterIP(exporterIP))
+			} else if rule.RemoteEdgeMitigation && exporterIP != "" && exporterIP != "127.0.0.1" && exporterIP != "::1" && m.topology != nil {
 				actionsTaken = append(actionsTaken, "remote_xdp_queued")
 				go m.dispatchRemoteEdgeMitigation(exporterIP, culpritIP, ttl, "NetFlow anomaly: "+rule.Name)
 			} else if m.ebpf != nil && culpritIP != "" {
@@ -2268,6 +2512,7 @@ func (m *NetFlowManager) GetStatus() NetFlowStatusSnapshot {
 		ExportersCount:      expCount,
 		TemplatesCount:      len(m.decoder.GetTemplates()),
 		ActiveAlertsCount:   activeAlerts,
+		AlertWindowDropped:  m.alertWindowDropped.Load(),
 		GeoIPCityLoaded:     cityLoaded,
 		GeoIPAsnLoaded:      asnLoaded,
 		GeoIPUpdatedAt:      geoUpdatedAt,
@@ -2581,12 +2826,12 @@ func encodeSyntheticNetFlowV5(flows []FlowRecord) []byte {
 func encodeSyntheticSFlowV5(flows []FlowRecord) []byte {
 	// sFlow v5 header (IPv4 agent) + 1 flow sample for first flow
 	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.BigEndian, uint32(5))       // version
-	_ = binary.Write(&buf, binary.BigEndian, uint32(1))       // IPv4 agent
-	buf.Write(net.ParseIP("127.0.0.1").To4())                 // agent IP
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))       // sub-agent
-	_ = binary.Write(&buf, binary.BigEndian, uint32(1))       // seq
-	_ = binary.Write(&buf, binary.BigEndian, uint32(1000))    // uptime
+	_ = binary.Write(&buf, binary.BigEndian, uint32(5))    // version
+	_ = binary.Write(&buf, binary.BigEndian, uint32(1))    // IPv4 agent
+	buf.Write(net.ParseIP("127.0.0.1").To4())              // agent IP
+	_ = binary.Write(&buf, binary.BigEndian, uint32(0))    // sub-agent
+	_ = binary.Write(&buf, binary.BigEndian, uint32(1))    // seq
+	_ = binary.Write(&buf, binary.BigEndian, uint32(1000)) // uptime
 	_ = binary.Write(&buf, binary.BigEndian, uint32(len(flows)))
 
 	for idx, f := range flows {
@@ -2605,22 +2850,22 @@ func encodeSyntheticSFlowV5(flows []FlowRecord) []byte {
 		// Raw Packet Header record: 16B header + 54B padded to 56B (4B aligned) = 72B record body + 8B record header = 80B
 		recBodyLen := 16 + len(eth)
 		sampleBodyLen := 32 + 8 + recBodyLen
-		_ = binary.Write(&buf, binary.BigEndian, uint32(1))                   // flow sample
+		_ = binary.Write(&buf, binary.BigEndian, uint32(1)) // flow sample
 		_ = binary.Write(&buf, binary.BigEndian, uint32(sampleBodyLen))
-		_ = binary.Write(&buf, binary.BigEndian, uint32(idx+1))               // sample seq
-		_ = binary.Write(&buf, binary.BigEndian, uint32(1))                   // source id
-		_ = binary.Write(&buf, binary.BigEndian, uint32(100))                 // sampling rate 1:100
-		_ = binary.Write(&buf, binary.BigEndian, uint32(1000))                // sample pool
-		_ = binary.Write(&buf, binary.BigEndian, uint32(0))                   // drops
-		_ = binary.Write(&buf, binary.BigEndian, f.InIfIndex)                 // input
-		_ = binary.Write(&buf, binary.BigEndian, f.OutIfIndex)                // output
-		_ = binary.Write(&buf, binary.BigEndian, uint32(1))                   // num records
-		_ = binary.Write(&buf, binary.BigEndian, uint32(1))                   // raw packet header fmt
+		_ = binary.Write(&buf, binary.BigEndian, uint32(idx+1)) // sample seq
+		_ = binary.Write(&buf, binary.BigEndian, uint32(1))     // source id
+		_ = binary.Write(&buf, binary.BigEndian, uint32(100))   // sampling rate 1:100
+		_ = binary.Write(&buf, binary.BigEndian, uint32(1000))  // sample pool
+		_ = binary.Write(&buf, binary.BigEndian, uint32(0))     // drops
+		_ = binary.Write(&buf, binary.BigEndian, f.InIfIndex)   // input
+		_ = binary.Write(&buf, binary.BigEndian, f.OutIfIndex)  // output
+		_ = binary.Write(&buf, binary.BigEndian, uint32(1))     // num records
+		_ = binary.Write(&buf, binary.BigEndian, uint32(1))     // raw packet header fmt
 		_ = binary.Write(&buf, binary.BigEndian, uint32(recBodyLen))
-		_ = binary.Write(&buf, binary.BigEndian, uint32(1))                   // eth
-		_ = binary.Write(&buf, binary.BigEndian, uint32(1280))                // wire frame len
-		_ = binary.Write(&buf, binary.BigEndian, uint32(0))                   // stripped
-		_ = binary.Write(&buf, binary.BigEndian, uint32(len(eth)))            // pkt len
+		_ = binary.Write(&buf, binary.BigEndian, uint32(1))        // eth
+		_ = binary.Write(&buf, binary.BigEndian, uint32(1280))     // wire frame len
+		_ = binary.Write(&buf, binary.BigEndian, uint32(0))        // stripped
+		_ = binary.Write(&buf, binary.BigEndian, uint32(len(eth))) // pkt len
 		buf.Write(eth)
 	}
 	return buf.Bytes()

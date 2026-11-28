@@ -1638,10 +1638,38 @@ export const ZeroTrustConfigSchema = z.object({
 });
 export type ZeroTrustConfig = z.infer<typeof ZeroTrustConfigSchema>;
 
+export const WELL_KNOWN_KNOCK_SEQUENCE: readonly number[] = [41821, 52913, 38477];
+
+// R5-D-M1: the sequence above is the publicly-known default that used to be
+// substituted silently at every layer. It must never be generated or used as
+// a fallback again — it is only kept so the compiler/UI can warn when a
+// stored sequence still equals it.
+export function isWellKnownKnockSequence(sequence: readonly number[] | undefined | null): boolean {
+  if (!sequence || sequence.length !== WELL_KNOWN_KNOCK_SEQUENCE.length) return false;
+  return WELL_KNOWN_KNOCK_SEQUENCE.every((p, i) => sequence[i] === p);
+}
+
+// R5-D-M1: per-box random knock sequence (3 distinct ports, 1024–65535).
+// Uses globalThis.crypto so it works in Node and in the browser console.
+export function generateRandomKnockSequence(count = 3): number[] {
+  const ports = new Set<number>();
+  const randomPort = (): number => {
+    const buf = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(buf);
+    return 1024 + (Number(buf[0]) % (65535 - 1024 + 1));
+  };
+  while (ports.size < count) ports.add(randomPort());
+  return [...ports];
+}
+
 export const HeadscalePortKnockSchema = z.object({
   enabled: z.boolean().default(false),
   protocol: z.enum(['tcp', 'udp']).default('udp'),
-  sequence: z.array(z.number().int().min(1024).max(65535)).min(2).max(5).default([41821, 52913, 38477]),
+  // R5-D-M1: no default sequence. Absent means "no sequence configured":
+  // the compiler disables knocking with a warning instead of substituting
+  // the publicly-known constant, and the console generates a random
+  // sequence at first enable.
+  sequence: z.array(z.number().int().min(1024).max(65535)).min(2).max(5).optional(),
   stepTimeoutSec: z.number().int().min(3).max(60).default(15),
   openDurationSec: z.number().int().min(60).max(86400).default(900),
 });
@@ -3319,6 +3347,12 @@ export const NetFlowListenerSchema = z.object({
   port: z.number().int().min(1).max(65535).default(2055),
   socketRecvBufferKB: z.number().int().min(64).max(131072).default(8192),
   workers: z.number().int().min(1).max(32).default(4),
+  // R5-C-H1: explicit allowlist of exporter IPs/CIDRs. Empty means
+  // "allow all for collection" — but collection is not trust: blocking
+  // alert actions (xdp_block / vigilante_soar, incl. remote edge
+  // mitigation) fire ONLY for exporters on an explicit allowlist, so
+  // with an empty allowlist no blocking action can fire. Alert logging
+  // is unaffected.
   allowedExporters: z.array(z.string()).default([]),
   dropUnknownTemplates: z.boolean().default(false),
   tls: NetFlowTlsConfigSchema.optional(),
