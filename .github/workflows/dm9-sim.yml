@@ -154,7 +154,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$DM9_SIM_OUTDIR"
           ./scripts/dm9-sim/run-sim.sh | tee "$DM9_SIM_OUTDIR/run-sim-console.log"
-          grep -q '^PASS: 59  FAIL: 0$' "$DM9_SIM_OUTDIR/results.txt"
+          grep -q '^PASS: 59  FAIL: 0$' "$DM9_SIM_OUTDIR/run-sim-console.log"
 
       - name: Run D-M9 .deb build test (71 checks)
         env:
@@ -163,7 +163,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$DM9_SIM_OUTDIR"
           ./scripts/dm9-sim/run-build-test.sh | tee "$DM9_SIM_OUTDIR/run-build-console.log"
-          grep -q '^PASS: 71  FAIL: 0$' "$DM9_SIM_OUTDIR/build-results.txt"
+          grep -q '^PASS: 71  FAIL: 0$' "$DM9_SIM_OUTDIR/run-build-console.log"
 
       - name: Upload sim outputs on failure
         if: failure()
