@@ -142,6 +142,16 @@ jobs:
             exit 1
           fi
 
+      # The sims bind-mount a fake root over /etc/axonwall inside an
+      # unprivileged mount namespace, and a bind mount needs its target to
+      # exist. A clean runner has no /etc/axonwall (the sandbox only has
+      # one as a leftover), so without this step every marker/edition-file
+      # case fails with "mount point does not exist" — the first CI run on
+      # PR #159 went 32/27 for exactly that reason. The directory stays
+      # empty; the bind mounts cover it per case inside the namespace.
+      - name: Create /etc/axonwall mount point
+        run: sudo mkdir -p /etc/axonwall
+
       # The exact-count grep is deliberate: the scripts exit non-zero on
       # any FAIL, but only the count proves no check silently stopped
       # running (e.g. the NGFW leg dropping to its ui-gate outcome).

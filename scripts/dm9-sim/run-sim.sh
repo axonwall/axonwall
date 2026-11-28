@@ -43,6 +43,18 @@ RESULTS="${OUTDIR}/results.txt"
 : > "$RESULTS"
 PASS=0; FAIL=0
 
+# Preflight: every case bind-mounts its fake root over /etc/axonwall, so the
+# mount point must exist on the host. On a clean machine it does not (a
+# GitHub-hosted runner has no /etc/axonwall; the sandbox only has one as a
+# leftover) — the CI workflow creates it with `sudo mkdir -p /etc/axonwall`
+# before running the sims. Fail fast here instead of letting all 59 checks
+# run against the real (absent) /etc/axonwall and fail with misleading
+# messages (the first CI run on PR #159 went 32/27 for exactly this reason).
+if [ ! -d /etc/axonwall ]; then
+  echo "ERROR: mount point /etc/axonwall does not exist on this host; create it (e.g. sudo mkdir -p /etc/axonwall) and re-run." >&2
+  exit 1
+fi
+
 # --- fixtures -------------------------------------------------------------
 # Test release-signing keypair, generated fresh per run (same pattern as
 # the repo's scripts/test-axonwall-update.sh §5). The private key never
@@ -130,16 +142,28 @@ chmod 755 "${STUBBIN}/curl"
 # /usr/sbin tool (curl stub, sha256sum, awk, grep, head, findmnt all
 # live in /usr/bin or the stub dir), so hiding /usr/sbin does not
 # disturb the assertions.
+# Each mount is checked explicitly (no set -e here: the updater's own exit
+# code is captured in the EXIT: line below, and set -e would skip it). A
+# failed mount aborts the case loudly instead of letting the updater run
+# against the real host paths and failing 27 checks with misleading
+# messages — the first CI run on PR #159 did exactly that.
 run_case() {
   local name="$1" etcdir="$2" cmdline="$3" mode="$4" args="${5:---version 0.11.68}" sbin="${6:-none}"
   local log="${OUTDIR}/log-${name}.txt" out="${OUTDIR}/out-${name}.txt"
   : > "$log"
   rm -f /tmp/axonwall-*.deb /tmp/axonwall-*.deb.sha256 /tmp/axonwall-*.deb.sha256.sig
   SIM_LOG="$log" SIM_MODE="$mode" SIM_SIGNING_KEY="${OUTDIR}/signing.key" SIM_SIGNING_BAD_KEY="${OUTDIR}/signing-bad.key" unshare -rm sh -c '
-    mount --bind "$1" /etc/axonwall
-    mount --bind "$2" /proc/cmdline
+    mount --bind "$1" /etc/axonwall || { echo "ERROR: bind-mount of fake /etc/axonwall failed" >&2; exit 1; }
+    mount --bind "$2" /proc/cmdline || { echo "ERROR: bind-mount of fake /proc/cmdline failed" >&2; exit 1; }
+    # The updater creates its secure workspace with mktemp -d under /run
+    # (0700). /run is root-owned, so inside an unprivileged user namespace
+    # that mktemp fails (EACCES) and the updater aborts before any download
+    # — the other half of the first CI run on PR #159 (32/27). Cover /run
+    # with a tmpfs the namespace owns, the same pattern as the /usr/sbin
+    # tmpfs below; nothing in the sims reads the real /run.
+    mount -t tmpfs tmpfs /run || { echo "ERROR: tmpfs mount over /run failed" >&2; exit 1; }
     if [ "$9" != "none" ]; then
-      mount -t tmpfs tmpfs /usr/sbin
+      mount -t tmpfs tmpfs /usr/sbin || { echo "ERROR: tmpfs mount over /usr/sbin failed" >&2; exit 1; }
       if [ "$9" = "with-axonwalld" ]; then
         printf "#!/bin/sh\nexit 0\n" > /usr/sbin/axonwalld
         chmod 755 /usr/sbin/axonwalld

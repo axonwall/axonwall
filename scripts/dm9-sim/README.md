@@ -55,6 +55,14 @@ checkout, so nothing a run writes is ever committed. Old runs under
 
 - `bash`, `openssl`, `unshare` (util-linux), `dpkg-deb`, `tar`, `node`
   (only used to read the version from the root `package.json`).
+- The mount point `/etc/axonwall` must exist on the host: every sim case
+  bind-mounts its fake root over it, and a bind mount needs its target.
+  A clean machine has no `/etc/axonwall` — create it once with
+  `sudo mkdir -p /etc/axonwall` (the CI workflow does this before the
+  sims). `run-sim.sh` fails fast with a clear error when it is missing.
+  Inside each case the updater also gets a tmpfs over `/run`, because the
+  updater creates its secure workspace with `mktemp -d` under `/run` and
+  `/run` is not writable inside an unprivileged user namespace.
 - `run-build-test.sh` needs the real daemon binary built first — the
   `.deb` builder fails closed without it (section 4 of
   `packaging/debian/build-deb.sh`):
@@ -94,5 +102,10 @@ Runner capability: the sims need unprivileged user+mount namespaces
 the AppArmor restriction `kernel.apparmor_restrict_unprivileged_userns`
 can block it, in which case the job relaxes that one sysctl with `sudo`
 and re-probes, and fails closed if namespaces are still unavailable.
-Whether GitHub-hosted `ubuntu-24.04` runners allow `unshare -rm`
-outright has **not** been verified — no CI run has happened yet.
+Verified on the first CI run (PR #159, run 46175079255): `unshare -rm`
+works on the GitHub-hosted runner after the sysctl relaxation. That run
+also caught the two environment gaps the harness now covers — the missing
+`/etc/axonwall` mount point (created by the workflow) and the updater's
+`/run` workspace not being writable inside the namespace (tmpfs over
+`/run` per case) — which had failed 27 of the 59 checks with no updater
+defect involved.
