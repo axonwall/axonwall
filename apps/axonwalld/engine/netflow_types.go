@@ -549,7 +549,11 @@ type NetFlowListenerStatus struct {
 	PacketsReceived uint64 `json:"packetsReceived"`
 	DecodeErrors    uint64 `json:"decodeErrors"`
 	DroppedUnknownT uint64 `json:"droppedUnknownTemplates"`
-	LastError       string `json:"lastError,omitempty"`
+	// R5-C-S1: datagrams currently queued for decode, and datagrams
+	// shed (drop-newest) because the bounded ingest queue was full.
+	IngestQueueDepth int    `json:"ingestQueueDepth,omitempty"`
+	ShedDatagrams    uint64 `json:"shedDatagrams,omitempty"`
+	LastError        string `json:"lastError,omitempty"`
 }
 
 type NetFlowStatusSnapshot struct {
@@ -574,13 +578,16 @@ type NetFlowStatusSnapshot struct {
 	ActiveAlertsCount   int                     `json:"activeAlertsCount"`
 	// R5-C-M3: flows skipped by the alert-window per-IP cap.
 	AlertWindowDropped uint64 `json:"alertWindowDropped,omitempty"`
-	GeoIPCityLoaded    bool   `json:"geoipCityLoaded"`
-	GeoIPAsnLoaded     bool   `json:"geoipAsnLoaded"`
-	GeoIPUpdatedAt     string `json:"geoipUpdatedAt,omitempty"`
-	BaselineEntities   int    `json:"baselineEntities"`
-	BgpPrefixes        int    `json:"bgpPrefixes"`
-	K3sWorkloads       int    `json:"k3sWorkloads"`
-	LastError          string `json:"lastError,omitempty"`
+	// R5-C-S1: datagrams shed by the bounded ingest queue (queue
+	// full), summed across listeners.
+	IngestShedDatagrams uint64 `json:"ingestShedDatagrams,omitempty"`
+	GeoIPCityLoaded     bool   `json:"geoipCityLoaded"`
+	GeoIPAsnLoaded      bool   `json:"geoipAsnLoaded"`
+	GeoIPUpdatedAt      string `json:"geoipUpdatedAt,omitempty"`
+	BaselineEntities    int    `json:"baselineEntities"`
+	BgpPrefixes         int    `json:"bgpPrefixes"`
+	K3sWorkloads        int    `json:"k3sWorkloads"`
+	LastError           string `json:"lastError,omitempty"`
 }
 
 type NetFlowReportRequest struct {
