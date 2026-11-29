@@ -215,6 +215,20 @@ export interface K3sTopologyGraph {
   edges: K3sTopologyEdge[];
 }
 
+export interface K3sGitOpsDeploymentPulse {
+  name: string;
+  desired: number;
+  available: number;
+  ready: boolean;
+}
+
+export interface K3sGitOpsEnginePulse {
+  engine: 'argocd' | 'flux' | string;
+  namespace: string;
+  status: 'ready' | 'degraded' | 'notInstalled' | string;
+  deployments: K3sGitOpsDeploymentPulse[];
+}
+
 export interface K3sClusterPulse {
   available: boolean;
   error?: string;
@@ -235,6 +249,11 @@ export interface K3sClusterPulse {
   ingressesSummary: K3sIngressSummary[];
   pvcsSummary: K3sPvcSummary[];
   topology: K3sTopologyGraph;
+  // Dedicated VOW probe (R4-C-M1 residual): live availability of each
+  // GitOps engine's core deployments. Absent on pulses from a daemon
+  // older than the probe — callers must treat a missing field as
+  // unknown, never live.
+  gitOpsEngines?: K3sGitOpsEnginePulse[];
 }
 
 export interface K3sAPIResource {

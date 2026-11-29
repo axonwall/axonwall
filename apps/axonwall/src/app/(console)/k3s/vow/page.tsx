@@ -24,6 +24,7 @@ import { executePluginAction } from '@/server/plugins';
 import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
 import { safeHttpHref } from '@/lib/safe-href';
 import { isValidHostname } from '@/lib/shell-quote';
+import { resolveVowLiveState } from '@/lib/vow-live';
 import { VowConfigSchema, type DesiredState, type VowConfig, type VowCdRunner } from '@axonwall/lib/schemas';
 import type { K3sClusterPulse } from '@/components/k3s/types';
 import { K3sVowVisuals } from '@/components/k3s/K3sVowVisuals';
@@ -88,17 +89,20 @@ export default function VigilantOctoWafflePage() {
   const depCheck = useMemo(() => arePluginDependenciesMet('vigilant-octo-waffle', state), [state]);
 
   // R4-C-M1: the badge reflects measured liveness, not the config flag
-  // alone. The flag only says the platform is *configured*; only a live
-  // pulse (available:true) earns ACTIVE PLATFORM.
-  const vowLiveState: 'standby' | 'checking' | 'live' | 'unknown' = !vowEnabled
-    ? 'standby'
-    : pulseFailed
-      ? 'unknown'
-      : pulse === null
-        ? 'checking'
-        : pulse.available
-          ? 'live'
-          : 'unknown';
+  // alone — and not the K3s pulse alone either. The flag only says the
+  // platform is *configured*; 'live' additionally requires every
+  // GitOps engine the user enabled (ArgoCD/FluxCD) to be ready per the
+  // daemon's dedicated probe (see @/lib/vow-live).
+  const { state: vowLiveState, gitOpsIssues } = useMemo(
+    () =>
+      resolveVowLiveState({
+        vowEnabled,
+        pulse,
+        pulseFailed,
+        enabledApps: vowConfig.enabledApps ?? [],
+      }),
+    [vowEnabled, pulse, pulseFailed, vowConfig.enabledApps],
+  );
 
   const { resolvedApps, autoAddedDependencies } = useMemo(
     () => resolveVowAppDependencies(vowConfig.enabledApps ?? []),
@@ -262,9 +266,11 @@ export default function VigilantOctoWafflePage() {
               <span
                 title={
                   vowLiveState === 'live'
-                    ? 'K3s cluster pulse is live — the GitOps platform answered a live health check.'
+                    ? 'K3s cluster pulse is live and every enabled GitOps engine (ArgoCD/FluxCD) is ready.'
                     : vowLiveState === 'unknown'
-                      ? `K3s cluster liveness could not be verified (${pulse?.error || 'no live pulse'}) — the platform may not be running.`
+                      ? gitOpsIssues.length > 0
+                        ? `${gitOpsIssues.join('; ')} — the platform may not be running.`
+                        : `K3s cluster liveness could not be verified (${pulse?.error || 'no live pulse'}) — the platform may not be running.`
                       : vowLiveState === 'checking'
                         ? 'Checking live K3s cluster status…'
                         : 'Vigilant Octo Waffle is not enabled.'
@@ -291,13 +297,9 @@ export default function VigilantOctoWafflePage() {
             </p>
             {vowLiveState === 'unknown' && (
               <p className="text-xs text-amber-300 mt-1">
-                K3s cluster liveness could not be verified
-                {pulse?.error
-                  ? `: ${pulse.error}`
-                  : pulseFailed
-                    ? ': live K3s status check failed'
-                    : ''} — the platform is configured but may
-                not be running.
+                {gitOpsIssues.length > 0
+                  ? `${gitOpsIssues.join('; ')} — the platform is configured but its GitOps engine is not ready.`
+                  : `K3s cluster liveness could not be verified${pulse?.error ? `: ${pulse.error}` : pulseFailed ? ': live K3s status check failed' : ''} — the platform is configured but may not be running.`}
               </p>
             )}
           </div>

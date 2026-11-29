@@ -325,6 +325,21 @@ func TestK3sExplorerPulseAndTopology(t *testing.T) {
 		t.Errorf("unexpected storageByClass: %+v", pulse.StorageByClass)
 	}
 
+	// R4-C-M1 residual: the dedicated GitOps probe rides the pulse.
+	// The fixture cluster has no ArgoCD/Flux deployments, so both
+	// engines must report notInstalled — never a silent omission.
+	if len(pulse.GitOpsEngines) != 2 {
+		t.Fatalf("expected 2 gitOpsEngines, got %+v", pulse.GitOpsEngines)
+	}
+	for _, eng := range pulse.GitOpsEngines {
+		if eng.Status != "notInstalled" {
+			t.Errorf("expected engine %s notInstalled on a fixture with no gitops deployments, got %+v", eng.Engine, eng)
+		}
+		if len(eng.Deployments) != 3 {
+			t.Errorf("expected 3 core deployments listed for %s, got %d", eng.Engine, len(eng.Deployments))
+		}
+	}
+
 	// Verify topology edges across all 5 layers: Ingress -> Service -> Pod, Deployment -> Pod, Pod -> Node, Pod -> PVC
 	edgeRelations := make(map[string]bool)
 	for _, e := range pulse.Topology.Edges {
@@ -341,6 +356,86 @@ func TestK3sExplorerPulseAndTopology(t *testing.T) {
 		if !edgeRelations[exp] {
 			t.Errorf("missing expected topology edge %s; got edges=%+v", exp, pulse.Topology.Edges)
 		}
+	}
+}
+
+func TestGitOpsEnginesFromDeployments(t *testing.T) {
+	dep := func(ns, name string, desired, avail int) map[string]any {
+		return map[string]any{
+			"metadata": map[string]any{"name": name, "namespace": ns},
+			"spec":     map[string]any{"replicas": desired},
+			"status":   map[string]any{"availableReplicas": avail},
+		}
+	}
+	argocdAll := []map[string]any{
+		dep("argocd", "argocd-server", 1, 1),
+		dep("argocd", "argocd-application-controller", 1, 1),
+		dep("argocd", "argocd-repo-server", 1, 1),
+	}
+	fluxAll := []map[string]any{
+		dep("flux-system", "source-controller", 1, 1),
+		dep("flux-system", "kustomize-controller", 1, 1),
+		dep("flux-system", "helm-controller", 1, 1),
+	}
+	concat := func(lists ...[]map[string]any) []map[string]any {
+		var out []map[string]any
+		for _, l := range lists {
+			out = append(out, l...)
+		}
+		return out
+	}
+	argocdDown := []map[string]any{
+		dep("argocd", "argocd-server", 2, 1),
+		dep("argocd", "argocd-application-controller", 1, 1),
+		dep("argocd", "argocd-repo-server", 1, 1),
+	}
+	cases := []struct {
+		name  string
+		items []map[string]any
+		want  map[string]string // engine -> status
+	}{
+		{"empty cluster", nil, map[string]string{"argocd": "notInstalled", "flux": "notInstalled"}},
+		{"both engines ready", concat(argocdAll, fluxAll), map[string]string{"argocd": "ready", "flux": "ready"}},
+		{"argocd server down", concat(argocdDown, fluxAll), map[string]string{"argocd": "degraded", "flux": "ready"}},
+		{"flux partial install", concat(argocdAll, []map[string]any{dep("flux-system", "source-controller", 1, 1)}), map[string]string{"argocd": "ready", "flux": "degraded"}},
+		{"unrelated deployments only", []map[string]any{dep("apps", "web", 1, 1)}, map[string]string{"argocd": "notInstalled", "flux": "notInstalled"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := gitOpsEnginesFromDeployments(tc.items)
+			if len(got) != 2 {
+				t.Fatalf("expected 2 engines, got %+v", got)
+			}
+			for _, eng := range got {
+				if eng.Status != tc.want[eng.Engine] {
+					t.Errorf("engine %s: got status %q, want %q (deployments=%+v)", eng.Engine, eng.Status, tc.want[eng.Engine], eng.Deployments)
+				}
+				if len(eng.Deployments) != 3 {
+					t.Errorf("engine %s: expected all 3 core deployments listed, got %d", eng.Engine, len(eng.Deployments))
+				}
+			}
+		})
+	}
+
+	// A missing core deployment is listed as not-ready, not omitted.
+	got := gitOpsEnginesFromDeployments([]map[string]any{dep("argocd", "argocd-server", 1, 1)})
+	var argocd *K3sGitOpsEnginePulse
+	for i := range got {
+		if got[i].Engine == "argocd" {
+			argocd = &got[i]
+		}
+	}
+	if argocd == nil || argocd.Status != "degraded" {
+		t.Fatalf("expected argocd degraded with only the server present, got %+v", argocd)
+	}
+	missing := 0
+	for _, d := range argocd.Deployments {
+		if !d.Ready {
+			missing++
+		}
+	}
+	if missing != 2 {
+		t.Errorf("expected the 2 absent core deployments listed as not-ready, got %+v", argocd.Deployments)
 	}
 }
 
