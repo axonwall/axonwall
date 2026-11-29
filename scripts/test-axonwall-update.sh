@@ -94,6 +94,19 @@ for bad_ver in "../foo" "/etc/passwd" "1.2.3;id" "1.2.3 foo" "1.2.3-..1" "1.2.3.
   fi
 done
 
+# D-L1 remainder: a bare invocation (no --version) must fail closed, not
+# stage-and-arm the running tree while leaving slot_versions.json stale.
+if sh "$UPDATER" >/dev/null 2>&1; then
+  fail "bare invocation without --version should fail"
+else
+  pass "bare invocation without --version rejected"
+fi
+if sh "$UPDATER" 2>&1 | grep -q -- "--version is required"; then
+  pass "bare invocation names the missing --version"
+else
+  fail "bare invocation should name the missing --version"
+fi
+
 # ------------------------------------------------------------------------------
 # 3. Extract helper functions for unit testing
 # ------------------------------------------------------------------------------

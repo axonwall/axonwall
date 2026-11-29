@@ -14,7 +14,7 @@ fake upstream binaries) and write it outside the repo tree.
 
 ## What it proves
 
-- `run-sim.sh` — **59 checks.** Runs the updater in an unprivileged
+- `run-sim.sh` — **61 checks.** Runs the updater in an unprivileged
   mount namespace (`unshare -rm`) with a fake `/etc/axonwall` (edition
   marker + version file + a per-run test release-signing keypair) and a
   stub `curl` that serves a fake `.deb` + matching `.sha256` + detached
@@ -92,7 +92,7 @@ checkout, so nothing a run writes is ever committed. Old runs under
 on pushes to `main` and on pull requests touching the updater, the
 `.deb` builder, the daemon, the Next.js app, or this harness. It builds
 the JS apps (so the NGFW leg runs) and `apps/axonwalld/bin/axonwalld`
-first, and asserts the exact counts (`PASS: 59  FAIL: 0` /
+first, and asserts the exact counts (`PASS: 61  FAIL: 0` /
 `PASS: 71  FAIL: 0`) so a future change that silently drops checks
 fails the job instead of going green on fewer checks. Bump those
 numbers in the workflow when a check is intentionally added or removed.

@@ -262,6 +262,12 @@ OUT9="${OUTDIR}/out-dl1.txt"
 sh "$UPDATER" --versoin 0.11.68 > "$OUT9" 2>&1; echo "EXIT:$?" >> "$OUT9"
 check dl1 "unknown option --versoin rejected" has "unknown option '--versoin'" "$OUT9"
 check dl1 "unknown option exits 1" has 'EXIT:1' "$OUT9"
+# D-L1 remainder: a bare invocation (no --version) must fail closed, not
+# stage-and-arm the running tree while leaving slot_versions.json stale.
+OUT9B="${OUTDIR}/out-dl1-nover.txt"
+sh "$UPDATER" > "$OUT9B" 2>&1; echo "EXIT:$?" >> "$OUT9B"
+check dl1 "no --version rejected" has "ERROR: --version is required" "$OUT9B"
+check dl1 "no --version exits 1" has 'EXIT:1' "$OUT9B"
 sh "$UPDATER" --help > "${OUTDIR}/out-help.txt" 2>&1; echo "EXIT:$?" >> "${OUTDIR}/out-help.txt"
 check help "--help exits 0" has 'EXIT:0' "${OUTDIR}/out-help.txt"
 check help "--help prints usage" has 'Usage: axonwall-update' "${OUTDIR}/out-help.txt"
