@@ -514,6 +514,14 @@ axonwall:
             interface: 'wan',
             customUpdateUrl: 'https://ddnsuser:ddnspass@dyn.example.com/update?token=ddns-secret-tok',
           },
+          {
+            provider: 'route53',
+            hostname: 'edge.example.com',
+            interface: 'wan',
+            zone: 'Z1234567890ABC',
+            apiToken: 'AKIDROUTE53TEST',
+            apiSecret: 'route53-secret-key',
+          },
         ],
       },
       netflow: {
@@ -545,6 +553,8 @@ axonwall:
       'ddnsuser',
       'ddnspass',
       'ddns-secret-tok',
+      'AKIDROUTE53TEST',
+      'route53-secret-key',
       'slack-webhook-secret',
       'whuser',
       'whpass',

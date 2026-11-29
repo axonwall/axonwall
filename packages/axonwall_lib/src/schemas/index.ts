@@ -422,6 +422,10 @@ export const DdnsEntrySchema = z.object({
   interface: z.string().default('wan'),
   ipVersion: z.enum(['ipv4', 'ipv6', 'dual']).default('ipv4'),
   apiToken: z.string().optional(),
+  // Second credential for providers that need one — Route53's AWS
+  // Secret Access Key (apiToken is the Access Key ID). Redacted
+  // alongside apiToken wherever config is echoed (cloudinit).
+  apiSecret: z.string().optional(),
   customUpdateUrl: z.string().optional(),
   checkIntervalSeconds: z.number().int().min(60).max(86400).default(300),
   proxied: z.boolean().default(false),
