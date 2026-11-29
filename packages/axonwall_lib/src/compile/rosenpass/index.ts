@@ -13,8 +13,13 @@ export function compileRosenpass(config?: RosenpassConfig): RosenpassCompileResu
   const lines: string[] = [];
 
   const listenPort = config?.listenPort && config.listenPort >= 1 && config.listenPort <= 65535 ? config.listenPort : 9999;
+  const isDefaultListenList =
+    config?.listenAddresses &&
+    config.listenAddresses.length === 2 &&
+    config.listenAddresses[0] === '0.0.0.0:9999' &&
+    config.listenAddresses[1] === '[::]:9999';
   const rawListen =
-    config?.listenAddresses && config.listenAddresses.length > 0
+    config?.listenAddresses && config.listenAddresses.length > 0 && !(isDefaultListenList && listenPort !== 9999)
       ? config.listenAddresses
       : [`0.0.0.0:${listenPort}`, `[::]:${listenPort}`];
   const listenList = rawListen
@@ -42,9 +47,11 @@ export function compileRosenpass(config?: RosenpassConfig): RosenpassCompileResu
   for (const peer of peers) {
     if (!peer.enabled) continue;
     const safeName = peer.name.replace(/[^a-zA-Z0-9_-]/g, '');
-    const peerPubPath = sanitizeTomlString(
-      peer.pqPublicKeyPath || `/etc/rosenpass/peers/${safeName || 'peer'}-pq.pk`,
-    );
+    const effectivePeerPubPath =
+      peer.pqPublicKeyPath && !(peer.pqPublicKeyPath === '/etc/rosenpass/peers/peer-pq.pk' && safeName)
+        ? peer.pqPublicKeyPath
+        : `/etc/rosenpass/peers/${safeName || 'peer'}-pq.pk`;
+    const peerPubPath = sanitizeTomlString(effectivePeerPubPath);
     const wgPeerKey = sanitizeTomlString(peer.wgPeerPublicKey);
     if (!wgPeerKey) continue;
     const wgDev = sanitizeTomlString(peer.wgDevice || defaultWgDevice) || defaultWgDevice;
@@ -55,8 +62,19 @@ export function compileRosenpass(config?: RosenpassConfig): RosenpassCompileResu
     if (peer.endpoint && sanitizeTomlString(peer.endpoint)) {
       lines.push(`endpoint = "${sanitizeTomlString(peer.endpoint)}"`);
     }
-    if (peer.keyOut && sanitizeTomlString(peer.keyOut)) {
-      lines.push(`key_out = "${sanitizeTomlString(peer.keyOut)}"`);
+    if (peer.keyOut) {
+      const safeKeyOut = sanitizeTomlString(peer.keyOut);
+      if (safeKeyOut) {
+        if (
+          safeKeyOut.includes('..') ||
+          !/^\/(?:etc|run)\/rosenpass\/[a-zA-Z0-9._/-]+$/.test(safeKeyOut)
+        ) {
+          throw new Error(
+            `Invalid Rosenpass keyOut path (must reside under /etc/rosenpass/ or /run/rosenpass/ without ..): ${peer.keyOut}`,
+          );
+        }
+        lines.push(`key_out = "${safeKeyOut}"`);
+      }
     } else {
       lines.push(`wg_device = "${wgDev}"`);
       lines.push(`wg_peer = "${wgPeerKey}"`);

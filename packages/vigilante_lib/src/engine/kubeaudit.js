@@ -5,11 +5,31 @@ import path from 'node:path';
 import {
   getVigilanteKubeAuditDir,
   ensureVigilanteConfig,
-  getHostEvidenceDir
+  getHostEvidenceDir,
+  assertCliTarget,
+  sanitizePathComponent
 } from './config.js';
 import { autoSignIfConfigured } from './gpg.js';
 import { saveEvidenceFile } from './evidence.js';
+import { assertSafeScanTarget, classifyIpRange } from './ssrf.js';
 import { logger } from '../utils/logger.js';
+
+const METADATA_HOSTNAMES = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata',
+  'instance-data',
+  '169.254.169.254'
+]);
+
+function assertSafeKubeHunterRemoteSync(remoteHost) {
+  const cleanHost = assertCliTarget(remoteHost, 'kube-hunter remote target');
+  const bare = cleanHost.split('/')[0].replace(/^\[|\]$/g, '').split('%')[0].replace(/\.+$/, '').toLowerCase();
+  if (METADATA_HOSTNAMES.has(bare) || classifyIpRange(bare) === 'metadata') {
+    throw new Error(`Blocked SSRF kube-hunter remote target: '${remoteHost}' is forbidden`);
+  }
+  return cleanHost;
+}
 
 export const KUBEAUDIT_PROFILES = [
   {
@@ -19,7 +39,13 @@ export const KUBEAUDIT_PROFILES = [
     tool: 'kube-bench',
     buildArgs: (opts = {}) => {
       const a = ['--json'];
-      if (opts.targets) a.push('--targets', opts.targets);
+      if (opts.targets !== undefined && opts.targets !== null && opts.targets !== '') {
+        const cleanTargets = assertCliTarget(opts.targets, 'kube-bench targets');
+        if (!/^[a-z0-9_-]+(,[a-z0-9_-]+)*$/i.test(cleanTargets)) {
+          throw new Error(`Invalid kube-bench targets '${opts.targets}': expected comma-separated component names`);
+        }
+        a.push('--targets', cleanTargets);
+      }
       return a;
     }
   },
@@ -29,7 +55,8 @@ export const KUBEAUDIT_PROFILES = [
     description: 'Actively probe Kubernetes cluster endpoints, kubelets, and etcd for exposure',
     tool: 'kube-hunter',
     buildArgs: (remoteHost, opts = {}) => {
-      const a = ['--remote', remoteHost, '--report', 'json'];
+      const cleanHost = assertSafeKubeHunterRemoteSync(remoteHost);
+      const a = ['--remote', cleanHost, '--report', 'json'];
       if (opts.active) a.push('--active');
       return a;
     }
@@ -164,9 +191,25 @@ export function parseKubeHunterOutput(rawJson) {
  * @returns {Promise<object>}
  */
 export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench', opts = {}) {
-  await ensureVigilanteConfig();
-  const kubeauditDir = getVigilanteKubeAuditDir();
+  const safeTarget = assertCliTarget(target, 'target');
   const profile = KUBEAUDIT_PROFILES.find((p) => p.id === profileId) || KUBEAUDIT_PROFILES[0];
+  if (profile.tool === 'kube-hunter') {
+    await assertSafeScanTarget(safeTarget, {
+      label: 'kube-hunter remote target',
+      allowPrivate: opts.allowPrivate ?? true,
+      allowLoopback: opts.allowLoopback ?? true,
+      allowMetadata: false,
+      dnsLookup: opts.dnsLookup,
+      failOnDnsError: opts.failOnDnsError
+    });
+    profile.buildArgs(safeTarget, opts);
+  } else {
+    profile.buildArgs(opts);
+  }
+
+  await ensureVigilanteConfig();
+  const targetComponent = sanitizePathComponent(safeTarget);
+  const kubeauditDir = getVigilanteKubeAuditDir();
   const tools = await checkKubeAuditToolsInstalled();
 
   const timestamp = new Date().toISOString();
@@ -214,7 +257,7 @@ export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench',
     // kube-hunter
     if (tools.kubeHunter.runner === 'host') {
       try {
-        const res = await execa('kube-hunter', profile.buildArgs(target, opts));
+        const res = await execa('kube-hunter', profile.buildArgs(safeTarget, opts));
         rawOutput = res.stdout;
         auditData = parseKubeHunterOutput(rawOutput);
       } catch (err) {
@@ -224,7 +267,7 @@ export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench',
     } else {
       auditData = {
         vulnerabilities: [],
-        services: [{ service: 'Kubelet API', location: `${target}:10250` }]
+        services: [{ service: 'Kubelet API', location: `${safeTarget}:10250` }]
       };
       rawOutput = JSON.stringify(auditData);
     }
@@ -240,7 +283,7 @@ export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench',
 
   const record = {
     id: scanId,
-    target,
+    target: safeTarget,
     tool: profile.tool,
     profile: profile.id,
     timestamp,
@@ -258,7 +301,7 @@ export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench',
 
   // Evidence file
   try {
-    await saveEvidenceFile('scans', target, `${scanId}.json`, record);
+    await saveEvidenceFile('scans', targetComponent, `${scanId}.json`, record);
   } catch (err) {
     logger.warn('KUBEAUDIT', `Could not save evidence file: ${err.message}`);
   }
@@ -287,6 +330,9 @@ export async function listSavedKubeAudits() {
             target: parsed.target || 'cluster',
             tool: parsed.tool || 'kube-bench',
             timestamp: parsed.timestamp || '',
+            synthetic: Boolean(parsed.synthetic),
+            totals: parsed.totals || parsed.summary?.totals || null,
+            summary: parsed.summary || (parsed.totals ? { totals: parsed.totals } : null),
             filePath: fullPath
           });
         } catch {

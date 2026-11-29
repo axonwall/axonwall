@@ -6,14 +6,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +27,13 @@ import (
 
 // VirtSpecsPath is the persistent file storing compiled VM specifications across daemon restarts.
 var VirtSpecsPath = "/var/lib/axonwall/virt-specs.json"
+
+var (
+	virtQmpSocketDir = "/run/axonwall/qmp"
+	virtQgaSocketDir = "/run/axonwall/qga"
+	virtPidDir       = "/run/axonwall/pids"
+	virtMntRoot      = "/mnt"
+)
 
 type VMStatus struct {
 	VMID          int    `json:"vmid"`
@@ -86,7 +96,34 @@ type VirtManager struct {
 	// finishes, covering provisioning, socket cleanup, and launch.
 	startMu     sync.Mutex
 	startingVMs map[int]bool
+	// migMu guards migPorts: the set of migration ports reserved by
+	// in-flight LiveMigrateVM tasks. The old port formula
+	// (49152 + vmid%1000) collided for VMIDs differing by 1000 and
+	// nothing checked the port was free (round-3 A-M4).
+	migMu    sync.Mutex
+	migPorts map[int]bool
+	// virtiofsMu / virtiofsPids are main's (fc576368) virtiofs
+	// daemon tracking; kept alongside the A-M4 migration fields.
+	virtiofsMu   sync.Mutex
+	virtiofsPids map[int][]int
+	// swtpmMu / swtpmPids track spawned swtpm daemon PIDs per VMID so
+	// failed starts and StopVM clean them up safely.
+	swtpmMu   sync.Mutex
+	swtpmPids map[int]int
+
+	allowedMigrationPeers []netip.Addr
 }
+
+// liveMigratePollInterval / liveMigrateTimeout bound how long
+// LiveMigrateVM watches query-migrate after the stream starts.
+// Vars (not consts) so tests can shrink them.
+var (
+	liveMigratePollInterval = 2 * time.Second
+	liveMigrateTimeout      = 10 * time.Minute
+	procRootDir             = "/proc"
+	virtPeerStatePaths      = []string{"/etc/axonwall/state.json", "/var/lib/axonwall/state.json"}
+	virtTopologyConfigPaths = []string{"/etc/axonwall/topology/config.json", "/var/lib/axonwall/topology/config.json"}
+)
 
 type VirtioFsShareSpec struct {
 	Tag      string `json:"tag"`
@@ -101,9 +138,9 @@ type QgaInterfaceInfo struct {
 }
 
 type CompiledVmNicSpec struct {
-	Bridge   string `json:"bridge"`
-	VlanTag  int    `json:"vlanTag,omitempty"`
-	TapName  string `json:"tapName"`
+	Bridge  string `json:"bridge"`
+	VlanTag int    `json:"vlanTag,omitempty"`
+	TapName string `json:"tapName"`
 }
 
 type CompiledFwCfgFileSpec struct {
@@ -173,11 +210,11 @@ type CompiledCtSpec struct {
 }
 
 func NewVirtManager(taskMgr *TaskManager, nasMgr *NasManager) *VirtManager {
-	_ = os.MkdirAll("/run/axonwall/qmp", 0755)
+	_ = os.MkdirAll(virtQmpSocketDir, 0755)
 	_ = os.MkdirAll("/run/axonwall/vnc", 0755)
 	_ = os.MkdirAll("/run/axonwall/serial", 0755)
-	_ = os.MkdirAll("/run/axonwall/pids", 0755)
-	_ = os.MkdirAll("/run/axonwall/qga", 0755)
+	_ = os.MkdirAll(virtPidDir, 0755)
+	_ = os.MkdirAll(virtQgaSocketDir, 0755)
 	_ = os.MkdirAll("/run/axonwall/lxc", 0755)
 	_ = os.MkdirAll("/run/axonwall/fwcfg", 0700)
 	_ = os.MkdirAll("/var/lib/axonwall/nvram", 0755)
@@ -193,9 +230,17 @@ func NewVirtManager(taskMgr *TaskManager, nasMgr *NasManager) *VirtManager {
 		vmStartTimes: make(map[int]int64),
 		defaultPool:  "tank",
 		startingVMs:  make(map[int]bool),
+		migPorts:     make(map[int]bool),
+		virtiofsPids: make(map[int][]int),
+		swtpmPids:    make(map[int]int),
 	}
 	m.loadPersistedSpecs()
 	return m
+}
+
+type persistedVirtSpecsFile struct {
+	VMs map[int]CompiledVmSpec `json:"vms"`
+	CTs map[int]CompiledCtSpec `json:"cts"`
 }
 
 func (m *VirtManager) savePersistedSpecsLocked() {
@@ -203,7 +248,11 @@ func (m *VirtManager) savePersistedSpecsLocked() {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(VirtSpecsPath), 0755)
-	data, err := json.MarshalIndent(m.vmSpecs, "", "  ")
+	payload := persistedVirtSpecsFile{
+		VMs: m.vmSpecs,
+		CTs: m.ctSpecs,
+	}
+	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return
 	}
@@ -216,6 +265,18 @@ func (m *VirtManager) loadPersistedSpecs() {
 	}
 	data, err := os.ReadFile(VirtSpecsPath)
 	if err != nil || len(data) == 0 {
+		return
+	}
+	var wrapped persistedVirtSpecsFile
+	if err := json.Unmarshal(data, &wrapped); err == nil && (wrapped.VMs != nil || wrapped.CTs != nil) {
+		m.mu.Lock()
+		for id, spec := range wrapped.VMs {
+			m.vmSpecs[id] = spec
+		}
+		for id, spec := range wrapped.CTs {
+			m.ctSpecs[id] = spec
+		}
+		m.mu.Unlock()
 		return
 	}
 	var loaded map[int]CompiledVmSpec
@@ -237,77 +298,785 @@ func (m *VirtManager) loadPersistedSpecs() {
 	}
 }
 
-func validateSafeQemuArgs(args []string) error {
-	disallowedFlags := map[string]bool{
-		"-gdb": true, "-s": true, "-plugin": true, "-virtfs": true, "-fsdev": true,
-		"-D": true, "-loadvm": true, "-incoming": true,
-		"-chroot": true, "-run-with": true, "-semihosting-config": true,
+func normalizeQemuFlag(raw string) (string, string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	flag := trimmed
+	inlineVal := ""
+	hasInline := false
+	if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
+		flag = trimmed[:eq]
+		inlineVal = trimmed[eq+1:]
+		hasInline = true
 	}
-	for i := 0; i < len(args); i++ {
-		trimmed := strings.TrimSpace(args[i])
-		if disallowedFlags[trimmed] {
-			return fmt.Errorf("disallowed QEMU flag: %s", trimmed)
+	if strings.HasPrefix(flag, "--") {
+		flag = "-" + strings.TrimPrefix(flag, "--")
+	}
+	return flag, inlineVal, hasInline
+}
+
+var (
+	qemuSocketNameRe = regexp.MustCompile(`^vm-([0-9]+)(?:-[A-Za-z0-9_-]+)?\.sock$`)
+	qemuPidfileRe    = regexp.MustCompile(`^vm-([0-9]+)\.pid$`)
+	lxcMountNumRe    = regexp.MustCompile(`^[0-9]+$`)
+)
+
+// resolvePathWithExistingAncestor canonicalizes an absolute path by resolving
+// symlinks on its deepest existing ancestor directory and re-attaching any
+// not-yet-created trailing path components.
+func resolvePathWithExistingAncestor(rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || strings.Contains(trimmed, "..") {
+		return "", fmt.Errorf("invalid path %q", rawPath)
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("path %q must be absolute", rawPath)
+	}
+
+	curr := clean
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(curr)
+		if err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
 		}
-		if trimmed == "-pidfile" {
-			if i+1 >= len(args) {
-				return fmt.Errorf("disallowed bare QEMU -pidfile flag")
-			}
-			pf := filepath.Clean(strings.TrimSpace(args[i+1]))
-			if !strings.HasPrefix(pf, "/run/axonwall/pids/vm-") || !strings.HasSuffix(pf, ".pid") {
-				return fmt.Errorf("disallowed QEMU -pidfile path: %s", pf)
-			}
-			i++
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("cannot resolve symlinks for %q: %w", rawPath, err)
+		}
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			return clean, nil
+		}
+		tail = append(tail, filepath.Base(curr))
+		curr = parent
+	}
+}
+
+func pathMatchesResolvedPrefix(resolvedPath string, rawPrefix string) bool {
+	resolvedPrefix, err := resolvePathWithExistingAncestor(rawPrefix)
+	if err != nil {
+		resolvedPrefix = filepath.Clean(rawPrefix)
+	}
+	resolvedPrefix = strings.TrimSuffix(resolvedPrefix, "/")
+	return resolvedPath == resolvedPrefix || strings.HasPrefix(resolvedPath, resolvedPrefix+"/")
+}
+
+func isAllowedQemuDrivePath(rawPath string) bool {
+	if strings.TrimSpace(rawPath) == "" || strings.Contains(rawPath, "..") || strings.Contains(rawPath, ":") {
+		return false
+	}
+	resolved, err := resolvePathWithExistingAncestor(rawPath)
+	if err != nil {
+		return false
+	}
+	for _, prefix := range []string{
+		"/dev/zvol/",
+		"/var/lib/axonwall/vms/",
+		"/var/lib/axonwall/isos/",
+		"/var/lib/axonwall/cloudinit/",
+		"/var/lib/axonwall/nvram/",
+		"/var/lib/vz/",
+		"/mnt/",
+		"/usr/share/OVMF/",
+	} {
+		if pathMatchesResolvedPrefix(resolved, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedQemuFwCfgPath(rawPath string) bool {
+	if strings.TrimSpace(rawPath) == "" || strings.Contains(rawPath, "..") {
+		return false
+	}
+	resolved, err := resolvePathWithExistingAncestor(rawPath)
+	if err != nil {
+		return false
+	}
+	for _, prefix := range []string{
+		"/run/axonwall/fwcfg/",
+		"/run/axonwall/edge/",
+		"/run/axonwall/cloudinit/",
+		"/var/lib/axonwall/cloudinit/",
+		"/var/lib/axonwall/edge/",
+	} {
+		if pathMatchesResolvedPrefix(resolved, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	lxcNetKeyRe        = regexp.MustCompile(`^lxc\.net\.[0-9]+\.(type|flags|link|hwaddr|vlan\.id|name|ipv4\.address|ipv4\.gateway|ipv6\.address|ipv6\.gateway)$`)
+	lxcIdmapRe         = regexp.MustCompile(`^[ug]\s+[0-9]+\s+[0-9]+\s+[0-9]+$`)
+	lxcUtsNameRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
+	backupDiskSuffixRe = regexp.MustCompile(`-disk-(\d+)\.vma\.zst$`)
+)
+
+func (m *VirtManager) getDefaultPool() string {
+	m.mu.RLock()
+	pool := m.defaultPool
+	m.mu.RUnlock()
+	if pool == "" {
+		return "tank"
+	}
+	return pool
+}
+
+func isAllowedQemuSocketPath(rawPath string) bool {
+	return isAllowedQemuSocketPathForVM(rawPath, 0, "")
+}
+
+func isAllowedQemuSocketPathForVM(rawPath string, vmid int, requiredSubdir string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.Contains(trimmed, "..") || strings.Contains(trimmed, ":") {
+		return false
+	}
+	resolved, err := resolvePathWithExistingAncestor(trimmed)
+	if err != nil {
+		return false
+	}
+	allowedSubdirs := []string{
+		"qmp",
+		"serial",
+		"virtiofs",
+		"tpm",
+		"swtpm",
+		"qga",
+		"vnc",
+	}
+	if requiredSubdir != "" {
+		allowedSubdirs = []string{requiredSubdir}
+	}
+	dir := filepath.Dir(resolved)
+	base := filepath.Base(resolved)
+	matchedDir := false
+	for _, sub := range allowedSubdirs {
+		wantDir, derr := resolvePathWithExistingAncestor(filepath.Join("/run/axonwall", sub))
+		if derr == nil && dir == wantDir {
+			matchedDir = true
+			break
+		}
+	}
+	if !matchedDir {
+		return false
+	}
+	m := qemuSocketNameRe.FindStringSubmatch(base)
+	if m == nil {
+		return false
+	}
+	if vmid > 0 {
+		parsedID, convErr := strconv.Atoi(m[1])
+		if convErr != nil || parsedID != vmid {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllowedQemuMemPath(rawPath string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.Contains(trimmed, "..") || strings.Contains(trimmed, ":") {
+		return false
+	}
+	resolved, err := resolvePathWithExistingAncestor(trimmed)
+	if err != nil {
+		return false
+	}
+	return pathMatchesResolvedPrefix(resolved, "/dev/hugepages/")
+}
+
+func isAllowedQemuKernelOrBiosPath(rawPath string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.Contains(trimmed, "..") || strings.Contains(trimmed, ":") || strings.Contains(trimmed, ",") {
+		return false
+	}
+	resolved, err := resolvePathWithExistingAncestor(trimmed)
+	if err != nil {
+		return false
+	}
+	for _, prefix := range []string{
+		"/usr/lib/axonwall/",
+		"/var/lib/axonwall/vms/",
+		"/var/lib/axonwall/isos/",
+		"/var/lib/axonwall/edge/",
+		"/var/lib/axonwall/nvram/",
+		"/var/lib/vz/",
+		"/mnt/",
+		"/boot/",
+		"/usr/share/OVMF/",
+		"/usr/share/qemu/",
+		"/usr/share/seabios/",
+		"/run/axonwall/edge/",
+	} {
+		if pathMatchesResolvedPrefix(resolved, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isQemuKeyMatch(k, suffix string) bool {
+	return k == suffix || strings.HasSuffix(k, "."+suffix)
+}
+
+func isAllowedLxcStoragePath(rawPath string) bool {
+	resolved, err := resolvePathWithExistingAncestor(rawPath)
+	if err != nil {
+		return false
+	}
+	for _, prefix := range []string{"/mnt/", "/var/lib/axonwall/vms/", "/var/lib/axonwall/isos/"} {
+		if pathMatchesResolvedPrefix(resolved, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateBpffsMountOptions(rawOpts string) error {
+	trimmed := strings.TrimSpace(rawOpts)
+	if trimmed == "" {
+		return fmt.Errorf("empty bpffs mount options")
+	}
+	baseAllowed := map[string]bool{
+		"defaults":   true,
+		"rw":         true,
+		"ro":         true,
+		"nosuid":     true,
+		"nodev":      true,
+		"noexec":     true,
+		"relatime":   true,
+		"noatime":    true,
+		"create=dir": true,
+	}
+	for _, rawOpt := range strings.Split(trimmed, ",") {
+		opt := strings.TrimSpace(rawOpt)
+		if opt == "" {
+			return fmt.Errorf("empty option in bpffs mount entry")
+		}
+		if baseAllowed[opt] {
 			continue
 		}
-		if trimmed == "-fw_cfg" {
-			if i+1 >= len(args) {
-				return fmt.Errorf("disallowed bare QEMU -fw_cfg flag")
+		k, v, hasEq := strings.Cut(opt, "=")
+		if !hasEq || strings.TrimSpace(v) == "" {
+			return fmt.Errorf("disallowed bpffs mount option %q", opt)
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if strings.EqualFold(v, "none") {
+			return fmt.Errorf("disallowed empty delegation value %q for %s", v, k)
+		}
+		switch k {
+		case "delegate_cmds":
+			if _, err := compileSymbolMask(v, kernelBpfCmdBits, nil, "delegate_cmds"); err != nil {
+				return err
 			}
-			fwSpec := strings.TrimSpace(args[i+1])
-			hasSafeFile := false
-			for _, part := range strings.Split(fwSpec, ",") {
-				if strings.HasPrefix(part, "file=") {
-					fp := filepath.Clean(strings.TrimPrefix(part, "file="))
-					if (strings.HasPrefix(fp, "/var/lib/axonwall/") || strings.HasPrefix(fp, "/run/axonwall/")) && !strings.Contains(fp, "..") {
-						hasSafeFile = true
-					}
+		case "delegate_progs":
+			if _, err := compileSymbolMask(v, kernelSafeBpfProgBits, ForbiddenBpfProgReasons, "delegate_progs"); err != nil {
+				return err
+			}
+		case "delegate_maps":
+			if _, err := compileSymbolMask(v, kernelBpfMapBits, nil, "delegate_maps"); err != nil {
+				return err
+			}
+		case "delegate_attachs":
+			if _, err := compileSymbolMask(v, kernelBpfAttachBits, nil, "delegate_attachs"); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("disallowed bpffs mount option %q", opt)
+		}
+	}
+	return nil
+}
+
+func validateLxcConfig(content string) error {
+	if strings.ContainsRune(content, '\x00') || strings.ContainsRune(content, '\r') {
+		return fmt.Errorf("LXC config contains control byte")
+	}
+	disallowedEnv := map[string]bool{
+		"LD_PRELOAD": true, "LD_LIBRARY_PATH": true, "LD_AUDIT": true,
+		"LD_DEBUG": true, "ENV": true, "BASH_ENV": true, "GCONV_PATH": true,
+	}
+	for lineNo, raw := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			return fmt.Errorf("lxc.conf line %d: malformed entry without key = value", lineNo+1)
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:eq]))
+		val := strings.TrimSpace(line[eq+1:])
+		if key == "" || strings.ContainsAny(key, " \t") {
+			return fmt.Errorf("lxc.conf line %d: invalid key %q", lineNo+1, key)
+		}
+		switch {
+		case key == "lxc.uts.name":
+			if !lxcUtsNameRe.MatchString(val) {
+				return fmt.Errorf("lxc.conf line %d: invalid lxc.uts.name %q", lineNo+1, val)
+			}
+		case key == "lxc.arch":
+			switch val {
+			case "amd64", "x86_64", "arm64", "aarch64", "i386":
+			default:
+				return fmt.Errorf("lxc.conf line %d: unsupported lxc.arch %q", lineNo+1, val)
+			}
+		case key == "lxc.rootfs.path":
+			if strings.Contains(val, "..") {
+				return fmt.Errorf("lxc.conf line %d: lxc.rootfs.path contains traversal", lineNo+1)
+			}
+			if strings.HasPrefix(val, "zfs:") {
+				if !validZfsPath(strings.TrimPrefix(val, "zfs:"), true) {
+					return fmt.Errorf("lxc.conf line %d: invalid zfs rootfs %q", lineNo+1, val)
+				}
+			} else {
+				rootfs := strings.TrimPrefix(val, "dir:")
+				if !isAllowedLxcStoragePath(rootfs) {
+					return fmt.Errorf("lxc.conf line %d: lxc.rootfs.path %q is outside permitted paths (/mnt/, /var/lib/axonwall/{vms,isos})", lineNo+1, val)
 				}
 			}
-			if !hasSafeFile {
-				return fmt.Errorf("disallowed QEMU -fw_cfg target: %s", fwSpec)
+		case key == "lxc.include":
+			clean := filepath.Clean(val)
+			if !strings.HasPrefix(clean, "/usr/share/lxc/config/") || strings.Contains(val, "..") {
+				return fmt.Errorf("lxc.conf line %d: lxc.include path %q is outside /usr/share/lxc/config/", lineNo+1, val)
 			}
-			i++
+		case key == "lxc.init.cmd":
+			switch val {
+			case "/sbin/init", "/lib/systemd/systemd", "/usr/lib/systemd/systemd":
+			default:
+				return fmt.Errorf("lxc.conf line %d: lxc.init.cmd %q is not permitted", lineNo+1, val)
+			}
+		case key == "lxc.mount.entry":
+			fields := strings.Fields(val)
+			if len(fields) < 4 || len(fields) > 6 {
+				return fmt.Errorf("lxc.conf line %d: malformed lxc.mount.entry", lineNo+1)
+			}
+			src, dst, fsType, optsField := fields[0], fields[1], fields[2], fields[3]
+			for _, numField := range fields[4:] {
+				if !lxcMountNumRe.MatchString(numField) {
+					return fmt.Errorf("lxc.conf line %d: invalid lxc.mount.entry dump/pass field %q", lineNo+1, numField)
+				}
+			}
+			if fsType == "bpf" {
+				if src != "bpffs" || dst != "sys/fs/bpf" {
+					return fmt.Errorf("lxc.conf line %d: disallowed bpffs mount source/target %q -> %q", lineNo+1, src, dst)
+				}
+				if err := validateBpffsMountOptions(optsField); err != nil {
+					return fmt.Errorf("lxc.conf line %d: %w", lineNo+1, err)
+				}
+				continue
+			}
+			if strings.Contains(src, "..") || strings.Contains(dst, "..") || dst == "" || strings.HasPrefix(dst, "/") || !isAllowedLxcStoragePath(src) {
+				return fmt.Errorf("lxc.conf line %d: lxc.mount.entry source %q is outside permitted paths (/mnt/, /var/lib/axonwall/{vms,isos})", lineNo+1, src)
+			}
+			for _, rawOpt := range strings.Split(optsField, ",") {
+				opt := strings.ToLower(strings.TrimSpace(rawOpt))
+				if opt == "suid" || opt == "dev" {
+					return fmt.Errorf("lxc.conf line %d: disallowed mount option %q", lineNo+1, rawOpt)
+				}
+			}
+		case key == "lxc.idmap":
+			if !lxcIdmapRe.MatchString(val) {
+				return fmt.Errorf("lxc.conf line %d: malformed lxc.idmap %q", lineNo+1, val)
+			}
+		case key == "lxc.environment":
+			envEq := strings.IndexByte(val, '=')
+			if envEq <= 0 {
+				return fmt.Errorf("lxc.conf line %d: malformed lxc.environment %q", lineNo+1, val)
+			}
+			envName := strings.ToUpper(strings.TrimSpace(val[:envEq]))
+			if disallowedEnv[envName] {
+				return fmt.Errorf("lxc.conf line %d: lxc.environment %s is not permitted", lineNo+1, envName)
+			}
+		case key == "lxc.cgroup2.memory.max",
+			key == "lxc.cgroup2.memory.swap.max",
+			key == "lxc.cgroup2.cpuset.cpus",
+			key == "lxc.cgroup2.cpu.max",
+			key == "lxc.cgroup2.cpu.weight",
+			key == "lxc.start.auto",
+			key == "lxc.start.delay",
+			key == "lxc.tty.max",
+			key == "lxc.pty.max",
+			key == "lxc.log.level":
+			if val == "" || strings.ContainsAny(val, ";`$") {
+				return fmt.Errorf("lxc.conf line %d: invalid value for %s", lineNo+1, key)
+			}
+		case lxcNetKeyRe.MatchString(key):
+			if val == "" || strings.ContainsAny(val, ";`$") {
+				return fmt.Errorf("lxc.conf line %d: invalid value for %s", lineNo+1, key)
+			}
+		default:
+			return fmt.Errorf("lxc.conf line %d: %s is not permitted", lineNo+1, key)
+		}
+	}
+	return nil
+}
+
+func validateQemuKVParts(flag, rawSpec string) error {
+	return validateQemuKVPartsForVM(flag, rawSpec, 0)
+}
+
+func validateQemuKVPartsForVM(flag, rawSpec string, vmid int) error {
+	parts := strings.Split(rawSpec, ",")
+	objBackend := ""
+	if flag == "-object" && len(parts) > 0 {
+		first := strings.ToLower(strings.TrimSpace(parts[0]))
+		if !strings.Contains(first, "=") {
+			objBackend = first
+		}
+		for _, p := range parts {
+			if eq := strings.IndexByte(p, '='); eq >= 0 {
+				if strings.ToLower(strings.TrimSpace(p[:eq])) == "qom-type" {
+					objBackend = strings.ToLower(strings.TrimSpace(p[eq+1:]))
+				}
+			}
+		}
+		switch objBackend {
+		case "memory-backend-memfd", "memory-backend-ram", "memory-backend-file", "iothread", "rng-random":
+		default:
+			return fmt.Errorf("disallowed QEMU -object type: %q", rawSpec)
+		}
+	}
+
+	safeDrivers := map[string]bool{
+		"raw": true, "qcow2": true, "file": true, "host_device": true, "host_cdrom": true,
+	}
+
+	for _, rawPart := range parts {
+		part := strings.TrimSpace(rawPart)
+		if part == "" {
 			continue
 		}
-		for _, part := range strings.Split(trimmed, ",") {
-			if strings.HasPrefix(part, "script=") && part != "script=no" {
-				return fmt.Errorf("disallowed QEMU netdev script parameter: %s", part)
+		eq := strings.IndexByte(part, '=')
+		if eq < 0 {
+			lower := strings.ToLower(part)
+			for _, badScheme := range []string{"nbd:", "http:", "https:", "ftp:", "ftps:", "ssh:", "iscsi:", "curl:", "rbd:", "gluster:", "sheepdog:", "vvfat:", "exec:", "json:"} {
+				if strings.HasPrefix(lower, badScheme) {
+					return fmt.Errorf("disallowed QEMU %s URI scheme: %s", flag, part)
+				}
 			}
-			if strings.HasPrefix(part, "downscript=") && part != "downscript=no" {
-				return fmt.Errorf("disallowed QEMU netdev downscript parameter: %s", part)
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(part[:eq]))
+		v := strings.TrimSpace(part[eq+1:])
+		if isQemuKeyMatch(k, "script") && v != "no" {
+			return fmt.Errorf("disallowed QEMU %s script parameter: %s", flag, part)
+		}
+		if isQemuKeyMatch(k, "downscript") && v != "no" {
+			return fmt.Errorf("disallowed QEMU %s downscript parameter: %s", flag, part)
+		}
+		if isQemuKeyMatch(k, "helper") || isQemuKeyMatch(k, "logfile") || isQemuKeyMatch(k, "log-append") || isQemuKeyMatch(k, "exec") || isQemuKeyMatch(k, "tls-creds") {
+			return fmt.Errorf("disallowed QEMU %s parameter: %s", flag, part)
+		}
+		if flag == "-drive" && isQemuKeyMatch(k, "driver") {
+			if !safeDrivers[strings.ToLower(v)] {
+				return fmt.Errorf("disallowed QEMU %s driver: %s", flag, v)
+			}
+		}
+		if isQemuKeyMatch(k, "mem-path") {
+			if !isAllowedQemuMemPath(v) {
+				return fmt.Errorf("disallowed QEMU %s mem-path: %s", flag, v)
+			}
+		}
+		if isQemuKeyMatch(k, "romfile") {
+			cleanRom := filepath.Clean(v)
+			if strings.Contains(v, "..") || strings.Contains(v, ":") || (!strings.HasPrefix(cleanRom, "/usr/share/qemu/") && !strings.HasPrefix(cleanRom, "/usr/share/seabios/") && !strings.HasPrefix(cleanRom, "/usr/share/OVMF/")) {
+				return fmt.Errorf("disallowed QEMU %s romfile: %s", flag, v)
+			}
+		}
+		if isQemuKeyMatch(k, "path") {
+			if !isAllowedQemuSocketPathForVM(v, vmid, "") {
+				return fmt.Errorf("disallowed QEMU %s path: %s", flag, v)
+			}
+		}
+		if isQemuKeyMatch(k, "file") || isQemuKeyMatch(k, "filename") || isQemuKeyMatch(k, "backing") {
+			if flag == "-fw_cfg" {
+				// Validated strictly in the -fw_cfg handler (must be single file=).
+				continue
+			}
+			if flag == "-object" && objBackend == "rng-random" && k == "filename" {
+				if v != "/dev/urandom" && v != "/dev/random" && v != "/dev/hwrng" {
+					return fmt.Errorf("disallowed QEMU rng-random filename: %s", v)
+				}
+				continue
+			}
+			if !isAllowedQemuDrivePath(v) {
+				return fmt.Errorf("disallowed QEMU %s %s path: %s", flag, k, v)
 			}
 		}
 	}
 	return nil
 }
 
+func validateSafeQemuArgs(args []string) error {
+	return validateSafeQemuArgsForVM(args, 0)
+}
+
+func validateSafeQemuArgsForVM(args []string, vmid int) error {
+	standaloneFlags := map[string]bool{
+		"-enable-kvm":     true,
+		"-daemonize":      true,
+		"-nodefaults":     true,
+		"-no-user-config": true,
+		"-nographic":      true,
+		"-no-reboot":      true,
+		"-no-shutdown":    true,
+	}
+	valueFlags := map[string]bool{
+		"-name":            true,
+		"-machine":         true,
+		"-cpu":             true,
+		"-smp":             true,
+		"-m":               true,
+		"-pidfile":         true,
+		"-chardev":         true,
+		"-mon":             true,
+		"-serial":          true,
+		"-vnc":             true,
+		"-global":          true,
+		"-drive":           true,
+		"-kernel":          true,
+		"-initrd":          true,
+		"-append":          true,
+		"-fw_cfg":          true,
+		"-device":          true,
+		"-watchdog-action": true,
+		"-tpmdev":          true,
+		"-netdev":          true,
+		"-object":          true,
+		"-numa":            true,
+		"-vga":             true,
+		"-qmp":             true,
+		"-rtc":             true,
+		"-boot":            true,
+		"-bios":            true,
+		"-uuid":            true,
+		"-smbios":          true,
+		"-display":         true,
+		"-k":               true,
+		"-usb":             true,
+	}
+
+	for i := 0; i < len(args); i++ {
+		rawArg := args[i]
+		if strings.ContainsAny(rawArg, "\x00\r\n") {
+			return fmt.Errorf("QEMU argument contains control character")
+		}
+		trimmed := strings.TrimSpace(rawArg)
+		if !strings.HasPrefix(trimmed, "-") {
+			return fmt.Errorf("unexpected non-flag QEMU argument: %s", trimmed)
+		}
+		flag, inlineVal, hasInline := normalizeQemuFlag(trimmed)
+		if standaloneFlags[flag] {
+			if hasInline {
+				return fmt.Errorf("unexpected inline value for QEMU flag: %s", trimmed)
+			}
+			continue
+		}
+		if !valueFlags[flag] {
+			return fmt.Errorf("disallowed QEMU flag: %s", trimmed)
+		}
+
+		rawVal := inlineVal
+		if !hasInline {
+			if i+1 >= len(args) {
+				return fmt.Errorf("disallowed bare QEMU %s flag", flag)
+			}
+			i++
+			rawVal = args[i]
+		}
+		if strings.ContainsAny(rawVal, "\x00\r\n") {
+			return fmt.Errorf("QEMU %s value contains control character", flag)
+		}
+		val := strings.TrimSpace(rawVal)
+		if val == "" {
+			return fmt.Errorf("empty value for QEMU %s flag", flag)
+		}
+
+		switch flag {
+		case "-pidfile":
+			pf, err := resolvePathWithExistingAncestor(val)
+			wantDir, derr := resolvePathWithExistingAncestor(virtPidDir)
+			m := qemuPidfileRe.FindStringSubmatch(filepath.Base(pf))
+			if err != nil || derr != nil || filepath.Dir(pf) != wantDir || m == nil {
+				return fmt.Errorf("disallowed QEMU -pidfile path: %s", val)
+			}
+			if vmid > 0 {
+				parsedID, convErr := strconv.Atoi(m[1])
+				if convErr != nil || parsedID != vmid {
+					return fmt.Errorf("disallowed QEMU -pidfile path for VM %d: %s", vmid, val)
+				}
+			}
+			continue
+		case "-kernel", "-initrd", "-bios":
+			if !isAllowedQemuKernelOrBiosPath(val) {
+				return fmt.Errorf("disallowed QEMU %s path: %s", flag, val)
+			}
+			continue
+		case "-append", "-name":
+			continue
+		case "-fw_cfg":
+			fileCount := 0
+			for _, part := range strings.Split(val, ",") {
+				p := strings.TrimSpace(part)
+				eq := strings.IndexByte(p, '=')
+				if eq < 0 {
+					return fmt.Errorf("malformed QEMU -fw_cfg parameter: %s", p)
+				}
+				k := strings.ToLower(strings.TrimSpace(p[:eq]))
+				v := strings.TrimSpace(p[eq+1:])
+				if k == "file" {
+					fileCount++
+					if !isAllowedQemuFwCfgPath(v) {
+						return fmt.Errorf("disallowed QEMU -fw_cfg target: %s", val)
+					}
+				} else if k == "string" || k == "gen_id" || isQemuKeyMatch(k, "file") || isQemuKeyMatch(k, "filename") || isQemuKeyMatch(k, "backing") {
+					return fmt.Errorf("disallowed QEMU -fw_cfg parameter: %s", p)
+				}
+			}
+			if fileCount != 1 {
+				return fmt.Errorf("QEMU -fw_cfg must specify exactly one file= parameter: %s", val)
+			}
+		case "-chardev":
+			parts := strings.Split(val, ",")
+			backend := ""
+			if len(parts) > 0 && !strings.Contains(parts[0], "=") {
+				backend = strings.ToLower(strings.TrimSpace(parts[0]))
+			}
+			hasPath := false
+			for _, part := range parts {
+				p := strings.TrimSpace(part)
+				if eq := strings.IndexByte(p, '='); eq >= 0 {
+					k := strings.ToLower(strings.TrimSpace(p[:eq]))
+					v := strings.TrimSpace(p[eq+1:])
+					switch k {
+					case "backend":
+						backend = strings.ToLower(v)
+					case "path":
+						hasPath = true
+					case "host", "port", "localaddr", "localport":
+						return fmt.Errorf("disallowed network -chardev option %q in %s", k, val)
+					}
+				}
+			}
+			if backend != "socket" || !hasPath {
+				return fmt.Errorf("disallowed QEMU -chardev configuration (must be socket with /run/axonwall/ path): %s", val)
+			}
+		case "-qmp":
+			if !strings.HasPrefix(val, "chardev:") {
+				unixTarget := strings.TrimPrefix(val, "unix:")
+				pathOnly := strings.SplitN(unixTarget, ",", 2)[0]
+				if !strings.HasPrefix(val, "unix:") || !isAllowedQemuSocketPathForVM(pathOnly, vmid, "qmp") {
+					return fmt.Errorf("disallowed QEMU -qmp target: %s", val)
+				}
+			}
+		case "-serial":
+			if val != "none" && val != "null" && !strings.HasPrefix(val, "chardev:") {
+				unixTarget := strings.TrimPrefix(val, "unix:")
+				pathOnly := strings.SplitN(unixTarget, ",", 2)[0]
+				if !strings.HasPrefix(val, "unix:") || !isAllowedQemuSocketPathForVM(pathOnly, vmid, "serial") {
+					return fmt.Errorf("disallowed QEMU -serial target: %s", val)
+				}
+			}
+		case "-vnc":
+			if val != "none" && !strings.HasPrefix(val, "127.0.0.1:") && !strings.HasPrefix(val, "[::1]:") {
+				unixTarget := strings.TrimPrefix(val, "unix:")
+				pathOnly := strings.SplitN(unixTarget, ",", 2)[0]
+				if !strings.HasPrefix(val, "unix:") || !isAllowedQemuSocketPathForVM(pathOnly, vmid, "vnc") {
+					return fmt.Errorf("disallowed QEMU -vnc target: %s", val)
+				}
+			}
+		case "-netdev":
+			parts := strings.Split(val, ",")
+			netType := ""
+			if len(parts) > 0 && !strings.Contains(parts[0], "=") {
+				netType = strings.ToLower(strings.TrimSpace(parts[0]))
+			}
+			for _, part := range parts {
+				if eq := strings.IndexByte(part, '='); eq >= 0 {
+					k := strings.ToLower(strings.TrimSpace(part[:eq]))
+					v := strings.TrimSpace(part[eq+1:])
+					if k == "type" {
+						netType = strings.ToLower(v)
+					} else if k == "smb" || k == "tftp" || k == "guestfwd" {
+						return fmt.Errorf("disallowed QEMU -netdev option: %s", part)
+					}
+				}
+			}
+			if netType != "tap" && netType != "user" {
+				return fmt.Errorf("disallowed QEMU -netdev type: %s", val)
+			}
+		}
+
+		if err := validateQemuKVPartsForVM(flag, val, vmid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateAndNormalizeVMSpec(spec CompiledVmSpec) (CompiledVmSpec, error) {
+	switch spec.Binary {
+	case "", "qemu-system-x86_64", "/usr/bin/qemu-system-x86_64":
+		spec.Binary = "/usr/bin/qemu-system-x86_64"
+	case "qemu-system-aarch64", "/usr/bin/qemu-system-aarch64":
+		spec.Binary = "/usr/bin/qemu-system-aarch64"
+	default:
+		return CompiledVmSpec{}, fmt.Errorf("unsupported QEMU binary %q", spec.Binary)
+	}
+	if err := validateSafeQemuArgsForVM(spec.Args, spec.VMID); err != nil {
+		return CompiledVmSpec{}, err
+	}
+	for _, disk := range spec.Disks {
+		if disk.Pool != "" && !validZfsPoolName(disk.Pool) {
+			return CompiledVmSpec{}, fmt.Errorf("invalid ZFS pool name %q for disk %q", disk.Pool, disk.Name)
+		}
+		if disk.Zvol != "" && !validZfsPath(disk.Zvol, true) {
+			return CompiledVmSpec{}, fmt.Errorf("invalid ZFS zvol path %q for disk %q", disk.Zvol, disk.Name)
+		}
+	}
+	for _, sh := range spec.VirtioFsShares {
+		resolvedHost, err := resolvePathWithExistingAncestor(sh.HostPath)
+		if err != nil || !pathMatchesResolvedPrefix(resolvedHost, virtMntRoot+"/") {
+			return CompiledVmSpec{}, fmt.Errorf("virtiofs hostPath %q must reside under %s", sh.HostPath, virtMntRoot)
+		}
+	}
+	for rawPath := range spec.FwCfg {
+		cleanPath := filepath.Clean(strings.TrimSpace(rawPath))
+		if !isAllowedQemuFwCfgPath(cleanPath) {
+			return CompiledVmSpec{}, fmt.Errorf("fw_cfg path %q is outside permitted directories", rawPath)
+		}
+	}
+	return spec, nil
+}
+
 // ApplyVirtBundleJSON reconciles `/etc/axonwall/managed/virt_config.json` into VirtManager.
+// It validates every VM and container spec before mutating defaultPool, in-memory maps, or persisted state.
 func (m *VirtManager) ApplyVirtBundleJSON(rawJSON []byte) error {
 	var payload struct {
-		Enabled           bool             `json:"enabled"`
-		DefaultPool       string           `json:"defaultPool"`
-		VMs               []CompiledVmSpec `json:"vms"`
-		Containers        []CompiledCtSpec `json:"containers"`
+		Enabled           bool              `json:"enabled"`
+		DefaultPool       string            `json:"defaultPool"`
+		VMs               []CompiledVmSpec  `json:"vms"`
+		Containers        []CompiledCtSpec  `json:"containers"`
 		LibvirtDomainsXml map[string]string `json:"libvirtDomainsXml"`
 	}
 	if err := json.Unmarshal(rawJSON, &payload); err != nil {
 		return fmt.Errorf("invalid virt_config.json: %w", err)
 	}
-	if payload.DefaultPool != "" && validZfsPoolName(payload.DefaultPool) {
-		m.mu.Lock()
-		m.defaultPool = payload.DefaultPool
-		m.mu.Unlock()
+	if payload.DefaultPool != "" && !validZfsPoolName(payload.DefaultPool) {
+		return fmt.Errorf("invalid defaultPool %q", payload.DefaultPool)
 	}
+
+	nextVMs := make(map[int]CompiledVmSpec, len(payload.VMs))
 	for _, vm := range payload.VMs {
 		if vm.Binary == "" && vm.QemuBinary != "" {
 			vm.Binary = vm.QemuBinary
@@ -355,16 +1124,40 @@ func (m *VirtManager) ApplyVirtBundleJSON(rawJSON []byte) error {
 				vm.LibvirtXml = xmlStr
 			}
 		}
-		if err := m.RegisterVMSpec(vm); err != nil {
+		validatedVM, err := validateAndNormalizeVMSpec(vm)
+		if err != nil {
 			return fmt.Errorf("VM %d spec rejected: %w", vm.VMID, err)
 		}
+		nextVMs[validatedVM.VMID] = validatedVM
 	}
+
+	nextCTs := make(map[int]CompiledCtSpec, len(payload.Containers))
 	for _, ct := range payload.Containers {
+		if ct.RootfsPool != "" && !validZfsPoolName(ct.RootfsPool) {
+			return fmt.Errorf("CT %d spec rejected: invalid rootfsPool %q", ct.CTID, ct.RootfsPool)
+		}
+		if ct.RootfsPath != "" && !isAllowedLxcStoragePath(ct.RootfsPath) {
+			return fmt.Errorf("CT %d spec rejected: rootfsPath %q is outside permitted paths", ct.CTID, ct.RootfsPath)
+		}
+		if ct.LxcConfig != "" {
+			if err := validateLxcConfig(ct.LxcConfig); err != nil {
+				return fmt.Errorf("CT %d spec rejected: %w", ct.CTID, err)
+			}
+		}
 		if ct.Hostname == "" && ct.Name != "" {
 			ct.Hostname = ct.Name
 		}
-		m.RegisterCTSpec(ct)
+		nextCTs[ct.CTID] = ct
 	}
+
+	m.mu.Lock()
+	if payload.DefaultPool != "" {
+		m.defaultPool = payload.DefaultPool
+	}
+	m.vmSpecs = nextVMs
+	m.ctSpecs = nextCTs
+	m.savePersistedSpecsLocked()
+	m.mu.Unlock()
 	return nil
 }
 
@@ -373,28 +1166,13 @@ func (m *VirtManager) ApplyVirtBundleJSON(rawJSON []byte) error {
 // dropped spec used to be reported as a successful register, and the VM
 // then booted with a generic diskless fallback spec (A-M26 / C-D1).
 func (m *VirtManager) RegisterVMSpec(spec CompiledVmSpec) error {
-	switch spec.Binary {
-	case "", "qemu-system-x86_64", "/usr/bin/qemu-system-x86_64":
-		spec.Binary = "/usr/bin/qemu-system-x86_64"
-	case "qemu-system-aarch64", "/usr/bin/qemu-system-aarch64":
-		spec.Binary = "/usr/bin/qemu-system-aarch64"
-	default:
-		return fmt.Errorf("unsupported QEMU binary %q", spec.Binary)
-	}
-	if err := validateSafeQemuArgs(spec.Args); err != nil {
+	validated, err := validateAndNormalizeVMSpec(spec)
+	if err != nil {
 		return err
-	}
-	for _, disk := range spec.Disks {
-		if disk.Pool != "" && !validZfsPoolName(disk.Pool) {
-			return fmt.Errorf("invalid ZFS pool name %q for disk %q", disk.Pool, disk.Name)
-		}
-		if disk.Zvol != "" && !validZfsPath(disk.Zvol, true) {
-			return fmt.Errorf("invalid ZFS zvol path %q for disk %q", disk.Zvol, disk.Name)
-		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.vmSpecs[spec.VMID] = spec
+	m.vmSpecs[validated.VMID] = validated
 	m.savePersistedSpecsLocked()
 	return nil
 }
@@ -515,8 +1293,8 @@ func sanitizeCloudInitScalar(s string) string {
 func writeFwCfgFiles(fwCfg map[string]string) error {
 	for rawPath, content := range fwCfg {
 		cleanPath := filepath.Clean(strings.TrimSpace(rawPath))
-		if !strings.HasPrefix(cleanPath, "/run/axonwall/") && !strings.HasPrefix(cleanPath, "/var/lib/axonwall/cloudinit/") {
-			return fmt.Errorf("fw_cfg file path %q is outside permitted directories (/run/axonwall/, /var/lib/axonwall/cloudinit/)", cleanPath)
+		if !isAllowedQemuFwCfgPath(cleanPath) {
+			return fmt.Errorf("fw_cfg file path %q is outside permitted directories (/run/axonwall/{fwcfg,edge,cloudinit}/, /var/lib/axonwall/{cloudinit,edge}/)", cleanPath)
 		}
 		if err := os.MkdirAll(filepath.Dir(cleanPath), 0700); err != nil {
 			return fmt.Errorf("failed to create fw_cfg directory for %s: %w", cleanPath, err)
@@ -533,6 +1311,7 @@ func (m *VirtManager) RegisterCTSpec(spec CompiledCtSpec) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.ctSpecs[spec.CTID] = spec
+	m.savePersistedSpecsLocked()
 }
 
 func isPidRunning(pid int) bool {
@@ -643,13 +1422,34 @@ func SendQMPCommand(socketPath string, command string, args map[string]any) (map
 	return nil, fmt.Errorf("qmp command read exceeded event limit")
 }
 
-// StartVM provisions required ZVOLs, Cloud-Init ISO, and launches QEMU process
+func resolveSafeVirtioFsHostPath(rawHostPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawHostPath)
+	if trimmed == "" || strings.Contains(trimmed, "..") || strings.ContainsRune(trimmed, '\x00') {
+		return "", fmt.Errorf("invalid virtiofs hostPath %q", rawHostPath)
+	}
+	resolved, err := filepath.EvalSymlinks(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("virtiofs hostPath %q cannot be resolved: %w", rawHostPath, err)
+	}
+	if virtMntRoot == "/mnt" {
+		if !underMnt(resolved) {
+			return "", fmt.Errorf("virtiofs hostPath %q (resolved %q) must reside under /mnt", rawHostPath, resolved)
+		}
+	} else if !pathMatchesResolvedPrefix(resolved, virtMntRoot+"/") {
+		return "", fmt.Errorf("virtiofs hostPath %q (resolved %q) must reside under %s", rawHostPath, resolved, virtMntRoot)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("virtiofs hostPath %q is not an existing directory", resolved)
+	}
+	return resolved, nil
+}
 func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 	m.mu.Lock()
 	spec, exists := m.vmSpecs[vmid]
 	m.mu.Unlock()
 
-	pidFile := fmt.Sprintf("/run/axonwall/pids/vm-%d.pid", vmid)
+	pidFile := filepath.Join(virtPidDir, fmt.Sprintf("vm-%d.pid", vmid))
 
 	// A-L22: claim the start before the pid check — and before the
 	// spec check below, so a second StartVM for a VM whose start is
@@ -686,9 +1486,18 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 		return "", fmt.Errorf("VM %d has no registered spec; refusing to boot a generic fallback VM (register a spec first)", vmid)
 	}
 
-	if pid := readPidFile(pidFile); pid > 0 && isPidRunning(pid) {
+	// R5-C-L4: verify the pidfile PID is really QEMU for this VM
+	// (cmdline check, like StopVM) instead of a bare kill(pid, 0) —
+	// a recycled PID made StartVM refuse to boot a VM that was not
+	// running. Fall back to a /proc scan so a QEMU orphaned from its
+	// pidfile is still detected.
+	if pid := readPidFile(pidFile); pid > 0 && isQemuProcessForVM(pid, vmid) {
 		clearStarting()
 		return "", fmt.Errorf("VM %d is already running (PID %d)", vmid, pid)
+	}
+	if scanned := findQemuPidForVM(vmid); scanned > 0 {
+		clearStarting()
+		return "", fmt.Errorf("VM %d is already running (PID %d)", vmid, scanned)
 	}
 
 	upid := m.taskMgr.StartTask("qmstart", strconv.Itoa(vmid), user, func(logger func(format string, args ...any)) error {
@@ -701,7 +1510,7 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 		for idx, disk := range spec.Disks {
 			pool := disk.Pool
 			if pool == "" {
-				pool = m.defaultPool
+				pool = m.getDefaultPool()
 			}
 			if !validZfsPoolName(pool) {
 				return fmt.Errorf("invalid ZFS pool name: %s", pool)
@@ -742,7 +1551,7 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 			if metaYaml == "" {
 				metaYaml = fmt.Sprintf("instance-id: vm-%d\nlocal-hostname: %s\n", vmid, sanitizeCloudInitScalar(spec.Name))
 			}
-			_ = os.WriteFile(filepath.Join(ciDir, "meta-data"), []byte(metaYaml), 0644)
+			_ = os.WriteFile(filepath.Join(ciDir, "meta-data"), []byte(metaYaml), 0600)
 
 			var userYaml string
 			if spec.CloudInit.UserData != "" {
@@ -769,7 +1578,7 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 					userYaml += "\n" + spec.CloudInit.CustomPayload + "\n"
 				}
 			}
-			_ = os.WriteFile(filepath.Join(ciDir, "user-data"), []byte(userYaml), 0644)
+			_ = os.WriteFile(filepath.Join(ciDir, "user-data"), []byte(userYaml), 0600)
 
 			netYaml := spec.CloudInit.NetworkConfig
 			if netYaml == "" {
@@ -781,7 +1590,7 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 					}
 				}
 			}
-			_ = os.WriteFile(filepath.Join(ciDir, "network-config"), []byte(netYaml), 0644)
+			_ = os.WriteFile(filepath.Join(ciDir, "network-config"), []byte(netYaml), 0600)
 
 			isoPath := fmt.Sprintf("/var/lib/axonwall/cloudinit/vm-%d-cidata.iso", vmid)
 			logger("Generating Cloud-Init NoCloud ISO %s...", isoPath)
@@ -793,7 +1602,11 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 					filepath.Join(ciDir, "meta-data"), filepath.Join(ciDir, "user-data"), filepath.Join(ciDir, "network-config"))
 				if outX, errX := cmdXorriso.CombinedOutput(); errX != nil {
 					logger("Warning: ISO generator unavailable (genisoimage/xorriso): %s / %s", string(out), string(outX))
+				} else {
+					_ = os.Chmod(isoPath, 0600)
 				}
+			} else {
+				_ = os.Chmod(isoPath, 0600)
 			}
 		}
 
@@ -820,22 +1633,36 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 			if swtpmBin, lookErr := exec.LookPath("swtpm"); lookErr == nil {
 				tpmStateDir := fmt.Sprintf("/var/lib/axonwall/tpm/vm-%d", vmid)
 				tpmSock := fmt.Sprintf("/run/axonwall/swtpm/vm-%d.sock", vmid)
+				tpmPidFile := fmt.Sprintf("/run/axonwall/swtpm/vm-%d.pid", vmid)
 				_ = os.MkdirAll(tpmStateDir, 0700)
 				_ = os.MkdirAll("/run/axonwall/swtpm", 0755)
 				_ = os.Remove(tpmSock)
-				_ = exec.Command(swtpmBin, "socket", "--tpm2", "--tpmstate", "dir="+tpmStateDir,
-					"--ctrl", "type=unixio,path="+tpmSock, "--daemon").Run()
+				_ = os.Remove(tpmPidFile)
+				if err := exec.Command(swtpmBin, "socket", "--tpm2", "--tpmstate", "dir="+tpmStateDir,
+					"--ctrl", "type=unixio,path="+tpmSock, "--pid", "file="+tpmPidFile, "--daemon").Run(); err != nil {
+					logger("Warning: swtpm failed to start for VM %d: %v", vmid, err)
+				} else if swtpmPid := readPidFile(tpmPidFile); swtpmPid > 0 {
+					m.recordSwtpmPid(vmid, swtpmPid)
+				}
 			}
 		}
+
+		startSucceeded := false
+		defer func() {
+			if !startSucceeded {
+				m.stopVirtiofsForVM(vmid)
+				m.stopSwtpmForVM(vmid)
+			}
+		}()
 
 		// 2e. Spawn virtiofsd helper daemons for ZFS host dataset VirtioFS shares
 		if len(spec.VirtioFsShares) > 0 {
 			if vfsBin, lookErr := exec.LookPath("virtiofsd"); lookErr == nil {
 				_ = os.MkdirAll("/run/axonwall/virtiofs", 0755)
 				for _, sh := range spec.VirtioFsShares {
-					cleanHost := filepath.Clean(strings.TrimSpace(sh.HostPath))
-					if !underMnt(cleanHost) {
-						return fmt.Errorf("virtiofs hostPath %q must reside under /mnt", cleanHost)
+					resolvedHost, hostErr := resolveSafeVirtioFsHostPath(sh.HostPath)
+					if hostErr != nil {
+						return hostErr
 					}
 					safeTag := strings.Map(func(r rune) rune {
 						if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
@@ -845,14 +1672,23 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 					}, sh.Tag)
 					vfsSock := fmt.Sprintf("/run/axonwall/virtiofs/vm-%d-%s.sock", vmid, safeTag)
 					_ = os.Remove(vfsSock)
-					vfsCmd := exec.Command(vfsBin, "--socket-path="+vfsSock, "--shared-dir="+cleanHost, "--sandbox=namespace")
-					_ = vfsCmd.Start()
+					vfsArgs := []string{"--socket-path=" + vfsSock, "--shared-dir=" + resolvedHost, "--sandbox=namespace"}
+					if sh.ReadOnly {
+						vfsArgs = append(vfsArgs, "--readonly")
+					}
+					vfsCmd := exec.Command(vfsBin, vfsArgs...)
+					if startErr := vfsCmd.Start(); startErr == nil {
+						if vfsCmd.Process != nil {
+							m.recordVirtiofsPid(vmid, vfsCmd.Process.Pid)
+						}
+						go func(c *exec.Cmd) { _ = c.Wait() }(vfsCmd)
+					}
 				}
 			}
 		}
 
 		// 3. Clear stale sockets
-		_ = os.Remove(fmt.Sprintf("/run/axonwall/qmp/vm-%d.sock", vmid))
+		_ = os.Remove(filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid)))
 		_ = os.Remove(fmt.Sprintf("/run/axonwall/vnc/vm-%d.sock", vmid))
 		_ = os.Remove(fmt.Sprintf("/run/axonwall/serial/vm-%d.sock", vmid))
 		_ = os.Remove(pidFile)
@@ -868,7 +1704,7 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 			return fmt.Errorf("disallowed QEMU binary: %s", binary)
 		}
 
-		if err := validateSafeQemuArgs(spec.Args); err != nil {
+		if err := validateSafeQemuArgsForVM(spec.Args, vmid); err != nil {
 			return err
 		}
 		qemuArgs := ensurePidFileArg(ensureDaemonizeArg(spec.Args), pidFile)
@@ -909,7 +1745,7 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 		}
 
 		// Wait briefly and verify QMP socket
-		qmpSock := fmt.Sprintf("/run/axonwall/qmp/vm-%d.sock", vmid)
+		qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 		// A-M25: a missing QMP socket means QEMU died after
 		// daemonizing (the parent exits 0 once the child forks), so
 		// this must fail the start task instead of warning and
@@ -918,6 +1754,7 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 			logger("VM %d failed to start: %v", vmid, err)
 			return err
 		}
+		startSucceeded = true
 		logger("VM %d launched successfully. QMP & VNC sockets online.", vmid)
 		m.mu.Lock()
 		m.vmStartTimes[vmid] = time.Now().Unix()
@@ -928,21 +1765,58 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 	return upid, nil
 }
 
-// StopVM initiates graceful shutdown via QMP or immediate termination
+// StopVM initiates graceful shutdown via QMP or immediate termination.
+// R5-C-M4: the stop is verified before it is reported. The pidfile PID
+// is signalled only when its cmdline proves it is QEMU for this VM;
+// when the pidfile is missing, stale, or recycled, a /proc scan
+// locates the QEMU process instead. After signalling, StopVM re-checks
+// that no QEMU for the VM remains — and only then deletes the
+// pidfile/socket and returns success. If the QEMU cannot be verified
+// dead, the task returns an error and the pidfile is left in place, so
+// StartVM cannot double-boot the same VMID on the same ZVOL.
 func (m *VirtManager) StopVM(vmid int, force bool, user string) (string, error) {
-	qmpSock := fmt.Sprintf("/run/axonwall/qmp/vm-%d.sock", vmid)
-	pidFile := fmt.Sprintf("/run/axonwall/pids/vm-%d.pid", vmid)
+	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
+	pidFile := filepath.Join(virtPidDir, fmt.Sprintf("vm-%d.pid", vmid))
 	pid := readPidFile(pidFile)
 
 	upid := m.taskMgr.StartTask("qmstop", strconv.Itoa(vmid), user, func(logger func(format string, args ...any)) error {
-		if force {
-			logger("Force terminating VM %d (PID %d)...", vmid, pid)
-			_, _ = SendQMPCommand(qmpSock, "quit", nil)
+		// Resolve the process to signal: the verified pidfile PID,
+		// else a QEMU for this VM found by a /proc scan.
+		targetPid := 0
+		if pid > 0 && isQemuProcessForVM(pid, vmid) {
+			targetPid = pid
+		} else {
 			if pid > 0 {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+				logger("Warning: PID %d in %s does not match QEMU cmdline for VM %d; refusing to signal recycled PID.", pid, pidFile, vmid)
 			}
+			if scanned := findQemuPidForVM(vmid); scanned > 0 {
+				targetPid = scanned
+				logger("Found QEMU for VM %d via /proc scan (PID %d); pidfile is missing or stale.", vmid, scanned)
+			}
+		}
+		cleanup := func() {
+			m.stopVirtiofsForVM(vmid)
+			m.stopSwtpmForVM(vmid)
 			_ = os.Remove(pidFile)
 			_ = os.Remove(qmpSock)
+		}
+		verifyStopped := func() error {
+			if err := waitForQemuGone(vmid, targetPid, 5*time.Second); err != nil {
+				logger("Stop verification failed for VM %d: %v. Leaving pidfile %s in place so the VM cannot be double-booted.", vmid, err, pidFile)
+				return err
+			}
+			return nil
+		}
+		if force {
+			logger("Force terminating VM %d (PID %d)...", vmid, targetPid)
+			_, _ = SendQMPCommand(qmpSock, "quit", nil)
+			if targetPid > 0 {
+				_ = syscall.Kill(targetPid, syscall.SIGKILL)
+			}
+			if err := verifyStopped(); err != nil {
+				return err
+			}
+			cleanup()
 			logger("VM %d force killed.", vmid)
 			return nil
 		}
@@ -950,29 +1824,37 @@ func (m *VirtManager) StopVM(vmid int, force bool, user string) (string, error) 
 		logger("Sending ACPI powerdown to VM %d...", vmid)
 		if _, err := SendQMPCommand(qmpSock, "system_powerdown", nil); err != nil {
 			logger("QMP powerdown failed: %v. Falling back to SIGTERM...", err)
-			if pid > 0 {
-				_ = syscall.Kill(pid, syscall.SIGTERM)
+			if targetPid > 0 {
+				_ = syscall.Kill(targetPid, syscall.SIGTERM)
 			}
 		}
 
-		// Wait up to 10 seconds for clean exit
+		// Wait up to 10 seconds for clean exit (whether the QEMU was
+		// located via the pidfile or the /proc scan).
 		for i := 0; i < 20; i++ {
 			time.Sleep(500 * time.Millisecond)
-			if pid > 0 && !isPidRunning(pid) {
+			if !qemuStillRunning(vmid, targetPid) {
 				logger("VM %d shut down cleanly.", vmid)
-				_ = os.Remove(pidFile)
-				_ = os.Remove(qmpSock)
+				cleanup()
 				return nil
 			}
 		}
 
+		// Still running: re-resolve the process (the pidfile PID may
+		// have been recycled, or the QEMU may only be findable by
+		// scan now) and force-quit it.
+		if targetPid <= 0 || !isQemuProcessForVM(targetPid, vmid) {
+			targetPid = findQemuPidForVM(vmid)
+		}
 		logger("VM %d still running after 10s. Issuing force quit...", vmid)
 		_, _ = SendQMPCommand(qmpSock, "quit", nil)
-		if pid > 0 {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+		if targetPid > 0 && isQemuProcessForVM(targetPid, vmid) {
+			_ = syscall.Kill(targetPid, syscall.SIGKILL)
 		}
-		_ = os.Remove(pidFile)
-		_ = os.Remove(qmpSock)
+		if err := verifyStopped(); err != nil {
+			return err
+		}
+		cleanup()
 		logger("VM %d stopped.", vmid)
 		return nil
 	})
@@ -982,21 +1864,21 @@ func (m *VirtManager) StopVM(vmid int, force bool, user string) (string, error) 
 
 // ResetVM issues hardware reset via QMP
 func (m *VirtManager) ResetVM(vmid int) error {
-	qmpSock := fmt.Sprintf("/run/axonwall/qmp/vm-%d.sock", vmid)
+	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	_, err := SendQMPCommand(qmpSock, "system_reset", nil)
 	return err
 }
 
 // PauseVM suspends VM execution via QMP
 func (m *VirtManager) PauseVM(vmid int) error {
-	qmpSock := fmt.Sprintf("/run/axonwall/qmp/vm-%d.sock", vmid)
+	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	_, err := SendQMPCommand(qmpSock, "stop", nil)
 	return err
 }
 
 // ResumeVM resumes suspended VM execution via QMP
 func (m *VirtManager) ResumeVM(vmid int) error {
-	qmpSock := fmt.Sprintf("/run/axonwall/qmp/vm-%d.sock", vmid)
+	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	_, err := SendQMPCommand(qmpSock, "cont", nil)
 	return err
 }
@@ -1009,9 +1891,24 @@ func (m *VirtManager) ListVMs() []VMStatus {
 	var result []VMStatus
 
 	for vmid, spec := range m.vmSpecs {
-		pidFile := fmt.Sprintf("/run/axonwall/pids/vm-%d.pid", vmid)
+		pidFile := filepath.Join(virtPidDir, fmt.Sprintf("vm-%d.pid", vmid))
 		pid := readPidFile(pidFile)
-		running := pid > 0 && isPidRunning(pid)
+		// R5-C-L4: verify the pidfile PID is really QEMU for this
+		// VM instead of a bare kill(pid, 0) — a recycled PID made
+		// ListVMs report a stopped VM as "running". Fall back to a
+		// /proc scan so a QEMU orphaned from its pidfile still
+		// shows as running, under its real PID.
+		runningPid := 0
+		if pid > 0 && isQemuProcessForVM(pid, vmid) {
+			runningPid = pid
+		} else if scanned := findQemuPidForVM(vmid); scanned > 0 {
+			runningPid = scanned
+		}
+		running := runningPid > 0
+		displayPid := pid
+		if running {
+			displayPid = runningPid
+		}
 
 		status := "stopped"
 		uptime := int64(0)
@@ -1022,10 +1919,10 @@ func (m *VirtManager) ListVMs() []VMStatus {
 			}
 		}
 
-		qmpSock := fmt.Sprintf("/run/axonwall/qmp/vm-%d.sock", vmid)
+		qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 		vncSock := fmt.Sprintf("/run/axonwall/vnc/vm-%d.sock", vmid)
 		serialSock := fmt.Sprintf("/run/axonwall/serial/vm-%d.sock", vmid)
-		qgaSock := fmt.Sprintf("/run/axonwall/qga/vm-%d.sock", vmid)
+		qgaSock := filepath.Join(virtQgaSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 
 		agentRunning := false
 		if _, err := os.Stat(qgaSock); err == nil {
@@ -1036,7 +1933,7 @@ func (m *VirtManager) ListVMs() []VMStatus {
 			VMID:          vmid,
 			Name:          spec.Name,
 			Status:        status,
-			PID:           pid,
+			PID:           displayPid,
 			Cores:         spec.Cores,
 			MemoryMb:      spec.MemoryMb,
 			UptimeSeconds: uptime,
@@ -1073,6 +1970,9 @@ func (m *VirtManager) StartContainer(ctid int, user string) (string, error) {
 				}
 			}
 			if spec.LxcConfig != "" {
+				if err := validateLxcConfig(spec.LxcConfig); err != nil {
+					return err
+				}
 				ctDir := fmt.Sprintf("/var/lib/lxc/%d", ctid)
 				_ = os.MkdirAll(ctDir, 0750)
 				_ = os.WriteFile(filepath.Join(ctDir, "config"), []byte(spec.LxcConfig), 0640)
@@ -1157,7 +2057,7 @@ func (m *VirtManager) ListContainers() []ContainerStatus {
 // ListISOs lists available ISO images in pools
 func (m *VirtManager) ListISOs(pool string) []ISOInfo {
 	if pool == "" {
-		pool = m.defaultPool
+		pool = m.getDefaultPool()
 	}
 	if !validZfsPoolName(pool) {
 		return []ISOInfo{}
@@ -1207,7 +2107,7 @@ func (m *VirtManager) ListISOs(pool string) []ISOInfo {
 // DeleteISO safely deletes an ISO or disk image from the specified storage pool.
 func (m *VirtManager) DeleteISO(pool, filename string) error {
 	if pool == "" {
-		pool = m.defaultPool
+		pool = m.getDefaultPool()
 	}
 	if !validZfsPoolName(pool) {
 		return fmt.Errorf("invalid ZFS pool name: %s", pool)
@@ -1228,7 +2128,7 @@ func (m *VirtManager) DeleteISO(pool, filename string) error {
 // DownloadISO streams an ISO from a URL into the storage pool
 func (m *VirtManager) DownloadISO(rawURL, filename, pool, expectedSha256, user string) (string, error) {
 	if pool == "" {
-		pool = m.defaultPool
+		pool = m.getDefaultPool()
 	}
 	if !validZfsPoolName(pool) {
 		return "", fmt.Errorf("invalid ZFS pool name: %s", pool)
@@ -1290,6 +2190,7 @@ func (m *VirtManager) DownloadISO(rawURL, filename, pool, expectedSha256, user s
 				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), p))
 			},
 		}
+		defer transport.CloseIdleConnections()
 		client := &http.Client{
 			Timeout:   30 * time.Minute,
 			Transport: transport,
@@ -1336,7 +2237,13 @@ func (m *VirtManager) DownloadISO(rawURL, filename, pool, expectedSha256, user s
 			logger("File creation error: %v", err)
 			return err
 		}
-		defer outFile.Close()
+		downloadOK := false
+		defer func() {
+			_ = outFile.Close()
+			if !downloadOK {
+				_ = os.Remove(tmpPath)
+			}
+		}()
 
 		hasher := sha256.New()
 		writer := io.MultiWriter(outFile, hasher)
@@ -1379,21 +2286,20 @@ func (m *VirtManager) DownloadISO(rawURL, filename, pool, expectedSha256, user s
 		logger("Download complete. SHA256: %s", calculatedSha)
 
 		if expectedSha256 != "" && !strings.EqualFold(calculatedSha, expectedSha256) {
-			_ = os.Remove(destPath + ".tmp")
 			logger("SHA256 verification failed! Expected %s, got %s", expectedSha256, calculatedSha)
 			return fmt.Errorf("sha256 mismatch")
 		}
 
 		if fi, lerr := os.Lstat(destPath); lerr == nil {
 			if (fi.Mode() & os.ModeSymlink) != 0 {
-				_ = os.Remove(destPath + ".tmp")
 				return fmt.Errorf("refusing symlink destination path: %s", destPath)
 			}
 		}
 
-		if err := os.Rename(destPath+".tmp", destPath); err != nil {
+		if err := os.Rename(tmpPath, destPath); err != nil {
 			return err
 		}
+		downloadOK = true
 		logger("ISO saved to %s", destPath)
 		return nil
 	})
@@ -1404,7 +2310,7 @@ func (m *VirtManager) DownloadISO(rawURL, filename, pool, expectedSha256, user s
 // RunBackup creates a snapshot and exports a deduplicated compressed archive
 func (m *VirtManager) RunBackup(targetType string, targetID int, pool string, destType string, user string) (string, error) {
 	if pool == "" {
-		pool = m.defaultPool
+		pool = m.getDefaultPool()
 	}
 	if !validZfsPoolName(pool) {
 		return "", fmt.Errorf("invalid ZFS pool name: %s", pool)
@@ -1422,7 +2328,7 @@ func (m *VirtManager) RunBackup(targetType string, targetID int, pool string, de
 	upid := m.taskMgr.StartTask("vzdump", fmt.Sprintf("%s-%d", targetType, targetID), user, func(logger func(format string, args ...any)) error {
 		logger("Initiating backup of %s %d to %s...", targetType, targetID, destType)
 
-		backupDir := fmt.Sprintf("/mnt/%s/backups", pool)
+		backupDir := filepath.Join(virtMntRoot, pool, "backups")
 		_ = os.MkdirAll(backupDir, 0700)
 		_ = os.Chmod(backupDir, 0700)
 
@@ -1514,12 +2420,12 @@ func backupDataset(dataset, snapName, archivePath string, logger func(format str
 // ListBackups scans for existing backup archives in pools
 func (m *VirtManager) ListBackups(pool string) []BackupRecord {
 	if pool == "" {
-		pool = m.defaultPool
+		pool = m.getDefaultPool()
 	}
 	if !validZfsPoolName(pool) {
 		return []BackupRecord{}
 	}
-	backupDir := fmt.Sprintf("/mnt/%s/backups", pool)
+	backupDir := filepath.Join(virtMntRoot, pool, "backups")
 	entries, err := os.ReadDir(backupDir)
 	if err != nil {
 		return []BackupRecord{}
@@ -1563,9 +2469,38 @@ func (m *VirtManager) ListBackups(pool string) []BackupRecord {
 	return result
 }
 
+// QgaGuestError is a QEMU Guest Agent reply that carries an "error"
+// member: the agent is reachable but refused the command (unsupported,
+// disabled, agent too old). It is distinct from a transport failure
+// (socket missing, read timeout), where the agent may simply not be
+// running — callers such as CreateWorkloadSnapshot treat the two
+// differently, because a refused fsfreeze means the snapshot would
+// run unquiesced while the operator believes it is frozen.
+type QgaGuestError struct {
+	Class string
+	Desc  string
+}
+
+func (e *QgaGuestError) Error() string {
+	if e.Class != "" && e.Desc != "" {
+		return fmt.Sprintf("qga guest error (%s): %s", e.Class, e.Desc)
+	}
+	if e.Desc != "" {
+		return fmt.Sprintf("qga guest error: %s", e.Desc)
+	}
+	return "qga guest error"
+}
+
+// IsQgaGuestError reports whether err is (or wraps) a QGA guest
+// rejection, as opposed to a transport failure.
+func IsQgaGuestError(err error) bool {
+	var ge *QgaGuestError
+	return errors.As(err, &ge)
+}
+
 // SendQGACommand executes a QEMU Guest Agent JSON-RPC command over /run/axonwall/qga/vm-<vmid>.sock.
 func SendQGACommand(vmid int, command string, args map[string]any) (map[string]any, error) {
-	sockPath := fmt.Sprintf("/run/axonwall/qga/vm-%d.sock", vmid)
+	sockPath := filepath.Join(virtQgaSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("qga socket connect failed for VM %d: %w", vmid, err)
@@ -1591,6 +2526,23 @@ func SendQGACommand(vmid int, command string, args map[string]any) (map[string]a
 	if err := json.Unmarshal([]byte(line), &resp); err != nil {
 		return nil, fmt.Errorf("invalid qga JSON response: %w", err)
 	}
+	// A-M1 (round 3): the "error" member used to be ignored, so a
+	// guest rejection (fsfreeze unsupported, command disabled) came
+	// back as (resp, nil) and QgaFsFreeze "succeeded" while the guest
+	// never froze. Surface the rejection as an error.
+	if rawErr, ok := resp["error"]; ok && rawErr != nil {
+		ge := &QgaGuestError{}
+		if errMap, ok := rawErr.(map[string]any); ok {
+			ge.Class, _ = errMap["class"].(string)
+			ge.Desc, _ = errMap["desc"].(string)
+			if ge.Desc == "" {
+				ge.Desc, _ = errMap["message"].(string)
+			}
+		} else {
+			ge.Desc = fmt.Sprintf("%v", rawErr)
+		}
+		return nil, ge
+	}
 	return resp, nil
 }
 
@@ -1602,7 +2554,12 @@ func (m *VirtManager) QueryQgaInterfaces(vmid int) ([]QgaInterfaceInfo, error) {
 	}
 	rawRet, ok := resp["return"].([]any)
 	if !ok {
-		return []QgaInterfaceInfo{}, nil
+		// A-M1 (round 3): a reply with no "return" member and no
+		// "error" member (SendQGACommand now rejects error replies
+		// above) is not an empty interface list — it is a malformed
+		// reply. Returning ([], nil) used to make the API report
+		// available:true with zero interfaces for an erroring agent.
+		return nil, fmt.Errorf("qga guest-network-get-interfaces reply has no return value: %v", resp)
 	}
 	var out []QgaInterfaceInfo
 	for _, item := range rawRet {
@@ -1663,7 +2620,17 @@ func (m *VirtManager) CreateWorkloadSnapshot(targetType string, targetID int, la
 
 	froze := false
 	if targetType == "vm" {
-		if m.QgaFsFreeze(targetID) == nil {
+		// A-M1 (round 3): a guest that REJECTS the freeze must fail
+		// the snapshot — snapshotting a live filesystem while
+		// believing it quiesced voids the consistency guarantee.
+		// A transport failure (no agent socket) keeps the old
+		// behaviour: proceed unfrozen, since many guests run
+		// without an agent at all.
+		if err := m.QgaFsFreeze(targetID); err != nil {
+			if IsQgaGuestError(err) {
+				return nil, fmt.Errorf("guest refused fsfreeze, refusing to snapshot unquiesced VM %d: %w", targetID, err)
+			}
+		} else {
 			froze = true
 		}
 	}
@@ -1673,12 +2640,26 @@ func (m *VirtManager) CreateWorkloadSnapshot(targetType string, targetID int, la
 		}
 	}()
 
-	datasets := m.backupDatasetsForTarget(targetType, targetID, m.defaultPool)
+	datasets := m.backupDatasetsForTarget(targetType, targetID, m.getDefaultPool())
 	var created []string
 	for _, ds := range datasets {
 		snapFull := fmt.Sprintf("%s@%s", ds, cleanLabel)
 		if out, err := exec.Command("zfs", "snapshot", snapFull).CombinedOutput(); err != nil {
-			return created, fmt.Errorf("zfs snapshot %s failed: %s (%w)", snapFull, strings.TrimSpace(string(out)), err)
+			// A-M3 (round 3): a half-created snapshot set poisons a
+			// later rollback of the same label (disk-0 rewound,
+			// disk-1 not). Destroy what was already created so the
+			// label either exists on every disk or on none; the
+			// original failure is still the reported error.
+			cleanupErrs := make([]string, 0)
+			for _, done := range created {
+				if out, dErr := exec.Command("zfs", "destroy", done).CombinedOutput(); dErr != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Sprintf("failed to destroy partial snapshot %s: %s (%v)", done, strings.TrimSpace(string(out)), dErr))
+				}
+			}
+			if len(cleanupErrs) > 0 {
+				return created, fmt.Errorf("zfs snapshot %s failed: %s (%w); partial-snapshot cleanup also failed, leftovers remain: %s", snapFull, strings.TrimSpace(string(out)), err, strings.Join(cleanupErrs, "; "))
+			}
+			return nil, fmt.Errorf("zfs snapshot %s failed: %s (%w)", snapFull, strings.TrimSpace(string(out)), err)
 		}
 		created = append(created, snapFull)
 	}
@@ -1697,7 +2678,7 @@ func (m *VirtManager) RollbackWorkloadSnapshot(targetType string, targetID int, 
 	if _, err := exec.LookPath("zfs"); err != nil {
 		return fmt.Errorf("zfs is not installed on this system")
 	}
-	datasets := m.backupDatasetsForTarget(targetType, targetID, m.defaultPool)
+	datasets := m.backupDatasetsForTarget(targetType, targetID, m.getDefaultPool())
 	for _, ds := range datasets {
 		snapFull := fmt.Sprintf("%s@%s", ds, cleanLabel)
 		if out, err := exec.Command("zfs", "rollback", "-r", snapFull).CombinedOutput(); err != nil {
@@ -1712,7 +2693,7 @@ func (m *VirtManager) ListWorkloadSnapshots(targetType string, targetID int) []Z
 	if m.nasMgr == nil {
 		return []ZfsSnapshotInfo{}
 	}
-	datasets := m.backupDatasetsForTarget(targetType, targetID, m.defaultPool)
+	datasets := m.backupDatasetsForTarget(targetType, targetID, m.getDefaultPool())
 	dsSet := make(map[string]bool, len(datasets))
 	for _, d := range datasets {
 		dsSet[d] = true
@@ -1726,6 +2707,185 @@ func (m *VirtManager) ListWorkloadSnapshots(targetType string, targetID int) []Z
 	}
 	return filtered
 }
+
+func (m *VirtManager) recordVirtiofsPid(vmid, pid int) {
+	if pid <= 0 {
+		return
+	}
+	m.virtiofsMu.Lock()
+	m.virtiofsPids[vmid] = append(m.virtiofsPids[vmid], pid)
+	m.virtiofsMu.Unlock()
+}
+
+func (m *VirtManager) stopVirtiofsForVM(vmid int) {
+	m.virtiofsMu.Lock()
+	pids := append([]int(nil), m.virtiofsPids[vmid]...)
+	delete(m.virtiofsPids, vmid)
+	m.virtiofsMu.Unlock()
+	for _, pid := range pids {
+		if pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+		}
+	}
+}
+
+func readProcCmdline(pid int) ([]string, bool) {
+	if pid <= 0 {
+		return nil, false
+	}
+	data, err := os.ReadFile(filepath.Join(procRootDir, strconv.Itoa(pid), "cmdline"))
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	rawArgs := strings.Split(string(data), "\x00")
+	args := make([]string, 0, len(rawArgs))
+	for _, a := range rawArgs {
+		if a != "" {
+			args = append(args, a)
+		}
+	}
+	if len(args) == 0 {
+		return nil, false
+	}
+	return args, true
+}
+
+func hasVmProcessMarker(args []string, vmid int) bool {
+	exact := fmt.Sprintf("vm-%d", vmid)
+	withDot := fmt.Sprintf("vm-%d.", vmid)
+	for _, arg := range args {
+		if arg == exact || strings.Contains(arg, "/"+exact+".") || strings.HasPrefix(arg, withDot) {
+			return true
+		}
+		for _, part := range strings.Split(arg, ",") {
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				v := part[eq+1:]
+				if v == exact || strings.Contains(v, "/"+exact+".") || strings.HasPrefix(v, withDot) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isQemuProcessForVM(pid, vmid int) bool {
+	args, ok := readProcCmdline(pid)
+	if !ok {
+		return false
+	}
+	isQemu := false
+	for _, a := range args {
+		if strings.Contains(filepath.Base(a), "qemu-system-") {
+			isQemu = true
+			break
+		}
+	}
+	return isQemu && hasVmProcessMarker(args, vmid)
+}
+
+// findQemuPidForVM scans /proc for a QEMU process belonging to the VM
+// (R5-C-M4): the fallback when the pidfile is missing, stale, or holds
+// a recycled non-QEMU PID, so a stop never concludes "no QEMU" from
+// the pidfile alone. Returns 0 when no such process exists.
+func findQemuPidForVM(vmid int) int {
+	entries, err := os.ReadDir(procRootDir)
+	if err != nil {
+		return 0
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if isQemuProcessForVM(pid, vmid) {
+			return pid
+		}
+	}
+	return 0
+}
+
+// qemuStillRunning reports whether any QEMU process for the VM is
+// alive — the pidfile PID when it is a verified QEMU for the VM, or
+// any QEMU for the VM found by a /proc scan (R5-C-M4).
+func qemuStillRunning(vmid, pid int) bool {
+	if pid > 0 && isQemuProcessForVM(pid, vmid) {
+		return true
+	}
+	return findQemuPidForVM(vmid) > 0
+}
+
+// waitForQemuGone polls until no QEMU process for the VM remains (or
+// the timeout expires). A D-state/unkillable QEMU still shows its
+// cmdline in /proc, so this is the post-stop re-check: it must pass
+// before StopVM deletes the pidfile/socket and reports success.
+func waitForQemuGone(vmid, pid int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !qemuStillRunning(vmid, pid) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			still := pid
+			if still <= 0 || !isQemuProcessForVM(still, vmid) {
+				still = findQemuPidForVM(vmid)
+			}
+			return fmt.Errorf("QEMU for VM %d still running (PID %d) after stop; refusing to report success", vmid, still)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func isSwtpmProcessForVM(pid, vmid int) bool {
+	args, ok := readProcCmdline(pid)
+	if !ok {
+		return false
+	}
+	isSwtpm := false
+	for _, a := range args {
+		if filepath.Base(a) == "swtpm" || strings.Contains(a, "swtpm") {
+			isSwtpm = true
+			break
+		}
+	}
+	return isSwtpm && hasVmProcessMarker(args, vmid)
+}
+
+func (m *VirtManager) recordSwtpmPid(vmid, pid int) {
+	if pid <= 0 {
+		return
+	}
+	m.swtpmMu.Lock()
+	if m.swtpmPids == nil {
+		m.swtpmPids = make(map[int]int)
+	}
+	m.swtpmPids[vmid] = pid
+	m.swtpmMu.Unlock()
+}
+
+func (m *VirtManager) stopSwtpmForVM(vmid int) {
+	m.swtpmMu.Lock()
+	pid := m.swtpmPids[vmid]
+	delete(m.swtpmPids, vmid)
+	m.swtpmMu.Unlock()
+	pidFile := fmt.Sprintf("/run/axonwall/swtpm/vm-%d.pid", vmid)
+	if pid <= 0 {
+		pid = readPidFile(pidFile)
+	}
+	if pid > 0 && isSwtpmProcessForVM(pid, vmid) {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+	}
+	_ = os.Remove(pidFile)
+}
+
+func deterministicCloneMac(vmid, nicIdx int) string {
+	return fmt.Sprintf("52:54:00:%02x:%02x:%02x", (vmid>>8)&0xff, vmid&0xff, nicIdx&0xff)
+}
+
+var qemuMacParamRe = regexp.MustCompile(`(?i)\bmac=([0-9a-f]{2}:){5}[0-9a-f]{2}`)
 
 // CloneVM creates either an instant Zero-Copy ZFS Linked Clone (`zfs clone`) or an independent
 // Full Clone (`zfs send | zfs receive`) from a registered VM or Template.
@@ -1751,8 +2911,16 @@ func (m *VirtManager) CloneVM(sourceVMID, newVMID int, newName string, linked bo
 	}
 
 	clonedDisks := make([]VmDisk, 0, len(srcSpec.Disks))
-	_, hasZfs := exec.LookPath("zfs")
-	stamp := time.Now().UTC().Format("20060102150405")
+	if _, err := exec.LookPath("zfs"); err != nil {
+		// A-M2 (round 3): without zfs no disk can be copied at all.
+		// The old code silently skipped every disk and still
+		// registered the "clone", which then booted with fresh
+		// empty disks provisioned by StartVM.
+		return CompiledVmSpec{}, fmt.Errorf("cannot clone VM %d: zfs is not installed on this system (%v)", sourceVMID, err)
+	}
+	// Nanosecond stamp: the old second-resolution stamp collided
+	// when two clones of one source ran in the same second.
+	stamp := time.Now().UTC().Format("20060102150405.000000000")
 
 	for idx, d := range srcSpec.Disks {
 		pool := d.Pool
@@ -1764,7 +2932,24 @@ func (m *VirtManager) CloneVM(sourceVMID, newVMID int, newName string, linked bo
 			srcZvol = fmt.Sprintf("%s/vms/vm-%d-disk-%d", pool, sourceVMID, idx)
 		}
 		dstZvol := fmt.Sprintf("%s/vms/vm-%d-disk-%d", pool, newVMID, idx)
-		if hasZfs == nil && exec.Command("zfs", "list", "-H", srcZvol).Run() == nil {
+		// Main's path validation (fc576368) is kept first; the
+		// existence check below is A-M2 (round 3). Main's
+		// `hasZfs == nil` guard cannot be kept as written: the
+		// branch's early return removed the `hasZfs` declaration
+		// (zfs absence already fails the clone above), so the
+		// guard's only remaining purpose — skip when the zvol is
+		// missing — is exactly what A-M2 turns into an error.
+		if !validZfsPath(srcZvol, true) {
+			return CompiledVmSpec{}, fmt.Errorf("invalid source ZFS zvol path %q", srcZvol)
+		}
+		if err := exec.Command("zfs", "list", "-H", srcZvol).Run(); err != nil {
+			// A-M2 (round 3): a missing source zvol (pool not
+			// imported, disk never provisioned) used to be skipped
+			// silently while the clone still registered a disk
+			// pointing at the never-created destination.
+			return CompiledVmSpec{}, fmt.Errorf("cannot clone VM %d: source disk %s not found (%v)", sourceVMID, srcZvol, err)
+		}
+		{
 			snap := fmt.Sprintf("%s@clone-%d-%s", srcZvol, newVMID, stamp)
 			if out, err := exec.Command("zfs", "snapshot", snap).CombinedOutput(); err != nil {
 				return CompiledVmSpec{}, fmt.Errorf("snapshot for clone failed: %s (%w)", strings.TrimSpace(string(out)), err)
@@ -1788,16 +2973,46 @@ func (m *VirtManager) CloneVM(sourceVMID, newVMID int, newName string, linked bo
 		})
 	}
 
-	// Rewrite VMID-specific paths in QEMU args
-	oldPrefix := fmt.Sprintf("vm-%d", sourceVMID)
-	newPrefix := fmt.Sprintf("vm-%d", newVMID)
-	oldTapPrefix := fmt.Sprintf("tap%di", sourceVMID)
-	newTapPrefix := fmt.Sprintf("tap%di", newVMID)
+	// Rewrite VMID-specific paths and tap/MAC identifiers in QEMU args without prefix collisions (e.g., vm-100 vs vm-1000)
+	reVmToken := regexp.MustCompile(fmt.Sprintf(`vm-%d(\b|[^0-9])`, sourceVMID))
+	reTapToken := regexp.MustCompile(fmt.Sprintf(`tap%di([0-9]+)\b`, sourceVMID))
 	newArgs := make([]string, len(srcSpec.Args))
+	macIdx := 0
 	for i, a := range srcSpec.Args {
-		replaced := strings.ReplaceAll(a, oldPrefix, newPrefix)
-		replaced = strings.ReplaceAll(replaced, oldTapPrefix, newTapPrefix)
+		replaced := reVmToken.ReplaceAllString(a, fmt.Sprintf("vm-%d${1}", newVMID))
+		replaced = reTapToken.ReplaceAllString(replaced, fmt.Sprintf("tap%di${1}", newVMID))
+		replaced = qemuMacParamRe.ReplaceAllStringFunc(replaced, func(_ string) string {
+			mac := deterministicCloneMac(newVMID, macIdx)
+			macIdx++
+			return "mac=" + mac
+		})
 		newArgs[i] = replaced
+	}
+
+	clonedBridges := make(map[string]string, len(srcSpec.Bridges))
+	for tapKey, brName := range srcSpec.Bridges {
+		newKey := reTapToken.ReplaceAllString(tapKey, fmt.Sprintf("tap%di${1}", newVMID))
+		clonedBridges[newKey] = brName
+	}
+	clonedVlanTags := make(map[string]int, len(srcSpec.VlanTags))
+	for tapKey, vid := range srcSpec.VlanTags {
+		newKey := reTapToken.ReplaceAllString(tapKey, fmt.Sprintf("tap%di${1}", newVMID))
+		clonedVlanTags[newKey] = vid
+	}
+	clonedFwCfg := make(map[string]string, len(srcSpec.FwCfg))
+	for k, v := range srcSpec.FwCfg {
+		clonedFwCfg[reVmToken.ReplaceAllString(k, fmt.Sprintf("vm-%d${1}", newVMID))] = v
+	}
+	var clonedNics []CompiledVmNicSpec
+	if len(srcSpec.Nics) > 0 {
+		clonedNics = make([]CompiledVmNicSpec, len(srcSpec.Nics))
+		for idx, nic := range srcSpec.Nics {
+			nicCopy := nic
+			if nicCopy.TapName != "" {
+				nicCopy.TapName = reTapToken.ReplaceAllString(nicCopy.TapName, fmt.Sprintf("tap%di${1}", newVMID))
+			}
+			clonedNics[idx] = nicCopy
+		}
 	}
 
 	clonedSpec := srcSpec
@@ -1806,6 +3021,10 @@ func (m *VirtManager) CloneVM(sourceVMID, newVMID int, newName string, linked bo
 	clonedSpec.IsTemplate = false
 	clonedSpec.Args = newArgs
 	clonedSpec.Disks = clonedDisks
+	clonedSpec.Bridges = clonedBridges
+	clonedSpec.VlanTags = clonedVlanTags
+	clonedSpec.FwCfg = clonedFwCfg
+	clonedSpec.Nics = clonedNics
 
 	if err := m.RegisterVMSpec(clonedSpec); err != nil {
 		return CompiledVmSpec{}, err
@@ -1815,8 +3034,11 @@ func (m *VirtManager) CloneVM(sourceVMID, newVMID int, newName string, linked bo
 
 // RestoreBackup streams a compressed `.vma.zst` ZFS archive back into the target VM or LXC dataset.
 func (m *VirtManager) RestoreBackup(archiveName string, targetType string, targetID int, pool string, user string) (string, error) {
+	if targetID <= 0 {
+		return "", fmt.Errorf("invalid targetID %d: must be positive", targetID)
+	}
 	if pool == "" {
-		pool = m.defaultPool
+		pool = m.getDefaultPool()
 	}
 	if !validZfsPoolName(pool) {
 		return "", fmt.Errorf("invalid ZFS pool name %q", pool)
@@ -1828,15 +3050,21 @@ func (m *VirtManager) RestoreBackup(archiveName string, targetType string, targe
 	if safeArchive == "" || !strings.HasPrefix(safeArchive, "axonwall-backup-") || !strings.HasSuffix(safeArchive, ".vma.zst") {
 		return "", fmt.Errorf("invalid backup archive filename %q", archiveName)
 	}
-	archivePath := filepath.Join(fmt.Sprintf("/mnt/%s/backups", pool), safeArchive)
+	archivePath := filepath.Join(virtMntRoot, pool, "backups", safeArchive)
 	info, err := os.Lstat(archivePath)
 	if err != nil || info.IsDir() || (info.Mode()&os.ModeSymlink) != 0 {
 		return "", fmt.Errorf("backup archive %q not found in pool %s", safeArchive, pool)
 	}
 
-	targetDataset := fmt.Sprintf("%s/vms/vm-%d-disk-0", pool, targetID)
+	diskIdx := 0
+	if matches := backupDiskSuffixRe.FindStringSubmatch(safeArchive); len(matches) == 2 {
+		if n, convErr := strconv.Atoi(matches[1]); convErr == nil && n >= 0 {
+			diskIdx = n
+		}
+	}
+	targetDataset := fmt.Sprintf("%s/vms/vm-%d-disk-%d", pool, targetID, diskIdx)
 	if targetType == "lxc" {
-		targetDataset = fmt.Sprintf("%s/lxc/subvol-%d-disk-0", pool, targetID)
+		targetDataset = fmt.Sprintf("%s/lxc/subvol-%d-disk-%d", pool, targetID, diskIdx)
 	}
 
 	upid := m.taskMgr.StartTask("qmrestore", fmt.Sprintf("%s-%d", targetType, targetID), user, func(logger func(format string, args ...any)) error {
@@ -1873,22 +3101,239 @@ func (m *VirtManager) PruneBackupsGFS(pool string, keepLast int) ([]string, erro
 	return deleted, nil
 }
 
+// allocateMigrationPort reserves a free TCP port in the QEMU
+// migration range (49152-65535), starting from the VMID-derived
+// hint and scanning upward. The reservation is held until
+// releaseMigrationPort, so two concurrent migrations can never share
+// a port; the listen probe also refuses a port something else on
+// this host already holds.
+func (m *VirtManager) allocateMigrationPort(vmid int) (int, error) {
+	m.migMu.Lock()
+	defer m.migMu.Unlock()
+	if m.migPorts == nil {
+		m.migPorts = make(map[int]bool)
+	}
+	hint := 49152 + (vmid % 16384)
+	for i := 0; i < 16384; i++ {
+		port := 49152 + ((hint - 49152 + i) % 16384)
+		if m.migPorts[port] {
+			continue
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(port)))
+		if err != nil {
+			continue
+		}
+		_ = ln.Close()
+		m.migPorts[port] = true
+		return port, nil
+	}
+	return 0, fmt.Errorf("no free migration port available in range 49152-65535")
+}
+
+func (m *VirtManager) releaseMigrationPort(port int) {
+	m.migMu.Lock()
+	defer m.migMu.Unlock()
+	delete(m.migPorts, port)
+}
+
+// pollMigrationCompletion watches QMP query-migrate until the
+// migration reaches a terminal state. It returns nil only when QEMU
+// reports status "completed".
+func pollMigrationCompletion(qmpSock string, logger func(format string, args ...any)) error {
+	deadline := time.Now().Add(liveMigrateTimeout)
+	consecutiveErrs := 0
+	for {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("live migration did not complete within %s; VM state on target is unknown, verify before assuming the migration finished", liveMigrateTimeout)
+		}
+		resp, err := SendQMPCommand(qmpSock, "query-migrate", nil)
+		if err != nil {
+			consecutiveErrs++
+			if consecutiveErrs >= 3 {
+				return fmt.Errorf("live migration status unknown: query-migrate failed %d times in a row: %w", consecutiveErrs, err)
+			}
+			logger("query-migrate failed (%v); retrying...", err)
+			time.Sleep(liveMigratePollInterval)
+			continue
+		}
+		consecutiveErrs = 0
+		status := ""
+		if ret, ok := resp["return"].(map[string]any); ok {
+			status, _ = ret["status"].(string)
+		}
+		switch status {
+		case "completed":
+			logger("QMP live migration completed.")
+			return nil
+		case "failed":
+			return fmt.Errorf("live migration failed (query-migrate status=failed); VM is still running on the source")
+		case "cancelled", "canceled":
+			return fmt.Errorf("live migration was cancelled (query-migrate status=%s); VM is still running on the source", status)
+		case "":
+			return fmt.Errorf("live migration status unknown: query-migrate returned no status: %v", resp)
+		default:
+			// "setup", "active", "pre-switchover", etc: still going.
+			logger("QMP live migration status=%s; waiting...", status)
+			time.Sleep(liveMigratePollInterval)
+		}
+	}
+}
+
+var cgnatMigrationPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// SetAllowedMigrationPeers explicitly sets allowed target peer IPs for VM live migration.
+func (m *VirtManager) SetAllowedMigrationPeers(peers []string) {
+	var parsed []netip.Addr
+	for _, raw := range peers {
+		if addr, ok := parseMigrationPeerIP(raw); ok {
+			parsed = append(parsed, addr)
+		}
+	}
+	m.mu.Lock()
+	m.allowedMigrationPeers = parsed
+	m.mu.Unlock()
+}
+
+func parseMigrationPeerIP(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	s = strings.Trim(s, "[]")
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return netip.Addr{}, false
+	}
+	if addr.Is4() && addr.As4()[0] == 0 {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
+func (m *VirtManager) collectConfiguredMigrationPeers() []netip.Addr {
+	m.mu.RLock()
+	explicit := append([]netip.Addr(nil), m.allowedMigrationPeers...)
+	m.mu.RUnlock()
+
+	seen := make(map[netip.Addr]bool)
+	var peers []netip.Addr
+	add := func(addr netip.Addr) {
+		if addr.IsValid() && !seen[addr] {
+			seen[addr] = true
+			peers = append(peers, addr)
+		}
+	}
+	for _, a := range explicit {
+		add(a)
+	}
+
+	for _, sp := range virtPeerStatePaths {
+		raw, err := os.ReadFile(sp)
+		if err != nil {
+			continue
+		}
+		var state struct {
+			HA struct {
+				PeerIP        string `json:"peerIp"`
+				PeerAddress   string `json:"peerAddress"`
+				ConntrackSync struct {
+					PeerAddress string `json:"peerAddress"`
+				} `json:"conntrackSync"`
+			} `json:"ha"`
+		}
+		if json.Unmarshal(raw, &state) == nil {
+			for _, candidate := range []string{state.HA.PeerIP, state.HA.PeerAddress, state.HA.ConntrackSync.PeerAddress} {
+				if addr, ok := parseMigrationPeerIP(candidate); ok {
+					add(addr)
+				}
+			}
+		}
+	}
+
+	for _, tp := range virtTopologyConfigPaths {
+		raw, err := os.ReadFile(tp)
+		if err != nil {
+			continue
+		}
+		var topo struct {
+			Config struct {
+				Peers []struct {
+					Enabled bool   `json:"enabled"`
+					APIURL  string `json:"apiUrl"`
+				} `json:"peers"`
+			} `json:"config"`
+		}
+		if json.Unmarshal(raw, &topo) == nil {
+			for _, p := range topo.Config.Peers {
+				if !p.Enabled || strings.TrimSpace(p.APIURL) == "" {
+					continue
+				}
+				if u, uerr := url.Parse(strings.TrimSpace(p.APIURL)); uerr == nil {
+					if addr, ok := parseMigrationPeerIP(u.Hostname()); ok {
+						add(addr)
+					}
+				}
+			}
+		}
+	}
+
+	return peers
+}
+
+func (m *VirtManager) validateMigrationTargetIP(targetPeerIP string) (netip.Addr, error) {
+	addr, ok := parseMigrationPeerIP(targetPeerIP)
+	if !ok {
+		return netip.Addr{}, fmt.Errorf("invalid target peer IP %q for live migration", targetPeerIP)
+	}
+	configured := m.collectConfiguredMigrationPeers()
+	if len(configured) > 0 {
+		for _, allowed := range configured {
+			if allowed == addr {
+				return addr, nil
+			}
+		}
+		return netip.Addr{}, fmt.Errorf("target peer IP %q is not an authorized HA or topology peer", addr.String())
+	}
+	if !addr.IsPrivate() && !cgnatMigrationPrefix.Contains(addr) {
+		return netip.Addr{}, fmt.Errorf("disallowed public or unconfigured target peer IP %q for live migration", addr.String())
+	}
+	return addr, nil
+}
+
 // LiveMigrateVM orchestrates QMP RAM live migration to a peer Axonwall hypervisor node.
 func (m *VirtManager) LiveMigrateVM(vmid int, targetPeerIP string, user string) (string, error) {
-	cleanIP := strings.TrimSpace(targetPeerIP)
-	parsed := net.ParseIP(cleanIP)
-	if parsed == nil || parsed.IsLoopback() || parsed.IsUnspecified() {
-		return "", fmt.Errorf("invalid target peer IP %q for live migration", targetPeerIP)
+	addr, err := m.validateMigrationTargetIP(targetPeerIP)
+	if err != nil {
+		return "", err
 	}
-	qmpSock := fmt.Sprintf("/run/axonwall/qmp/vm-%d.sock", vmid)
+	cleanIP := addr.String()
+	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	if _, err := os.Stat(qmpSock); err != nil {
 		return "", fmt.Errorf("VM %d is not running (QMP socket %s missing)", vmid, qmpSock)
 	}
 
-	migPort := 49152 + (vmid % 1000)
+	// A-M4 (round 3): the old 49152+(vmid%1000) formula collided for
+	// VMIDs differing by 1000. Do not probe the target incoming port with
+	// a separate TCP connect+close beforehand, because QEMU's single-accept
+	// incoming socket treats an early EOF as a failed migration stream.
+	migPort, err := m.allocateMigrationPort(vmid)
+	if err != nil {
+		return "", err
+	}
 	migURI := fmt.Sprintf("tcp:%s", net.JoinHostPort(cleanIP, strconv.Itoa(migPort)))
 
 	upid := m.taskMgr.StartTask("qmigrate", strconv.Itoa(vmid), user, func(logger func(format string, args ...any)) error {
+		defer m.releaseMigrationPort(migPort)
 		logger("Initiating live QMP RAM migration for VM %d -> %s...", vmid, migURI)
 		resp, err := SendQMPCommand(qmpSock, "migrate", map[string]any{"uri": migURI})
 		if err != nil {
@@ -1898,8 +3343,13 @@ func (m *VirtManager) LiveMigrateVM(vmid int, targetPeerIP string, user string) 
 		if qmpErr, hasErr := resp["error"]; hasErr {
 			return fmt.Errorf("QMP migrate rejected: %v", qmpErr)
 		}
-		logger("QMP live migration stream started toward %s.", migURI)
-		return nil
+		logger("QMP live migration stream started toward %s; waiting for completion...", migURI)
+		// A-M4 (round 3): returning nil here used to report the
+		// migration complete as soon as the stream started, while
+		// a mid-transfer failure left the VM on the source and
+		// the task showing success. Poll query-migrate to a
+		// terminal state instead.
+		return pollMigrationCompletion(qmpSock, logger)
 	})
 	return upid, nil
 }

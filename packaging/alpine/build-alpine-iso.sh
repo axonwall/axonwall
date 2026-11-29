@@ -49,29 +49,39 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${EDITION}" in
-  axonwall|k3s-storage) ;;
+  axonwall|minimal|k3s-storage) ;;
   *)
-    echo "[!] Unknown --edition '${EDITION}' (expected axonwall or k3s-storage)" >&2
+    echo "[!] Unknown --edition '${EDITION}' (expected axonwall, minimal, or k3s-storage)" >&2
     exit 1
     ;;
 esac
 
-# If not running inside Alpine Linux, automatically delegate to alpine:3.21 Docker container
+# If not running inside Alpine Linux, automatically delegate to digest-pinned Alpine 3.21 Docker container (SEC-M36).
+# Override ALPINE_BUILDER_IMAGE only when using a pre-cached offline or custom local Alpine image.
+ALPINE_BUILDER_IMAGE="${ALPINE_BUILDER_IMAGE:-alpine:3.21@sha256:ce64758a109eb420d874a118f87920e625e12d3634e03b4a5573fd9f6e5d3507}"
 if [[ "$IN_CONTAINER" -eq 0 ]] && [[ ! -f /etc/alpine-release ]]; then
-  echo "[+] Host is not Alpine Linux. Launching isolated alpine:3.21 build container..."
+  echo "[+] Host is not Alpine Linux. Launching isolated ${ALPINE_BUILDER_IMAGE} build container..."
   exec docker run --rm \
+    ${K3S_VERSION:+-e K3S_VERSION} \
+    ${K3S_SHA256:+-e K3S_SHA256} \
+    ${AXONWALL_EDITION:+-e AXONWALL_EDITION} \
+    ${ALPINE_ISO_VERSION:+-e ALPINE_ISO_VERSION} \
     -v "${REPO_ROOT}:/repo" \
     -w /repo \
-    alpine:3.21 \
+    "${ALPINE_BUILDER_IMAGE}" \
     /bin/sh -c 'apk add --no-cache bash >/dev/null && exec /bin/bash /repo/packaging/alpine/build-alpine-iso.sh --in-container "$@"' -- "${ARGS[@]}"
 fi
 
 ALPINE_BRANCH="v3.21"
 ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}"
-WORK_DIR="/tmp/axonwall-alpine-build"
+WORK_DIR="$(mktemp -d /tmp/axonwall-alpine-build.XXXXXX)"
+chmod 0700 "${WORK_DIR}"
+trap 'rm -rf "${WORK_DIR}"' EXIT INT TERM
 OUTPUT_DIR="${REPO_ROOT}/packaging/alpine/output"
 if [[ "${EDITION}" == "k3s-storage" ]]; then
   ISO_NAME="axonwall-k3s-storage-alpine-${PROFILE}-amd64.iso"
+elif [[ "${EDITION}" == "minimal" ]]; then
+  ISO_NAME="axonwall-minimal-alpine-${PROFILE}-amd64.iso"
 elif [[ "$MINIMAL" -eq 1 ]]; then
   ISO_NAME="axonwall-alpine-${PROFILE}-minimal-amd64.iso"
 else
@@ -100,7 +110,6 @@ apk add --no-cache \
   abuild \
   cpio
 
-rm -rf "${WORK_DIR}"
 mkdir -p "${WORK_DIR}/iso/boot/grub" \
          "${WORK_DIR}/iso/boot/syslinux" \
          "${WORK_DIR}/iso/apks/x86_64" \
@@ -123,11 +132,8 @@ ALPINE_KERNEL_FLAVOR="${ALPINE_FLAVOR}"
 if [[ "$ALPINE_FLAVOR" == "standard" ]]; then
   ALPINE_KERNEL_FLAVOR="lts"
 fi
-RELEASE_YAML="$(curl -fsSL "${ALPINE_MIRROR}/releases/x86_64/latest-releases.yaml")"
-ISO_FILE="$(echo "$RELEASE_YAML" | awk -v flv="alpine-${ALPINE_FLAVOR}-" '$1 == "file:" && $2 ~ flv && $2 ~ "-x86_64.iso" {print $2; exit}')"
-if [[ -z "$ISO_FILE" ]]; then
-  ISO_FILE="alpine-${ALPINE_FLAVOR}-3.21.8-x86_64.iso"
-fi
+ALPINE_ISO_VERSION="${ALPINE_ISO_VERSION:-3.21.8}"
+ISO_FILE="alpine-${ALPINE_FLAVOR}-${ALPINE_ISO_VERSION}-x86_64.iso"
 
 # Pinned SHA-256 for the stock Alpine base ISOs this build redistributes:
 # the kernel, initramfs and modloop are taken from the base ISO verbatim,
@@ -147,7 +153,7 @@ case "${ISO_FILE}" in
     exit 1 ;;
 esac
 
-curl -fsSL -o "${WORK_DIR}/base.iso" "${ALPINE_MIRROR}/releases/x86_64/${ISO_FILE}"
+curl -fsSL --proto '=https' --tlsv1.2 -o "${WORK_DIR}/base.iso" "${ALPINE_MIRROR}/releases/x86_64/${ISO_FILE}"
 echo "${EXPECTED_ISO_SHA256}  ${WORK_DIR}/base.iso" | sha256sum -c -
 xorriso -osirrox on -indev "${WORK_DIR}/base.iso" -extract / "${WORK_DIR}/iso" 2>/dev/null
 chmod -R u+w "${WORK_DIR}/iso"
@@ -190,6 +196,51 @@ if [[ "${EDITION}" == "k3s-storage" ]]; then
     mdadm
     sgdisk
     e2fsprogs
+    btrfs-progs
+    dosfstools
+    cryptsetup
+    rsync
+    bash
+    syslinux
+    efibootmgr
+    grub
+    grub-bios
+    grub-efi
+    openssh
+    sudo
+    shadow
+    chrony
+    chrony-openrc
+  )
+elif [[ "${EDITION}" == "minimal" ]]; then
+  # Zero-role control plane Minimal edition (control plane + Web UI + local POSIX auth + OpenZFS base)
+  CORE_PKGS=(
+    alpine-base
+    alpine-conf
+    openrc
+    busybox
+    busybox-openrc
+    busybox-mdev-openrc
+    kmod
+    nftables
+    iproute2
+    ifupdown-ng
+    dhcpcd
+    ethtool
+    nodejs
+    sqlite
+    curl
+    jq
+    openssl
+    ca-certificates
+    zfs
+    "zfs-${ALPINE_KERNEL_FLAVOR}"
+    zfs-openrc
+    parted
+    mdadm
+    sgdisk
+    e2fsprogs
+    btrfs-progs
     dosfstools
     cryptsetup
     rsync
@@ -221,10 +272,8 @@ CORE_PKGS=(
   ifupdown-ng
   dhcpcd
   wireguard-tools
-  keepalived
   conntrack-tools
   ethtool
-  tcpdump
   unbound
   kea-dhcp4
   nodejs
@@ -237,6 +286,7 @@ CORE_PKGS=(
   mdadm
   sgdisk
   e2fsprogs
+  btrfs-progs
   dosfstools
   cryptsetup
   rsync
@@ -247,15 +297,6 @@ CORE_PKGS=(
   grub-bios
   grub-efi
   openssh
-  # OpenLDAP SSO Identity Directory, HA Multi-Provider Syncrepl & NTP Clock Sync
-  openldap
-  openldap-openrc
-  openldap-back-mdb
-  openldap-overlay-syncprov
-  openldap-overlay-ppolicy
-  openldap-overlay-unique
-  openldap-overlay-accesslog
-  openldap-clients
   sudo
   shadow
   chrony
@@ -264,34 +305,11 @@ CORE_PKGS=(
 
 if [[ "$MINIMAL" -eq 0 ]]; then
   CORE_PKGS+=(
-    frr
-    strongswan
-    openvpn
-    suricata
     zfs
     "zfs-${ALPINE_KERNEL_FLAVOR}"
     zfs-openrc
-    samba
-    nfs-utils
-    open-iscsi
     smartmontools
-    etckeeper
-    git
-    nmap
-    bind-tools
-    net-tools
-    htop
-    btop
-    iftop
-    sysstat
-    vim
-    neovim
-    zsh
     python3
-    kubectl
-    helm
-    starship
-    tmux
     less
     binutils
     zstd
@@ -452,10 +470,19 @@ ln -sf /usr/lib/openldap "${OVL}/usr/lib/ldap"
 if [[ "${EDITION}" == "k3s-storage" ]]; then
   echo "axonwall-storage" > "${OVL}/etc/hostname"
   touch "${OVL}/etc/axonwall/.k3s-edition" "${OVL}/etc/axonwall/.k3s-firstboot"
+elif [[ "${EDITION}" == "minimal" ]]; then
+  echo "axonwall-minimal" > "${OVL}/etc/hostname"
+  touch "${OVL}/etc/axonwall/.minimal-edition" "${OVL}/etc/axonwall/.firstboot"
+  printf 'disabled=true\n' > "${OVL}/etc/axonwall/workstation.disabled"
+  printf '{\n  "core-firewall": true,\n  "core-nas": true,\n  "core-k3s": true,\n  "core-virt": true,\n  "core-vigilante": true,\n  "cli-workstation": true,\n  "host-malware-rootkit": true,\n  "coroot-ebpf-apm": true\n}\n' > "${OVL}/var/lib/axonwall/plugins-disabled.json"
+  chmod 0644 "${OVL}/etc/axonwall/workstation.disabled" "${OVL}/var/lib/axonwall/plugins-disabled.json"
 else
   echo "axonwall" > "${OVL}/etc/hostname"
   touch "${OVL}/etc/axonwall/.firstboot"
 fi
+# D-M9 (marker): the canonical edition file for the live installer
+# environment. EDITION is validated to axonwall|minimal|k3s-storage above.
+printf '%s\n' "${EDITION}" > "${OVL}/etc/axonwall/edition"
 
 printf "%s\n" "${CORE_PKGS[@]}" > "${OVL}/etc/apk/world"
 
@@ -467,6 +494,15 @@ chmod +x "${OVL}/etc/init.d/"* "${OVL}/usr/local/bin/"*
 grep -v '^UsePAM ' "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/ssh/sshd_config.d/axonwall.conf" > "${OVL}/etc/ssh/sshd_config.d/axonwall.conf"
 cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sudoers.d/axonwall" "${OVL}/etc/sudoers.d/axonwall"
 chmod 0440 "${OVL}/etc/sudoers.d/axonwall"
+
+# Install kernel hardening sysctl profile across all Alpine editions (SEC-M31)
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sysctl.d/95-axonwall-kernel-hardening.conf" ]]; then
+  cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sysctl.d/95-axonwall-kernel-hardening.conf" "${OVL}/etc/sysctl.d/95-axonwall-kernel-hardening.conf"
+  chmod 0644 "${OVL}/etc/sysctl.d/95-axonwall-kernel-hardening.conf"
+else
+  echo "[!] ERROR: packaging/iso/config/includes.chroot/etc/sysctl.d/95-axonwall-kernel-hardening.conf is missing; refusing to build Alpine ISO without kernel hardening sysctl profile." >&2
+  exit 1
+fi
 
 if [[ "${EDITION}" == "k3s-storage" ]]; then
   # Strip NGFW-only OpenRC init scripts and stage Barebones K3s + OpenZFS Storage Host configs
@@ -489,7 +525,29 @@ if [[ "${EDITION}" == "k3s-storage" ]]; then
     cp "${REPO_ROOT}/packaging/k3s-storage/${_kbin}" "${OVL}/usr/local/bin/${_kbin}"
     chmod 0755 "${OVL}/usr/local/bin/${_kbin}"
   done
-  ln -sf /bin/ash "${OVL}/usr/bin/zsh"
+  cat << 'ZSH_SHIM_EOF' > "${OVL}/usr/bin/zsh"
+#!/bin/sh
+if [ -x /bin/bash ]; then
+  exec /bin/bash "$@"
+fi
+exec /bin/ash "$@"
+ZSH_SHIM_EOF
+  chmod 0755 "${OVL}/usr/bin/zsh"
+elif [[ "${EDITION}" == "minimal" ]]; then
+  # Reduced attack surface: strip headscale and k3s-storage payload; keep core control plane + Web UI + OpenLDAP
+  rm -f "${OVL}/etc/init.d/headscale" "${OVL}/etc/init.d/k3s" "${OVL}/etc/init.d/k3s-agent" \
+        "${OVL}/etc/init.d/axonwall-k3s-verify"
+  rmdir "${OVL}/etc/headscale" 2>/dev/null || true
+  cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sysctl.d/99-axonwall.conf" "${OVL}/etc/sysctl.d/"
+  cp "${REPO_ROOT}/packaging/debian/lockdown.nft" "${OVL}/usr/share/axonwall/lockdown.nft"
+  if [[ -d "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/nvim" ]]; then
+    mkdir -p "${OVL}/etc/axonwall/nvim"
+    cp -a "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/nvim/." "${OVL}/etc/axonwall/nvim/"
+  fi
+  cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwallctl" "${OVL}/usr/local/bin/"
+  if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-tui" ]]; then
+    cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-tui" "${OVL}/usr/local/bin/"
+  fi
 else
   # Copy shared scripts and configs from Debian/ISO packaging
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sysctl.d/99-axonwall.conf" "${OVL}/etc/sysctl.d/"
@@ -528,9 +586,17 @@ else
       cp -a "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/nvim/." "${OVL}/etc/axonwall/nvim/"
     fi
   else
-    # On minimal Alpine (no zsh installed), symlink /usr/bin/zsh -> /bin/ash so SSO users
-    # replicated with loginShell=/usr/bin/zsh can SSH into minimal Alpine seamlessly.
-    ln -sf /bin/ash "${OVL}/usr/bin/zsh"
+    # On minimal-package Alpine (no zsh installed), provide a real wrapper script
+    # (never a symlink to /bin/ash -> busybox, which rejects argv[0]=zsh with
+    # "zsh: applet not found") so SSO users with loginShell=/usr/bin/zsh work.
+    cat << 'ZSH_SHIM_EOF' > "${OVL}/usr/bin/zsh"
+#!/bin/sh
+if [ -x /bin/bash ]; then
+  exec /bin/bash "$@"
+fi
+exec /bin/ash "$@"
+ZSH_SHIM_EOF
+    chmod 0755 "${OVL}/usr/bin/zsh"
   fi
 
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-ha-notify" "${OVL}/usr/local/bin/"
@@ -542,6 +608,30 @@ else
 fi
 
 cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-update" "${OVL}/usr/local/bin/"
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-btrfs-grub" ]]; then
+  cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-btrfs-grub" "${OVL}/usr/local/bin/"
+  chmod 0755 "${OVL}/usr/local/bin/axonwall-btrfs-grub"
+fi
+# E-M3 (round-3): ship the release-signing trust anchor so an Alpine
+# box's first .deb update verifies the detached signature instead of
+# falling back to SHA-256 + TLS only. Debian installs get the anchor
+# from the ISO chroot and .deb-maintained systems from the package;
+# Alpine got neither, so the signature the release workflow produces
+# was never checked on the update most likely to carry a waited-for
+# fix. Mirror the keyring directory too (E-M2).
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/release-signing.pub" ]]; then
+  mkdir -p "${OVL}/etc/axonwall"
+  cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/release-signing.pub" "${OVL}/etc/axonwall/release-signing.pub"
+  chmod 644 "${OVL}/etc/axonwall/release-signing.pub"
+fi
+if [[ -d "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/release-signing.d" ]]; then
+  mkdir -p "${OVL}/etc/axonwall/release-signing.d"
+  for _keyring_pub in "${REPO_ROOT}"/packaging/iso/config/includes.chroot/etc/axonwall/release-signing.d/*.pub; do
+    [[ -f "$_keyring_pub" ]] || continue
+    cp "$_keyring_pub" "${OVL}/etc/axonwall/release-signing.d/"
+    chmod 644 "${OVL}/etc/axonwall/release-signing.d/$(basename "$_keyring_pub")"
+  done
+fi
 if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-config" ]]; then
   cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-config" "${OVL}/usr/local/bin/"
 fi
@@ -551,14 +641,21 @@ fi
 chmod +x "${OVL}/usr/local/bin/axonwall"*
 
 # Version stamp
-VERSION="$(cat "${REPO_ROOT}/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "0.2.2")"
+VERSION="$(cat "${REPO_ROOT}/VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
+if [ -z "$VERSION" ]; then
+  VERSION="$(grep -m1 '"version"' "${REPO_ROOT}/package.json" 2>/dev/null | sed -E 's/.*"version": *"([^"]+)".*/\1/' || true)"
+fi
+if [ -z "$VERSION" ]; then
+  echo "[-] ERROR: cannot determine release version (VERSION file and package.json both missing or unreadable); refusing to stamp a hardcoded fallback version." >&2
+  exit 1
+fi
 echo "${VERSION}" > "${OVL}/etc/axonwall/version"
 
 # Copy compiled Go daemons (axonwalld, axonwall-console, axonwall-satellite)
 # Core payloads are fail-closed, mirroring the console-binary guard in
 # build-iso.sh: an image built without its daemon, UI, or controller
 # boots "successfully" and is only discovered broken at service start.
-if [[ "${EDITION}" == "axonwall" ]]; then
+if [[ "${EDITION}" == "axonwall" || "${EDITION}" == "minimal" ]]; then
   if [[ -f "${REPO_ROOT}/apps/axonwalld/bin/axonwalld" ]]; then
     cp "${REPO_ROOT}/apps/axonwalld/bin/axonwalld" "${OVL}/usr/sbin/axonwalld"
     strip "${OVL}/usr/sbin/axonwalld" 2>/dev/null || true
@@ -578,7 +675,7 @@ else
   exit 1
 fi
 
-if [[ -f "${REPO_ROOT}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" ]]; then
+if [[ "${EDITION}" != "minimal" ]] && [[ -f "${REPO_ROOT}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" ]]; then
   cp "${REPO_ROOT}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" "${OVL}/usr/sbin/axonwall-satellite"
   strip "${OVL}/usr/sbin/axonwall-satellite" 2>/dev/null || true
   chmod +x "${OVL}/usr/sbin/axonwall-satellite"
@@ -590,48 +687,133 @@ if [[ -f "${REPO_ROOT}/apps/axonwall-satellite/bin/axonwall-satellite-amd64" ]];
 elif [[ "${EDITION}" == "axonwall" ]]; then
   echo "[!] ERROR: apps/axonwall-satellite/bin/axonwall-satellite-amd64 is missing; cannot build Alpine ISO without the satellite binary." >&2
   exit 1
+else
+  rmdir "${OVL}/usr/share/axonwall/satellites" 2>/dev/null || true
 fi
 
-if [[ "${EDITION}" == "k3s-storage" ]]; then
-  K3S_VERSION="${K3S_VERSION:-v1.31.5+k3s1}"
-  K3S_URL_VERSION="${K3S_VERSION//+/%2B}"
-  case "${K3S_VERSION}" in
-    v1.31.5+k3s1) K3S_SHA256="${K3S_SHA256:-399b87b432ce55013fa81adad572a8e4ecf56e0df97369cf02d4b8a41f039091}" ;;
-    v1.32.3+k3s1) K3S_SHA256="${K3S_SHA256:-b19216803650b567bf980888dec39035edaf664339c55bc4462f7a003edbef83}" ;;
-    *) K3S_SHA256="${K3S_SHA256:-}" ;;
-  esac
-  echo "[+] Fetching K3s ${K3S_VERSION} for Alpine k3s-storage overlay..."
-  curl -fsSL -o "${OVL}/usr/local/bin/k3s" "https://github.com/k3s-io/k3s/releases/download/${K3S_URL_VERSION}/k3s"
-  if [[ -z "${K3S_SHA256}" ]]; then
-    K3S_SHA256="$(curl -fsSL "https://github.com/k3s-io/k3s/releases/download/${K3S_URL_VERSION}/sha256sum-amd64.txt" | awk '$2 == "k3s" {print $1; exit}')"
+# write_core_k3s_bundled_json writes the bundled.json verification
+# record next to the pre-staged plugin binaries, in exactly the
+# format axonwalld's installBundledBinaries writes (relative path +
+# sha256 of the bytes on disk + manifest entry + kind), so the
+# daemon's verifyBundledBinaries passes on the staged tree without
+# a re-download. $1 = plugin dir. It records whichever of bin/k3s
+# and bin/k9s are staged and executable, and fails the build when
+# neither is — a plugin dir with no binaries must never ship a
+# record blessing an empty tree. Defined here, outside the
+# edition branches, because the k9s block below calls it for both
+# editions. Note the axonwall edition stages k9s only (k3s is
+# k3s-storage-only here, as before this move), so its record lists
+# just bin/k9s and the daemon downloads k3s on first core-k3s
+# install/reconfigure.
+write_core_k3s_bundled_json() {
+  local _dir="$1"
+  local _k3s_src_sum="${2:-${K3S_SHA256:-}}"
+  local _k9s_src_sum="${3:-${K9S_SHA256:-}}"
+  local _k3s_sum="" _k9s_sum="" _n=0
+  if [[ -x "${_dir}/bin/k3s" ]]; then
+    _k3s_sum="$(sha256sum "${_dir}/bin/k3s" | awk '{print $1}')"
+    _k3s_src_sum="${_k3s_src_sum:-${_k3s_sum}}"
+    _n=$((_n + 1))
   fi
-  if [[ -z "${K3S_SHA256}" ]]; then
-    echo "[!] ERROR: Unable to determine SHA-256 checksum for K3s ${K3S_VERSION}" >&2
+  if [[ -x "${_dir}/bin/k9s" ]]; then
+    _k9s_sum="$(sha256sum "${_dir}/bin/k9s" | awk '{print $1}')"
+    if [[ -z "${_k9s_src_sum}" ]]; then
+      echo "[!] ERROR: core-k3s plugin dir ${_dir} stages bin/k9s without pinned archive checksum K9S_SHA256." >&2
+      return 1
+    fi
+    _n=$((_n + 1))
+  fi
+  if [[ "${_n}" -eq 0 ]]; then
+    echo "[!] ERROR: core-k3s plugin dir ${_dir} has no staged binaries; cannot write bundled.json." >&2
+    return 1
+  fi
+  {
+    printf '{\n  "pluginId": "core-k3s",\n  "sources": {\n'
+    if [[ -n "${_k3s_sum}" ]]; then
+      printf '    "k3s": "%s"' "${_k3s_src_sum}"
+      if [[ -n "${_k9s_sum}" ]]; then printf ',\n'; fi
+    fi
+    if [[ -n "${_k9s_sum}" ]]; then
+      printf '    "k9s": "%s"' "${_k9s_src_sum}"
+    fi
+    printf '\n  },\n  "files": [\n'
+    if [[ -n "${_k3s_sum}" ]]; then
+      printf '    {\n      "path": "bin/k3s",\n      "sha256": "%s",\n      "entry": "k3s",\n      "kind": "binary"\n    }' "${_k3s_sum}"
+      if [[ -n "${_k9s_sum}" ]]; then printf ',\n'; fi
+    fi
+    if [[ -n "${_k9s_sum}" ]]; then
+      printf '    {\n      "path": "bin/k9s",\n      "sha256": "%s",\n      "entry": "k9s",\n      "kind": "archive"\n    }' "${_k9s_sum}"
+    fi
+    printf '\n  ]\n}\n'
+  } > "${_dir}/bundled.json"
+  chmod 0644 "${_dir}/bundled.json"
+}
+
+if [[ "${EDITION}" == "k3s-storage" ]]; then
+  DEFAULT_K3S_VERSION="v1.32.3+k3s1"
+  DEFAULT_K3S_SHA256="b19216803650b567bf980888dec39035edaf664339c55bc4462f7a003edbef83"
+  if [[ -n "${K3S_VERSION:-}" && "${K3S_VERSION}" != "${DEFAULT_K3S_VERSION}" && -z "${K3S_SHA256:-}" ]]; then
+    echo "[!] ERROR: K3S_VERSION overridden to '${K3S_VERSION}' without explicit K3S_SHA256; refusing TOFU checksum fetch." >&2
     exit 1
   fi
-  echo "${K3S_SHA256}  ${OVL}/usr/local/bin/k3s" | sha256sum -c -
-  chmod 0755 "${OVL}/usr/local/bin/k3s"
-  ln -sf k3s "${OVL}/usr/local/bin/kubectl"
-  ln -sf k3s "${OVL}/usr/local/bin/crictl"
-  ln -sf k3s "${OVL}/usr/local/bin/ctr"
-else
+  K3S_VERSION="${K3S_VERSION:-${DEFAULT_K3S_VERSION}}"
+  K3S_SHA256="${K3S_SHA256:-${DEFAULT_K3S_SHA256}}"
+  if [[ ! "${K3S_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "[!] ERROR: Invalid K3S_SHA256 '${K3S_SHA256}' (expected 64-character hex SHA-256)." >&2
+    exit 1
+  fi
+  K3S_URL_VERSION="${K3S_VERSION//+/%2B}"
+  echo "[+] Fetching K3s ${K3S_VERSION} for Alpine k3s-storage overlay..."
+  mkdir -p "${OVL}/var/lib/axonwall/core-k3s/bin"
+  K3S_TMP="$(mktemp "${WORK_DIR}/k3s.XXXXXX")"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "${K3S_TMP}" "https://github.com/k3s-io/k3s/releases/download/${K3S_URL_VERSION}/k3s"
+  echo "${K3S_SHA256}  ${K3S_TMP}" | sha256sum -c -
+  chmod 0755 "${K3S_TMP}"
+  mv -f "${K3S_TMP}" "${OVL}/var/lib/axonwall/core-k3s/bin/k3s"
+  # k3s multicall symlinks in the plugin bin dir (kubectl, crictl,
+  # ctr -> k3s). The daemon recreates them on core-k3s reconfigure
+  # if they are ever deleted; nothing is linked into /usr/local/bin.
+  ln -sf k3s "${OVL}/var/lib/axonwall/core-k3s/bin/kubectl"
+  ln -sf k3s "${OVL}/var/lib/axonwall/core-k3s/bin/crictl"
+  ln -sf k3s "${OVL}/var/lib/axonwall/core-k3s/bin/ctr"
+elif [[ "${EDITION}" == "axonwall" ]]; then
   HEADSCALE_VERSION="0.29.4"
   HEADSCALE_SHA256="212ed0a884c0d3541e094c4bebbe94397df6f4e01bd3d7f059c520cb55e0d757"
+  HEADSCALE_TMP="$(mktemp "${WORK_DIR}/headscale.XXXXXX")"
   if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/sbin/headscale" ]]; then
-    cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/sbin/headscale" "${OVL}/usr/sbin/headscale"
-    strip "${OVL}/usr/sbin/headscale" 2>/dev/null || true
-    # headscale serves as the dedicated axonwall-headscale user, so the
-    # binary must be world-executable: chmod +x alone preserves whatever
-    # mode the source file had (0750 under a restrictive build umask),
-    # which supervise-daemon then cannot exec as that user.
-    chmod 0755 "${OVL}/usr/sbin/headscale"
-  elif [[ ! -f "${OVL}/usr/sbin/headscale" ]]; then
+    cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/sbin/headscale" "${HEADSCALE_TMP}"
+    echo "${HEADSCALE_SHA256}  ${HEADSCALE_TMP}" | sha256sum -c -
+  else
     echo "[+] Fetching Headscale v${HEADSCALE_VERSION} for Alpine overlay..."
-    curl -fsSL -o "${OVL}/usr/sbin/headscale" "https://github.com/juanfont/headscale/releases/download/v${HEADSCALE_VERSION}/headscale_${HEADSCALE_VERSION}_linux_amd64"
-    echo "${HEADSCALE_SHA256}  ${OVL}/usr/sbin/headscale" | sha256sum -c -
-    strip "${OVL}/usr/sbin/headscale" 2>/dev/null || true
-    chmod 0755 "${OVL}/usr/sbin/headscale"
+    curl -fsSL --proto '=https' --tlsv1.2 -o "${HEADSCALE_TMP}" "https://github.com/juanfont/headscale/releases/download/v${HEADSCALE_VERSION}/headscale_${HEADSCALE_VERSION}_linux_amd64"
+    echo "${HEADSCALE_SHA256}  ${HEADSCALE_TMP}" | sha256sum -c -
   fi
+  strip "${HEADSCALE_TMP}" 2>/dev/null || true
+  # headscale serves as the dedicated axonwall-headscale user, so the
+  # binary must be world-executable: chmod 0755 prevents restrictive umask
+  # from locking supervise-daemon out.
+  chmod 0755 "${HEADSCALE_TMP}"
+  mv -f "${HEADSCALE_TMP}" "${OVL}/usr/sbin/headscale"
+fi
+
+# Bundle statically-linked K9s v0.51.0 binary in k3s-storage Alpine edition
+# Staged into the core-k3s plugin dir; standard axonwall downloads k3s/k9s on demand when core-k3s is activated.
+if [[ "${EDITION}" == "k3s-storage" ]]; then
+  K9S_VERSION="0.51.0"
+  K9S_SHA256="c3752ad51a5a4015a113819c4eeb6e55a4d0e4b8e652494797532f6fc8161dd7"
+  mkdir -p "${OVL}/var/lib/axonwall/core-k3s/bin"
+  echo "[+] Fetching K9s v${K9S_VERSION} for Alpine overlay..."
+  K9S_TAR="$(mktemp "${WORK_DIR}/k9s.XXXXXX")"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "${K9S_TAR}" "https://github.com/derailed/k9s/releases/download/v${K9S_VERSION}/k9s_Linux_amd64.tar.gz"
+  echo "${K9S_SHA256}  ${K9S_TAR}" | sha256sum -c -
+  tar -xzf "${K9S_TAR}" -C "${OVL}/var/lib/axonwall/core-k3s/bin/" k9s
+  chmod 0755 "${OVL}/var/lib/axonwall/core-k3s/bin/k9s"
+  rm -f "${K9S_TAR}"
+  # Verification record for the staged tree (see the helper above;
+  # on the axonwall edition this lists bin/k9s only — k3s is not
+  # staged there and the daemon downloads it on first core-k3s
+  # install/reconfigure).
+  write_core_k3s_bundled_json "${OVL}/var/lib/axonwall/core-k3s" "${K3S_SHA256:-}" "${K9S_SHA256:-}"
 fi
 
 # Fetch ZFSBootMenu v3.1.0 Unified Kernel Image (UKI) for Root-on-ZFS installations
@@ -640,15 +822,24 @@ ZBM_KVER="linux6.12"
 ZBM_SHA256="131d55c7b385df8cd319d267b6aa15d97f8c32c94f5149bd906556715fadf4e7"
 ZBM_CACHE="${REPO_ROOT}/packaging/iso/build/cache/zfsbootmenu-release-x86_64-v${ZBM_VERSION}-${ZBM_KVER}.EFI"
 mkdir -p "${OVL}/usr/lib/zfsbootmenu" "${OVL}/usr/lib/axonwall" "${OVL}/etc/zfsbootmenu/hooks/early-setup.d" "${OVL}/etc/zfsbootmenu/hooks/setup.d" "${OVL}/etc/zfsbootmenu/dracut.conf.d"
-RAW_ZBM="/tmp/zbm-raw-${ZBM_VERSION}.efi"
-if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/lib/zfsbootmenu/vmlinuz.efi" ]]; then
-  cp -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/lib/zfsbootmenu/vmlinuz.efi" "${OVL}/usr/lib/zfsbootmenu/vmlinuz.efi"
-elif [[ -f "${ZBM_CACHE}" ]]; then
+RAW_ZBM="${WORK_DIR}/zbm-raw-${ZBM_VERSION}.efi"
+LOCAL_ZBM="${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/lib/zfsbootmenu/vmlinuz.efi"
+if [[ -f "${ZBM_CACHE}" ]]; then
   echo "${ZBM_SHA256}  ${ZBM_CACHE}" | sha256sum -c -
   cp -f "${ZBM_CACHE}" "$RAW_ZBM"
+elif [[ -f "${LOCAL_ZBM}" ]]; then
+  cp -f "${LOCAL_ZBM}" "$RAW_ZBM"
+  if echo "${ZBM_SHA256}  $RAW_ZBM" | sha256sum -c - >/dev/null 2>&1; then
+    echo "[+] Verified local ZFSBootMenu UKI matches ZBM_SHA256"
+  else
+    echo "[i] Local ${LOCAL_ZBM} does not match upstream ZBM_SHA256 (e.g. themed); fetching verified upstream ZFSBootMenu..."
+    rm -f "$RAW_ZBM"
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$RAW_ZBM" "https://github.com/zbm-dev/zfsbootmenu/releases/download/v${ZBM_VERSION}/zfsbootmenu-release-x86_64-v${ZBM_VERSION}-${ZBM_KVER}.EFI"
+    echo "${ZBM_SHA256}  $RAW_ZBM" | sha256sum -c -
+  fi
 else
   echo "[+] Fetching ZFSBootMenu v${ZBM_VERSION} (${ZBM_KVER}) UKI for Alpine overlay..."
-  curl -fsSL -o "$RAW_ZBM" "https://github.com/zbm-dev/zfsbootmenu/releases/download/v${ZBM_VERSION}/zfsbootmenu-release-x86_64-v${ZBM_VERSION}-${ZBM_KVER}.EFI"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$RAW_ZBM" "https://github.com/zbm-dev/zfsbootmenu/releases/download/v${ZBM_VERSION}/zfsbootmenu-release-x86_64-v${ZBM_VERSION}-${ZBM_KVER}.EFI"
   echo "${ZBM_SHA256}  $RAW_ZBM" | sha256sum -c -
 fi
 
@@ -696,8 +887,8 @@ if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/zfsbootmenu/hook
   chmod 0755 "${OVL}/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh"
 fi
 
-# Copy Next.js standalone UI & Controller (axonwall NGFW edition only)
-if [[ "${EDITION}" == "axonwall" ]]; then
+# Copy Next.js standalone UI & Controller (axonwall & minimal editions)
+if [[ "${EDITION}" == "axonwall" || "${EDITION}" == "minimal" ]]; then
   if [[ -d "${REPO_ROOT}/apps/axonwall/.next/standalone" ]]; then
     cp -a "${REPO_ROOT}/apps/axonwall/.next/standalone/"* "${OVL}/opt/axonwall/"
     # Strip build-only dependencies and unused glibc native binaries from standalone bundle
@@ -712,15 +903,12 @@ if [[ "${EDITION}" == "axonwall" ]]; then
       2>/dev/null || true
     find "${OVL}/opt/axonwall" \( -name "*.map" -o -name "*.d.ts" -o -name "*.md" -o -name "LICENSE*" \) -delete 2>/dev/null || true
     # Next's production server loads dist/next-devtools/server/shared.js at
-    # startup (via dist/server/patch-error-inspect.js), and shared.js in
-    # turn requires dist/compiled/babel/code-frame. The strip list above
-    # previously removed both dist/next-devtools and dist/compiled/babel*,
-    # which crashed axonwall-ui on boot with "Cannot find module
-    # '../next-devtools/server/shared'" (and, once that was restored,
-    # "Cannot find module 'next/dist/compiled/babel/code-frame'").
-    # Fail the build if the runtime files are missing from the payload.
+    # startup (via dist/server/patch-error-inspect.js), and in Next.js 16
+    # shared.js requires dist/shared/lib/errors/code-frame.js (moved from
+    # dist/compiled/babel/code-frame.js in Next 15). Fail the build if any of
+    # these runtime files are missing from the payload.
     for next_dir in "${OVL}/opt/axonwall/node_modules/.pnpm/"next*/node_modules/next; do
-      for req in dist/next-devtools/server/shared.js dist/server/patch-error-inspect.js dist/compiled/babel/code-frame.js; do
+      for req in dist/next-devtools/server/shared.js dist/server/patch-error-inspect.js dist/shared/lib/errors/code-frame.js; do
         if [[ ! -f "${next_dir}/${req}" ]]; then
           echo "[!] ERROR: Next.js runtime file missing from UI payload: ${next_dir}/${req}" >&2
           exit 1
@@ -769,7 +957,17 @@ if [[ "${EDITION}" == "k3s-storage" ]]; then
   for svc in axonwall-network-setup modules sysctl hostname bootmisc syslog networking zfs-import zfs-mount; do
     ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/boot/${svc}"
   done
-  for svc in chronyd crond sshd nftables axonwall-firstboot k3s k3s-agent local; do
+  for svc in chronyd crond sshd nftables axonwall-firstboot k3s k3s-agent axonwall-k3s-verify local; do
+    ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/default/${svc}"
+  done
+elif [[ "${EDITION}" == "minimal" ]]; then
+  for svc in devfs dmesg mdev hwdrivers modloop; do
+    ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/sysinit/${svc}"
+  done
+  for svc in axonwall-network-setup modules sysctl hostname bootmisc syslog networking zfs-import zfs-mount; do
+    ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/boot/${svc}"
+  done
+  for svc in chronyd crond sshd axonwall-firstboot axonwalld axonwall-controller axonwall-ui local; do
     ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/default/${svc}"
   done
 else
@@ -779,7 +977,7 @@ else
   for svc in axonwall-network-setup modules sysctl hostname bootmisc syslog networking; do
     ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/boot/${svc}"
   done
-  for svc in chronyd crond sshd headscale axonwall-firstboot axonwalld axonwall-controller axonwall-ui local; do
+  for svc in chronyd crond sshd axonwall-firstboot axonwalld axonwall-controller axonwall-ui local; do
     ln -sf "/etc/init.d/${svc}" "${OVL}/etc/runlevels/default/${svc}"
   done
 fi
@@ -825,6 +1023,15 @@ if [[ "${EDITION}" == "k3s-storage" ]]; then
   EDITION_KARG="axonwall.edition=k3s-storage "
   ISO_VOL_ID="AXONWALL_K3S_ALP"
   ISO_APP_ID="Axonwall Alpine K3s + ZFS Storage Host"
+elif [[ "${EDITION}" == "minimal" ]]; then
+  BOOT_MENU_TITLE="Axonwall Minimal Edition Boot Menu (Alpine Linux)"
+  BOOT_INSTALL_LABEL="^Install Axonwall Minimal Edition (Reduced Attack Surface)"
+  BOOT_GRUB_INSTALL_LABEL="Install Axonwall Minimal Edition (Reduced Attack Surface)"
+  BOOT_LIVE_LABEL="^Live Minimal Mode (Web UI on 192.168.1.1:2966)"
+  BOOT_GRUB_LIVE_LABEL="Axonwall Minimal Live Mode (Reduced Attack Surface)"
+  EDITION_KARG="axonwall.edition=minimal "
+  ISO_VOL_ID="AXONWALL_MIN_ALP"
+  ISO_APP_ID="Axonwall Alpine Minimal Appliance (Reduced Attack Surface)"
 else
   BOOT_MENU_TITLE="Axonwall Next-Gen Appliance Boot Menu (Alpine Linux)"
   BOOT_INSTALL_LABEL="^Install Axonwall OS — Next-Gen Branded TUI Installer (Recommended)"
@@ -857,6 +1064,7 @@ for _boot_file in "vmlinuz-${ALPINE_KERNEL_FLAVOR}" "initramfs-${ALPINE_KERNEL_F
 done
 
 cat << SYSLINUX_EOF > "${WORK_DIR}/iso/boot/syslinux/syslinux.cfg"
+SERIAL 0 9600
 UI vesamenu.c32
 TIMEOUT 50
 PROMPT 0
@@ -875,20 +1083,52 @@ LABEL install
   MENU DEFAULT
   KERNEL /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR}
   INITRD /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
-  APPEND modules=${STORAGE_MODULES} ${EDITION_KARG}axonwall_install=1 quiet console=tty0 console=ttyS0,115200
+  APPEND modules=${STORAGE_MODULES} ${EDITION_KARG}axonwall_install=1 quiet console=tty0 console=ttyS0,9600
+SYSLINUX_EOF
+
+if [[ "${EDITION}" == "axonwall" ]]; then
+  cat << 'SYSLINUX_MINIMAL_EOF' >> "${WORK_DIR}/iso/boot/syslinux/syslinux.cfg"
+
+LABEL install-minimal
+  MENU LABEL Install Axonwall ^Minimal Edition (Reduced Attack Surface)
+  KERNEL /boot/vmlinuz-virt
+  INITRD /boot/initramfs-virt
+  APPEND modules=loop,squashfs,sd-mod,usb-storage,sr_mod,cdrom,isofs,virtio_blk,virtio_scsi,virtio_pci,nvme,ata_piix,ahci axonwall_edition=minimal axonwall_install=1 quiet console=tty0 console=ttyS0,9600
+SYSLINUX_MINIMAL_EOF
+  # R5-E-M1: no Vault menu entry on Alpine. This builder never stages
+  # the SeaweedFS payload (weed binary, seaweedfs.service, vault
+  # firstboot), so a Vault entry could never install a working vault;
+  # Vault is offered from the Debian ISO only. The old entry was gated
+  # on a weed binary nothing in this script ever stages (dead code) and
+  # would silently become live if a weed binary ever landed in the
+  # overlay without the rest of the payload.
+  if [[ -x "${OVL}/var/lib/axonwall/core-k3s/bin/k3s" ]]; then
+    cat << 'SYSLINUX_K3S_EOF' >> "${WORK_DIR}/iso/boot/syslinux/syslinux.cfg"
+
+LABEL install-k3s-storage
+  MENU LABEL Install Axonwall ^K3s + ZFS Storage Host (Minimal)
+  KERNEL /boot/vmlinuz-virt
+  INITRD /boot/initramfs-virt
+  APPEND modules=loop,squashfs,sd-mod,usb-storage,sr_mod,cdrom,isofs,virtio_blk,virtio_scsi,virtio_pci,nvme,ata_piix,ahci axonwall_edition=k3s-storage axonwall_install=1 quiet console=tty0 console=ttyS0,9600
+SYSLINUX_K3S_EOF
+  fi
+  sed -i "s|/boot/vmlinuz-virt|/boot/vmlinuz-${ALPINE_KERNEL_FLAVOR}|g; s|/boot/initramfs-virt|/boot/initramfs-${ALPINE_KERNEL_FLAVOR}|g; s|modules=loop,[^ ]*|modules=${STORAGE_MODULES}|g" "${WORK_DIR}/iso/boot/syslinux/syslinux.cfg"
+fi
+
+cat << SYSLINUX_REST_EOF >> "${WORK_DIR}/iso/boot/syslinux/syslinux.cfg"
 
 LABEL live
   MENU LABEL ${BOOT_LIVE_LABEL}
   KERNEL /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR}
   INITRD /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
-  APPEND modules=${STORAGE_MODULES} ${EDITION_KARG}quiet console=tty0 console=ttyS0,115200
+  APPEND modules=${STORAGE_MODULES} ${EDITION_KARG}quiet console=tty0 console=ttyS0,9600
 
 LABEL unattended
   MENU LABEL ^Zero-Touch Unattended Install (Cloud-Init / NoCloud Seed)
   KERNEL /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR}
   INITRD /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
-  APPEND modules=${STORAGE_MODULES} ${EDITION_KARG}axonwall.unattended=1 quiet console=tty0 console=ttyS0,115200
-SYSLINUX_EOF
+  APPEND modules=${STORAGE_MODULES} ${EDITION_KARG}axonwall.unattended=1 quiet console=tty0 console=ttyS0,9600
+SYSLINUX_REST_EOF
 
 cat << GRUB_EOF > "${WORK_DIR}/iso/boot/grub/grub.cfg"
 set default=0
@@ -898,6 +1138,7 @@ insmod all_video
 insmod gfxterm
 insmod png
 insmod gfxmenu
+insmod serial
 set gfxmode=640x480,800x600,auto
 
 if [ -f /boot/grub/themes/axonwall/theme.txt ]; then
@@ -909,23 +1150,53 @@ fi
 
 set color_normal=light-gray/black
 set color_highlight=light-green/dark-gray
-terminal_output gfxterm
+if serial --unit=0 --speed=9600 --word=8 --parity=no --stop=1; then
+  terminal_input console serial
+  terminal_output gfxterm serial
+else
+  terminal_output gfxterm
+fi
 
 menuentry "${BOOT_GRUB_INSTALL_LABEL}" {
-  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} ${EDITION_KARG}axonwall_install=1 quiet console=tty0 console=ttyS0,115200
+  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} ${EDITION_KARG}axonwall_install=1 quiet console=tty0 console=ttyS0,9600
   initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
 }
+GRUB_EOF
+
+if [[ "${EDITION}" == "axonwall" ]]; then
+  cat << GRUB_MINIMAL_EOF >> "${WORK_DIR}/iso/boot/grub/grub.cfg"
+
+menuentry "Install Axonwall Minimal Edition (Reduced Attack Surface)" {
+  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} axonwall_edition=minimal axonwall_install=1 quiet console=tty0 console=ttyS0,9600
+  initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
+}
+GRUB_MINIMAL_EOF
+  # R5-E-M1: no Vault menu entry on Alpine — see the syslinux note
+  # above. The Alpine builder stages no SeaweedFS payload; Vault is
+  # offered from the Debian ISO only.
+  if [[ -x "${OVL}/var/lib/axonwall/core-k3s/bin/k3s" ]]; then
+    cat << GRUB_K3S_EOF >> "${WORK_DIR}/iso/boot/grub/grub.cfg"
+
+menuentry "Install Axonwall K3s + ZFS Storage Host (Minimal)" {
+  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} axonwall_edition=k3s-storage axonwall_install=1 quiet console=tty0 console=ttyS0,9600
+  initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
+}
+GRUB_K3S_EOF
+  fi
+fi
+
+cat << GRUB_REST_EOF >> "${WORK_DIR}/iso/boot/grub/grub.cfg"
 
 menuentry "${BOOT_GRUB_LIVE_LABEL}" {
-  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} ${EDITION_KARG}quiet console=tty0 console=ttyS0,115200
+  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} ${EDITION_KARG}quiet console=tty0 console=ttyS0,9600
   initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
 }
 
 menuentry "Zero-Touch Unattended Install (Cloud-Init / NoCloud Seed)" {
-  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} ${EDITION_KARG}axonwall.unattended=1 quiet console=tty0 console=ttyS0,115200
+  linux /boot/vmlinuz-${ALPINE_KERNEL_FLAVOR} modules=${STORAGE_MODULES} ${EDITION_KARG}axonwall.unattended=1 quiet console=tty0 console=ttyS0,9600
   initrd /boot/initramfs-${ALPINE_KERNEL_FLAVOR}
 }
-GRUB_EOF
+GRUB_REST_EOF
 
 # 6. Assemble bootable BIOS + UEFI Hybrid ISO
 echo "[+] Generating hybrid BIOS/UEFI ISO image: ${ISO_NAME}..."

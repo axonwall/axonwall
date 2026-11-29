@@ -11,6 +11,25 @@ if [[ ! -f "$MARKER" ]]; then
 fi
 
 echo "[Axonwall Firstboot] Initializing network appliance..."
+if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+  plymouth display-message --text="Provisioning Axonwall Security Appliance..." 2>/dev/null || true
+fi
+
+# D-M9 (marker): preserve minimal edition if installed as Minimal, otherwise
+# stamp 'axonwall' on the standard edition firstboot. Never clobber vault or k3s-storage.
+TARGET_EDITION="axonwall"
+_edition_now="$(tr -d ' \t\r\n' < /etc/axonwall/edition 2>/dev/null || true)"
+if [[ "$_edition_now" == "vault" || "$_edition_now" == "k3s-storage" || -f /etc/axonwall/.vault-edition || -f /etc/axonwall/.k3s-edition ]]; then
+  echo "[Axonwall Firstboot] Non-NGFW edition detected ('${_edition_now:-marker}'); refusing to overwrite /etc/axonwall/edition."
+  exit 0
+fi
+if [[ "$_edition_now" == "minimal" || -f /etc/axonwall/.minimal-edition ]]; then
+  TARGET_EDITION="minimal"
+fi
+if [[ "$_edition_now" != "$TARGET_EDITION" ]]; then
+  printf '%s\n' "$TARGET_EDITION" > /etc/axonwall/edition
+  echo "[Axonwall Firstboot] edition file set to '${TARGET_EDITION}' (was '${_edition_now:-<missing>}')"
+fi
 
 # Suppress kernel printk and systemd console status broadcasts so background
 # provisioning on Live media or firstboot never corrupts the TUI on /dev/tty1.
@@ -53,6 +72,12 @@ sysctl --system || true
 # (refuse to clone B onto itself, and refuse when the booted slot cannot
 # be determined); the standby slot must be empty (never clobber a slot
 # that already holds an OS); rsync must be present.
+# D-M2: the pending marker is left in place so the next firstboot run
+# retries -- but ONLY for transient failures (unknown booted slot,
+# missing standby device, rsync/mount failure). A booted-from-B refusal
+# is not transient: the clone can only ever run A->B, so keeping the
+# marker would re-run full firstboot on every B boot forever. That
+# branch consumes the pending marker itself, below.
 if [[ -f /etc/axonwall/.ab-clone-pending ]]; then
   (
     set +e
@@ -76,6 +101,15 @@ if [[ -f /etc/axonwall/.ab-clone-pending ]]; then
     fi
     if [[ "$_ab_boot_label" == "axon_root_b" ]]; then
       echo "[Axonwall Firstboot] WARNING: booted from standby slot B; refusing to clone B onto itself. Standby slot A will be populated by the next update." >&2
+      # D-M2: this refusal is permanent for this boot direction -- the
+      # clone can only ever run A->B -- so keeping the pending marker
+      # would re-run full firstboot on *every* B boot forever (the
+      # firstboot service is gated on the .firstboot marker, which the
+      # tail of this script keeps while the pending marker exists),
+      # with the clone never able to complete. Consume the pending
+      # marker here: slot B is populated by definition (it is the
+      # running root), and slot A will be populated by the next update.
+      rm -f /etc/axonwall/.ab-clone-pending
     elif [[ "$_ab_boot_label" != "axon_root_a" ]]; then
       echo "[Axonwall Firstboot] WARNING: could not determine the booted root slot (label='${_ab_boot_label:-<none>}'); skipping standby population rather than risk cloning the wrong direction." >&2
     else
@@ -193,8 +227,11 @@ if [[ -x /usr/local/bin/axonwall-cloud-init ]]; then
   /usr/local/bin/axonwall-cloud-init --no-apply 2>&1 || true
 fi
 
-# Detect Host Mode (core-firewall disabled via cloud-init or system.yaml)
+# Detect Host Mode (Minimal edition or core-firewall disabled via cloud-init or system.yaml)
 HOST_MODE=0
+if [[ "$TARGET_EDITION" == "minimal" ]]; then
+  HOST_MODE=1
+fi
 for _cfg_file in /etc/axonwall/conf.d/99-cloudinit.yaml /etc/axonwall/system.yaml /var/lib/cloud/seed/nocloud-net/user-data /var/lib/cloud/seed/nocloud/user-data /etc/axonwall/cloud-config.yaml; do
   if [[ -f "$_cfg_file" ]] && grep -qE 'firewallEnabled:[[:space:]]*false' "$_cfg_file" 2>/dev/null; then
     HOST_MODE=1
@@ -214,6 +251,17 @@ fi
 
 # 2. Identify physical NICs (excluding loopback and virtual/tunnel netdevs)
 INTERFACES=($(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -vE '^(lo|wg.*|tailscale.*|tun.*|tap.*|sit.*|ip6tnl.*|gre.*|gretap.*|erspan.*|ip_vti.*|ip6_vti.*|ip6gre.*|docker.*|veth.*|br-.*|virbr.*|dummy.*|bond.*|pimreg)$' || true))
+
+# D-M6: exclude interfaces enslaved to a master (bond slaves, bridge
+# ports). The name filter above drops the bond master itself, but a bond
+# slave (eth0 enslaved to bond0) still passed and was picked as WAN/LAN
+# while the master got no address. Only the master carries an address.
+_INTERFACES_FILTERED=()
+for _iface in "${INTERFACES[@]}"; do
+  [ -e "/sys/class/net/${_iface}/master" ] && continue
+  _INTERFACES_FILTERED+=("$_iface")
+done
+INTERFACES=("${_INTERFACES_FILTERED[@]}")
 
 PRECONFIGURED_IFACES=0
 if [[ -f /var/lib/axonwall/etc-axonwall/.interfaces_configured && -s /var/lib/axonwall/etc-axonwall/interfaces.conf ]]; then
@@ -493,10 +541,15 @@ for _sudo_user in $(getent group sudo wheel 2>/dev/null | awk -F: '{print $4}' |
   [[ -n "$_sudo_user" ]] && usermod -a -G axonwall-api "$_sudo_user" 2>/dev/null || true
 done
 
-# Headscale identity split (B-12 follow-up): headscale runs as its own user
-groupadd -r axonwall-headscale 2>/dev/null || true
-if ! id -u axonwall-headscale &>/dev/null; then
-  useradd -r -g axonwall-headscale -s /usr/sbin/nologin -d /var/lib/axonwall axonwall-headscale 2>/dev/null || true
+# Headscale identity split (B-12 follow-up / SEC-H25): headscale runs as its own user when installed
+if [[ "$TARGET_EDITION" != "minimal" || -x /usr/sbin/headscale ]]; then
+  groupadd -r axonwall-headscale 2>/dev/null || true
+  if ! id -u axonwall-headscale &>/dev/null; then
+    useradd -r -g axonwall-headscale -s /usr/sbin/nologin -d /var/lib/axonwall axonwall-headscale 2>/dev/null || true
+  fi
+  usermod -a -G axonwall-headscale axonwall 2>/dev/null || true
+  usermod -a -G axonwall-headscale axonwall-controller 2>/dev/null || true
+  gpasswd -d axonwall-headscale axonwall-api >/dev/null 2>&1 || true
 fi
 
 # Provision the hub TLS PKI (audit B-14): an on-box appliance CA plus a
@@ -524,12 +577,16 @@ if [[ ! -s /etc/axonwall/certs/hub.crt || ! -s /etc/axonwall/certs/hub.key ]]; t
   echo "[Axonwall Firstboot] Generating appliance TLS certificate..."
   SAN="DNS:$(hostname),DNS:axonwall.local,DNS:localhost,IP:127.0.0.1"
   for ip in $(hostname -I 2>/dev/null || true); do SAN="${SAN},IP:${ip}"; done
+  # D-L4: a failed generation used to be swallowed (`|| true`) and the
+  # firstboot marker consumed anyway, leaving the box with no hub pair
+  # and no retry. Fail loudly instead; the marker survives and the
+  # next boot retries, exactly like the k3s firstboot (`|| die`).
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout /etc/axonwall/certs/hub.key \
     -out /etc/axonwall/certs/hub.crt \
     -days 3650 \
     -subj "/O=Axonwall/OU=Appliance/CN=$(hostname)" \
-    -addext "subjectAltName=${SAN}" || true
+    -addext "subjectAltName=${SAN}" || { echo "[Axonwall Firstboot] ERROR: TLS certificate generation failed; keeping the firstboot marker so the next boot retries." >&2; exit 1; }
 fi
 # Always fix ownership: the controller (its own user since B-12) reads the key
 chown root:axonwall-api /etc/axonwall /etc/axonwall/certs 2>/dev/null || true
@@ -539,8 +596,11 @@ chmod 750 /etc/axonwall/certs 2>/dev/null || true
 chmod 0600 /etc/axonwall/certs/hub.key 2>/dev/null || true
 chmod 0644 /etc/axonwall/certs/hub.crt 2>/dev/null || true
 
-# Initialize persistent directories on /var/lib/axonwall (Headscale, OpenLDAP, HA PKI, shared /home)
-mkdir -p /var/lib/axonwall/headscale /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups /var/log/axonwall /var/cache/axonwall-ui /run/headscale
+# Initialize persistent directories on /var/lib/axonwall (OpenLDAP, HA PKI, shared /home, optional Headscale)
+mkdir -p /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups /var/log/axonwall /var/cache/axonwall-ui
+if [[ "$TARGET_EDITION" != "minimal" || -x /usr/sbin/headscale ]]; then
+  mkdir -p /var/lib/axonwall/headscale /run/headscale
+fi
 mkdir -p /var/lib/axonwall/home /var/lib/axonwall/ldap/config /var/lib/axonwall/ldap/data /var/lib/axonwall/ldap/accesslog /var/lib/axonwall/ldap/backups
 mkdir -p /var/lib/axonwall/secrets/ldap /var/lib/axonwall/secrets/ha-pki
 chown root:axonwall-api /var/lib/axonwall /var/log/axonwall 2>/dev/null || true
@@ -548,15 +608,14 @@ chmod 1770 /var/log/axonwall 2>/dev/null || true
 chown -R axonwall:axonwall /var/cache/axonwall-ui 2>/dev/null || true
 chmod 0750 /var/cache/axonwall-ui 2>/dev/null || true
 chown -R axonwall:axonwall-api /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups 2>/dev/null || true
-chmod 3775 /var/lib/axonwall /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups 2>/dev/null || true
+chmod 3775 /var/lib/axonwall 2>/dev/null || true
+chmod 3770 /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups 2>/dev/null || true
 for f in /var/lib/axonwall/state.json /var/lib/axonwall/slot_versions.json /var/lib/axonwall/session-epoch /var/lib/axonwall/revoked-jtis /var/lib/axonwall/.password_changed /var/lib/axonwall/mcp-keys.json /var/lib/axonwall/mcp-settings.json /var/lib/axonwall/mcp-audit.jsonl; do
   if [[ -e "$f" ]]; then
     chown axonwall:axonwall-api "$f" 2>/dev/null || true
     chmod 0660 "$f" 2>/dev/null || true
   fi
 done
-chown -R axonwall-headscale:axonwall-headscale /var/lib/axonwall/headscale 2>/dev/null || true
-chmod 1775 /var/lib/axonwall 2>/dev/null || true
 chmod 0755 /var/lib/axonwall/home 2>/dev/null || true
 chown root:root /var/lib/axonwall/home 2>/dev/null || true
 chown -R root:root /var/lib/axonwall/secrets 2>/dev/null || true
@@ -565,10 +624,14 @@ if id -u openldap &>/dev/null; then
   chown -R openldap:openldap /var/lib/axonwall/ldap 2>/dev/null || true
   chmod 0750 /var/lib/axonwall/ldap /var/lib/axonwall/ldap/config /var/lib/axonwall/ldap/data /var/lib/axonwall/ldap/accesslog /var/lib/axonwall/ldap/backups 2>/dev/null || true
 fi
-chown axonwall-headscale:axonwall-api /run/headscale 2>/dev/null || true
-chown root:axonwall-api /etc/headscale/config.yaml 2>/dev/null || true
-chmod 0640 /etc/headscale/config.yaml 2>/dev/null || true
-chmod 770 /var/lib/axonwall/headscale /run/headscale 2>/dev/null || true
+if [[ "$TARGET_EDITION" != "minimal" || -x /usr/sbin/headscale ]]; then
+  chown -R axonwall-headscale:axonwall-headscale /var/lib/axonwall/headscale 2>/dev/null || true
+  chown axonwall-headscale:axonwall-headscale /run/headscale 2>/dev/null || true
+  chown root:axonwall-headscale /etc/headscale/config.yaml 2>/dev/null || true
+  chmod 0640 /etc/headscale/config.yaml 2>/dev/null || true
+  chmod 0700 /var/lib/axonwall/headscale 2>/dev/null || true
+  chmod 0770 /run/headscale 2>/dev/null || true
+fi
 
 # Register /usr/local/bin/axonwall-opshell in /etc/shells
 if [[ -f /etc/shells ]] && ! grep -qxF '/usr/local/bin/axonwall-opshell' /etc/shells; then
@@ -675,54 +738,79 @@ fi
 # Generate secure random appliance secrets if absent
 if [[ ! -s /etc/axonwall/axonwall.env ]]; then
   echo "[Axonwall Firstboot] Generating unique appliance security tokens and credentials..."
-  JWT_SECRET=$(openssl rand -hex 32)
-  
+  JWT_SECRET=$(openssl rand -hex 32 2>/dev/null || od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+  if [[ "${#JWT_SECRET}" -lt 64 ]]; then
+    echo "[Axonwall Firstboot] ERROR: CSPRNG failed to generate JWT_SECRET." >&2
+    exit 1
+  fi
+
+  INSTALL_USER=""
   INSTALL_PASS=""
   if [[ -f /etc/axonwall/admin.env ]]; then
-    INSTALL_PASS=$(grep '^LOCAL_ADMIN_PASSWORD=' /etc/axonwall/admin.env | cut -d= -f2- || true)
+    INSTALL_USER=$(grep '^LOCAL_ADMIN_USER=' /etc/axonwall/admin.env | cut -d= -f2- | head -n1 || true)
+    INSTALL_PASS=$(grep '^LOCAL_ADMIN_PASSWORD=' /etc/axonwall/admin.env | cut -d= -f2- | head -n1 || true)
   fi
   if [[ -z "$INSTALL_PASS" && -f /etc/axonwall/initial-admin-password ]]; then
     INSTALL_PASS=$(head -n1 /etc/axonwall/initial-admin-password 2>/dev/null | tr -d '\r\n' || true)
   fi
   if [[ -z "$INSTALL_PASS" ]]; then
-    INSTALL_PASS="axonwall"
+    INSTALL_PASS="$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+    if [[ "${#INSTALL_PASS}" -lt 32 ]]; then
+      echo "[Axonwall Firstboot] ERROR: CSPRNG failed to generate initial admin password." >&2
+      exit 1
+    fi
   fi
-  ADMIN_PASS="${INSTALL_PASS:-${LOCAL_ADMIN_PASSWORD:-axonwall}}"
+  ADMIN_USER="${INSTALL_USER:-${LOCAL_ADMIN_USER:-admin}}"
+  ADMIN_PASS="${INSTALL_PASS}"
 
-  cat << ENV_EOF > /etc/axonwall/axonwall.env
+  (
+    umask 077
+    cat << ENV_EOF > /etc/axonwall/axonwall.env
 JWT_SECRET=${JWT_SECRET}
-LOCAL_ADMIN_USER=admin
+LOCAL_ADMIN_USER=${ADMIN_USER}
 LOCAL_ADMIN_PASSWORD=${ADMIN_PASS}
 AGENT_SOCKET_PATH=/run/axonwall/agent.sock
 AGENT_API_SOCKET=/run/axonwall/agent-api.sock
 ENV_EOF
+    chown axonwall:axonwall /etc/axonwall/axonwall.env 2>/dev/null || true
+    chmod 0600 /etc/axonwall/axonwall.env
 
-  if [[ ! -f /etc/axonwall/.password_changed && "$ADMIN_PASS" != scrypt\$* ]]; then
-    echo "$ADMIN_PASS" > /etc/axonwall/initial-admin-password
-    chmod 0600 /etc/axonwall/initial-admin-password
-    chown root:root /etc/axonwall/initial-admin-password
-  else
-    echo "[Axonwall Firstboot] Administrator credentials established during installation."
-  fi
+    if [[ ! -f /etc/axonwall/.password_changed && "$ADMIN_PASS" != scrypt\$* ]]; then
+      printf '%s\n' "$ADMIN_PASS" > /etc/axonwall/initial-admin-password
+      chown root:root /etc/axonwall/initial-admin-password
+      chmod 0600 /etc/axonwall/initial-admin-password
+    else
+      echo "[Axonwall Firstboot] Administrator credentials established during installation."
+    fi
+  )
 fi
 
 if [[ ! -s /etc/axonwall/controller.env ]]; then
-  ZTP_TOKEN=$(openssl rand -hex 16)
-  cat << ENV_EOF > /etc/axonwall/controller.env
+  ZTP_TOKEN=$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+  if [[ "${#ZTP_TOKEN}" -lt 32 ]]; then
+    echo "[Axonwall Firstboot] ERROR: CSPRNG failed to generate AXONWALL_ZTP_TOKEN." >&2
+    exit 1
+  fi
+  (
+    umask 077
+    cat << ENV_EOF > /etc/axonwall/controller.env
 AXONWALL_ZTP_TOKEN=${ZTP_TOKEN}
 ENV_EOF
+    chown root:axonwall-controller /etc/axonwall/controller.env 2>/dev/null || true
+    chmod 0640 /etc/axonwall/controller.env 2>/dev/null || true
+  )
 fi
 
 if [[ -f /etc/axonwall/admin.env ]]; then
-  chown axonwall:axonwall-api /etc/axonwall/admin.env 2>/dev/null || true
-  chmod 0660 /etc/axonwall/admin.env 2>/dev/null || true
+  chown axonwall:axonwall /etc/axonwall/admin.env 2>/dev/null || true
+  chmod 0600 /etc/axonwall/admin.env 2>/dev/null || true
 fi
 if [[ -f /var/lib/axonwall/etc-axonwall/admin.env ]]; then
-  chown axonwall:axonwall-api /var/lib/axonwall/etc-axonwall/admin.env 2>/dev/null || true
-  chmod 0660 /var/lib/axonwall/etc-axonwall/admin.env 2>/dev/null || true
+  chown axonwall:axonwall /var/lib/axonwall/etc-axonwall/admin.env 2>/dev/null || true
+  chmod 0600 /var/lib/axonwall/etc-axonwall/admin.env 2>/dev/null || true
 fi
 chmod 0600 /etc/axonwall/axonwall.env 2>/dev/null || true
-chown axonwall /etc/axonwall/axonwall.env 2>/dev/null || true
+chown axonwall:axonwall /etc/axonwall/axonwall.env 2>/dev/null || true
 if [[ -f /etc/axonwall/controller.env ]]; then
   chown root:axonwall-controller /etc/axonwall/controller.env 2>/dev/null || true
   chmod 0640 /etc/axonwall/controller.env 2>/dev/null || true
@@ -732,13 +820,39 @@ fi
 chown -R root:root /opt/axonwall 2>/dev/null || true
 chmod -R go-w /opt/axonwall 2>/dev/null || true
 
-# Initialize etckeeper if installed
-if command -v etckeeper &>/dev/null; then
-  if [[ ! -d /etc/.git ]]; then
-    echo "[Axonwall Firstboot] Initializing etckeeper for /etc configuration tracking..."
-    etckeeper init || true
-    etckeeper commit "Initial etckeeper commit for Axonwall appliance" || true
+# Apply curated starter packs queued by bare-metal installer if present
+if [[ -f /etc/axonwall/starter-packs.seed ]] && command -v axonwallctl &>/dev/null; then
+  if command -v systemctl &>/dev/null && [[ ! -S /run/axonwall/agent-api.sock ]]; then
+    systemctl start axonwalld.service 2>/dev/null || true
   fi
+  _wait_sec=0
+  while [[ ! -S /run/axonwall/agent-api.sock && "${_wait_sec}" -lt 15 ]]; do
+    sleep 1
+    _wait_sec=$((_wait_sec + 1))
+  done
+
+  _failed_packs=""
+  while IFS= read -r _pack_id || [[ -n "$_pack_id" ]]; do
+    _pack_id="${_pack_id//[$' \t\r,']/}"
+    [[ -z "$_pack_id" ]] && continue
+    echo "[Axonwall Firstboot] Installing starter pack '${_pack_id}'..."
+    if ! axonwallctl plugin pack install "$_pack_id"; then
+      echo "[Axonwall Firstboot] Warning: starter pack '${_pack_id}' failed; keeping in /etc/axonwall/starter-packs.seed for retry" >&2
+      _failed_packs="${_failed_packs:+${_failed_packs}$'\n'}${_pack_id}"
+    fi
+  done < <(tr ',' '\n' < /etc/axonwall/starter-packs.seed)
+
+  if [[ -z "$_failed_packs" ]]; then
+    rm -f /etc/axonwall/starter-packs.seed
+  else
+    printf '%s\n' "$_failed_packs" > /etc/axonwall/starter-packs.seed
+  fi
+fi
+
+# Commit /etc snapshot only if etckeeper-audit was already initialized on upgrade
+if command -v etckeeper &>/dev/null && [[ -d /etc/.git ]]; then
+  echo "[Axonwall Firstboot] Recording etckeeper snapshot for /etc..."
+  etckeeper commit "Axonwall firstboot /etc snapshot" || true
 fi
 
 # Ensure SSH host keys are generated
@@ -756,7 +870,7 @@ for vim_bin in /usr/bin/vim.basic /usr/bin/vim.nox /usr/bin/vim.tiny /usr/bin/vi
   fi
 done
 
-if [[ -x /usr/bin/zsh ]]; then
+if [[ "$TARGET_EDITION" != "minimal" && -x /usr/bin/zsh ]]; then
   if [[ -f /etc/shells ]] && ! grep -qxF '/usr/bin/zsh' /etc/shells; then
     echo '/usr/bin/zsh' >> /etc/shells
   fi
@@ -828,10 +942,17 @@ ROOTKEY_EOF
   rm -f /etc/unbound/unbound.conf.d/root-auto-trust-anchor-file.conf 2>/dev/null || true
 fi
 
-systemctl enable axonwalld axonwall-controller axonwall-ui headscale ssh chrony sysstat || true
-# Start/restart axonwalld synchronously before axonwallctl apply so the agent socket stays live during apply
-systemctl try-restart axonwalld || true
-systemctl restart --no-block axonwall-ui axonwall-controller headscale ssh chrony || true
+if [[ "$TARGET_EDITION" == "minimal" ]]; then
+  systemctl enable axonwalld axonwall-controller axonwall-ui ssh chrony || true
+  # Start/restart axonwalld synchronously before axonwallctl apply so the agent socket stays live during apply
+  systemctl try-restart axonwalld || true
+  systemctl restart --no-block axonwall-ui axonwall-controller ssh chrony || true
+else
+  systemctl enable axonwalld axonwall-controller axonwall-ui headscale ssh chrony sysstat || true
+  # Start/restart axonwalld synchronously before axonwallctl apply so the agent socket stays live during apply
+  systemctl try-restart axonwalld || true
+  systemctl restart --no-block axonwall-ui axonwall-controller headscale ssh chrony || true
+fi
 
 if [[ -x /usr/local/bin/axonwallctl ]]; then
   echo "[Axonwall Firstboot] Compiling declarative YAML configuration..."
@@ -850,7 +971,19 @@ for _cand_if in "$LAN_IF" "$OPT1_IF" "$OPT2_IF" "$WAN_IF"; do
 done
 PRIMARY_IP="${PRIMARY_IP:-192.168.1.1}"
 
-cat << ISSUE_EOF > /etc/issue
+if [[ "$TARGET_EDITION" == "minimal" ]]; then
+  cat << ISSUE_EOF > /etc/issue
+================================================================================
+Axonwall Minimal Edition (Debian 13) — Reduced Attack Surface Host
+Web Console       : https://${PRIMARY_IP}:2966
+Roles & Plugins   : Install on demand from Web Console -> System -> Plugins or axonwallctl
+Appliance Console : Login with administrator credentials
+================================================================================
+\n \l
+
+ISSUE_EOF
+else
+  cat << ISSUE_EOF > /etc/issue
 ================================================================================
 Axonwall Appliance (Debian 13)
 Web Console (LAN): https://${PRIMARY_IP}:2966
@@ -860,13 +993,18 @@ Appliance Console: Login with administrator credentials
 \n \l
 
 ISSUE_EOF
+fi
 
 echo "================================================================================"
 echo "[Axonwall Firstboot] Provisioning complete."
-echo "  Web Management Console (LAN): https://${PRIMARY_IP}:2966"
-echo "  WAN Inbound Access          : BLOCKED by default"
-echo "  Default Administrator       : admin"
-echo "  Appliance Console           : Login authentication enabled"
+echo "  Web Management Console: https://${PRIMARY_IP}:2966"
+if [[ "$TARGET_EDITION" == "minimal" ]]; then
+  echo "  Edition               : Minimal (Reduced Attack Surface Host)"
+else
+  echo "  WAN Inbound Access    : BLOCKED by default"
+fi
+echo "  Default Administrator : admin"
+echo "  Appliance Console     : Login authentication enabled"
 echo "================================================================================"
 
 # Marker removed only now, after every tail step (daemon-reload, service
@@ -879,6 +1017,10 @@ echo "==========================================================================
 # with no consumer until the next update populated B. Keeping the
 # marker makes the next boot re-run firstboot (its steps are written
 # to be re-runnable; see step 6) and retry the clone.
+# D-M2: a pending marker that survives to this point is a transient
+# failure (unknown booted slot, missing standby device, rsync/mount
+# failure). A booted-from-B refusal already consumed it in step 1.1,
+# so this keep-marker path no longer fires forever on B boots.
 if [[ -f /etc/axonwall/.ab-clone-pending ]]; then
   echo "[Axonwall Firstboot] WARNING: standby slot clone is still pending; keeping the firstboot marker so the next boot retries the clone." >&2
 else

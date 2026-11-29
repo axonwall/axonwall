@@ -6,10 +6,9 @@ on:
     tags: [ 'v*' ]
   workflow_dispatch:
 
-# Default token is read-only; the single build job below re-grants
-# contents: write, which only its two release-publish steps need.
-# (Splitting the release steps into their own job so the build itself
-# runs read-only is the remaining step -- audit finding C6.)
+# Default token is read-only. The root build job runs with contents: read and
+# zero access to AXONWALL_RELEASE_SIGNING_KEY; tag signing and publishing are
+# isolated in the dedicated non-root `sign-and-release` job under `environment: release`.
 permissions:
   contents: read
 
@@ -44,7 +43,7 @@ jobs:
           node-version: 22
 
       - name: Setup PNPM
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Compute pnpm lock hash
         id: pnpm-lock-hash
@@ -63,7 +62,7 @@ jobs:
           fi
 
       - name: Cache pnpm store
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.pnpm-store
@@ -79,7 +78,7 @@ jobs:
         run: pnpm --if-present test
 
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.x'
           cache: 'true'
@@ -87,8 +86,8 @@ jobs:
             go.sum
             apps/**/go.sum
 
-      - name: Ensure Go toolchain can auto-resolve newer versions
-        run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+      - name: Pin Go toolchain to local installation
+        run: echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
 
       - name: Verify Go
         run: go version
@@ -115,6 +114,10 @@ jobs:
       - name: Build Axonwall Artifacts
         run: |
           pnpm build
+
+      - name: Run CI & Packaging Preflight (Next.js standalone, BusyBox mktemp, merged-usr, preseed parity & syntax)
+        run: |
+          ./scripts/ci-preflight.sh --require-build
 
       - name: Compile Axonwalld Core Daemon
         run: |
@@ -157,27 +160,43 @@ jobs:
           done
 
           # Install basic dependencies first (including Linux kernel UKI build deps)
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            -o APT::Immediate-Configure=false \
-            -o Dpkg::Pre-Install-Pkgs='echo "Skipping pre-install"' \
-            bc \
-            bison \
-            cpio \
-            flex \
-            libelf-dev \
-            libssl-dev \
-            xz-utils \
-            debootstrap \
-            debian-archive-keyring \
-            xorriso \
-            isolinux \
-            syslinux-efi \
-            syslinux-common \
-            grub-pc-bin \
-            grub-efi-amd64-bin \
-            dosfstools \
-            mtools \
-            qemu-utils || sudo apt-get install -fy --fix-broken
+          pkgs=(
+            bc
+            bison
+            cpio
+            flex
+            libelf-dev
+            libssl-dev
+            xz-utils
+            debootstrap
+            debian-archive-keyring
+            xorriso
+            isolinux
+            syslinux-efi
+            syslinux-common
+            grub-pc-bin
+            grub-efi-amd64-bin
+            dosfstools
+            mtools
+            qemu-utils
+          )
+          for attempt in 1 2 3; do
+            echo "apt-get install attempt $attempt..."
+            if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              -o APT::Immediate-Configure=false \
+              -o Dpkg::Pre-Install-Pkgs='echo "Skipping pre-install"' \
+              "${pkgs[@]}"; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -fy --fix-broken || true
+              sudo apt-get update -y || true
+              sleep $((attempt * 10))
+            else
+              echo "Failed to install ISO build dependencies after 3 attempts" >&2
+              exit 1
+            fi
+          done
 
           # Download and install live-build directly. HTTPS + a pinned
           # SHA-256 (cross-checked against the hash published for
@@ -192,21 +211,21 @@ jobs:
         run: |
           ./packaging/edge-uki/build-edge-uki.sh --sku sku-vm-virtio --mode full-uki
 
-      - name: Build Debian (.deb) Package
+      - name: Build Debian (.deb) Packages
         run: |
-          ./packaging/debian/build-deb.sh
+          # D-M9: one package per edition. The flavor packages carry
+          # the edition's own payload (no NGFW daemon/UI/controller)
+          # so a flavor update never reintroduces the stripped
+          # payload. The sign/upload/size-guard/release steps below
+          # are glob-based and pick up all three automatically.
+          ./packaging/debian/build-deb.sh --edition axonwall
+          ./packaging/debian/build-deb.sh --edition minimal
+          ./packaging/debian/build-deb.sh --edition vault
+          ./packaging/debian/build-deb.sh --edition k3s-storage
 
-      - name: Sign Debian Package Checksum (if signing key configured)
-        env:
-          AXONWALL_RELEASE_SIGNING_KEY: ${{ secrets.AXONWALL_RELEASE_SIGNING_KEY }}
-        if: env.AXONWALL_RELEASE_SIGNING_KEY != ''
+      - name: Build Offline Documentation Bundle (axonwall-docs)
         run: |
-          key_file="$(mktemp)"
-          trap 'rm -f "$key_file"' EXIT
-          printf '%s' "$AXONWALL_RELEASE_SIGNING_KEY" > "$key_file"
-          for sha in packaging/debian/output/*.deb.sha256; do
-            openssl dgst -sha256 -sign "$key_file" -out "${sha}.sig" "$sha"
-          done
+          ./scripts/build-docs-bundle.sh
 
       - name: Upload Debian Package Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -215,41 +234,45 @@ jobs:
           path: |
             packaging/debian/output/*.deb
             packaging/debian/output/*.deb.sha256
-            packaging/debian/output/*.deb.sha256.sig
           retention-days: 7
 
-      - name: Check vault preseeds agree (D-M8)
-        run: |
-          # The d-i installer preseed (preseed-vault.cfg, used for
-          # config/includes.installer/preseed.cfg) and the live-image
-          # preseed (preseed-vault-binary.cfg, used for
-          # config/includes.binary/preseed.cfg) drifted apart before:
-          # the binary image lost the disk-tooling packages and the
-          # cloud-init services. Compare the package lists and the
-          # enabled-service lists, not whole files -- the files
-          # differ legitimately elsewhere.
-          extract_pkgs() {
-            awk '/d-i pkgsel\/include string/{flag=1; next} flag{print; if ($0 !~ /\\$/) exit}' "$1" \
-              | sed 's/\\$//; s/^[[:space:]]*//; s/[[:space:]]*$//' | sort
-          }
-          extract_services() {
-            grep 'systemctl enable' "$1" | sed 's/.*systemctl enable//; s/;.*//' \
-              | tr ' ' '\n' | grep -v '^$' | sort
-          }
-          fail=0
-          if ! diff -u <(extract_pkgs packaging/vault/preseed-vault.cfg) <(extract_pkgs packaging/vault/preseed-vault-binary.cfg); then
-            echo "::error::vault preseed package lists differ"
-            fail=1
-          fi
-          if ! diff -u <(extract_services packaging/vault/preseed-vault.cfg) <(extract_services packaging/vault/preseed-vault-binary.cfg); then
-            echo "::error::vault preseed enabled-service lists differ"
-            fail=1
-          fi
-          exit $fail
+      - name: Upload Offline Documentation Bundle Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: axonwall-docs-bundle
+          path: |
+            packaging/docs/output/*.tar.gz
+            packaging/docs/output/*.tar.gz.sha256
+          retention-days: 7
 
-      - name: Build Hybrid Appliance ISO (Unified NGFW + Vault Edition)
+      - name: Build Hybrid Appliance ISO (Unified NGFW, Vault & K3s Storage Editions)
         run: |
           sudo ./packaging/iso/build-iso.sh
+
+      - name: Build Alpine Linux Appliance ISO
+        # R4-D-M4: the job is named "Build Debian 13 & Alpine Linux
+        # Appliance ISOs" but no step used to build the Alpine ISO at
+        # all -- the Alpine surface shipped with syntax-check-only
+        # verification. This step runs the real builder
+        # (packaging/alpine/build-alpine-iso.sh, default profile virt,
+        # minimal). On a non-Alpine host the builder delegates to an
+        # alpine:3.21 Docker container, which the ubuntu-24.04 runner
+        # provides, so the real build runs in CI -- not a smoke check.
+        # The builder verifies the pinned base-ISO SHA-256 and fails
+        # closed on any step, so a successful step means a real ISO was
+        # produced; the artifact-existence check below is the backstop.
+        run: |
+          ./packaging/alpine/build-alpine-iso.sh
+          found=0
+          for iso in packaging/alpine/output/*.iso; do
+            [ -e "$iso" ] || continue
+            found=1
+            echo "Alpine ISO $iso: $(stat -c%s "$iso") bytes"
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::No Alpine ISO produced in packaging/alpine/output/ -- the Alpine build produced nothing."
+            exit 1
+          fi
 
       - name: Build Cloud Appliance Image (QCOW2)
         run: |
@@ -282,25 +305,50 @@ jobs:
           fi
           exit $fail
 
+      - name: Enforce Release Asset Size Limits (E-L3)
+        run: |
+          # GitHub releases reject assets over 2 GiB (2,147,483,648
+          # bytes). The qcow2 got a fail-fast check after it actually
+          # exceeded the limit (PR #115, D2-L2); the ISO — the largest
+          # remaining asset — had none, so a future regrowth would fail
+          # only at release upload, after the ~25-minute build. Same
+          # 1.9 GiB threshold leaves headroom under the hard cap. The
+          # .deb and UKI are checked when present (they are far smaller
+          # and unlikely to trip it, but the check is free).
+          max_bytes=$((19 * 1024 * 1024 * 1024 / 10))
+          fail=0
+          found_iso=0
+          for iso in packaging/iso/output/*.iso; do
+            [ -e "$iso" ] || continue
+            found_iso=1
+            size=$(stat -c%s "$iso")
+            echo "ISO $iso: $size bytes (limit $max_bytes)"
+            if [ "$size" -gt "$max_bytes" ]; then
+              echo "::error::ISO $iso is $size bytes, over the $max_bytes byte (1.9 GiB) limit — GitHub releases reject assets over 2 GiB."
+              fail=1
+            fi
+          done
+          if [ "$found_iso" -eq 0 ]; then
+            echo "::error::No ISO artifact found in packaging/iso/output/ — the ISO build produced nothing."
+            fail=1
+          fi
+          for asset in packaging/debian/output/*.deb packaging/edge-uki/output/*.efi; do
+            [ -e "$asset" ] || continue
+            size=$(stat -c%s "$asset")
+            echo "Asset $asset: $size bytes (limit $max_bytes)"
+            if [ "$size" -gt "$max_bytes" ]; then
+              echo "::error::Release asset $asset is $size bytes, over the $max_bytes byte (1.9 GiB) limit — GitHub releases reject assets over 2 GiB."
+              fail=1
+            fi
+          done
+          exit $fail
+
       - name: Compute Checksums
         run: |
           sudo bash -c 'cd packaging/iso/output && sha256sum axonwall-debian13-amd64.iso > axonwall-debian13-amd64.iso.sha256 && chmod 644 axonwall-debian13-amd64.iso.sha256'
           sudo bash -c 'if [ -d packaging/cloud-image/output ]; then cd packaging/cloud-image/output && sha256sum axonwall-debian13-amd64-cloud.qcow2 > axonwall-debian13-amd64-cloud.qcow2.sha256 && chmod 644 axonwall-debian13-amd64-cloud.qcow2.sha256; fi'
-          sudo chown -R $USER:$USER packaging/iso/output packaging/debian/output packaging/cloud-image/output packaging/edge-uki/output 2>/dev/null || true
-
-      - name: Sign ISO, Cloud Image & Edge UKI Checksums (if signing key configured)
-        env:
-          AXONWALL_RELEASE_SIGNING_KEY: ${{ secrets.AXONWALL_RELEASE_SIGNING_KEY }}
-        if: env.AXONWALL_RELEASE_SIGNING_KEY != ''
-        run: |
-          key_file="$(mktemp)"
-          trap 'rm -f "$key_file"' EXIT
-          printf '%s' "$AXONWALL_RELEASE_SIGNING_KEY" > "$key_file"
-          for sha in packaging/iso/output/*.iso.sha256 packaging/cloud-image/output/*.qcow2.sha256 packaging/edge-uki/output/*.sha256; do
-            if [ -f "$sha" ]; then
-              openssl dgst -sha256 -sign "$key_file" -out "${sha}.sig" "$sha"
-            fi
-          done
+          sudo bash -c 'if [ -d packaging/alpine/output ]; then cd packaging/alpine/output && for iso in *.iso; do if [ -f "$iso" ] && [ ! -s "${iso}.sha256" ]; then sha256sum "$iso" > "${iso}.sha256" && chmod 644 "${iso}.sha256"; fi; done; fi'
+          sudo chown -R $USER:$USER packaging/iso/output packaging/debian/output packaging/cloud-image/output packaging/edge-uki/output packaging/alpine/output 2>/dev/null || true
 
       - name: Upload Super-Slim Edge NGFW UKI Artifact (release handoff)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -309,10 +357,8 @@ jobs:
           path: |
             packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi
             packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256.sig
             packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz
             packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256.sig
           retention-days: 7
 
       - name: Upload ISO Checksum Artifact
@@ -329,7 +375,15 @@ jobs:
           path: |
             packaging/iso/output/axonwall-debian13-amd64.iso
             packaging/iso/output/axonwall-debian13-amd64.iso.sha256
-            packaging/iso/output/axonwall-debian13-amd64.iso.sha256.sig
+          retention-days: 1
+
+      - name: Upload Alpine ISO Artifact (release handoff)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: axonwall-alpine-iso
+          path: |
+            packaging/alpine/output/*.iso
+            packaging/alpine/output/*.iso.sha256
           retention-days: 1
 
       - name: Upload Cloud Appliance QCOW2 Artifact (release handoff)
@@ -339,15 +393,18 @@ jobs:
           path: |
             packaging/cloud-image/output/*.qcow2
             packaging/cloud-image/output/*.qcow2.sha256
-            packaging/cloud-image/output/*.qcow2.sha256.sig
           retention-days: 1
 
 
-  release:
-    name: Publish Release Artifacts
+  sign-and-release:
+    name: Sign & Publish Release Artifacts
     needs: build-iso
-    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: release
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: write
 
@@ -357,6 +414,12 @@ jobs:
         with:
           name: axonwall-debian-package
           path: packaging/debian/output
+
+      - name: Download Offline Documentation Bundle Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: axonwall-docs-bundle
+          path: packaging/docs/output
 
       - name: Download Super-Slim Edge NGFW UKI Artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -370,37 +433,216 @@ jobs:
           name: axonwall-debian-iso
           path: packaging/iso/output
 
+      - name: Download Alpine ISO Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: axonwall-alpine-iso
+          path: packaging/alpine/output
+
       - name: Download Cloud Appliance QCOW2 Artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: axonwall-cloud-qcow2
           path: packaging/cloud-image/output
 
+      - name: Stage & Verify Mandatory Release Artifacts & Checksums
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -rf release-assets
+          mkdir -p release-assets
+          for req in \
+            packaging/iso/output/axonwall-debian13-amd64.iso \
+            packaging/iso/output/axonwall-debian13-amd64.iso.sha256 \
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi \
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256 \
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz \
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256; do
+            test -s "$req" || { echo "::error::Missing required release artifact: $req"; exit 1; }
+            cp -v "$req" release-assets/
+          done
+          for glob_dir_pat in \
+            "packaging/alpine/output/*.iso" \
+            "packaging/alpine/output/*.iso.sha256" \
+            "packaging/cloud-image/output/*.qcow2" \
+            "packaging/cloud-image/output/*.qcow2.sha256" \
+            "packaging/debian/output/*.deb" \
+            "packaging/debian/output/*.deb.sha256" \
+            "packaging/docs/output/*.tar.gz" \
+            "packaging/docs/output/*.tar.gz.sha256"; do
+            matched=0
+            for f in $glob_dir_pat; do
+              if [ -s "$f" ]; then
+                matched=1
+                cp -v "$f" release-assets/
+              fi
+            done
+            if [ "$matched" -eq 0 ]; then
+              echo "::error::Missing required release artifact matching: $glob_dir_pat"
+              exit 1
+            fi
+          done
+          (
+            cd release-assets
+            for sha in *.sha256; do
+              sha256sum -c "$sha"
+            done
+          )
+
+      - name: Sign Release Checksums & Verify Signatures
+        env:
+          AXONWALL_RELEASE_SIGNING_KEY: ${{ secrets.AXONWALL_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [ -z "${AXONWALL_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::AXONWALL_RELEASE_SIGNING_KEY secret is missing or empty; refusing to publish unsigned release."
+            exit 1
+          fi
+          umask 077
+          key_file="$(mktemp)"
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s' "$AXONWALL_RELEASE_SIGNING_KEY" > "$key_file"
+
+          signed_count=0
+          for sha in \
+            release-assets/*.deb.sha256 \
+            release-assets/*.tar.gz.sha256 \
+            release-assets/*.iso.sha256 \
+            release-assets/*.qcow2.sha256 \
+            release-assets/*.efi.sha256 \
+            release-assets/*.cpio.gz.sha256; do
+            openssl dgst -sha256 -sign "$key_file" -out "${sha}.sig" "$sha"
+            signed_count=$((signed_count + 1))
+          done
+          if [ "$signed_count" -eq 0 ]; then
+            echo "::error::No .sha256 files were signed in release-assets/."
+            exit 1
+          fi
+
+          for req_sig in \
+            release-assets/axonwall-debian13-amd64.iso.sha256.sig \
+            release-assets/axonwall-edge-sku-vm-virtio.efi.sha256.sig \
+            release-assets/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256.sig; do
+            test -s "$req_sig" || { echo "::error::Missing required signature: $req_sig"; exit 1; }
+          done
+          for glob_pat in \
+            "release-assets/*.deb.sha256" \
+            "release-assets/*.tar.gz.sha256" \
+            "release-assets/axonwall-alpine-*.iso.sha256" \
+            "release-assets/*.qcow2.sha256"; do
+            matched=0
+            for sha in $glob_pat; do
+              matched=1
+              test -s "${sha}.sig" || { echo "::error::Missing required signature for $sha"; exit 1; }
+            done
+            if [ "$matched" -eq 0 ]; then
+              echo "::error::Missing checksum files matching required pattern: $glob_pat"
+              exit 1
+            fi
+          done
+          for sha in release-assets/*.sha256; do
+            test -s "${sha}.sig" || { echo "::error::Unsigned checksum file in release-assets/: $sha"; exit 1; }
+          done
+
       - name: Release Distribution Artifacts (on tag)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
+          fail_on_unmatched_files: true
           files: |
-            packaging/iso/output/axonwall-debian13-amd64.iso
-            packaging/iso/output/axonwall-debian13-amd64.iso.sha256
-            packaging/cloud-image/output/*.qcow2
-            packaging/cloud-image/output/*.qcow2.sha256
-            packaging/debian/output/*.deb
-            packaging/debian/output/*.deb.sha256
-            packaging/debian/output/*.deb.sha256.sig
-            packaging/iso/output/axonwall-debian13-amd64.iso.sha256.sig
-            packaging/cloud-image/output/*.qcow2.sha256.sig
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256.sig
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256.sig
+            release-assets/*
+
+
+  release-rolling:
+    name: Publish Rolling Latest Pre-Release (main)
+    needs: build-iso
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Debian Package Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: axonwall-debian-package
+          path: packaging/debian/output
+
+      - name: Download Offline Documentation Bundle Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: axonwall-docs-bundle
+          path: packaging/docs/output
+
+      - name: Download Super-Slim Edge NGFW UKI Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: axonwall-edge-uki
+          path: packaging/edge-uki/output
+
+      - name: Download Debian ISO Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: axonwall-debian-iso
+          path: packaging/iso/output
+
+      - name: Download Alpine ISO Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: axonwall-alpine-iso
+          path: packaging/alpine/output
+
+      - name: Download Cloud Appliance QCOW2 Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: axonwall-cloud-qcow2
+          path: packaging/cloud-image/output
+
+      - name: Stage & Verify Mandatory Release Artifacts
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -rf release-assets
+          mkdir -p release-assets
+          for req in \
+            packaging/iso/output/axonwall-debian13-amd64.iso \
+            packaging/iso/output/axonwall-debian13-amd64.iso.sha256 \
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi \
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256 \
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz \
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256; do
+            test -s "$req" || { echo "::error::Missing required release artifact: $req"; exit 1; }
+            cp -v "$req" release-assets/
+          done
+          for glob_dir_pat in \
+            "packaging/alpine/output/*.iso" \
+            "packaging/alpine/output/*.iso.sha256" \
+            "packaging/cloud-image/output/*.qcow2" \
+            "packaging/cloud-image/output/*.qcow2.sha256" \
+            "packaging/debian/output/*.deb" \
+            "packaging/debian/output/*.deb.sha256" \
+            "packaging/docs/output/*.tar.gz" \
+            "packaging/docs/output/*.tar.gz.sha256"; do
+            matched=0
+            for f in $glob_dir_pat; do
+              if [ -s "$f" ]; then
+                matched=1
+                cp -v "$f" release-assets/
+              fi
+            done
+            if [ "$matched" -eq 0 ]; then
+              echo "::error::Missing required release artifact matching: $glob_dir_pat"
+              exit 1
+            fi
+          done
 
       - name: Publish Rolling Latest Pre-Release (on main)
-        if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
+          fail_on_unmatched_files: true
           tag_name: rolling-latest
           name: "Axonwall Appliance ISO, Cloud QCOW2, Edge UKI & Debian Package (Rolling Latest)"
           body: |
@@ -408,28 +650,19 @@ jobs:
             - **Commit**: ${{ github.sha }}
             - **Branch**: `main`
             - **Distribution**:
-              - Debian 13 (Trixie) amd64 (Unified Hybrid ISO for NGFW & Vault Editions + Cloud QCOW2 + .deb Package)
+              - Debian 13 (Trixie) amd64 (Unified Hybrid ISO for NGFW, Minimal, Vault & K3s Storage Editions + Cloud QCOW2 + .deb Package)
               - Super-Slim Edge NGFW UEFI Unified Kernel Image (`sku-vm-virtio` default virtual appliance)
             - **Artifacts**:
-              - `axonwall-debian13-amd64.iso` (Unified Next-Gen Installer: Axonwall NGFW + Vault S3 Storage Edition)
+              - `axonwall-debian13-amd64.iso` (Unified Next-Gen Installer: Axonwall NGFW + Minimal + Vault S3 + K3s Storage Editions)
+              - `axonwall-alpine-*.iso` (Alpine Linux musl-libc / OpenRC ISO)
               - `axonwall-debian13-amd64-cloud.qcow2`
               - `axonwall-edge-sku-vm-virtio.efi` (Single-File EFI UKI with embedded Go PID 1)
               - `axonwall-edge-sku-vm-virtio-initramfs.cpio.gz`
-              - `axonwall_*.deb`
+              - `axonwall_*.deb` (NGFW edition)
+              - `axonwall-minimal_*.deb` (Minimal reduced-attack-surface edition)
+              - `axonwall-vault_*.deb` (Vault S3 Storage edition)
+              - `axonwall-k3s-storage_*.deb` (K3s-Storage edition)
+              - `axonwall-docs-*.tar.gz` (Optional on-demand offline Documentation Portal plugin bundle)
           prerelease: true
           files: |
-            packaging/iso/output/axonwall-debian13-amd64.iso
-            packaging/iso/output/axonwall-debian13-amd64.iso.sha256
-            packaging/cloud-image/output/*.qcow2
-            packaging/cloud-image/output/*.qcow2.sha256
-            packaging/debian/output/*.deb
-            packaging/debian/output/*.deb.sha256
-            packaging/debian/output/*.deb.sha256.sig
-            packaging/iso/output/axonwall-debian13-amd64.iso.sha256.sig
-            packaging/cloud-image/output/*.qcow2.sha256.sig
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256.sig
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256
-            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256.sig
+            release-assets/*

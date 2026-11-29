@@ -9,9 +9,12 @@ import {
 } from '@axonwall/lib/schemas';
 import { enablePluginWithDependencies } from '@axonwall/lib/plugins';
 import { getCurrentDesiredState, applyDesiredState } from './agent';
-import { callAgentApi } from './agent-client';
+import { callAgentApi, callAgentApiResponse } from './agent-client';
 import { getSession } from './auth';
 import { assertActionPermitted } from './auth-guard';
+import { getDesiredStateInternal } from './desired-state-internal';
+import { assertPluginEnabled } from './plugin-guard';
+import { queryDataLakeMetrics, type DataLakeMetricsSnapshot } from './clickhouse';
 
 function validateIpOrCidr(raw: string): string {
   const trimmed = (raw || '').trim();
@@ -97,7 +100,7 @@ export interface DeceptionCanary {
 }
 
 const DEFAULT_MODULE_SPECS: Array<Omit<SecurityModuleStatus, 'enabled' | 'health' | 'telemetryEps' | 'lastEventAt'>> = [
-  { id: 'vigil-soc', name: 'Vigil SOC BattleStation', category: 'siem_edr', description: 'Centralized SecOps cockpit and alert triage console', port: 3000, subdomain: 'soc' },
+  { id: 'vigil-soc', name: 'Vigil SOC BattleStation', category: 'siem_edr', description: 'Centralized SecOps cockpit and alert triage console', port: 3000, subdomain: 'vigil' },
   { id: 'vigil-local', name: 'Vigil Local Agent', category: 'threat_detection', description: 'Local autonomous threat response sensor', port: 9100, subdomain: 'local-soc' },
   { id: 'kctf', name: 'kCTF HoneyMesh & Flags', category: 'deception', description: 'Isolated sandbox honeynets and dynamic canary services', port: 8080, subdomain: 'kctf' },
   { id: 'openvas', name: 'OpenVAS / Greenbone Scanner', category: 'vulnerability', description: 'Comprehensive network vulnerability and CVE assessment', port: 9392, subdomain: 'openvas' },
@@ -114,6 +117,7 @@ const DEFAULT_MODULE_SPECS: Array<Omit<SecurityModuleStatus, 'enabled' | 'health
 export async function getVigilanteConfigAction(): Promise<VigilanteConfig> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-vigilante');
 
   const state = await getCurrentDesiredState();
   return state.vigilante ?? VigilanteConfigSchema.parse({ enabled: false });
@@ -127,6 +131,7 @@ export async function saveVigilanteConfigAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-vigilante');
 
   let state = await getCurrentDesiredState();
   const current = state.vigilante ?? VigilanteConfigSchema.parse({ enabled: true });
@@ -187,9 +192,10 @@ export async function soarBlockIPAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('core-vigilante');
   const validIp = validateIpOrCidr(ip);
 
-  const res = await callAgentApi<{ success: boolean; message: string }>(
+  const res = await callAgentApiResponse<{ success: boolean; message: string }>(
     '/v1/vigilante/soar/block-ip',
     'POST',
     { ip: validIp, timeoutSec }
@@ -203,9 +209,10 @@ export async function soarUnblockIPAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('core-vigilante');
   const validIp = validateIpOrCidr(ip);
 
-  const res = await callAgentApi<{ success: boolean; message: string }>(
+  const res = await callAgentApiResponse<{ success: boolean; message: string }>(
     '/v1/vigilante/soar/unblock-ip',
     'POST',
     { ip: validIp }
@@ -217,6 +224,7 @@ export async function soarUnblockIPAction(
 export async function getSoarBlockedIPsAction(): Promise<SoarBlockedIP[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-vigilante');
 
   const res = await callAgentApi<{ blockedIPs: SoarBlockedIP[] }>(
     '/v1/vigilante/soar/blocked-ips',
@@ -238,12 +246,13 @@ export async function provisionEvidenceVaultAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-vigilante');
 
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(pool) || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(dataset)) {
     return { success: false, message: 'Invalid ZFS pool or dataset name' };
   }
 
-  const res = await callAgentApi<{ success: boolean; message: string }>(
+  const res = await callAgentApiResponse<{ success: boolean; message: string }>(
     '/v1/vigilante/vault/provision',
     'POST',
     { pool, dataset }
@@ -259,6 +268,7 @@ export async function createIncidentSnapshotAction(
 ): Promise<{ success: boolean; snapshot?: string; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('core-vigilante');
 
   if (
     !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(pool) ||
@@ -268,7 +278,7 @@ export async function createIncidentSnapshotAction(
     return { success: false, error: 'Invalid pool, dataset, or incident ID format' };
   }
 
-  const res = await callAgentApi<{ success: boolean; snapshot?: string; error?: string }>(
+  const res = await callAgentApiResponse<{ success: boolean; snapshot?: string; error?: string }>(
     '/v1/vigilante/vault/snapshot',
     'POST',
     { pool, dataset, incidentId }
@@ -400,6 +410,7 @@ export async function verifyIncidentSnapshotAction(
 export async function listSecurityModulesAction(): Promise<SecurityModuleStatus[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-vigilante');
 
   const state = await getCurrentDesiredState();
   const configuredModules = state.vigilante?.modules ?? [];
@@ -425,6 +436,48 @@ export async function listSecurityModulesAction(): Promise<SecurityModuleStatus[
   });
 }
 
+export async function updateVigilanteDomainAction(
+  domain: string,
+  options?: { expectedFingerprint?: string }
+): Promise<{ success: boolean; message: string; domain?: string }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-vigilante');
+
+  const trimmed = (domain || '').trim().toLowerCase();
+  if (!trimmed || trimmed.length > 253 || !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(trimmed)) {
+    return { success: false, message: 'Invalid domain name (e.g. vigilante.local or soc.example.com)' };
+  }
+
+  let state = await getCurrentDesiredState();
+  if (!state.vigilante) {
+    state.vigilante = VigilanteConfigSchema.parse({ enabled: true, domain: trimmed });
+  } else {
+    state.vigilante.domain = trimmed;
+  }
+
+  try {
+    const result = await applyDesiredState(
+      state,
+      120,
+      options?.expectedFingerprint ? { expectedFingerprint: options.expectedFingerprint } : undefined
+    );
+    return {
+      success: result.success,
+      message: result.message,
+      domain: trimmed,
+    };
+  } catch (err: any) {
+    if (
+      err?.message?.includes('Configuration changed since it was loaded') ||
+      err?.message?.includes('axonwalld is unreachable')
+    ) {
+      return { success: false, message: err.message };
+    }
+    return { success: false, message: err?.message || 'Failed to update Vigilante domain' };
+  }
+}
+
 export async function toggleSecurityModuleAction(
   moduleId: string,
   enabled: boolean,
@@ -434,6 +487,7 @@ export async function toggleSecurityModuleAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-vigilante');
 
   let state = await getCurrentDesiredState();
   if (!state.vigilante) {
@@ -491,31 +545,12 @@ export async function getAttackGraphDataAction(): Promise<{
 }> {
   const session = await getSession();
   assertActionPermitted(session);
-
-  // Return topological attack path nodes representing hybrid enterprise mesh
-  const nodes: AttackNode[] = [
-    { id: 'DA', label: 'Domain Admins', type: 'Group', compromised: false, highValue: true },
-    { id: 'DC01', label: 'DC01.CORP.LOCAL', type: 'Computer', compromised: false, highValue: true },
-    { id: 'SQL01', label: 'SQL01.CORP.LOCAL', type: 'Computer', compromised: false, highValue: false },
-    { id: 'SVC_SQL', label: 'svc_sql_backup', type: 'User', compromised: true, highValue: false },
-    { id: 'DEV_WKSTN', label: 'WS-DEV-04', type: 'Computer', compromised: true, highValue: false },
-    { id: 'BOB_DEV', label: 'bob.dev@corp.local', type: 'User', compromised: true, highValue: false },
-    { id: 'CORP_ROOT', label: 'CORP.LOCAL Root Domain', type: 'Domain', compromised: false, highValue: true },
-  ];
-
-  const edges: AttackEdge[] = [
-    { id: 'e1', source: 'BOB_DEV', target: 'DEV_WKSTN', relationship: 'AdminTo', riskWeight: 40 },
-    { id: 'e2', source: 'DEV_WKSTN', target: 'SVC_SQL', relationship: 'HasSession', riskWeight: 75 },
-    { id: 'e3', source: 'SVC_SQL', target: 'SQL01', relationship: 'GenericAll', riskWeight: 85 },
-    { id: 'e4', source: 'SQL01', target: 'DA', relationship: 'MemberOf', riskWeight: 95 },
-    { id: 'e5', source: 'DA', target: 'DC01', relationship: 'GenericAll', riskWeight: 100 },
-    { id: 'e6', source: 'DC01', target: 'CORP_ROOT', relationship: 'Contains', riskWeight: 100 },
-  ];
+  await assertPluginEnabled('core-vigilante');
 
   return {
-    nodes,
-    edges,
-    criticalPathsCount: 2,
+    nodes: [],
+    edges: [],
+    criticalPathsCount: 0,
   };
 }
 
@@ -526,48 +561,12 @@ export async function getDeceptionMeshStatusAction(): Promise<{
 }> {
   const session = await getSession();
   assertActionPermitted(session);
-
-  const canaries: DeceptionCanary[] = [
-    {
-      id: 'canary-1',
-      name: 'High-Value Database Decoy (Postgres 16)',
-      type: 'fake_ssh',
-      ipAddress: '192.168.100.220',
-      trippedCount: 4,
-      lastTrippedAt: new Date(Date.now() - 1000 * 60 * 12).toISOString(),
-      status: 'triggered',
-    },
-    {
-      id: 'canary-2',
-      name: 'Active Directory Kerberoast Decoy SPN',
-      type: 'kerberoast_spn',
-      ipAddress: '192.168.100.225',
-      trippedCount: 1,
-      lastTrippedAt: new Date(Date.now() - 1000 * 60 * 180).toISOString(),
-      status: 'triggered',
-    },
-    {
-      id: 'canary-3',
-      name: 'kCTF Ephemeral Web Sandbox Honeycomb',
-      type: 'kctf_web',
-      ipAddress: '10.43.100.55',
-      trippedCount: 0,
-      status: 'active',
-    },
-    {
-      id: 'canary-4',
-      name: 'Decoy Backup SMB Share (/mnt/accounting)',
-      type: 'smb_decoy',
-      ipAddress: '192.168.100.230',
-      trippedCount: 0,
-      status: 'active',
-    },
-  ];
+  await assertPluginEnabled('core-vigilante');
 
   return {
-    canaries,
-    activeHoneynetsCount: 4,
-    isolatedAttackersCount: 2,
+    canaries: [],
+    activeHoneynetsCount: 0,
+    isolatedAttackersCount: 0,
   };
 }
 
@@ -578,52 +577,20 @@ export async function getPurpleTeamMatrixAction(): Promise<{
 }> {
   const session = await getSession();
   assertActionPermitted(session);
-
-  const techniques: PurpleTeamTechnique[] = [
-    { id: 'T1059.001', tactic: 'Execution', name: 'PowerShell Payload Execution', status: 'blocked', detectionRule: 'falco:proc_spawn_powershell', testedAt: '2026-10-18T10:15:00Z' },
-    { id: 'T1003.001', tactic: 'Credential Access', name: 'LSASS Memory Dumping', status: 'blocked', detectionRule: 'wazuh:lsass_minidump_attempt', testedAt: '2026-10-18T11:00:00Z' },
-    { id: 'T1046', tactic: 'Discovery', name: 'Network Service Scanning', status: 'detected', detectionRule: 'suricata:nmap_syn_scan', testedAt: '2026-10-18T12:30:00Z' },
-    { id: 'T1558.003', tactic: 'Credential Access', name: 'Kerberoasting SPN Query', status: 'blocked', detectionRule: 'flamingo:kerberoast_ticket_request', testedAt: '2026-10-18T13:45:00Z' },
-    { id: 'T1021.002', tactic: 'Lateral Movement', name: 'SMB/Windows Admin Shares', status: 'detected', detectionRule: 'zeek:smb_admin_share_access', testedAt: '2026-10-18T14:20:00Z' },
-    { id: 'T1071.001', tactic: 'Command and Control', name: 'Web Protocols (C2 Beaconing)', status: 'blocked', detectionRule: 'axonwall:soar_c2_ja3_fingerprint', testedAt: '2026-10-18T15:00:00Z' },
-    { id: 'T1498', tactic: 'Impact', name: 'Network Denial of Service (SYN Flood)', status: 'blocked', detectionRule: 'nftables:syn_flood_protect', testedAt: '2026-10-18T16:10:00Z' },
-    { id: 'T1053.003', tactic: 'Persistence', name: 'Cron / Systemd Scheduled Tasks', status: 'detected', detectionRule: 'wazuh:cron_file_modified', testedAt: '2026-10-18T17:00:00Z' },
-  ];
-
-  const blockedOrDetected = techniques.filter((t) => t.status === 'blocked' || t.status === 'detected').length;
-  const coveragePercent = Math.round((blockedOrDetected / techniques.length) * 100);
+  await assertPluginEnabled('core-vigilante');
 
   return {
-    techniques,
-    coveragePercent,
-    totalSimulations: 8,
+    techniques: [],
+    coveragePercent: 0,
+    totalSimulations: 0,
   };
 }
 
-export async function getDataLakeMetricsAction(): Promise<{
-  tables: Array<{ name: string; rows: number; bytes: number; compressedRatio: string }>;
-  totalEvents24h: number;
-  eventsPerSecond: number;
-  storageUsedBytes: number;
-}> {
+export async function getDataLakeMetricsAction(): Promise<DataLakeMetricsSnapshot> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-vigilante');
 
-  const tables = [
-    { name: 'vigilante.suricata_eve', rows: 1420500, bytes: 485000000, compressedRatio: '4.2x (ZSTD)' },
-    { name: 'vigilante.zeek_conn', rows: 3890200, bytes: 890000000, compressedRatio: '5.1x (ZSTD)' },
-    { name: 'vigilante.falco_events', rows: 125400, bytes: 32000000, compressedRatio: '3.8x (ZSTD)' },
-    { name: 'vigilante.wazuh_alerts', rows: 89200, bytes: 24000000, compressedRatio: '3.5x (ZSTD)' },
-    { name: 'vigilante.honeynet_trips', rows: 4210, bytes: 1200000, compressedRatio: '2.9x (ZSTD)' },
-    { name: 'vigilante.soar_audit_log', rows: 1840, bytes: 540000, compressedRatio: '3.1x (ZSTD)' },
-  ];
-
-  const totalBytes = tables.reduce((acc, t) => acc + t.bytes, 0);
-
-  return {
-    tables,
-    totalEvents24h: 5531150,
-    eventsPerSecond: 64,
-    storageUsedBytes: totalBytes,
-  };
+  const state = await getDesiredStateInternal().catch(() => null);
+  return queryDataLakeMetrics(state?.observability?.clickhouse);
 }

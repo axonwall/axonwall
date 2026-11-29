@@ -2,14 +2,48 @@ package engine
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
 // BuildSSSDConfig generates /etc/sssd/sssd.conf connecting to the local OpenLDAP
-// daemon (and optional HA peer failover URI) with RFC 2307 schema and SSH public key support.
-func BuildSSSDConfig(baseDN string, peerLDAPURI string) string {
+// daemon (and optional HA peer failover URI) with RFC 2307 schema, SSH public
+// key support, and authenticated SSSD bind credentials when LDAPReplPassFile exists.
+func BuildSSSDConfig(baseDN string, peerLDAPURI string) (string, error) {
+	bindDN := ""
+	bindPassword := ""
+	if data, err := os.ReadFile(LDAPReplPassFile); err == nil {
+		if replPass := strings.TrimSpace(string(data)); replPass != "" {
+			bindDN = fmt.Sprintf("cn=svc-sssd,ou=services,%s", baseDN)
+			bindPassword = DeriveSSSDBindPassword(replPass)
+		}
+	}
+	return BuildSSSDConfigWithBind(baseDN, peerLDAPURI, bindDN, bindPassword)
+}
+
+// sssdAllowUnverifiedPeerTLS is the explicit operator opt-in for the
+// otherwise-refused peer-without-CA case (R4-A-M2): a lab peer reached
+// over unverified TLS. It is off by default and must be set deliberately;
+// nothing in the normal config path enables it.
+func sssdAllowUnverifiedPeerTLS() bool {
+	return strings.TrimSpace(os.Getenv("AXONWALL_SSSD_ALLOW_UNVERIFIED_PEER_TLS")) == "1"
+}
+
+// BuildSSSDConfigWithBind generates /etc/sssd/sssd.conf with explicit optional bind credentials.
+//
+// R4-A-M2: when a peer LDAP URI is configured and no CA certificate
+// exists, the old code emitted `ldap_tls_reqcert = never` while the
+// config still carried the derived bind password — the password then
+// crossed the sync network to an unverified peer (MITM-able despite
+// the ldaps:// scheme). That config is now refused: fail closed
+// instead of silently emitting it. The loopback-only case (no peer
+// URI) is unaffected — the password never leaves the box — and a
+// deliberate lab opt-in (AXONWALL_SSSD_ALLOW_UNVERIFIED_PEER_TLS=1)
+// restores the old behavior with a loud log line.
+func BuildSSSDConfigWithBind(baseDN, peerLDAPURI, bindDN, bindPassword string) (string, error) {
 	ldapURI := "ldap://127.0.0.1:389"
 	caCertPath := ""
 	if _, err := os.Stat("/etc/axonwall/pki/ca.crt"); err == nil {
@@ -31,9 +65,16 @@ func BuildSSSDConfig(baseDN string, peerLDAPURI string) string {
 			tlsBlock = fmt.Sprintf(`ldap_id_use_start_tls = False
 ldap_tls_reqcert = demand
 ldap_tls_cacert = %s`, caCertPath)
-		} else {
+		} else if sssdAllowUnverifiedPeerTLS() {
+			// Explicit operator opt-in only (see above): the
+			// peer connection is unverified TLS and the bind
+			// password is exposed to anyone on the sync segment
+			// who can MITM it. Never the default.
+			log.Printf("[SSSD] WARNING: peer LDAP URI %s configured without a CA certificate; AXONWALL_SSSD_ALLOW_UNVERIFIED_PEER_TLS=1 set, emitting unverified-TLS config (bind password exposed to MITM on the sync network)", peerLDAPURI)
 			tlsBlock = `ldap_id_use_start_tls = False
 ldap_tls_reqcert = never`
+		} else {
+			return "", fmt.Errorf("refusing to emit SSSD config: peer LDAP URI %s is configured but no CA certificate exists (/etc/axonwall/pki/ca.crt or %s); the bind password would cross the sync network over unverified TLS — enroll HA PKI first, or set AXONWALL_SSSD_ALLOW_UNVERIFIED_PEER_TLS=1 explicitly for a lab peer", peerLDAPURI, HAPKICACertPath)
 		}
 	} else if caCertPath != "" {
 		tlsBlock = fmt.Sprintf(`ldap_id_use_start_tls = False
@@ -43,15 +84,28 @@ ldap_tls_cacert = %s`, caCertPath)
 		tlsBlock = `ldap_id_use_start_tls = False
 ldap_tls_reqcert = never`
 	}
+
+	bindBlock := ""
+	if bindDN != "" && bindPassword != "" {
+		bindBlock = fmt.Sprintf("ldap_default_bind_dn = %s\nldap_default_authtok_type = password\nldap_default_authtok = %s\n", bindDN, bindPassword)
+	}
+
+	defaultShell := "/bin/bash"
+	if _, err := os.Stat("/usr/bin/zsh"); err == nil {
+		defaultShell = "/usr/bin/zsh"
+	}
+
 	return fmt.Sprintf(`[sssd]
 services = nss, pam, ssh
 config_file_version = 2
 domains = axonwall
 
 [nss]
-filter_users = root,axonwall,axonwall-controller,openldap,sshd,nobody
-filter_groups = root,axonwall,axonwall-api,axonwall-controller,openldap,sshd,nogroup
-default_shell = /usr/bin/zsh
+filter_users = root,axonwall,axonwall-controller,openldap,ldap,sshd,nobody
+filter_groups = root,axonwall,axonwall-api,axonwall-controller,openldap,ldap,sshd,nobody,nogroup
+default_shell = %s
+allowed_shells = /usr/bin/zsh, /bin/zsh
+shell_fallback = /bin/bash
 entry_negative_timeout = 5
 
 [pam]
@@ -69,11 +123,11 @@ ldap_schema = rfc2307
 ldap_user_search_base = ou=users,%s
 ldap_group_search_base = ou=groups,%s
 ldap_user_ssh_public_key = sshPublicKey
-%s
+%s%s
 cache_credentials = True
 enumerate = False
 entry_cache_timeout = 30
-`, ldapURI, baseDN, baseDN, baseDN, tlsBlock)
+`, defaultShell, ldapURI, baseDN, baseDN, baseDN, bindBlock, tlsBlock), nil
 }
 
 // hasSSSD returns true if the SSSD daemon binary is installed on the host OS (Debian/glibc).
@@ -101,7 +155,17 @@ fi
 if command -v ldapsearch >/dev/null 2>&1; then
   ldapsearch -LLL -o ldif-wrap=no -x -H ldap://127.0.0.1:389 \
     -b "ou=users,${BASE_DN}" "(uid=${USER_ARG})" sshPublicKey 2>/dev/null \
-    | sed -n 's/^sshPublicKey: //p'
+    | while IFS= read -r line; do
+        case "$line" in
+          "sshPublicKey:: "*)
+            printf '%s' "${line#sshPublicKey:: }" | base64 -d 2>/dev/null
+            printf '\n'
+            ;;
+          "sshPublicKey: "*)
+            printf '%s\n' "${line#sshPublicKey: }"
+            ;;
+        esac
+      done
 fi
 if [ -r "/home/${USER_ARG}/.ssh/authorized_keys" ]; then
   cat "/home/${USER_ARG}/.ssh/authorized_keys" 2>/dev/null || true
@@ -111,9 +175,11 @@ fi
 	if err := os.WriteFile(helperPath, []byte(helperScript), 0755); err == nil {
 		_ = os.Chmod(helperPath, 0755)
 	}
-	if _, err := os.Stat("/usr/bin/sss_ssh_authorizedkeys"); os.IsNotExist(err) {
-		_ = os.MkdirAll("/usr/bin", 0755)
-		_ = os.Symlink(helperPath, "/usr/bin/sss_ssh_authorizedkeys")
+	if DetectOSFamily() == "alpine" || HasAxonwallMarker("/") {
+		if _, err := os.Stat("/usr/bin/sss_ssh_authorizedkeys"); os.IsNotExist(err) {
+			_ = os.MkdirAll("/usr/bin", 0755)
+			_ = os.Symlink(helperPath, "/usr/bin/sss_ssh_authorizedkeys")
+		}
 	}
 }
 
@@ -124,35 +190,88 @@ func EnsureSSSDConfigured(baseDN string) error {
 	return EnsureSSSDConfiguredWithPeer(baseDN, "")
 }
 
+func isMinimalEditionRoot(root string) bool {
+	if _, err := os.Stat(filepath.Join(root, "etc/axonwall/.minimal-edition")); err == nil {
+		return true
+	}
+	if raw, err := os.ReadFile(filepath.Join(root, "etc/axonwall/edition")); err == nil {
+		return strings.TrimSpace(string(raw)) == "minimal"
+	}
+	return false
+}
+
+// SyncZshInEtcShells adds or removes /usr/bin/zsh and /bin/zsh from /etc/shells
+// based on whether zsh actually exists on disk (or when removing cli-workstation).
+// Returns true when /etc/shells was modified.
+func SyncZshInEtcShells(present bool) bool {
+	data, err := os.ReadFile("/etc/shells")
+	if err != nil {
+		return false
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if present {
+		changed := false
+		joined := strings.Join(lines, "\n") + "\n"
+		for _, sh := range []string{"/usr/bin/zsh", "/bin/zsh"} {
+			if _, serr := os.Stat(sh); serr == nil && !strings.Contains(joined, sh+"\n") {
+				lines = append(lines, sh)
+				joined += sh + "\n"
+				changed = true
+			}
+		}
+		if changed {
+			_ = os.WriteFile("/etc/shells", []byte(strings.Join(lines, "\n")+"\n"), 0644)
+		}
+		return changed
+	}
+	filtered := make([]string, 0, len(lines))
+	changed := false
+	for _, line := range lines {
+		tr := strings.TrimSpace(line)
+		if tr == "/usr/bin/zsh" || tr == "/bin/zsh" {
+			changed = true
+			continue
+		}
+		filtered = append(filtered, line)
+	}
+	if changed {
+		_ = os.WriteFile("/etc/shells", []byte(strings.Join(filtered, "\n")+"\n"), 0644)
+	}
+	return changed
+}
+
 // EnsureSSSDConfiguredWithPeer configures SSSD with optional HA peer LDAPS failover.
 func EnsureSSSDConfiguredWithPeer(baseDN string, peerLDAPURI string) error {
-	// 0. On minimal appliances (e.g., Alpine MINIMAL=1) where /usr/bin/zsh is not installed,
-	// symlink /usr/bin/zsh -> /bin/ash (or /bin/sh) so LDAP users with loginShell=/usr/bin/zsh
-	// (including users replicated from a Debian HA node) can log in over SSH cleanly.
-	if _, err := os.Stat("/usr/bin/zsh"); os.IsNotExist(err) {
-		if _, err := os.Stat("/bin/zsh"); err == nil {
-			_ = os.Symlink("/bin/zsh", "/usr/bin/zsh")
-		} else if _, err := os.Stat("/bin/ash"); err == nil {
-			_ = os.Symlink("/bin/ash", "/usr/bin/zsh")
-		} else {
-			_ = os.Symlink("/bin/sh", "/usr/bin/zsh")
+	// 0. On full Alpine appliances (where /usr/bin/zsh is absent), symlink
+	// /usr/bin/zsh -> /bin/ash or /bin/sh so LDAP users can log in over SSH cleanly.
+	// On Minimal edition, do NOT create a fake /usr/bin/zsh symlink so cli-workstation
+	// stays genuinely uninstalled (applyLocalNSSMirror resolves fallback to /bin/ash).
+	if DetectOSFamily() == "alpine" && !isMinimalEditionRoot("/") {
+		if _, err := os.Stat("/usr/bin/zsh"); os.IsNotExist(err) {
+			if _, err := os.Stat("/bin/zsh"); err == nil {
+				_ = os.Symlink("/bin/zsh", "/usr/bin/zsh")
+			} else if _, err := os.Stat("/bin/ash"); err == nil {
+				_ = os.Symlink("/bin/ash", "/usr/bin/zsh")
+			} else {
+				_ = os.Symlink("/bin/sh", "/usr/bin/zsh")
+			}
 		}
 	}
 
 	EnsureAuthorizedKeysHelperInstalled()
 
-	// 1. Register /usr/local/bin/axonwall-opshell and /usr/bin/zsh in /etc/shells
+	// 1. Register /usr/local/bin/axonwall-opshell and sync zsh binaries in /etc/shells.
+	// SSSD reads /etc/shells once at responder startup, so any /etc/shells change
+	// triggers an SSSD restart below.
+	_, zshUsrErr := os.Stat("/usr/bin/zsh")
+	_, zshBinErr := os.Stat("/bin/zsh")
+	shellsChanged := SyncZshInEtcShells(zshUsrErr == nil || zshBinErr == nil)
 	if shellsData, err := os.ReadFile("/etc/shells"); err == nil {
 		updated := strings.TrimRight(string(shellsData), "\n")
-		changed := false
-		for _, sh := range []string{"/usr/bin/zsh", "/bin/zsh", "/usr/local/bin/axonwall-opshell"} {
-			if !strings.Contains(updated+"\n", sh+"\n") {
-				updated += "\n" + sh
-				changed = true
-			}
-		}
-		if changed {
+		if _, serr := os.Stat("/usr/local/bin/axonwall-opshell"); serr == nil && !strings.Contains(updated+"\n", "/usr/local/bin/axonwall-opshell\n") {
+			updated += "\n/usr/local/bin/axonwall-opshell"
 			_ = os.WriteFile("/etc/shells", []byte(updated+"\n"), 0644)
+			shellsChanged = true
 		}
 	}
 
@@ -178,25 +297,11 @@ Cmnd_Alias AXONWALL_OP_CMDS = /usr/local/bin/axonwall-tui --readonly, /usr/local
 		return nil
 	}
 
-	// 3. Ensure /etc/nsswitch.conf resolves passwd, group, shadow via "files sss"
+	// 3. Ensure /etc/nsswitch.conf includes "sss" for passwd, group, shadow
+	// while preserving distro modules such as systemd/mymachines/[SUCCESS=merge].
 	if nssData, err := os.ReadFile("/etc/nsswitch.conf"); err == nil {
-		lines := strings.Split(string(nssData), "\n")
-		changed := false
-		for i, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "passwd:") && !strings.Contains(trimmed, "sss") {
-				lines[i] = "passwd:         files sss"
-				changed = true
-			} else if strings.HasPrefix(trimmed, "group:") && !strings.Contains(trimmed, "sss") {
-				lines[i] = "group:          files sss"
-				changed = true
-			} else if strings.HasPrefix(trimmed, "shadow:") && !strings.Contains(trimmed, "sss") {
-				lines[i] = "shadow:         files sss"
-				changed = true
-			}
-		}
-		if changed {
-			_ = os.WriteFile("/etc/nsswitch.conf", []byte(strings.Join(lines, "\n")), 0644)
+		if updated, changed := configureNSSwitchContent(string(nssData)); changed {
+			_ = os.WriteFile("/etc/nsswitch.conf", []byte(updated), 0644)
 		}
 	}
 
@@ -212,7 +317,10 @@ Cmnd_Alias AXONWALL_OP_CMDS = /usr/local/bin/axonwall-tui --readonly, /usr/local
 	if err := os.MkdirAll("/etc/sssd", 0700); err != nil {
 		return err
 	}
-	confContent := BuildSSSDConfig(baseDN, peerLDAPURI)
+	confContent, err := BuildSSSDConfig(baseDN, peerLDAPURI)
+	if err != nil {
+		return err
+	}
 	existing, _ := os.ReadFile("/etc/sssd/sssd.conf")
 	if string(existing) != confContent {
 		if err := os.WriteFile("/etc/sssd/sssd.conf", []byte(confContent), 0600); err != nil {
@@ -222,10 +330,12 @@ Cmnd_Alias AXONWALL_OP_CMDS = /usr/local/bin/axonwall-tui --readonly, /usr/local
 		if err := restartSSSD(); err != nil {
 			return err
 		}
-	} else if !sssdRunning() {
+		InvalidateSSSDCache("")
+	} else if shellsChanged || !sssdRunning() {
 		if err := restartSSSD(); err != nil {
 			return err
 		}
+		InvalidateSSSDCache("")
 	}
 
 	return nil
@@ -251,8 +361,8 @@ func sssdRunning() bool {
 // returned nil, so a dead sssd was invisible to Bootstrap (which only
 // warns on a returned error) while LDAP logins via SSSD failed.
 func restartSSSD() error {
-	_ = exec.Command("systemctl", "enable", "sssd").Run()
-	if err := exec.Command("systemctl", "restart", "sssd").Run(); err != nil {
+	_ = exec.Command("systemctl", "--no-ask-password", "enable", "sssd").Run()
+	if err := exec.Command("systemctl", "--no-ask-password", "restart", "sssd").Run(); err != nil {
 		_ = exec.Command("pkill", "-x", "sssd").Run()
 		if err := exec.Command("/usr/sbin/sssd", "-D").Run(); err != nil {
 			return fmt.Errorf("failed to start sssd: %w", err)
@@ -272,4 +382,51 @@ func InvalidateSSSDCache(username string) {
 		}
 		_ = exec.Command(path, "-E").Run()
 	}
+}
+
+func configureNSSwitchContent(content string) (string, bool) {
+	lines := strings.Split(content, "\n")
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		colonIdx := strings.IndexByte(trimmed, ':')
+		if colonIdx < 0 {
+			continue
+		}
+		db := strings.TrimSpace(trimmed[:colonIdx])
+		if db != "passwd" && db != "group" && db != "shadow" {
+			continue
+		}
+		rest := trimmed[colonIdx+1:]
+		if hashIdx := strings.IndexByte(rest, '#'); hashIdx >= 0 {
+			rest = rest[:hashIdx]
+		}
+		tokens := strings.Fields(rest)
+		hasSSS := false
+		for _, tok := range tokens {
+			if tok == "sss" {
+				hasSSS = true
+				break
+			}
+		}
+		if hasSSS {
+			continue
+		}
+		origColon := strings.IndexByte(line, ':')
+		prefix := line[:origColon+1]
+		body := strings.TrimRight(line[origColon+1:], " \t")
+		if rawHash := strings.IndexByte(body, '#'); rawHash >= 0 {
+			beforeHash := strings.TrimRight(body[:rawHash], " \t")
+			lines[i] = prefix + beforeHash + " sss " + strings.TrimSpace(body[rawHash:])
+		} else if strings.TrimSpace(body) == "" {
+			lines[i] = prefix + " sss"
+		} else {
+			lines[i] = prefix + body + " sss"
+		}
+		changed = true
+	}
+	return strings.Join(lines, "\n"), changed
 }

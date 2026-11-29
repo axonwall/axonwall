@@ -30,7 +30,9 @@ function parseLineKeyValue(line: string): Record<string, string> {
 export function importMikrotikConfig(rscContent: string): ImportReport {
   const warnings: string[] = [];
   const reviewItems: ImportReviewItem[] = [];
-  const lines = rscContent.split('\n');
+  // Join RouterOS multiline exports ending with a trailing backslash
+  const unfoldedContent = rscContent.replace(/\\\r?\n\s*/g, ' ');
+  const lines = unfoldedContent.split(/\r?\n/);
 
   let currentSection = '';
   let hostname = 'axonwall';
@@ -115,19 +117,47 @@ export function importMikrotikConfig(rscContent: string): ImportReport {
 
     // 3. Firewall Filter Rules
     else if (currentSection.startsWith('/ip firewall filter')) {
-      const action = kv.action === 'accept' ? 'pass' : kv.action === 'reject' ? 'reject' : 'block';
+      const rosAction = (kv.action || 'accept').toLowerCase();
+      if (['fasttrack-connection', 'log', 'passthrough', 'jump', 'return'].includes(rosAction)) {
+        warnings.push(
+          `Skipped RouterOS filter rule with action="${rosAction}"${kv.comment ? ` ("${kv.comment}")` : ''}: non-terminal or RouterOS-specific flow control is not translated into an Axonwall block/pass rule.`,
+        );
+        continue;
+      }
+
+      if (kv['connection-state']) {
+        const states = kv['connection-state']
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        if (states.length > 0 && !states.includes('new') && !states.includes('invalid')) {
+          warnings.push(
+            `Skipped RouterOS stateful connection-state="${kv['connection-state']}" rule${kv.comment ? ` ("${kv.comment}")` : ''}: Axonwall automatically emits ct state established,related accept.`,
+          );
+          continue;
+        }
+      }
+
+      const action = rosAction === 'accept' ? 'pass' : rosAction === 'reject' ? 'reject' : 'block';
       let proto: 'any' | 'tcp' | 'udp' | 'tcp_udp' | 'icmp' = 'any';
       if (kv.protocol === 'tcp') proto = 'tcp';
       else if (kv.protocol === 'udp') proto = 'udp';
       else if (kv.protocol === 'icmp') proto = 'icmp';
 
-      let iface = 'any';
-      if (kv['in-interface']) {
-        const inIface = kv['in-interface'].toLowerCase();
-        if (inIface.includes('wan') || inIface.includes('ether1')) iface = 'wan';
-        else if (inIface.includes('lan') || inIface.includes('ether2') || inIface.includes('bridge')) iface = 'lan';
-        else iface = inIface;
-      }
+      const isOutputChain = (kv.chain || '').toLowerCase() === 'output';
+      const direction: 'in' | 'out' = isOutputChain ? 'out' : 'in';
+
+      const mapMikrotikIface = (rawName?: string): string => {
+        if (!rawName) return 'any';
+        const lower = rawName.toLowerCase();
+        if (lower.includes('wan') || lower.includes('ether1')) return 'wan';
+        if (lower.includes('lan') || lower.includes('ether2') || lower.includes('bridge')) return 'lan';
+        return lower;
+      };
+
+      const iface = isOutputChain
+        ? mapMikrotikIface(kv['out-interface'] || kv['in-interface'])
+        : mapMikrotikIface(kv['in-interface']);
 
       let rawSrc = kv['src-address'] || (kv['src-address-list'] ? (kv['src-address-list'].startsWith('!') ? `!$${kv['src-address-list'].slice(1).replace(/[^a-zA-Z0-9_]/g, '_')}` : `$${kv['src-address-list'].replace(/[^a-zA-Z0-9_]/g, '_')}`) : 'any');
       let negatedSrc = false;
@@ -172,13 +202,15 @@ export function importMikrotikConfig(rscContent: string): ImportReport {
 
       rules.push({
         action,
-        direction: 'in',
+        direction,
         interface: iface,
         quick: true,
         protocol: proto,
         source: rawSrc,
+        ...(negatedSrc && rawSrc !== 'any' ? { invertSource: true } : {}),
         sourcePort: kv['src-port'] || '',
         destination: rawDst,
+        ...(negatedDst && rawDst !== 'any' ? { invertDestination: true } : {}),
         destinationPort: kv['dst-port'] || '',
         log: kv.log === 'yes',
         enabled: isEnabled,
@@ -190,38 +222,80 @@ export function importMikrotikConfig(rscContent: string): ImportReport {
 
     // 4. NAT Rules
     else if (currentSection.startsWith('/ip firewall nat')) {
+      const parseRosEndpoint = (addrVal?: string, listVal?: string, defaultAddr = 'any') => {
+        const raw = addrVal || (listVal ? (listVal.startsWith('!') ? `!$${listVal.slice(1).replace(/[^a-zA-Z0-9_]/g, '_')}` : `$${listVal.replace(/[^a-zA-Z0-9_]/g, '_')}`) : defaultAddr);
+        if (raw.startsWith('!')) {
+          return { value: raw.slice(1) || defaultAddr, negated: true };
+        }
+        return { value: raw, negated: false };
+      };
+      const parseRosPort = (portVal?: string) => {
+        if (!portVal) return { value: '', negated: false };
+        if (portVal.startsWith('!')) {
+          return { value: portVal.slice(1).replace(/:/g, '-'), negated: true };
+        }
+        return { value: portVal.replace(/:/g, '-'), negated: false };
+      };
+      const validNatProtos = new Set(['any', 'tcp', 'udp', 'tcp_udp', 'icmp', 'ipv6-icmp', 'esp', 'ah', 'gre']);
+      const normalizeRosNatProto = (rawProto?: string, fallback: 'any' | 'tcp' = 'tcp') => {
+        if (!rawProto) return fallback;
+        const p = rawProto.toLowerCase();
+        if (p === 'all') return 'any';
+        if (p === 'icmpv6') return 'ipv6-icmp';
+        if (validNatProtos.has(p)) return p as any;
+        return fallback;
+      };
+
+      const natSrc = parseRosEndpoint(kv['src-address'], kv['src-address-list'], 'any');
+      const natSrcPort = parseRosPort(kv['src-port']);
+      const natDstPort = parseRosPort(kv['dst-port']);
+      const hasNegatedNat = natSrc.negated || natSrcPort.negated || natDstPort.negated;
+
       if (kv.action === 'masquerade' || kv.action === 'src-nat') {
+        const natDst = parseRosEndpoint(kv['dst-address'], kv['dst-address-list'], 'any');
         const outIface = (kv['out-interface'] || 'wan').toLowerCase();
+        const isNegated = hasNegatedNat || natDst.negated;
+        const baseDesc = kv.comment || 'RouterOS Masquerade';
+        if (isNegated) {
+          warnings.push(`RouterOS NAT rule "${baseDesc}" uses negated matching (!) which cannot be represented on NatRule; imported with enabled: false.`);
+        }
         nat.push({
           type: kv.action === 'masquerade' ? 'masquerade' : 'snat',
           interface: outIface.includes('ether1') ? 'wan' : outIface,
-          protocol: 'any',
-          source: kv['src-address'] || 'any',
-          sourcePort: '',
-          destination: 'any',
-          destinationPort: '',
+          protocol: normalizeRosNatProto(kv.protocol, 'any'),
+          source: natSrc.value,
+          sourcePort: natSrcPort.value,
+          destination: natDst.value,
+          destinationPort: natDstPort.value,
           targetIp: kv['to-addresses'] || undefined,
+          ...(kv['to-ports'] ? { targetPort: kv['to-ports'].replace(/:/g, '-') } : {}),
           log: kv.log === 'yes',
-          enabled: kv.disabled !== 'yes',
-          description: kv.comment || 'RouterOS Masquerade',
+          enabled: isNegated ? false : kv.disabled !== 'yes',
+          description: isNegated ? `[REVIEW: Negated NAT] ${baseDesc}` : baseDesc,
           sortOrder: natSort,
         });
         natSort += 10;
       } else if (kv.action === 'dst-nat') {
+        const natDst = parseRosEndpoint(kv['dst-address'], kv['dst-address-list'], 'wan_ip');
         const inIface = (kv['in-interface'] || 'wan').toLowerCase();
+        const isNegated = hasNegatedNat || natDst.negated;
+        const baseDesc = kv.comment || 'RouterOS Port Forward';
+        if (isNegated) {
+          warnings.push(`RouterOS DNAT rule "${baseDesc}" uses negated matching (!) which cannot be represented on NatRule; imported with enabled: false.`);
+        }
         nat.push({
           type: 'dnat',
           interface: inIface.includes('ether1') ? 'wan' : inIface,
-          protocol: (kv.protocol as any) || 'tcp',
-          source: 'any',
-          sourcePort: '',
-          destination: 'wan_ip',
-          destinationPort: kv['dst-port'] || '',
+          protocol: normalizeRosNatProto(kv.protocol, 'tcp'),
+          source: natSrc.value,
+          sourcePort: natSrcPort.value,
+          destination: natDst.value,
+          destinationPort: natDstPort.value,
           targetIp: kv['to-addresses'] || '',
-          targetPort: kv['to-ports'] || kv['dst-port'] || '',
+          targetPort: (kv['to-ports'] || natDstPort.value || '').replace(/:/g, '-'),
           log: kv.log === 'yes',
-          enabled: kv.disabled !== 'yes',
-          description: kv.comment || 'RouterOS Port Forward',
+          enabled: isNegated ? false : kv.disabled !== 'yes',
+          description: isNegated ? `[REVIEW: Negated NAT] ${baseDesc}` : baseDesc,
           sortOrder: natSort,
         });
         natSort += 10;

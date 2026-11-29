@@ -9,6 +9,8 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -80,6 +82,8 @@ type SqliteSyncManager struct {
 	k3sManager         *K3sManager
 	nasManager         *NasManager
 	lastZfsSync        time.Time
+	lastZfsAttempt     time.Time
+	zfsRetryBackoff    time.Duration
 	effectiveTransport string // transport the master server is actually serving ("token-http" or "mtls")
 	peerSignsPayloads  bool   // capability from the peer's latest sync status (D-04 P4b); set by the poller each round before any payload fetch
 }
@@ -208,7 +212,7 @@ func (m *SqliteSyncManager) OnStateChange(state string) {
 		if autoPromote {
 			slog.Info("Promoting local Headscale service to Active Master...")
 			if _, err := exec.LookPath("systemctl"); err == nil {
-				_ = exec.Command("systemctl", "try-reload-or-restart", "headscale").Run()
+				_ = exec.Command("systemctl", "--no-ask-password", "try-reload-or-restart", "headscale").Run()
 			}
 		}
 
@@ -231,7 +235,7 @@ func (m *SqliteSyncManager) OnStateChange(state string) {
 		if autoPromote {
 			slog.Info("Demoting local node to Standby: stopping Headscale to prevent split-brain writes...")
 			if _, err := exec.LookPath("systemctl"); err == nil {
-				_ = exec.Command("systemctl", "stop", "headscale").Run()
+				_ = exec.Command("systemctl", "--no-ask-password", "stop", "headscale").Run()
 			}
 		}
 
@@ -398,34 +402,153 @@ func (m *SqliteSyncManager) verifyPeerPayload(what string, digest []byte, sigHea
 	return nil
 }
 
+var (
+	syncHAPKICACertPath   = HAPKICACertPath
+	syncHAPKINodeCertPath = HAPKINodeCertPath
+	syncHAPKINodeKeyPath  = HAPKINodeKeyPath
+)
+
+type errRoundTripper struct {
+	err error
+}
+
+func (rt errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, rt.err
+}
+
+func validateCertNotExpired(label string, der []byte, now time.Time) error {
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return fmt.Errorf("corrupt %s certificate: %w", label, err)
+	}
+	if now.Before(cert.NotBefore) {
+		return fmt.Errorf("%s certificate not valid until %s", label, cert.NotBefore.UTC().Format(time.RFC3339))
+	}
+	if now.After(cert.NotAfter) {
+		return fmt.Errorf("%s certificate expired at %s", label, cert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// loadValidatedHAPKIConfig loads and validates the HA PKI TLS config.
+// It distinguishes genuinely un-enrolled nodes (missingEnrollment=true) from
+// corrupt, expired, partial, or unreadable PKI files (missingEnrollment=false).
+func loadValidatedHAPKIConfig() (*tls.Config, bool, error) {
+	_, caStatErr := os.Stat(syncHAPKICACertPath)
+	_, certStatErr := os.Stat(syncHAPKINodeCertPath)
+	_, keyStatErr := os.Stat(syncHAPKINodeKeyPath)
+
+	caMissing := caStatErr != nil && errors.Is(caStatErr, os.ErrNotExist)
+	certMissing := certStatErr != nil && errors.Is(certStatErr, os.ErrNotExist)
+	keyMissing := keyStatErr != nil && errors.Is(keyStatErr, os.ErrNotExist)
+
+	// If neither node cert nor key exists, the node has not completed enrollment.
+	// Still validate ca.crt if present so a corrupt CA fails closed rather than downgrading.
+	if certMissing && keyMissing {
+		if caMissing {
+			return nil, true, os.ErrNotExist
+		}
+		if caStatErr != nil {
+			return nil, false, caStatErr
+		}
+		caBytes, err := os.ReadFile(syncHAPKICACertPath)
+		if err != nil {
+			return nil, false, err
+		}
+		now := time.Now()
+		var parsedAny bool
+		for rest := caBytes; len(rest) > 0; {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type == "CERTIFICATE" {
+				if err := validateCertNotExpired("HA CA", block.Bytes, now); err != nil {
+					return nil, false, err
+				}
+				parsedAny = true
+			}
+		}
+		if !parsedAny {
+			return nil, false, fmt.Errorf("failed to parse HA CA certificate")
+		}
+		return nil, true, os.ErrNotExist
+	}
+
+	tlsCfg, err := LoadHAPKITLSConfigFromPaths(syncHAPKICACertPath, syncHAPKINodeCertPath, syncHAPKINodeKeyPath)
+	if err != nil {
+		return nil, false, err
+	}
+
+	now := time.Now()
+	caBytes, err := os.ReadFile(syncHAPKICACertPath)
+	if err != nil {
+		return nil, false, err
+	}
+	var parsedCA bool
+	for rest := caBytes; len(rest) > 0; {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			if err := validateCertNotExpired("HA CA", block.Bytes, now); err != nil {
+				return nil, false, err
+			}
+			parsedCA = true
+		}
+	}
+	if !parsedCA {
+		return nil, false, fmt.Errorf("failed to parse HA CA certificate")
+	}
+
+	if len(tlsCfg.Certificates) == 0 || len(tlsCfg.Certificates[0].Certificate) == 0 {
+		return nil, false, fmt.Errorf("HA node certificate missing")
+	}
+	if err := validateCertNotExpired("HA node", tlsCfg.Certificates[0].Certificate[0], now); err != nil {
+		return nil, false, err
+	}
+	return tlsCfg, false, nil
+}
+
 // peerClient returns the HTTP client and URL scheme the backup poller
 // should use for peer data endpoints. When mTLS is requested AND the HA
 // PKI material is present, the client presents the node certificate and
-// verifies the peer against the shared HA CA. Otherwise it falls back to
-// the plain token-authenticated client: a not-yet-enrolled node has no
-// certificate to present, and enrollment itself (always plain HTTP) is
-// how it gets one. The k3s-token and state/db fetchers use this client;
-// enrollment never does.
+// verifies the peer against the shared HA CA. When PKI files are genuinely
+// un-enrolled (os.ErrNotExist), it falls back to the plain token-authenticated
+// client so enrollment can proceed. When PKI files exist but are corrupt or
+// expired, it fails closed over https without downgrading to cleartext http://.
 func (m *SqliteSyncManager) peerClient(timeout time.Duration) (*http.Client, string) {
 	if m.mtlsRequested() {
-		if tlsCfg, err := LoadHAPKITLSConfig(); err == nil {
+		tlsCfg, missingEnrollment, err := loadValidatedHAPKIConfig()
+		if err == nil {
 			return &http.Client{Timeout: timeout, Transport: &http.Transport{TLSClientConfig: tlsCfg}}, "https"
+		}
+		if !missingEnrollment {
+			slog.Error("HA sync transport 'mtls' requested and PKI material exists but failed validation; refusing cleartext http:// downgrade", "error", err)
+			return &http.Client{
+				Timeout:   timeout,
+				Transport: errRoundTripper{err: fmt.Errorf("HA sync mTLS fail-closed: %w", err)},
+			}, "https"
 		}
 	}
 	return &http.Client{Timeout: timeout}, "http"
 }
 
 func (m *SqliteSyncManager) startMasterServer() error {
-	listenAddr := fmt.Sprintf("0.0.0.0:%d", m.cfg.ListenPort)
+	listenAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(m.cfg.ListenPort))
 	if m.cfg.LocalAddress != "" && m.cfg.LocalAddress != "0.0.0.0" {
-		listenAddr = fmt.Sprintf("%s:%d", m.cfg.LocalAddress, m.cfg.ListenPort)
+		listenAddr = net.JoinHostPort(m.cfg.LocalAddress, strconv.Itoa(m.cfg.ListenPort))
 	}
 
 	m.server = &http.Server{
-		Addr:         listenAddr,
-		Handler:      m.syncMux(),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 300 * time.Second,
+		Addr:              listenAddr,
+		Handler:           m.syncMux(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      300 * time.Second,
 	}
 
 	if m.cfg.AuthToken == "" {
@@ -433,21 +556,23 @@ func (m *SqliteSyncManager) startMasterServer() error {
 	}
 
 	// D-04 Phase 1: serve mutual TLS when the operator selected the mtls
-	// transport AND HA PKI material exists. Enrollment is the bootstrap
-	// that creates that material, so an mtls request on a never-enrolled
-	// node falls back to token-http with a loud error instead of serving
-	// nothing at all; the effective transport is reported in /status so
-	// the state is observable, and flips to mtls on the next config apply
-	// once the pair has enrolled.
+	// transport AND HA PKI material exists. Only fall back to token-http
+	// when enrollment certs are genuinely absent (os.ErrNotExist); if PKI
+	// files exist and are corrupt, expired, or mismatched, fail closed.
 	serveTLS := false
 	if resolvedTransport(m.cfg.Transport) == "mtls" {
-		if tlsCfg, err := LoadHAPKITLSConfig(); err == nil {
+		tlsCfg, missingEnrollment, err := loadValidatedHAPKIConfig()
+		if err == nil {
 			// Verify client certificates when presented (rejecting foreign CAs at handshake)
 			// while allowing unenrolled backup nodes to reach /api/v1/sync/pki-enroll over HTTPS
 			// with X-Axonwall-Sync-Token; requireMTLSClientCert gates all data endpoints.
 			tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
 			m.server.TLSConfig = tlsCfg
 			serveTLS = true
+		} else if !missingEnrollment {
+			slog.Error("HA sync transport 'mtls' requested and PKI material exists but failed validation; refusing cleartext token-http downgrade", "error", err)
+			m.effectiveTransport = "mtls"
+			return fmt.Errorf("HA sync mTLS fail-closed (invalid or expired PKI material): %w", err)
 		} else {
 			slog.Error("HA sync transport 'mtls' requested but HA PKI material is unavailable; serving token-http until the pair has enrolled (check /api/v1/sync/status transport field)", "error", err)
 		}
@@ -541,9 +666,56 @@ func (m *SqliteSyncManager) handlePkiEnroll(w http.ResponseWriter, r *http.Reque
 	_ = json.NewEncoder(w).Encode(bundle)
 }
 
+// peerEnrollmentCAPaths are the local files that may hold the peer HA CA
+// certificate used to verify the enrollment endpoint. The CA is
+// provisioned out of band (HA PKI bundle import, or a previous
+// enrollment); enrollment never trusts a CA received over the same
+// connection it is trying to verify.
+var peerEnrollmentCAPaths = []string{HAPKICACertPath, "/etc/axonwall/pki/ca.crt"}
+
+// enrollPKIClient builds the HTTPS client for HA PKI enrollment. It
+// verifies the peer against the locally provisioned HA CA and fails
+// closed when no CA material exists: enrollment must never downgrade
+// to plaintext HTTP or skip verification, because the CSR response
+// carries the LDAP replication secret (which deterministically derives
+// the SSSD bind password).
+func enrollPKIClient(caCertPaths []string) (*http.Client, error) {
+	pool := x509.NewCertPool()
+	found := false
+	for _, p := range caCertPaths {
+		pemBytes, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		if pool.AppendCertsFromPEM(pemBytes) {
+			found = true
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("refusing HA PKI enrollment: no peer HA CA certificate found in %v; import the HA PKI bundle (peer CA) before enrolling — enrollment never falls back to plaintext HTTP or unverified TLS", caCertPaths)
+	}
+	return &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		},
+	}, nil
+}
+
 // EnrollPKIFromPeer generates a local HA node CSR, submits it to the primary peer's
 // /api/v1/sync/pki-enroll endpoint, and installs the returned certificates and LDAP secret.
+//
+// R4-A-H2: enrollment is verified HTTPS only, against the peer CA
+// provisioned locally. The old code tried HTTPS with
+// InsecureSkipVerify and fell back to plain HTTP on any error, so
+// anyone who could make the HTTPS attempt fail harvested the LDAP
+// replication secret in cleartext. If no CA can be established the
+// enrollment fails closed instead of downgrading.
 func EnrollPKIFromPeer(peerAddr string, peerPort int, authToken string) (*HAPKICSRResponse, error) {
+	return enrollPKIFromPeerWithCA(peerAddr, peerPort, authToken, peerEnrollmentCAPaths)
+}
+
+func enrollPKIFromPeerWithCA(peerAddr string, peerPort int, authToken string, caCertPaths []string) (*HAPKICSRResponse, error) {
 	csrPEM, err := GenerateHAPKICSR(nil)
 	if err != nil {
 		return nil, err
@@ -552,50 +724,35 @@ func EnrollPKIFromPeer(peerAddr string, peerPort int, authToken string) (*HAPKIC
 	if err != nil {
 		return nil, err
 	}
-	hostPort := net.JoinHostPort(peerAddr, strconv.Itoa(peerPort))
-	tryScheme := func(scheme string, client *http.Client) (*HAPKICSRResponse, error) {
-		enrollUrl := fmt.Sprintf("%s://%s/api/v1/sync/pki-enroll", scheme, hostPort)
-		req, err := http.NewRequest(http.MethodPost, enrollUrl, bytes.NewReader(payload))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if authToken != "" {
-			req.Header.Set("X-Axonwall-Sync-Token", authToken)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("pki-enroll (%s) returned status %d", scheme, resp.StatusCode)
-		}
-		var csrResp HAPKICSRResponse
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&csrResp); err != nil {
-			return nil, err
-		}
-		return &csrResp, nil
-	}
-
-	tlsBootstrapClient := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
-	csrResp, err := tryScheme("https", tlsBootstrapClient)
+	client, err := enrollPKIClient(caCertPaths)
 	if err != nil {
-		plainClient := &http.Client{Timeout: 10 * time.Second}
-		csrResp, err = tryScheme("http", plainClient)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := InstallHAPKICSRResponse(csrResp); err != nil {
 		return nil, err
 	}
-	return csrResp, nil
+	enrollURL := fmt.Sprintf("https://%s/api/v1/sync/pki-enroll", net.JoinHostPort(peerAddr, strconv.Itoa(peerPort)))
+	req, err := http.NewRequest(http.MethodPost, enrollURL, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if authToken != "" {
+		req.Header.Set("X-Axonwall-Sync-Token", authToken)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("pki-enroll (https) failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("pki-enroll (https) returned status %d", resp.StatusCode)
+	}
+	var csrResp HAPKICSRResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&csrResp); err != nil {
+		return nil, err
+	}
+	if err := InstallHAPKICSRResponse(&csrResp); err != nil {
+		return nil, err
+	}
+	return &csrResp, nil
 }
 
 func (m *SqliteSyncManager) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -900,12 +1057,22 @@ func (m *SqliteSyncManager) pollAndSync(stopCh <-chan struct{}, pollerCtx contex
 				m.mu.Lock()
 				km := m.k3sManager
 				m.mu.Unlock()
-				if km != nil {
-					km.MarkHaAutoJoined(cfg.PeerAddress)
-				}
+				// A-H2 (round 3): the latch used to be set here, on
+				// token possession alone, BEFORE the reload below —
+				// and the reload hardcoded unit "k3s" instead of
+				// the configured unit, so on a k3s-agent edition it
+				// restarted the wrong unit while reporting joined.
+				// Restart first (via the manager, which resolves
+				// the unit); latch only if the restart succeeds.
 				_, cfgErr := os.Stat("/etc/rancher/k3s/config.yaml")
 				if (km != nil && km.IsEnabled()) || cfgErr == nil {
-					if err := exec.Command("systemctl", "reload-or-restart", "k3s").Run(); err != nil {
+					if km != nil {
+						if err := km.RestartK3sAfterTokenFetch(); err != nil {
+							slog.Error("HA Backup Poller: Failed to reload k3s after retrieving join token; not marking node as joined", "error", err)
+						} else {
+							km.MarkHaAutoJoined(cfg.PeerAddress)
+						}
+					} else if err := exec.Command("systemctl", "--no-ask-password", "reload-or-restart", "k3s").Run(); err != nil {
 						slog.Error("HA Backup Poller: Failed to reload k3s after retrieving join token", "error", err)
 					}
 				}
@@ -976,6 +1143,30 @@ func (m *SqliteSyncManager) handleZfsSendStream(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	if strings.HasPrefix(dataset, "zroot/ROOT") || strings.Contains(dataset, "/ROOT/") {
+		http.Error(w, "Access to root boot environment dataset denied", http.StatusForbidden)
+		return
+	}
+
+	m.mu.Lock()
+	nm := m.nasManager
+	m.mu.Unlock()
+	var allowedDatasets []string
+	if nm != nil {
+		allowedDatasets = nm.GetReplicatedDatasets()
+	}
+	allowed := false
+	for _, ds := range allowedDatasets {
+		if ds == dataset {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		http.Error(w, "Access to requested ZFS dataset denied", http.StatusForbidden)
+		return
+	}
+
 	snapTag := fmt.Sprintf("ha-sync-%d", time.Now().UTC().UnixNano())
 	targetSnap := fmt.Sprintf("%s@%s", dataset, snapTag)
 
@@ -986,6 +1177,8 @@ func (m *SqliteSyncManager) handleZfsSendStream(w http.ResponseWriter, r *http.R
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Zfs-Snapshot", targetSnap)
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	var sendArgs []string
 	if fromSnap != "" {
@@ -994,10 +1187,12 @@ func (m *SqliteSyncManager) handleZfsSendStream(w http.ResponseWriter, r *http.R
 		sendArgs = []string{"send", "-w", targetSnap}
 	}
 
-	cmd := exec.Command("zfs", sendArgs...)
+	cmd := exec.CommandContext(r.Context(), "zfs", sendArgs...)
 	cmd.Stdout = w
 	if err := cmd.Run(); err != nil {
 		slog.Warn("zfs send stream finished with error", "dataset", dataset, "error", err)
+		_ = exec.Command("zfs", "destroy", targetSnap).Run()
+		pruneHaSyncSnapshots(dataset, 3)
 		return
 	}
 	pruneHaSyncSnapshots(dataset, 3)
@@ -1055,6 +1250,8 @@ func (m *SqliteSyncManager) syncZfsDatasetsFromPeer(peerPort int, peerDatasets [
 	authToken := m.cfg.AuthToken
 	nm := m.nasManager
 	lastSync := m.lastZfsSync
+	lastAttempt := m.lastZfsAttempt
+	retryBackoff := m.zfsRetryBackoff
 	m.mu.Unlock()
 
 	if peerAddr == "" {
@@ -1082,6 +1279,7 @@ func (m *SqliteSyncManager) syncZfsDatasetsFromPeer(peerPort int, peerDatasets [
 	}
 
 	// Rate-limit ZFS snapshot streaming to once every 60s unless a dataset has never been synced locally.
+	// When an initial sync fails, apply exponential backoff instead of polling tightly.
 	needsInitialSync := false
 	for _, ds := range datasets {
 		if latestLocalHaSyncSnapshot(ds) == "" {
@@ -1089,11 +1287,17 @@ func (m *SqliteSyncManager) syncZfsDatasetsFromPeer(peerPort int, peerDatasets [
 			break
 		}
 	}
-	if !needsInitialSync && !lastSync.IsZero() && time.Since(lastSync) < 60*time.Second {
+	if needsInitialSync {
+		if retryBackoff > 0 && !lastAttempt.IsZero() && time.Since(lastAttempt) < retryBackoff {
+			return
+		}
+	} else if !lastSync.IsZero() && time.Since(lastSync) < 60*time.Second {
 		return
 	}
 
 	zfsClient, _ := m.peerClient(120 * time.Second)
+	anyFailed := false
+	anySynced := false
 	for _, ds := range datasets {
 		if pollerStopped(stopCh) {
 			return
@@ -1107,17 +1311,34 @@ func (m *SqliteSyncManager) syncZfsDatasetsFromPeer(peerPort int, peerDatasets [
 			slog.Warn("Incremental ZFS HA receive failed; falling back to full stream", "dataset", ds, "from", fromSnap, "error", err)
 			if errFull := m.receiveZfsStream(zfsClient, scheme, peerAddr, peerPort, authToken, ds, "", pollerCtx); errFull != nil {
 				slog.Error("Full ZFS HA receive failed", "dataset", ds, "error", errFull)
+				anyFailed = true
 				continue
 			}
 		} else if err != nil {
 			slog.Error("ZFS HA receive failed", "dataset", ds, "error", err)
+			anyFailed = true
 			continue
 		}
+		anySynced = true
 		pruneHaSyncSnapshots(ds, 3)
 	}
 
+	now := time.Now()
 	m.mu.Lock()
-	m.lastZfsSync = time.Now()
+	m.lastZfsAttempt = now
+	if anyFailed {
+		if m.zfsRetryBackoff <= 0 {
+			m.zfsRetryBackoff = 5 * time.Second
+		} else {
+			m.zfsRetryBackoff *= 2
+			if m.zfsRetryBackoff > 60*time.Second {
+				m.zfsRetryBackoff = 60 * time.Second
+			}
+		}
+	} else if anySynced {
+		m.lastZfsSync = now
+		m.zfsRetryBackoff = 0
+	}
 	m.mu.Unlock()
 }
 
@@ -1196,6 +1417,186 @@ func (m *SqliteSyncManager) handleK3sToken(w http.ResponseWriter, r *http.Reques
 // preserved. A missing replica is not an error — it only means the
 // poller never fetched peer state — and the replica file itself is
 // kept as the backup copy.
+// mergePeerReplicaPreservingLocalIdentity overlays the verified peer state
+// replica onto the local node while preserving node-local identity fields
+// (system.hostname, interface device/IPs/gateway/MACs, and HA role/peer/VRRP
+// priorities) so promoting a peer replica on failover never overwrites the
+// node's own LAN/WAN/keepalivenet IPs or creates an IP/VRRP split-brain.
+func mergePeerReplicaPreservingLocalIdentity(localBytes, replicaBytes []byte) ([]byte, error) {
+	if len(replicaBytes) == 0 || !json.Valid(replicaBytes) {
+		return nil, fmt.Errorf("peer state replica is empty or not valid JSON")
+	}
+	var replicaMap map[string]any
+	if err := json.Unmarshal(replicaBytes, &replicaMap); err != nil {
+		return nil, fmt.Errorf("failed to parse peer state replica JSON: %w", err)
+	}
+
+	preserved := false
+	if len(localBytes) > 0 {
+		var localMap map[string]any
+		if err := json.Unmarshal(localBytes, &localMap); err == nil {
+			// 1. Preserve system.hostname
+			if localSys, ok := localMap["system"].(map[string]any); ok {
+				if localHost, ok := localSys["hostname"].(string); ok && strings.TrimSpace(localHost) != "" {
+					repSys, ok := replicaMap["system"].(map[string]any)
+					if !ok || repSys == nil {
+						repSys = make(map[string]any)
+						replicaMap["system"] = repSys
+					}
+					repSys["hostname"] = localHost
+					preserved = true
+				}
+			}
+
+			// 2. Preserve per-interface node-local fields (device, IPs, gateways, MAC)
+			if localIfaces, ok := localMap["interfaces"].([]any); ok {
+				localByName := make(map[string]map[string]any)
+				localByDev := make(map[string]map[string]any)
+				for _, item := range localIfaces {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					if n, _ := m["name"].(string); n != "" {
+						localByName[n] = m
+					}
+					if d, _ := m["device"].(string); d != "" {
+						localByDev[d] = m
+					}
+				}
+				if repIfaces, ok := replicaMap["interfaces"].([]any); ok {
+					preservedKeys := []string{"device", "ipv4Address", "ipv6Address", "address", "gateway", "ipv6Gateway", "macAddress"}
+					// R4-A-L4: a replica interface with no local
+					// match must never be adopted wholesale — the
+					// peer's IPs/MACs would land on this node
+					// (renamed NIC, extra interface). When the
+					// local node has an interface set of its own,
+					// unmatched replica interfaces are dropped
+					// from the merged list. When the local node has
+					// no interfaces at all there is no local
+					// identity to preserve and the replica stands
+					// as the bootstrap config.
+					hasLocalIfaces := len(localByName) > 0 || len(localByDev) > 0
+					kept := make([]any, 0, len(repIfaces))
+					for _, item := range repIfaces {
+						rm, ok := item.(map[string]any)
+						if !ok {
+							continue
+						}
+						var lm map[string]any
+						if n, _ := rm["name"].(string); n != "" {
+							lm = localByName[n]
+						}
+						if lm == nil {
+							if d, _ := rm["device"].(string); d != "" {
+								lm = localByDev[d]
+							}
+						}
+						if lm == nil {
+							if hasLocalIfaces {
+								continue
+							}
+							kept = append(kept, rm)
+							continue
+						}
+						for _, k := range preservedKeys {
+							// R4-A-L4: only overwrite keys the
+							// local interface actually has.
+							// Deleting a key the local interface
+							// lacks used to drop the peer's gateway
+							// from the merged config; keep the
+							// peer's value instead.
+							if v, exists := lm[k]; exists {
+								rm[k] = v
+							}
+						}
+						preserved = true
+						kept = append(kept, rm)
+					}
+					if hasLocalIfaces {
+						// The interface set was reconciled against
+						// local identity even if every replica
+						// interface was dropped; without this the
+						// function below would return the raw
+						// replica bytes and adopt them wholesale.
+						replicaMap["interfaces"] = kept
+						preserved = true
+					}
+				}
+			}
+
+			// 3. Preserve local HA role, peer address, syncInterface, and VRRP instance priorities/interfaces
+			if localHA, ok := localMap["ha"].(map[string]any); ok {
+				repHA, ok := replicaMap["ha"].(map[string]any)
+				if !ok || repHA == nil {
+					repHA = make(map[string]any)
+					replicaMap["ha"] = repHA
+				}
+				for _, k := range []string{"role", "nodeRole", "peerIp", "peerAddress", "syncInterface"} {
+					if v, exists := localHA[k]; exists {
+						repHA[k] = v
+						preserved = true
+					}
+				}
+				if localVrrp, ok := localHA["vrrpInstances"].([]any); ok {
+					localVrrpByName := make(map[string]map[string]any)
+					localVrrpByVrid := make(map[string]map[string]any)
+					for _, item := range localVrrp {
+						vm, ok := item.(map[string]any)
+						if !ok {
+							continue
+						}
+						if n, _ := vm["name"].(string); n != "" {
+							localVrrpByName[n] = vm
+						}
+						if vrid, exists := vm["vrid"]; exists && vrid != nil {
+							localVrrpByVrid[fmt.Sprintf("%v", vrid)] = vm
+						}
+					}
+					if repVrrp, ok := repHA["vrrpInstances"].([]any); ok {
+						for _, item := range repVrrp {
+							rvm, ok := item.(map[string]any)
+							if !ok {
+								continue
+							}
+							var lvm map[string]any
+							if n, _ := rvm["name"].(string); n != "" {
+								lvm = localVrrpByName[n]
+							}
+							if lvm == nil {
+								if vrid, exists := rvm["vrid"]; exists && vrid != nil {
+									lvm = localVrrpByVrid[fmt.Sprintf("%v", vrid)]
+								}
+							}
+							if lvm == nil {
+								continue
+							}
+							if p, exists := lvm["priority"]; exists {
+								rvm["priority"] = p
+								preserved = true
+							}
+							if iface, exists := lvm["interface"]; exists {
+								rvm["interface"] = iface
+								preserved = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !preserved {
+		return replicaBytes, nil
+	}
+
+	out, err := json.MarshalIndent(replicaMap, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
 func promoteStateReplicaFile(livePath, replicaPath string) (bool, error) {
 	data, err := os.ReadFile(replicaPath)
 	if err != nil {
@@ -1203,6 +1604,11 @@ func promoteStateReplicaFile(livePath, replicaPath string) (bool, error) {
 	}
 	if len(data) == 0 || !json.Valid(data) {
 		return false, fmt.Errorf("peer state replica %s is empty or not valid JSON; refusing to promote", replicaPath)
+	}
+	localBytes, _ := os.ReadFile(livePath)
+	mergedData, err := mergePeerReplicaPreservingLocalIdentity(localBytes, data)
+	if err != nil {
+		return false, fmt.Errorf("failed to merge peer state replica %s safely: %w", replicaPath, err)
 	}
 	dir := filepath.Dir(livePath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -1214,7 +1620,7 @@ func promoteStateReplicaFile(livePath, replicaPath string) (bool, error) {
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := tmp.Write(mergedData); err != nil {
 		_ = tmp.Close()
 		return false, err
 	}
@@ -1450,7 +1856,7 @@ func (m *SqliteSyncManager) fetchAndApplyDb(dbPath string, peerPort int, client 
 	}
 	if headscaleWasActive {
 		defer func() {
-			if err := exec.Command("systemctl", "start", "headscale").Run(); err != nil {
+			if err := exec.Command("systemctl", "--no-ask-password", "start", "headscale").Run(); err != nil {
 				slog.Error("HA sync: FAILED to restart headscale after database replace; service is down", "error", err)
 			}
 		}()
@@ -1515,7 +1921,7 @@ func stopServiceIfActive(unit string) bool {
 	if err := exec.Command("systemctl", "is-active", "--quiet", unit).Run(); err != nil {
 		return false
 	}
-	if err := exec.Command("systemctl", "stop", unit).Run(); err != nil {
+	if err := exec.Command("systemctl", "--no-ask-password", "stop", unit).Run(); err != nil {
 		slog.Warn("HA sync: failed to stop service before database replace", "service", unit, "error", err)
 		return false
 	}

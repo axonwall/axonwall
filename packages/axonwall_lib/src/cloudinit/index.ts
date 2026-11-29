@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { DesiredStateSchema, inferInterfaceRole, type DesiredState } from '../schemas/index.js';
+import {
+  BUILTIN_PLUGINS,
+  enableStarterPack,
+  findStarterPackById,
+  isPluginEnabled,
+} from '../plugins/index.js';
 
 // ==============================================================================
 // 1. Storage & Custom Partitioning Schemas (used during ISO install & cloud init)
@@ -163,7 +169,7 @@ export type CloudInitAuth = z.infer<typeof CloudInitAuthSchema>;
 // 3. Top-Level Axonwall Cloud-Config Namespace
 // ==============================================================================
 
-export const ApplianceEditionSchema = z.enum(['axonwall', 'vault', 'k3s-storage']).default('axonwall');
+export const ApplianceEditionSchema = z.enum(['axonwall', 'minimal', 'vault', 'k3s-storage']).default('axonwall');
 export type ApplianceEdition = z.infer<typeof ApplianceEditionSchema>;
 
 export const CloudInitK3sStorageBootstrapSchema = z.object({
@@ -180,6 +186,7 @@ export type CloudInitK3sStorageBootstrap = z.infer<typeof CloudInitK3sStorageBoo
 
 export const AxonwallCloudConfigSchema = z.object({
   edition: ApplianceEditionSchema.optional(),
+  starter_packs: z.array(z.string()).optional(),
   k3s_storage: CloudInitK3sStorageBootstrapSchema.optional(),
   storage: CloudInitStorageSchema.optional(),
   auth: CloudInitAuthSchema.optional(),
@@ -214,10 +221,10 @@ export const FullCloudInitSchema = z.object({
   fqdn: z.string().optional(),
   manage_etc_hosts: z.boolean().optional(),
   timezone: z.string().optional(),
-  user: z.string().optional(),
+  user: z.string().regex(LINUX_USERNAME, 'Invalid Linux username format').optional(),
   password: z.string().optional(),
   ssh_pwauth: z.boolean().optional(),
-  ssh_authorized_keys: z.array(z.string()).optional(),
+  ssh_authorized_keys: z.array(z.string().regex(OPENSSH_PUBKEY, 'Invalid OpenSSH public key format')).optional(),
   package_upgrade: z.boolean().optional(),
   chpasswd: z
     .object({
@@ -278,7 +285,10 @@ export interface InstallerChoices {
   ZFS_EXTRA_DISKS: string;
   ZFS_RAID_TOPOLOGY: string;
   CUSTOM_MOUNTS_JSON: string;
-  INSTALL_EDITION?: 'axonwall' | 'vault' | 'k3s-storage';
+  INSTALL_MODE?: 'ab' | 'rolling' | 'zbm';
+  PARTITION_MODE?: 'ab' | 'rolling' | 'zbm' | 'wizard';
+  INSTALL_EDITION?: 'axonwall' | 'minimal' | 'vault' | 'k3s-storage';
+  INSTALL_STARTER_PACKS?: string;
   K3S_ROLE?: 'server' | 'agent';
   K3S_SERVER_URL?: string;
   K3S_JOIN_TOKEN?: string;
@@ -322,6 +332,10 @@ export function cloudInitStorageToInstallerChoices(
   const luksPassphrase = storage.encryption?.passphrase || '';
 
   const installEdition = axonwallConfig?.edition ?? 'axonwall';
+  const starterPacksCsv = (axonwallConfig?.starter_packs || [])
+    .map((p) => p.trim())
+    .filter((p) => Boolean(p && findStarterPackById(p)))
+    .join(',');
   const zfsEnabled = Boolean(storage.zfs?.enabled);
   const zfsAllocMode = zfsEnabled
     ? storage.zfs.system_disk_size_gb > 0
@@ -343,6 +357,9 @@ export function cloudInitStorageToInstallerChoices(
   const k3sServerUrl = k3sBootstrap?.server_url ?? k3sState?.serverUrl ?? '';
   const k3sJoinToken = (k3sBootstrap?.join_token ?? '').replace(/[\r\n\0]/g, '');
   const zfsArcMaxMb = k3sBootstrap?.zfs_arc_max_mb ?? k3sState?.zfsArcMaxMb ?? 0;
+  const installMode: 'ab' | 'rolling' | 'zbm' =
+    storage.layout_mode === 'single_root' ? 'rolling' : 'ab';
+  const partitionMode = installMode;
 
   return {
     TARGET_DISK: targetDisk,
@@ -373,7 +390,10 @@ export function cloudInitStorageToInstallerChoices(
     ZFS_EXTRA_DISKS: zfsExtraDisks,
     ZFS_RAID_TOPOLOGY: zfsTopology,
     CUSTOM_MOUNTS_JSON: customMountsJson,
+    INSTALL_MODE: installMode,
+    PARTITION_MODE: partitionMode,
     INSTALL_EDITION: installEdition,
+    ...(starterPacksCsv ? { INSTALL_STARTER_PACKS: starterPacksCsv } : {}),
     K3S_ROLE: k3sRole,
     K3S_SERVER_URL: k3sServerUrl,
     K3S_JOIN_TOKEN: k3sJoinToken,
@@ -389,14 +409,30 @@ function escapeShellSingleQuotes(val: string | number | boolean): string {
 }
 
 /**
+ * Formats sensitive secrets intended for separate mode-0600 files
+ * (/var/lib/partman/axonwall-luks.pass and /var/lib/partman/axonwall-k3s.token)
+ * so they are never placed in the world/shell-sourced axonwall-choices env file.
+ */
+export function formatInstallerSecretFiles(choices: InstallerChoices): {
+  luksPassphrase?: string;
+  k3sJoinToken?: string;
+} {
+  return {
+    ...(choices.LUKS_PASSPHRASE ? { luksPassphrase: choices.LUKS_PASSPHRASE } : {}),
+    ...(choices.K3S_JOIN_TOKEN ? { k3sJoinToken: choices.K3S_JOIN_TOKEN } : {}),
+  };
+}
+
+/**
  * Formats InstallerChoices as shell variables suitable for sourcing in sh scripts.
  */
 export function formatInstallerChoicesEnv(choices: InstallerChoices): string {
   const installEdition = choices.INSTALL_EDITION ?? 'axonwall';
   const k3sRole = choices.K3S_ROLE ?? 'server';
   const k3sServerUrl = choices.K3S_SERVER_URL ?? '';
-  const k3sJoinToken = choices.K3S_JOIN_TOKEN ?? '';
   const zfsArcMaxMb = choices.ZFS_ARC_MAX_MB ?? 0;
+  const installMode = choices.INSTALL_MODE ?? (choices.STANDBY_ENABLED ? 'ab' : 'rolling');
+  const partitionMode = choices.PARTITION_MODE ?? installMode;
 
   return [
     `# ==============================================================================`,
@@ -409,21 +445,22 @@ export function formatInstallerChoicesEnv(choices: InstallerChoices): string {
     `ROOT_GB=${choices.ROOT_GB}`,
     `ROOT_MB=${choices.ROOT_MB}`,
     `ROOT_FSTYPE=${escapeShellSingleQuotes(choices.ROOT_FSTYPE)}`,
-    `STANDBY_ENABLED=${choices.STANDBY_ENABLED}`,
+    `INSTALL_MODE=${escapeShellSingleQuotes(installMode)}`,
+    `PARTITION_MODE=${escapeShellSingleQuotes(partitionMode)}`,
+    `STANDBY_ENABLED=${choices.STANDBY_ENABLED ? 1 : 0}`,
     `SWAP_GB=${choices.SWAP_GB}`,
     `SWAP_MB=${choices.SWAP_MB}`,
-    `ZRAM_ENABLED=${choices.ZRAM_ENABLED}`,
+    `ZRAM_ENABLED=${choices.ZRAM_ENABLED ? 1 : 0}`,
     `DATA_GB=${choices.DATA_GB}`,
     `DATA_MB=${choices.DATA_MB}`,
     `DATA_FSTYPE=${escapeShellSingleQuotes(choices.DATA_FSTYPE)}`,
     `DATA_ALLOC_MODE=${escapeShellSingleQuotes(choices.DATA_ALLOC_MODE)}`,
-    `LOGS_ENABLED=${choices.LOGS_ENABLED}`,
+    `LOGS_ENABLED=${choices.LOGS_ENABLED ? 1 : 0}`,
     `LOGS_GB=${choices.LOGS_GB}`,
     `LOGS_MB=${choices.LOGS_MB}`,
     `LOGS_FSTYPE=${escapeShellSingleQuotes(choices.LOGS_FSTYPE)}`,
-    `LUKS_ENABLED=${choices.LUKS_ENABLED}`,
-    `LUKS_TPM2=${choices.LUKS_TPM2}`,
-    `LUKS_PASSPHRASE=${escapeShellSingleQuotes(choices.LUKS_PASSPHRASE)}`,
+    `LUKS_ENABLED=${choices.LUKS_ENABLED ? 1 : 0}`,
+    `LUKS_TPM2=${choices.LUKS_TPM2 ? 1 : 0}`,
     `ZFS_ALLOC_MODE=${escapeShellSingleQuotes(choices.ZFS_ALLOC_MODE)}`,
     `ZFS_GB=${choices.ZFS_GB}`,
     `ZFS_MB=${choices.ZFS_MB}`,
@@ -431,9 +468,11 @@ export function formatInstallerChoicesEnv(choices: InstallerChoices): string {
     `ZFS_RAID_TOPOLOGY=${escapeShellSingleQuotes(choices.ZFS_RAID_TOPOLOGY)}`,
     `CUSTOM_MOUNTS_JSON=${escapeShellSingleQuotes(choices.CUSTOM_MOUNTS_JSON)}`,
     `INSTALL_EDITION=${escapeShellSingleQuotes(installEdition)}`,
+    ...(choices.INSTALL_STARTER_PACKS
+      ? [`INSTALL_STARTER_PACKS=${escapeShellSingleQuotes(choices.INSTALL_STARTER_PACKS)}`]
+      : []),
     `K3S_ROLE=${escapeShellSingleQuotes(k3sRole)}`,
     `K3S_SERVER_URL=${escapeShellSingleQuotes(k3sServerUrl)}`,
-    `K3S_JOIN_TOKEN=${escapeShellSingleQuotes(k3sJoinToken)}`,
     `ZFS_ARC_MAX_MB=${zfsArcMaxMb}`,
     ``,
   ].join('\n');
@@ -689,6 +728,7 @@ export interface CloudInitExportOptions {
 
 export interface HostIntrospectionData {
   desiredState: DesiredState;
+  edition?: 'axonwall' | 'minimal' | 'vault' | 'k3s-storage';
   hostname?: string;
   fqdn?: string;
   timezone?: string;
@@ -972,6 +1012,140 @@ export function parseStorageFromLsblk(
   });
 }
 
+const NON_SECRET_KEYS = new Set([
+  'publicKey',
+  'wgPeerPublicKey',
+  'gpgKeyId',
+  'keyOut',
+  'keyFormat',
+  'keyLocation',
+  'authMethod',
+  'redactionStyle',
+  'bpfTokenProfileId',
+  'v3AuthUser',
+  'v3AuthAlgo',
+  'v3AuthLevel',
+  'v3CryptoAlgo',
+  'lastShippedKey',
+  'accessKey',
+]);
+
+const RECURSIVE_SECRET_KEY_PATTERN =
+  /(?:password|secret|token|salt|apiKey|presharedKey|privateKey|encryptionKey|hmacKey|secretKey|mtlsKey|serverKey|authPass|privPass|cryptoPass)(?:Base64)?$/i;
+
+function isSecretKeyName(key: string): boolean {
+  if (NON_SECRET_KEYS.has(key)) return false;
+  if (
+    key.endsWith('Path') ||
+    key.endsWith('Url') ||
+    key.endsWith('Sha256') ||
+    key.endsWith('Enabled') ||
+    key.endsWith('Format') ||
+    key.endsWith('Location') ||
+    key.endsWith('Id')
+  ) {
+    return false;
+  }
+  return RECURSIVE_SECRET_KEY_PATTERN.test(key);
+}
+
+const SENSITIVE_QUERY_PARAM_RE =
+  /^(?:token|secret|pass|passwd|password|pwd|key|apikey|api_key|auth|access_token|refresh_token|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|code|bearer|sas)$/i;
+
+function isUrlOrEndpointKey(key: string): boolean {
+  if (NON_SECRET_KEYS.has(key)) return false;
+  return (
+    key.endsWith('Url') ||
+    key.endsWith('URL') ||
+    key.endsWith('Uri') ||
+    key.endsWith('URI') ||
+    key.endsWith('Endpoint') ||
+    key === 'endpoint' ||
+    key === 'url'
+  );
+}
+
+function redactUrlCredentials(raw: string, key: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === REDACTED_SECRET_PLACEHOLDER) return raw;
+
+  // Mask URI userinfo (`scheme://user:pass@host`) including multi-endpoint DSNs
+  let out = raw.replace(
+    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@?#\s,]+)(@)/g,
+    `$1${REDACTED_SECRET_PLACEHOLDER}$3`,
+  );
+
+  const isWebhookOrCustomUpdate = key === 'webhookUrl' || key === 'customUpdateUrl';
+
+  try {
+    const parsed = new URL(out);
+    if (parsed.username || parsed.password) {
+      parsed.username = REDACTED_SECRET_PLACEHOLDER;
+      if (parsed.password) parsed.password = REDACTED_SECRET_PLACEHOLDER;
+    }
+    if (parsed.search) {
+      const nextParams = new URLSearchParams();
+      for (const [pk, pv] of parsed.searchParams.entries()) {
+        if (isWebhookOrCustomUpdate || SENSITIVE_QUERY_PARAM_RE.test(pk)) {
+          nextParams.append(pk, pv ? REDACTED_SECRET_PLACEHOLDER : '');
+        } else {
+          nextParams.append(pk, pv);
+        }
+      }
+      parsed.search = nextParams.toString();
+    }
+    if (key === 'webhookUrl') {
+      // Slack (/services/T.../B.../secret), Discord (/webhooks/id/secret), Teams/generic webhook paths
+      parsed.pathname = parsed.pathname.replace(
+        /(\/(?:services|webhooks?|hooks)\/).+$/i,
+        `$1${REDACTED_SECRET_PLACEHOLDER}`,
+      );
+    }
+    out = parsed.toString();
+  } catch {
+    // Fallback regex redaction for non-standard DSNs or templates (e.g. ?token=%t)
+    out = out.replace(/([?&])([^=&#]+)=([^&#]*)/g, (m, sep, pk, pv) => {
+      if (isWebhookOrCustomUpdate || SENSITIVE_QUERY_PARAM_RE.test(pk)) {
+        return `${sep}${pk}=${pv ? REDACTED_SECRET_PLACEHOLDER : ''}`;
+      }
+      return m;
+    });
+  }
+
+  return out;
+}
+
+function redactSecretFieldsRecursively(node: unknown, seen = new Set<object>()): void {
+  if (!node || typeof node !== 'object') return;
+  if (seen.has(node)) return;
+  seen.add(node);
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      redactSecretFieldsRecursively(item, seen);
+    }
+    return;
+  }
+
+  const record = node as Record<string, unknown>;
+  for (const [key, val] of Object.entries(record)) {
+    if (typeof val === 'string') {
+      if (
+        val.length > 0 &&
+        val !== REDACTED_SECRET_PLACEHOLDER &&
+        val !== REDACTED_KEY32_PLACEHOLDER &&
+        isSecretKeyName(key)
+      ) {
+        record[key] = REDACTED_SECRET_PLACEHOLDER;
+      } else if (val.length > 0 && isUrlOrEndpointKey(key)) {
+        record[key] = redactUrlCredentials(val, key);
+      }
+    } else if (val && typeof val === 'object') {
+      redactSecretFieldsRecursively(val, seen);
+    }
+  }
+}
+
 /**
  * Deep-clones DesiredState and optionally redacts secrets and/or applies template transformations.
  */
@@ -1061,13 +1235,32 @@ export function prepareDesiredStateForCloudInit(
         if (cloned.ha.sqliteSync.authToken) {
           cloned.ha.sqliteSync.authToken = REDACTED_SECRET_PLACEHOLDER;
         }
+        if (cloned.ha.sqliteSync.litestreamAccessKeyId) {
+          cloned.ha.sqliteSync.litestreamAccessKeyId = REDACTED_SECRET_PLACEHOLDER;
+        }
         if (cloned.ha.sqliteSync.litestreamSecretAccessKey) {
           cloned.ha.sqliteSync.litestreamSecretAccessKey = REDACTED_SECRET_PLACEHOLDER;
         }
       }
     }
-    if (cloned.observability?.clickhouse?.password) {
-      cloned.observability.clickhouse.password = REDACTED_SECRET_PLACEHOLDER;
+    if (cloned.observability) {
+      if (cloned.observability.clickhouse?.password) {
+        cloned.observability.clickhouse.password = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.observability.victoriaMetrics?.bearerToken) {
+        cloned.observability.victoriaMetrics.bearerToken = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.observability.victoriaLogs?.bearerToken) {
+        cloned.observability.victoriaLogs.bearerToken = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.observability.offload) {
+        if (cloned.observability.offload.ingestToken) {
+          cloned.observability.offload.ingestToken = REDACTED_SECRET_PLACEHOLDER;
+        }
+        if (cloned.observability.offload.metrics?.scrapeToken) {
+          cloned.observability.offload.metrics.scrapeToken = REDACTED_SECRET_PLACEHOLDER;
+        }
+      }
     }
     if (cloned.freeradius && Array.isArray(cloned.freeradius.clients)) {
       for (const client of cloned.freeradius.clients) {
@@ -1102,8 +1295,20 @@ export function prepareDesiredStateForCloudInit(
         cloned.nas.s3.secretKey = REDACTED_SECRET_PLACEHOLDER;
       }
     }
-    if (cloned.snmp?.community) {
-      cloned.snmp.community = REDACTED_SECRET_PLACEHOLDER;
+    if (cloned.snmp) {
+      if (cloned.snmp.community) {
+        cloned.snmp.community = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (Array.isArray(cloned.snmp.v3Users)) {
+        for (const u of cloned.snmp.v3Users) {
+          if (u.authPassword) {
+            u.authPassword = REDACTED_SECRET_PLACEHOLDER;
+          }
+          if (u.privPassword) {
+            u.privPassword = REDACTED_SECRET_PLACEHOLDER;
+          }
+        }
+      }
     }
     if (cloned.virt) {
       if (Array.isArray(cloned.virt.vms)) {
@@ -1121,6 +1326,29 @@ export function prepareDesiredStateForCloudInit(
         }
       }
     }
+    if (cloned.ddns && Array.isArray(cloned.ddns.entries)) {
+      for (const entry of cloned.ddns.entries) {
+        if (entry.apiToken) {
+          entry.apiToken = REDACTED_SECRET_PLACEHOLDER;
+        }
+      }
+    }
+    if (cloned.threatHarvester) {
+      if (cloned.threatHarvester.anonymizationSalt) {
+        cloned.threatHarvester.anonymizationSalt = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.threatHarvester.teacherLlm?.apiKey) {
+        cloned.threatHarvester.teacherLlm.apiKey = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.threatHarvester.fleetShipper) {
+        if (cloned.threatHarvester.fleetShipper.accessKey) {
+          cloned.threatHarvester.fleetShipper.accessKey = REDACTED_SECRET_PLACEHOLDER;
+        }
+        if (cloned.threatHarvester.fleetShipper.secretKey) {
+          cloned.threatHarvester.fleetShipper.secretKey = REDACTED_SECRET_PLACEHOLDER;
+        }
+      }
+    }
     if (cloned.captivePortal) {
       if ((cloned.captivePortal as any).radiusSecret) {
         (cloned.captivePortal as any).radiusSecret = REDACTED_SECRET_PLACEHOLDER;
@@ -1133,6 +1361,57 @@ export function prepareDesiredStateForCloudInit(
         }
       }
     }
+    if (cloned.netflow) {
+      if (cloned.netflow.storage?.clickhouse?.password) {
+        cloned.netflow.storage.clickhouse.password = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.netflow.selfExport?.metadataSync?.apiToken) {
+        cloned.netflow.selfExport.metadataSync.apiToken = REDACTED_SECRET_PLACEHOLDER;
+      }
+    }
+    if (cloned.netbox) {
+      if (cloned.netbox.superuserPassword) {
+        cloned.netbox.superuserPassword = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.netbox.apiToken) {
+        cloned.netbox.apiToken = REDACTED_SECRET_PLACEHOLDER;
+      }
+    }
+    if (cloned.librenms) {
+      if (cloned.librenms.adminPassword) {
+        cloned.librenms.adminPassword = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.librenms.apiToken) {
+        cloned.librenms.apiToken = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.librenms.webhookSecret) {
+        cloned.librenms.webhookSecret = REDACTED_SECRET_PLACEHOLDER;
+      }
+      if (cloned.librenms.snmpDefaults) {
+        if (cloned.librenms.snmpDefaults.v3AuthPass) {
+          cloned.librenms.snmpDefaults.v3AuthPass = REDACTED_SECRET_PLACEHOLDER;
+        }
+        if (cloned.librenms.snmpDefaults.v3CryptoPass) {
+          cloned.librenms.snmpDefaults.v3CryptoPass = REDACTED_SECRET_PLACEHOLDER;
+        }
+        if (cloned.librenms.snmpDefaults.community) {
+          cloned.librenms.snmpDefaults.community = REDACTED_SECRET_PLACEHOLDER;
+        }
+      }
+    }
+    if (cloned.k3s?.externalDatastoreEndpoint) {
+      cloned.k3s.externalDatastoreEndpoint = REDACTED_SECRET_PLACEHOLDER;
+    }
+    if (cloned.topology && Array.isArray(cloned.topology.peers)) {
+      for (const peer of cloned.topology.peers) {
+        if (peer.apiToken) {
+          peer.apiToken = REDACTED_SECRET_PLACEHOLDER;
+        }
+      }
+    }
+
+    // Recursive defense-in-depth safety pass over all remaining secret-like string fields
+    redactSecretFieldsRecursively(cloned);
   }
 
   if (templateMode) {
@@ -1167,10 +1446,31 @@ export function prepareDesiredStateForCloudInit(
 }
 
 /**
+ * Enables any curated starter packs declared under `axonwall.starter_packs` on DesiredState.
+ */
+export function applyCloudInitStarterPacks(state: DesiredState, starterPacks?: string[]): DesiredState {
+  let next = state;
+  for (const rawPackId of starterPacks || []) {
+    const packId = rawPackId.trim();
+    if (!packId || !findStarterPackById(packId)) continue;
+    next = enableStarterPack(packId, next).state;
+  }
+  return next;
+}
+
+/**
  * Infers required OS packages from enabled plugins and services in DesiredState.
  */
 export function inferCloudInitPackages(state: DesiredState, extraPackages: string[] = []): string[] {
   const pkgs = new Set<string>(['qemu-guest-agent', 'cloud-guest-utils', ...extraPackages]);
+
+  for (const plugin of BUILTIN_PLUGINS) {
+    if (isPluginEnabled(plugin.id, state) && plugin.packages?.debian) {
+      for (const pkg of plugin.packages.debian) {
+        pkgs.add(pkg);
+      }
+    }
+  }
 
   const enabledPluginIds = new Set(
     (state.plugins || []).filter((p) => p.enabled !== false).map((p) => p.id)
@@ -1189,13 +1489,10 @@ export function inferCloudInitPackages(state: DesiredState, extraPackages: strin
     pkgs.add('strongswan');
     pkgs.add('strongswan-swanctl');
   }
-  if (state.ups?.enabled || enabledPluginIds.has('nut')) {
+  if (state.ups?.enabled || enabledPluginIds.has('nut-ups')) {
     pkgs.add('nut');
     pkgs.add('nut-client');
     pkgs.add('nut-server');
-  }
-  if (state.headscale?.enabled || enabledPluginIds.has('headscale')) {
-    pkgs.add('headscale');
   }
   if (state.haproxy?.enabled || enabledPluginIds.has('haproxy')) {
     pkgs.add('haproxy');
@@ -1203,7 +1500,7 @@ export function inferCloudInitPackages(state: DesiredState, extraPackages: strin
   if (state.freeradius?.enabled || enabledPluginIds.has('freeradius')) {
     pkgs.add('freeradius');
   }
-  if (state.snmp?.enabled || enabledPluginIds.has('snmpd')) {
+  if (state.snmp?.enabled || enabledPluginIds.has('snmp')) {
     pkgs.add('snmpd');
   }
   if (state.sso?.enabled) {
@@ -1268,7 +1565,11 @@ export function buildCloudInitFromSystem(
         name,
         gecos: osUser.gecos || `${name} User`,
         sudo: osUser.sudo,
-        shell: osUser.shell || '/usr/bin/zsh',
+        shell:
+          osUser.shell ||
+          (data.edition === 'minimal' || !isPluginEnabled('cli-workstation', data.desiredState)
+            ? '/bin/bash'
+            : '/usr/bin/zsh'),
         lock_passwd: osUser.lockPasswd ?? false,
         ssh_authorized_keys: Array.from(new Set(validKeys)),
       });
@@ -1315,6 +1616,7 @@ export function buildCloudInitFromSystem(
     ...(includePackages ? { packages: inferCloudInitPackages(data.desiredState, data.extraPackages) } : {}),
     runcmd: ['/usr/local/bin/axonwall-firstboot'],
     axonwall: {
+      ...(data.edition ? { edition: data.edition } : {}),
       ...(exportedStorage ? { storage: exportedStorage } : {}),
       auth: authSection,
       desired_state: preparedState,
@@ -1573,7 +1875,8 @@ export function buildNoCloudIso(
   dirOffset += dotDotRecord.length;
 
   for (const f of files) {
-    const filePx = buildRockRidgePxEntry(0o100644, 1);
+    const fileMode = f.posixName === 'user-data' ? 0o100600 : 0o100644;
+    const filePx = buildRockRidgePxEntry(fileMode, 1);
     const fileNm = buildRockRidgeNmEntry(f.posixName);
     const su = new Uint8Array(filePx.length + fileNm.length);
     su.set(filePx, 0);

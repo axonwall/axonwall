@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { getVigilanteNmapsDir, ensureVigilanteConfig, resolvePathInside, assertCliTarget } from './config.js';
 import { autoSignIfConfigured } from './gpg.js';
+import { assertSafeScanTarget } from './ssrf.js';
 import { logger } from '../utils/logger.js';
+
+export { assertSafeScanTarget };
 
 export const SCAN_PROFILES = [
   {
@@ -317,18 +320,49 @@ function extractTargetFromFilename(filename) {
   return clean ? clean.replace(/_/g, '/') : 'unknown-target';
 }
 
-const FORBIDDEN_NMAP_ARGS = /^(?:--script|--script-args|--script-args-file|--datadir|--servicedb|--versiondb|-iL|-iR|--excludefile|-oN|-oX|-oG|-oA|-oS|--resume|-resume)(?:=|$)/i;
+const ALLOWED_NMAP_BOOLEAN_FLAGS = new Set([
+  '-sS', '-sT', '-sU', '-sV', '-sP', '-sn', '-Pn', '-PE', '-PP', '-PM', '-PO',
+  '-A', '-O', '-F', '-r', '-n', '-R', '-v', '-vv', '-6',
+  '-T0', '-T1', '-T2', '-T3', '-T4', '-T5',
+  '--open', '--reason', '--defeat-rst-ratelimit', '--osscan-limit', '--osscan-guess'
+]);
+
+const ALLOWED_NMAP_VALUE_FLAGS = new Map([
+  ['-p', /^[0-9,T:U:-]+$/],
+  ['--top-ports', /^\d{1,5}$/],
+  ['--version-intensity', /^[0-9]$/],
+  ['--min-rate', /^\d{1,7}$/],
+  ['--max-rate', /^\d{1,7}$/],
+  ['--max-retries', /^\d{1,2}$/],
+  ['--host-timeout', /^\d+(?:ms|s|m|h)?$/],
+  ['--scan-delay', /^\d+(?:ms|s|m|h)?$/],
+  ['--max-scan-delay', /^\d+(?:ms|s|m|h)?$/]
+]);
 
 function sanitizeNmapCustomArgs(customArgs) {
   const tokens = Array.isArray(customArgs)
     ? customArgs.map(a => String(a).trim()).filter(Boolean)
     : String(customArgs || '').trim().split(/\s+/).filter(Boolean);
-  for (const token of tokens) {
-    if (FORBIDDEN_NMAP_ARGS.test(token)) {
-      throw new Error(`Forbidden nmap custom argument '${token}': script execution and file I/O flags are not allowed`);
+  const validated = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (ALLOWED_NMAP_BOOLEAN_FLAGS.has(token)) {
+      validated.push(token);
+      continue;
     }
+    const eqIdx = token.indexOf('=');
+    const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+    const valuePattern = ALLOWED_NMAP_VALUE_FLAGS.get(flagName);
+    if (!valuePattern) {
+      throw new Error(`Unsupported or disallowed nmap custom argument '${token}': only allowlisted read-only scan flags are permitted`);
+    }
+    const flagVal = eqIdx >= 0 ? token.slice(eqIdx + 1) : tokens[++i];
+    if (!flagVal || !valuePattern.test(flagVal)) {
+      throw new Error(`Invalid value '${flagVal ?? ''}' for nmap flag '${flagName}'`);
+    }
+    validated.push(flagName, flagVal);
   }
-  return tokens;
+  return validated;
 }
 
 /**
@@ -344,8 +378,27 @@ export async function runNmapScan({
   target = '127.0.0.1',
   profile = 'quick',
   customArgs = [],
-  onLog = null
+  onLog = null,
+  allowPrivate = true,
+  allowLoopback = true,
+  dnsLookup,
+  failOnDnsError
 } = {}) {
+  // The target is the final positional argument: a leading-dash value
+  // would be parsed as nmap options (e.g. -iL file reads, -oN overwrite).
+  const cleanTarget = assertCliTarget((target || '127.0.0.1').trim(), 'nmap target');
+  const scanTarget = await assertSafeScanTarget(cleanTarget, {
+    label: 'nmap target',
+    allowPrivate,
+    allowLoopback,
+    allowMetadata: false,
+    dnsLookup,
+    failOnDnsError
+  });
+
+  const profileDef = SCAN_PROFILES.find(p => p.id === profile) || SCAN_PROFILES[0];
+  const profileArgs = profile === 'custom' ? sanitizeNmapCustomArgs(customArgs) : profileDef.args;
+
   await ensureVigilanteConfig();
   const nmapsDir = getVigilanteNmapsDir();
   const check = await checkNmapInstalled();
@@ -353,9 +406,6 @@ export async function runNmapScan({
     throw new Error(check.error);
   }
 
-  // The target is the final positional argument: a leading-dash value
-  // would be parsed as nmap options (e.g. -iL file reads, -oN overwrite).
-  const cleanTarget = assertCliTarget((target || '127.0.0.1').trim(), 'nmap target');
   // Safe filename replacing / and : with _
   const safeTargetName = cleanTarget.replace(/[/:]/g, '_').replace(/[^a-zA-Z0-9._-]/g, '');
   const timestamp = Date.now();
@@ -363,8 +413,9 @@ export async function runNmapScan({
   const nmapFilePath = path.join(nmapsDir, `${baseName}.nmap`);
   const xmlFilePath = path.join(nmapsDir, `${baseName}.xml`);
 
-  const profileDef = SCAN_PROFILES.find(p => p.id === profile) || SCAN_PROFILES[0];
-  const profileArgs = profile === 'custom' ? sanitizeNmapCustomArgs(customArgs) : profileDef.args;
+  const scanArgTarget = !scanTarget.isRange && !scanTarget.isIp && scanTarget.addresses.length > 0
+    ? scanTarget.addresses[0]
+    : cleanTarget;
 
   const nmapArgs = [
     ...profileArgs,
@@ -372,7 +423,7 @@ export async function runNmapScan({
     nmapFilePath,
     '-oX',
     xmlFilePath,
-    cleanTarget
+    scanArgTarget
   ];
 
   logger.info('NMAP:START', `Running scan: nmap ${nmapArgs.join(' ')}`);

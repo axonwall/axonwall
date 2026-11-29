@@ -398,9 +398,34 @@ export function assertCliTarget(value, label = 'target') {
   return v;
 }
 
+function canonicalizeRealPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  const missingSegments = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const realCursor = fsSync.realpathSync(cursor);
+      return missingSegments.length > 0
+        ? path.resolve(realCursor, ...missingSegments.reverse())
+        : realCursor;
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        throw err;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return abs;
+      }
+      missingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 export function resolvePathInside(baseDir, ...segments) {
-  const base = path.resolve(baseDir);
-  const target = path.resolve(base, ...segments);
+  const base = canonicalizeRealPath(baseDir);
+  const rawTarget = path.resolve(path.resolve(baseDir), ...segments);
+  const target = canonicalizeRealPath(rawTarget);
   if (target !== base && !target.startsWith(base + path.sep)) {
     throw new Error(`Path '${segments.join('/')}' escapes its base directory '${base}'`);
   }
@@ -416,8 +441,8 @@ export function resolvePathInside(baseDir, ...segments) {
  * @returns {string} The resolved target path
  */
 export function assertPathStrictlyInside(baseDir, targetPath) {
-  const base = path.resolve(baseDir);
-  const target = path.resolve(targetPath);
+  const base = canonicalizeRealPath(baseDir);
+  const target = canonicalizeRealPath(targetPath);
   if (!target.startsWith(base + path.sep)) {
     throw new Error(`Refusing to operate on '${target}': not strictly inside '${base}'`);
   }
@@ -847,7 +872,8 @@ export async function ensureVigilanteConfig() {
     try {
       await fs.access(configFile);
     } catch {
-      await fs.writeFile(configFile, DEFAULT_CONFIG_YAML, 'utf8');
+      await fs.writeFile(configFile, DEFAULT_CONFIG_YAML, { encoding: 'utf8', mode: 0o600 });
+      await fs.chmod(configFile, 0o600).catch(() => {});
       created = true;
       logger.info('CONFIG', `Initialized default config.yaml at ${configFile}`);
     }
@@ -986,7 +1012,12 @@ export function ensureVigilanteConfigSync() {
       fsSync.mkdirSync(instancesDir, { recursive: true });
     }
     if (!fsSync.existsSync(configFile)) {
-      fsSync.writeFileSync(configFile, DEFAULT_CONFIG_YAML, 'utf8');
+      fsSync.writeFileSync(configFile, DEFAULT_CONFIG_YAML, { encoding: 'utf8', mode: 0o600 });
+      try {
+        fsSync.chmodSync(configFile, 0o600);
+      } catch {
+        // Ignore chmod fallback error
+      }
     }
   } catch (err) {
     // Ignore sync fallback error
@@ -1074,9 +1105,10 @@ export function loadConfig() {
 export async function saveConfig(config) {
   const configFile = getVigilanteConfigFile();
   const dir = getVigilanteConfigDir();
-  await fs.mkdir(dir, { recursive: true });
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   const yamlStr = yamlDump(config, { indent: 2 });
-  await fs.writeFile(configFile, yamlStr, 'utf8');
+  await fs.writeFile(configFile, yamlStr, { encoding: 'utf8', mode: 0o600 });
+  await fs.chmod(configFile, 0o600);
   logger.info('CONFIG', `Saved configuration to ${configFile}`);
 }
 

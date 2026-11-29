@@ -8,7 +8,7 @@ MARKER="/etc/axonwall/.firstboot"
 K3S_MARKER="/etc/axonwall/.k3s-firstboot"
 
 # Barebones K3s + OpenZFS + OpenEBS Storage Host Edition (`k3s-storage`)
-if [ -f /etc/axonwall/.k3s-edition ]; then
+if [ -f /etc/axonwall/.k3s-edition ] || [ "$(tr -d ' \t\r\n' < /etc/axonwall/edition 2>/dev/null || true)" = "k3s-storage" ]; then
   if [ ! -f "$K3S_MARKER" ] && [ ! -f "$MARKER" ]; then
     exit 0
   fi
@@ -70,6 +70,22 @@ if [ -f /etc/axonwall/.k3s-edition ]; then
 
   # 2. Host Mode DHCP networking (never router NAT / never static 192.168.1.1)
   _phys_nics="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -vE '^(lo|wg.*|tailscale.*|tun.*|tap.*|sit.*|ip6tnl.*|gre.*|gretap.*|erspan.*|ip_vti.*|ip6_vti.*|ip6gre.*|docker.*|veth.*|br-.*|cni.*|flannel.*|virbr.*|dummy.*|bond.*|pimreg)$' || true)"
+  # D-M6: exclude interfaces enslaved to a master (bond slaves, bridge
+  # ports) — a bond slave must never be DHCP'd; only the master carries
+  # an address. NOTE: keep the list newline-separated (see the
+  # _primary_nic pick below, which takes the first word either way, and
+  # the D-M6 note in axonwall-k3s-firstboot).
+  _nics_filtered=""
+  for _nic in $_phys_nics; do
+    [ -e "/sys/class/net/${_nic}/master" ] && continue
+    _nics_filtered="${_nics_filtered:+$_nics_filtered
+}$_nic"
+  done
+  _phys_nics="$_nics_filtered"
+  # D-M5: exactly one NIC carries the default route — the first detected
+  # NIC. Every other NIC is DHCP'd without a gateway (see below).
+  _primary_nic=""
+  for _nic in $_phys_nics; do _primary_nic="$_nic"; break; done
   if [ ! -s /etc/network/interfaces ] && [ ! -f /etc/axonwall/.interfaces_configured ]; then
     mkdir -p /etc/network /etc/network/interfaces.d
     {
@@ -80,6 +96,11 @@ if [ -f /etc/axonwall/.k3s-edition ]; then
       for _nic in $_phys_nics; do
         echo "auto ${_nic}"
         echo "iface ${_nic} inet dhcp"
+        # D-M5: udhcpc (ifupdown's client here) has no nogateway flag —
+        # delete any default route the lease installs via a non-primary NIC.
+        if [ -n "$_primary_nic" ] && [ "$_nic" != "$_primary_nic" ]; then
+          echo "    post-up ip route del default dev ${_nic} || true"
+        fi
         echo ""
       done
     } > /etc/network/interfaces
@@ -88,9 +109,22 @@ if [ -f /etc/axonwall/.k3s-edition ]; then
     ip link set up dev "$_nic" 2>/dev/null || true
     if ! ip -4 addr show dev "$_nic" 2>/dev/null | grep -q 'inet '; then
       if command -v dhcpcd >/dev/null 2>&1; then
-        dhcpcd -4 -t 10 "$_nic" >/dev/null 2>&1 || true
+        if [ -n "$_primary_nic" ] && [ "$_nic" != "$_primary_nic" ]; then
+          # D-M5: -G installs no default route (and -C keeps this lease
+          # from clobbering resolv.conf), as in the NGFW firstboot.
+          dhcpcd -4 -G -C resolv.conf -t 10 "$_nic" >/dev/null 2>&1 || true
+        else
+          dhcpcd -4 -t 10 "$_nic" >/dev/null 2>&1 || true
+        fi
       else
         /sbin/udhcpc -b -i "$_nic" -p "/var/run/udhcpc.${_nic}.pid" >/dev/null 2>&1 || true
+        # D-M5: udhcpc has no nogateway flag — remove any default route
+        # it just installed via this non-primary NIC. A backgrounded
+        # udhcpc can reinstall the route on a later renewal; the
+        # persistent config above is the durable guard.
+        if [ -n "$_primary_nic" ] && [ "$_nic" != "$_primary_nic" ]; then
+          ip route del default dev "$_nic" 2>/dev/null || true
+        fi
       fi
     fi
   done
@@ -110,12 +144,14 @@ if [ -f /etc/axonwall/.k3s-edition ]; then
     for _ip in $(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true); do
       _san="${_san},IP:${_ip}"
     done
+    # D-L4: fail loudly on generation failure (markers are removed
+    # only at the end of this branch, so the next boot retries).
     openssl req -x509 -newkey rsa:2048 -nodes \
       -keyout /etc/axonwall/certs/hub.key \
       -out /etc/axonwall/certs/hub.crt \
       -days 825 \
       -subj "/O=Axonwall/OU=K3sStorage/CN=${_hn}" \
-      -addext "subjectAltName=${_san}" >/dev/null 2>&1 || true
+      -addext "subjectAltName=${_san}" || { echo "[Axonwall K3s Firstboot] ERROR: TLS certificate generation failed; keeping the firstboot markers so the next boot retries." >&2; exit 1; }
   fi
   chmod 0750 /etc/axonwall /etc/axonwall/certs 2>/dev/null || true
   chmod 0600 /etc/axonwall/certs/hub.key 2>/dev/null || true
@@ -144,10 +180,16 @@ if [ -f /etc/axonwall/.k3s-edition ]; then
         case "$_ztopo" in stripe|auto|"") _targ="" ;; *) _targ="$_ztopo" ;; esac
         if [ "$_zpool" = "zroot" ]; then
           # shellcheck disable=SC2086
-          zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O atime=off -O xattr=sa -O acltype=posixacl -O normalization=formD -O canmount=off -O mountpoint=none zroot $_targ $_zvdevs $_accel 2>/dev/null || true
+          if ! zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O atime=off -O xattr=sa -O acltype=posixacl -O normalization=formD -O canmount=off -O mountpoint=none zroot $_targ $_zvdevs $_accel; then
+            echo "[Axonwall K3s Firstboot] ERROR: failed to create OpenZFS pool 'zroot'; retaining firstboot marker for retry." >&2
+            exit 1
+          fi
         else
           # shellcheck disable=SC2086
-          zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O atime=off -O xattr=sa -O acltype=posixacl -O normalization=formD -O mountpoint=/mnt/tank "$_zpool" $_targ $_zvdevs $_accel 2>/dev/null || true
+          if ! zpool create -f -o ashift=12 -o autotrim=on -O compression=lz4 -O atime=off -O xattr=sa -O acltype=posixacl -O normalization=formD -O mountpoint=/mnt/tank "$_zpool" $_targ $_zvdevs $_accel; then
+            echo "[Axonwall K3s Firstboot] ERROR: failed to create OpenZFS pool '${_zpool}'; retaining firstboot marker for retry." >&2
+            exit 1
+          fi
         fi
       fi
     fi
@@ -157,18 +199,37 @@ if [ -f /etc/axonwall/.k3s-edition ]; then
   mkdir -p /var/lib/rancher/k3s
   if command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1; then
     if zpool list -H tank >/dev/null 2>&1; then
-      zfs list -H tank/k8s >/dev/null 2>&1 || zfs create -o compression=lz4 -o atime=off -o recordsize=128k -o xattr=sa -o acltype=posixacl tank/k8s 2>/dev/null || true
+      # D-M3: a failed dataset create used to be swallowed (|| true) and
+      # the branch still declared firstboot complete. Fail loudly instead
+      # — the marker stays, so the next boot retries.
+      if ! zfs list -H tank/k8s >/dev/null 2>&1; then
+        if ! zfs create -o compression=lz4 -o atime=off -o recordsize=128k -o xattr=sa -o acltype=posixacl tank/k8s; then
+          echo "[Axonwall K3s Firstboot] ERROR: failed to create tank/k8s dataset; retaining firstboot marker for retry." >&2
+          exit 1
+        fi
+      fi
       if ! zfs list -H tank/k3s-runtime >/dev/null 2>&1; then
-        zfs create -o mountpoint=/var/lib/rancher/k3s -o canmount=on -o compression=lz4 -o atime=off -o recordsize=128k -o xattr=sa -o acltype=posixacl tank/k3s-runtime 2>/dev/null || true
+        if ! zfs create -o mountpoint=/var/lib/rancher/k3s -o canmount=on -o compression=lz4 -o atime=off -o recordsize=128k -o xattr=sa -o acltype=posixacl tank/k3s-runtime; then
+          echo "[Axonwall K3s Firstboot] ERROR: failed to create tank/k3s-runtime dataset; retaining firstboot marker for retry." >&2
+          exit 1
+        fi
       else
         zfs mount tank/k3s-runtime 2>/dev/null || true
       fi
       K8S_ZFS_POOL="tank/k8s"
     elif zpool list -H zroot >/dev/null 2>&1; then
       mkdir -p /var/lib/axonwall/k8s-zfs
-      zfs list -H zroot/k8s >/dev/null 2>&1 || zfs create -o mountpoint=/var/lib/axonwall/k8s-zfs -o canmount=on -o compression=lz4 -o atime=off -o recordsize=128k -o xattr=sa -o acltype=posixacl zroot/k8s 2>/dev/null || true
+      if ! zfs list -H zroot/k8s >/dev/null 2>&1; then
+        if ! zfs create -o mountpoint=/var/lib/axonwall/k8s-zfs -o canmount=on -o compression=lz4 -o atime=off -o recordsize=128k -o xattr=sa -o acltype=posixacl zroot/k8s; then
+          echo "[Axonwall K3s Firstboot] ERROR: failed to create zroot/k8s dataset; retaining firstboot marker for retry." >&2
+          exit 1
+        fi
+      fi
       if ! zfs list -H zroot/k3s-runtime >/dev/null 2>&1; then
-        zfs create -o mountpoint=/var/lib/rancher/k3s -o canmount=on -o compression=lz4 -o atime=off -o recordsize=128k -o xattr=sa -o acltype=posixacl zroot/k3s-runtime 2>/dev/null || true
+        if ! zfs create -o mountpoint=/var/lib/rancher/k3s -o canmount=on -o compression=lz4 -o atime=off -o recordsize=128k -o xattr=sa -o acltype=posixacl zroot/k3s-runtime; then
+          echo "[Axonwall K3s Firstboot] ERROR: failed to create zroot/k3s-runtime dataset; retaining firstboot marker for retry." >&2
+          exit 1
+        fi
       else
         zfs mount zroot/k3s-runtime 2>/dev/null || true
       fi
@@ -180,7 +241,12 @@ if [ -f /etc/axonwall/.k3s-edition ]; then
     for _img in /usr/share/axonwall/k3s/images/*.tar*; do
       [ -f "$_img" ] || continue
       mkdir -p /var/lib/rancher/k3s/agent/images
-      cp -f "$_img" /var/lib/rancher/k3s/agent/images/
+      # D-L8: under set -eu a failed copy already aborts the script; log
+      # the failure explicitly so the boot log says which bundle failed.
+      if ! cp -f "$_img" /var/lib/rancher/k3s/agent/images/; then
+        echo "WARNING: failed to stage airgap image bundle: $(basename "$_img")" >&2
+        exit 1
+      fi
     done
   fi
 
@@ -191,34 +257,51 @@ if [ -f /etc/axonwall/.k3s-edition ]; then
   [ -x /etc/init.d/zfs-mount ] && ln -sf /etc/init.d/zfs-mount /etc/runlevels/boot/zfs-mount
 
   if [ "$K3S_ROLE" = "agent" ]; then
-    touch /etc/rancher/k3s/agent-mode
-    chmod 0600 /etc/rancher/k3s/agent-mode
-    printf '%s\n' "${K3S_JOIN_TOKEN:-}" > /etc/rancher/k3s/agent-token
-    chmod 0600 /etc/rancher/k3s/agent-token
-    cat << K3S_AGENT_EOF > /etc/rancher/k3s/config.yaml
+    # D-M7: an agent with an empty server URL or join token can never join
+    # the cluster. Fail closed (the marker stays, so the next boot retries)
+    # instead of writing `server: ""` into config.yaml.
+    # (Subsumes main's URL-only guard for the same finding; the token check is branch-only.)
+    if [ -z "${K3S_SERVER_URL:-}" ] || [ -z "${K3S_JOIN_TOKEN:-}" ]; then
+      echo "[Axonwall K3s Firstboot] ERROR: K3s agent role requires K3S_SERVER_URL and K3S_JOIN_TOKEN in /etc/axonwall/k3s-storage.env; refusing to write an unjoinable agent config." >&2
+      exit 1
+    fi
+    (
+      umask 077
+      touch /etc/rancher/k3s/agent-mode
+      chmod 0600 /etc/rancher/k3s/agent-mode
+      printf '%s\n' "${K3S_JOIN_TOKEN:-}" > /etc/rancher/k3s/agent-token
+      chmod 0600 /etc/rancher/k3s/agent-token
+      cat << K3S_AGENT_EOF > /etc/rancher/k3s/config.yaml
 # Generated by axonwall-firstboot-alpine (role: agent)
-server: "${K3S_SERVER_URL:-}"
+server: "${K3S_SERVER_URL}"
 token-file: "/etc/rancher/k3s/agent-token"
+node-label:
+  - "axonwall.io/role=k3s-storage"
 kubelet-arg:
   - "eviction-hard=memory.available<200Mi,nodefs.available<5%"
 K3S_AGENT_EOF
-    chmod 0600 /etc/rancher/k3s/config.yaml
+      chmod 0600 /etc/rancher/k3s/config.yaml
+    )
     rm -f /etc/runlevels/default/k3s
     [ -x /etc/init.d/k3s-agent ] && ln -sf /etc/init.d/k3s-agent /etc/runlevels/default/k3s-agent
   else
     rm -f /etc/rancher/k3s/agent-mode
     _hn="$(hostname 2>/dev/null || echo axonwall-storage)"
-    {
-      echo "# Generated by axonwall-firstboot-alpine (role: server)"
-      [ -n "${K3S_SERVER_URL:-}" ] && printf 'server: "%s"\n' "$K3S_SERVER_URL"
-      if [ -n "${K3S_JOIN_TOKEN:-}" ]; then
-        printf '%s\n' "$K3S_JOIN_TOKEN" > /etc/rancher/k3s/agent-token
-        chmod 0600 /etc/rancher/k3s/agent-token
-        echo 'token-file: "/etc/rancher/k3s/agent-token"'
-      fi
-      cat << 'K3S_SRV_STATIC'
+    (
+      umask 077
+      {
+        echo "# Generated by axonwall-firstboot-alpine (role: server)"
+        [ -n "${K3S_SERVER_URL:-}" ] && printf 'server: "%s"\n' "$K3S_SERVER_URL"
+        if [ -n "${K3S_JOIN_TOKEN:-}" ]; then
+          printf '%s\n' "$K3S_JOIN_TOKEN" > /etc/rancher/k3s/agent-token
+          chmod 0600 /etc/rancher/k3s/agent-token
+          echo 'token-file: "/etc/rancher/k3s/agent-token"'
+        fi
+        cat << 'K3S_SRV_STATIC'
 write-kubeconfig-mode: "0600"
 flannel-backend: "wireguard-native"
+node-label:
+  - "axonwall.io/role=k3s-storage"
 disable:
   - local-storage
   - traefik
@@ -228,16 +311,17 @@ kubelet-arg:
   - "eviction-hard=memory.available<200Mi,nodefs.available<5%"
 tls-san:
 K3S_SRV_STATIC
-      printf '  - "%s"\n' "$_hn"
-      echo '  - "axonwall-storage.local"'
-      echo '  - "localhost"'
-      echo '  - "127.0.0.1"'
-      for _ip in $(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true); do
-        [ "$_ip" = "127.0.0.1" ] && continue
-        printf '  - "%s"\n' "$_ip"
-      done
-    } > /etc/rancher/k3s/config.yaml
-    chmod 0600 /etc/rancher/k3s/config.yaml
+        printf '  - "%s"\n' "$_hn"
+        echo '  - "axonwall-storage.local"'
+        echo '  - "localhost"'
+        echo '  - "127.0.0.1"'
+        for _ip in $(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true); do
+          [ "$_ip" = "127.0.0.1" ] && continue
+          printf '  - "%s"\n' "$_ip"
+        done
+      } > /etc/rancher/k3s/config.yaml
+      chmod 0600 /etc/rancher/k3s/config.yaml
+    )
 
     mkdir -p /var/lib/rancher/k3s/server/manifests
     if [ -s /usr/share/axonwall/k3s/zfs-operator.yaml ]; then
@@ -265,6 +349,12 @@ SC_EOF
     [ -x /etc/init.d/k3s ] && ln -sf /etc/init.d/k3s /etc/runlevels/default/k3s
   fi
 
+  # D-M3: enable the readiness gate. axonwall-k3s-verify runs in the
+  # default runlevel after k3s/k3s-agent and clears the K3S_MARKER only
+  # once K3s proves ready (mirroring Debian's verify service). Before
+  # this, nothing on Alpine ever invoked the verify binary.
+  [ -x /etc/init.d/axonwall-k3s-verify ] && ln -sf /etc/init.d/axonwall-k3s-verify /etc/runlevels/default/axonwall-k3s-verify
+
   _pip="$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR==1 {split($4,a,"/"); print a[1]}' || true)"
   cat << ISSUE_EOF > /etc/issue
 ======================================================================
@@ -275,8 +365,13 @@ SC_EOF
 
 ISSUE_EOF
 
-  rm -f "$K3S_MARKER" "$MARKER"
-  echo "[Axonwall K3s Firstboot] Complete."
+  # D-M3: the K3s marker is owned by axonwall-k3s-verify (OpenRC service,
+  # ordered after k3s/k3s-agent), which clears it only once K3s proves
+  # ready — mirroring the Debian axonwall-k3s-verify.service. Firstboot
+  # used to remove it unconditionally, so a failed bring-up was declared
+  # done and never retried. Only the NGFW marker is cleared here.
+  rm -f "$MARKER"
+  echo "[Axonwall K3s Firstboot] Complete; handing off to axonwall-k3s-verify."
   exit 0
 fi
 
@@ -285,6 +380,11 @@ if [ ! -f "$MARKER" ]; then
 fi
 
 echo "[Axonwall Firstboot] Initializing Alpine Linux network appliance..."
+
+MINIMAL_MODE=0
+if [ -f /etc/axonwall/.minimal-edition ] || [ "$(tr -d ' \t\r\n' < /etc/axonwall/edition 2>/dev/null || true)" = "minimal" ]; then
+  MINIMAL_MODE=1
+fi
 
 # 1. Load kernel modules and apply sysctl performance tuning
 modprobe nf_conntrack 2>/dev/null || true
@@ -296,7 +396,10 @@ modprobe tcp_bbr 2>/dev/null || true
 sysctl -p /etc/sysctl.d/99-axonwall.conf 2>/dev/null || true
 
 # 2. Identify Primary WAN, LAN, OPT1 & OPT2 NICs
-mkdir -p /etc/axonwall /var/lib/axonwall /var/log/axonwall /run/axonwall /run/headscale
+mkdir -p /etc/axonwall /var/lib/axonwall /var/log/axonwall /run/axonwall
+if [ "$MINIMAL_MODE" != "1" ] || [ -x /usr/sbin/headscale ]; then
+  mkdir -p /run/headscale
+fi
 PRECONFIGURED_IFACES=0
 if [ -f /var/lib/axonwall/etc-axonwall/.interfaces_configured ] && [ -s /var/lib/axonwall/etc-axonwall/interfaces.conf ]; then
   cp -a /var/lib/axonwall/etc-axonwall/interfaces.conf /etc/axonwall/interfaces.conf 2>/dev/null || true
@@ -320,6 +423,18 @@ if { [ -f /etc/axonwall/.interfaces_configured ] || [ -f /var/lib/axonwall/etc-a
   OPT2_IPV4_ADDRESS="$(grep '^OPT2_IPV4_ADDRESS=' /etc/axonwall/interfaces.conf | head -n1 | cut -d= -f2- || true)"
 else
   IFACES="$(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -vE '^(lo|wg.*|tailscale.*|tun.*|tap.*|sit.*|ip6tnl.*|gre.*|gretap.*|erspan.*|ip_vti.*|ip6_vti.*|ip6gre.*|docker.*|veth.*|br-.*|virbr.*|dummy.*|bond.*|pimreg)$' | head -n 4 || true)"
+  # D-M6: exclude interfaces enslaved to a master (bond slaves, bridge
+  # ports) — a bond slave must never be picked as WAN/LAN; only the
+  # master carries an address. NOTE: keep the list newline-separated —
+  # the role picks below consume it with `sed -n 'Np'`, which would take
+  # a space-joined list as one NIC.
+  _ifaces_filtered=""
+  for _iface in $IFACES; do
+    [ -e "/sys/class/net/${_iface}/master" ] && continue
+    _ifaces_filtered="${_ifaces_filtered:+$_ifaces_filtered
+}$_iface"
+  done
+  IFACES="$_ifaces_filtered"
   WAN_IF="$(echo "$IFACES" | sed -n '1p')"
   LAN_IF="$(echo "$IFACES" | sed -n '2p')"
   OPT1_IF="$(echo "$IFACES" | sed -n '3p')"
@@ -327,6 +442,16 @@ else
   [ -z "$WAN_IF" ] && WAN_IF="eth0"
 
   echo "[Axonwall Firstboot] Detected WAN: ${WAN_IF}, LAN: ${LAN_IF:-<none>}, OPT1: ${OPT1_IF:-<none>}, OPT2: ${OPT2_IF:-<none>}"
+
+  if [ "$MINIMAL_MODE" = "1" ]; then
+    LAN_DEF_MODE="dhcp"
+    LAN_DEF_IPV4=""
+    LAN_DEF_DHCP="false"
+  else
+    LAN_DEF_MODE="static"
+    LAN_DEF_IPV4="192.168.1.1/24"
+    LAN_DEF_DHCP="true"
+  fi
 
   cat << CONF_EOF > /etc/axonwall/interfaces.conf
 WAN_INTERFACE=${WAN_IF}
@@ -336,9 +461,9 @@ WAN_IPV4_GATEWAY=
 WAN_DNS1=1.1.1.1
 WAN_DNS2=8.8.8.8
 LAN_INTERFACE=${LAN_IF}
-LAN_MODE=static
-LAN_IPV4_ADDRESS=192.168.1.1/24
-LAN_DHCP_ENABLED=true
+LAN_MODE=${LAN_DEF_MODE}
+LAN_IPV4_ADDRESS=${LAN_DEF_IPV4}
+LAN_DHCP_ENABLED=${LAN_DEF_DHCP}
 OPT1_INTERFACE=${OPT1_IF}
 OPT1_MODE=dhcp
 OPT1_IPV4_ADDRESS=
@@ -361,6 +486,14 @@ iface ${WAN_IF} inet dhcp
 IFACES_EOF
 
   if [ -n "$LAN_IF" ]; then
+    if [ "$MINIMAL_MODE" = "1" ]; then
+cat << IFACES_LAN_EOF >> /etc/network/interfaces
+# LAN Interface (Minimal Host Mode DHCP)
+auto ${LAN_IF}
+iface ${LAN_IF} inet dhcp
+
+IFACES_LAN_EOF
+    else
 cat << IFACES_LAN_EOF >> /etc/network/interfaces
 # LAN Interface
 auto ${LAN_IF}
@@ -369,6 +502,7 @@ iface ${LAN_IF} inet static
     netmask 255.255.255.0
 
 IFACES_LAN_EOF
+    fi
   fi
 
   if [ -n "$OPT1_IF" ]; then
@@ -453,10 +587,14 @@ else
   # Bring up WAN with DHCP (fallback; networking normally configured it first)
   dhcp_if_missing "$WAN_IF"
 
-  # 3. Configure default LAN static IP (192.168.1.1/24) on second NIC
+  # 3. Configure default LAN interface
   if [ -n "$LAN_IF" ] && ip link show "$LAN_IF" >/dev/null 2>&1; then
-    ip addr add 192.168.1.1/24 dev "$LAN_IF" 2>/dev/null || true
-    ip link set up dev "$LAN_IF" 2>/dev/null || true
+    if [ "$MINIMAL_MODE" = "1" ]; then
+      dhcp_if_missing "$LAN_IF"
+    else
+      ip addr add 192.168.1.1/24 dev "$LAN_IF" 2>/dev/null || true
+      ip link set up dev "$LAN_IF" 2>/dev/null || true
+    fi
   fi
 
   dhcp_if_missing "$OPT1_IF"
@@ -467,13 +605,15 @@ fi
 # 4. Bootstrap baseline lockdown nftables ruleset
 if [ -f /usr/share/axonwall/lockdown.nft ]; then
   INTERNAL_HAS_LINK=0
-  for _int_if in "$LAN_IF" "$OPT1_IF" "$OPT2_IF"; do
-    if [ -n "$_int_if" ] && [ "$(cat "/sys/class/net/${_int_if}/carrier" 2>/dev/null || echo 0)" = "1" ]; then
-      INTERNAL_HAS_LINK=1
-      break
-    fi
-  done
-  if [ "$INTERNAL_HAS_LINK" = "1" ] && [ -n "$WAN_IF" ] && [ "$WAN_IF" != "wan0" ]; then
+  if [ "$MINIMAL_MODE" != "1" ]; then
+    for _int_if in "$LAN_IF" "$OPT1_IF" "$OPT2_IF"; do
+      if [ -n "$_int_if" ] && [ "$(cat "/sys/class/net/${_int_if}/carrier" 2>/dev/null || echo 0)" = "1" ]; then
+        INTERNAL_HAS_LINK=1
+        break
+      fi
+    done
+  fi
+  if [ "$MINIMAL_MODE" != "1" ] && [ "$INTERNAL_HAS_LINK" = "1" ] && [ -n "$WAN_IF" ] && [ "$WAN_IF" != "wan0" ]; then
     if ! grep -q "\"${WAN_IF}\"" /usr/share/axonwall/lockdown.nft; then
       sed -i "s/elements = { [^}]* }/elements = { \"wan0\", \"${WAN_IF}\" }/" /usr/share/axonwall/lockdown.nft || true
     fi
@@ -498,10 +638,15 @@ fi
 adduser axonwall axonwall-api 2>/dev/null || true
 adduser axonwall-controller axonwall-api 2>/dev/null || true
 
-# Headscale identity split (B-12 follow-up): headscale runs as its own user
-addgroup -S axonwall-headscale 2>/dev/null || true
-if ! id -u axonwall-headscale >/dev/null 2>&1; then
-  adduser -S -D -H -h /var/lib/axonwall -s /sbin/nologin -G axonwall-headscale axonwall-headscale 2>/dev/null || true
+# Headscale identity split (B-12 follow-up / SEC-H25): headscale runs as its own user when installed
+if [ "$MINIMAL_MODE" != "1" ] || [ -x /usr/sbin/headscale ]; then
+  addgroup -S axonwall-headscale 2>/dev/null || true
+  if ! id -u axonwall-headscale >/dev/null 2>&1; then
+    adduser -S -D -H -h /var/lib/axonwall -s /sbin/nologin -G axonwall-headscale axonwall-headscale 2>/dev/null || true
+  fi
+  adduser axonwall axonwall-headscale 2>/dev/null || true
+  adduser axonwall-controller axonwall-headscale 2>/dev/null || true
+  delgroup axonwall-headscale axonwall-api 2>/dev/null || true
 fi
 
 # Provision the hub TLS PKI (audit B-14): an on-box appliance CA plus a
@@ -529,12 +674,14 @@ if [ ! -s /etc/axonwall/certs/hub.crt ] || [ ! -s /etc/axonwall/certs/hub.key ];
   echo "[Axonwall Firstboot] Generating appliance TLS certificate..."
   HN="$(hostname 2>/dev/null || echo axonwall)"
   SAN="DNS:${HN},DNS:axonwall.local,DNS:localhost,IP:127.0.0.1,IP:192.168.1.1"
+  # D-L4: fail loudly on generation failure (the marker is removed
+  # only at the end of this script, so the next boot retries).
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout /etc/axonwall/certs/hub.key \
     -out /etc/axonwall/certs/hub.crt \
     -days 3650 \
     -subj "/O=Axonwall/OU=Appliance/CN=${HN}" \
-    -addext "subjectAltName=${SAN}" >/dev/null 2>&1 || true
+    -addext "subjectAltName=${SAN}" || { echo "[Axonwall Firstboot] ERROR: TLS certificate generation failed; keeping the firstboot marker so the next boot retries." >&2; exit 1; }
 fi
 
 chown root:axonwall-api /etc/axonwall /etc/axonwall/certs 2>/dev/null || true
@@ -544,25 +691,35 @@ chmod 0750 /etc/axonwall/certs 2>/dev/null || true
 chmod 0600 /etc/axonwall/certs/hub.key 2>/dev/null || true
 chmod 0644 /etc/axonwall/certs/hub.crt 2>/dev/null || true
 
-mkdir -p /var/lib/axonwall/headscale /var/lib/axonwall/etc-axonwall /var/lib/axonwall/bundles /var/lib/axonwall/gitops /var/lib/axonwall/home /run/headscale
+mkdir -p /var/lib/axonwall/etc-axonwall /var/lib/axonwall/bundles /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups /var/lib/axonwall/home
 mkdir -p /var/lib/axonwall/ldap/config /var/lib/axonwall/ldap/data /var/lib/axonwall/ldap/accesslog /var/lib/axonwall/ldap/backups
 mkdir -p /var/lib/axonwall/secrets/ldap /var/lib/axonwall/secrets/ha-pki /var/lib/openldap/run /run/openldap
-chown -R axonwall:axonwall-api /var/lib/axonwall /run/headscale /run/axonwall 2>/dev/null || true
+chown root:axonwall-api /var/lib/axonwall /run/axonwall 2>/dev/null || true
+chown -R axonwall:axonwall-api /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups 2>/dev/null || true
 chown root:axonwall-api /var/log/axonwall 2>/dev/null || true
 chmod 1770 /var/log/axonwall 2>/dev/null || true
-chmod 3775 /var/lib/axonwall /var/lib/axonwall/etc-axonwall 2>/dev/null || true
+chmod 3775 /var/lib/axonwall 2>/dev/null || true
+chmod 3770 /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups 2>/dev/null || true
+chown root:root /var/lib/axonwall/home 2>/dev/null || true
 chmod 0755 /var/lib/axonwall/home /var/lib/axonwall/ldap 2>/dev/null || true
-chmod 0750 /var/lib/axonwall/secrets /var/lib/axonwall/secrets/ldap /var/lib/axonwall/secrets/ha-pki 2>/dev/null || true
-chmod 0770 /var/lib/axonwall/headscale /run/headscale /run/axonwall 2>/dev/null || true
-chown -R axonwall-headscale:axonwall-headscale /var/lib/axonwall/headscale 2>/dev/null || true
-chown axonwall-headscale:axonwall-api /run/headscale 2>/dev/null || true
-chown root:axonwall-api /etc/headscale/config.yaml 2>/dev/null || true
-chmod 0640 /etc/headscale/config.yaml 2>/dev/null || true
+chown -R root:root /var/lib/axonwall/secrets 2>/dev/null || true
+chmod 0700 /var/lib/axonwall/secrets /var/lib/axonwall/secrets/ldap /var/lib/axonwall/secrets/ha-pki 2>/dev/null || true
+chmod 0770 /run/axonwall 2>/dev/null || true
+if [ "$MINIMAL_MODE" != "1" ] || [ -x /usr/sbin/headscale ]; then
+  mkdir -p /var/lib/axonwall/headscale /run/headscale
+  chown -R axonwall-headscale:axonwall-headscale /var/lib/axonwall/headscale 2>/dev/null || true
+  chown axonwall-headscale:axonwall-headscale /run/headscale 2>/dev/null || true
+  chmod 0700 /var/lib/axonwall/headscale 2>/dev/null || true
+  chmod 0770 /run/headscale 2>/dev/null || true
+  chown root:axonwall-headscale /etc/headscale/config.yaml 2>/dev/null || true
+  chmod 0640 /etc/headscale/config.yaml 2>/dev/null || true
+fi
 
 if id -u ldap >/dev/null 2>&1; then
   chown -R ldap:ldap /var/lib/axonwall/ldap /var/lib/openldap/run /run/openldap 2>/dev/null || true
   chmod 0750 /var/lib/axonwall/ldap /var/lib/axonwall/ldap/config /var/lib/axonwall/ldap/data /var/lib/axonwall/ldap/accesslog /var/lib/axonwall/ldap/backups 2>/dev/null || true
   chown -R root:ldap /var/lib/axonwall/secrets/ha-pki 2>/dev/null || true
+  chmod 0750 /var/lib/axonwall/secrets/ha-pki 2>/dev/null || true
 fi
 [ ! -e /etc/ldap ] && [ -d /etc/openldap ] && ln -sf /etc/openldap /etc/ldap 2>/dev/null || true
 [ ! -e /usr/lib/ldap ] && [ -d /usr/lib/openldap ] && ln -sf /usr/lib/openldap /usr/lib/ldap 2>/dev/null || true
@@ -574,60 +731,100 @@ if ! grep -q ' /home ' /proc/mounts 2>/dev/null; then
   mount --bind /var/lib/axonwall/home /home 2>/dev/null || true
 fi
 
-# /usr/bin/zsh must resolve to a real shell. On full builds the zsh package
-# installs /bin/zsh, so point /usr/bin/zsh there (replacing any stale ash
-# symlink): an ash symlink makes busybox reject the shell with
-# "zsh: applet not found", which breaks the console shell drop. Only on
-# minimal builds (no zsh anywhere) fall back to ash, so SSO users replicated
-# with loginShell=/usr/bin/zsh can log in over SSH cleanly.
-if [ -x /bin/zsh ]; then
-  if [ -L /usr/bin/zsh ] || [ ! -x /usr/bin/zsh ]; then
-    ln -sf /bin/zsh /usr/bin/zsh 2>/dev/null || true
+# /usr/bin/zsh must resolve to a real shell on non-Minimal builds. On full
+# builds the zsh package installs /bin/zsh; on minimal-package NGFW builds
+# (no zsh binary), provide an executable wrapper (never a symlink to
+# /bin/ash -> busybox, which rejects argv[0]=zsh with "zsh: applet not found")
+# so SSO users with loginShell=/usr/bin/zsh can log in over SSH cleanly.
+if [ "$MINIMAL_MODE" != "1" ]; then
+  if [ -x /bin/zsh ]; then
+    if [ -L /usr/bin/zsh ] || [ ! -x /usr/bin/zsh ]; then
+      ln -sf /bin/zsh /usr/bin/zsh 2>/dev/null || true
+    fi
+  elif [ -L /usr/bin/zsh ] || [ ! -x /usr/bin/zsh ]; then
+    rm -f /usr/bin/zsh 2>/dev/null || true
+    printf '#!/bin/sh\nif [ -x /bin/bash ]; then exec /bin/bash "$@"; fi\nexec /bin/ash "$@"\n' > /usr/bin/zsh 2>/dev/null || true
+    chmod 0755 /usr/bin/zsh 2>/dev/null || true
   fi
-elif [ ! -x /usr/bin/zsh ] && [ -x /bin/ash ]; then
-  ln -sf /bin/ash /usr/bin/zsh 2>/dev/null || true
 fi
 
 # Generate appliance security tokens
 if [ ! -s /etc/axonwall/axonwall.env ]; then
-  JWT_SECRET="$(openssl rand -hex 32)"
-  ADMIN_PASS="$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
-  if [ ! -f /etc/axonwall/install-mode ] && ! grep -qE 'slot=A|slot=B|root=LABEL=axon_root' /proc/cmdline 2>/dev/null; then
-    ADMIN_PASS="axonwall"
+  JWT_SECRET="$(openssl rand -hex 32 2>/dev/null || od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+  if [ "${#JWT_SECRET}" -lt 64 ]; then
+    echo "[Axonwall Firstboot] ERROR: CSPRNG failed to generate JWT_SECRET." >&2
+    exit 1
   fi
+  ADMIN_PASS=""
+  ADMIN_USER="${LOCAL_ADMIN_USER:-admin}"
   if [ -f /etc/axonwall/admin.env ]; then
-    INSTALL_PASS="$(grep '^LOCAL_ADMIN_PASSWORD=' /etc/axonwall/admin.env | cut -d= -f2- || true)"
+    INSTALL_USER="$(grep '^LOCAL_ADMIN_USER=' /etc/axonwall/admin.env | cut -d= -f2- | head -n1 || true)"
+    [ -n "$INSTALL_USER" ] && ADMIN_USER="$INSTALL_USER"
+    INSTALL_PASS="$(grep '^LOCAL_ADMIN_PASSWORD=' /etc/axonwall/admin.env | cut -d= -f2- | head -n1 || true)"
     [ -n "$INSTALL_PASS" ] && ADMIN_PASS="$INSTALL_PASS"
   fi
+  if [ -z "$ADMIN_PASS" ] && [ -f /etc/axonwall/initial-admin-password ]; then
+    ADMIN_PASS="$(head -n1 /etc/axonwall/initial-admin-password 2>/dev/null | tr -d '\r\n' || true)"
+  fi
+  if [ -z "$ADMIN_PASS" ]; then
+    ADMIN_PASS="$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+    if [ "${#ADMIN_PASS}" -lt 32 ]; then
+      echo "[Axonwall Firstboot] ERROR: CSPRNG failed to generate initial admin password." >&2
+      exit 1
+    fi
+  fi
 
-  cat << ENV_EOF > /etc/axonwall/axonwall.env
+  (
+    umask 077
+    cat << ENV_EOF > /etc/axonwall/axonwall.env
 JWT_SECRET=${JWT_SECRET}
-LOCAL_ADMIN_USER=admin
+LOCAL_ADMIN_USER=${ADMIN_USER}
 LOCAL_ADMIN_PASSWORD=${ADMIN_PASS}
 AGENT_SOCKET_PATH=/run/axonwall/agent.sock
 AGENT_API_SOCKET=/run/axonwall/agent-api.sock
 ENV_EOF
+    chown axonwall:axonwall /etc/axonwall/axonwall.env 2>/dev/null || true
+    chmod 0600 /etc/axonwall/axonwall.env
 
-  case "$ADMIN_PASS" in
-    scrypt\$*) ;;
-    *)
-      if [ ! -f /etc/axonwall/.password_changed ]; then
-        echo "$ADMIN_PASS" > /etc/axonwall/initial-admin-password
-        chmod 0600 /etc/axonwall/initial-admin-password
-      fi
-      ;;
-  esac
+    case "$ADMIN_PASS" in
+      scrypt\$*) ;;
+      *)
+        if [ ! -f /etc/axonwall/.password_changed ]; then
+          printf '%s\n' "$ADMIN_PASS" > /etc/axonwall/initial-admin-password
+          chown root:root /etc/axonwall/initial-admin-password 2>/dev/null || true
+          chmod 0600 /etc/axonwall/initial-admin-password
+        fi
+        ;;
+    esac
+  )
 fi
 
 if [ ! -s /etc/axonwall/controller.env ]; then
-  ZTP_TOKEN="$(openssl rand -hex 16)"
-  cat << ENV_EOF > /etc/axonwall/controller.env
+  ZTP_TOKEN="$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+  if [ "${#ZTP_TOKEN}" -lt 32 ]; then
+    echo "[Axonwall Firstboot] ERROR: CSPRNG failed to generate AXONWALL_ZTP_TOKEN." >&2
+    exit 1
+  fi
+  (
+    umask 077
+    cat << ENV_EOF > /etc/axonwall/controller.env
 AXONWALL_ZTP_TOKEN=${ZTP_TOKEN}
 ENV_EOF
+    chown root:axonwall-controller /etc/axonwall/controller.env 2>/dev/null || true
+    chmod 0640 /etc/axonwall/controller.env 2>/dev/null || true
+  )
 fi
 
+if [ -f /etc/axonwall/admin.env ]; then
+  chown axonwall:axonwall /etc/axonwall/admin.env 2>/dev/null || true
+  chmod 0600 /etc/axonwall/admin.env 2>/dev/null || true
+fi
+if [ -f /var/lib/axonwall/etc-axonwall/admin.env ]; then
+  chown axonwall:axonwall /var/lib/axonwall/etc-axonwall/admin.env 2>/dev/null || true
+  chmod 0600 /var/lib/axonwall/etc-axonwall/admin.env 2>/dev/null || true
+fi
 chmod 0600 /etc/axonwall/axonwall.env 2>/dev/null || true
-chown axonwall /etc/axonwall/axonwall.env 2>/dev/null || true
+chown axonwall:axonwall /etc/axonwall/axonwall.env 2>/dev/null || true
 if [ -f /etc/axonwall/controller.env ]; then
   chown root:axonwall-controller /etc/axonwall/controller.env 2>/dev/null || true
   chmod 0640 /etc/axonwall/controller.env 2>/dev/null || true
@@ -635,13 +832,38 @@ fi
 chown -R root:root /opt/axonwall 2>/dev/null || true
 chmod -R go-w /opt/axonwall 2>/dev/null || true
 
-# Initialize etckeeper if installed
-if command -v etckeeper >/dev/null 2>&1; then
-  if [ ! -d /etc/.git ]; then
-    echo "[Axonwall Firstboot] Initializing etckeeper for /etc configuration tracking..."
-    etckeeper init || true
-    etckeeper commit "Initial etckeeper commit for Axonwall appliance" || true
+# Apply curated starter packs queued by bare-metal installer if present
+if [ -f /etc/axonwall/starter-packs.seed ] && command -v axonwallctl >/dev/null 2>&1; then
+  if [ -x /etc/init.d/axonwalld ] && [ ! -S /run/axonwall/agent-api.sock ]; then
+    /etc/init.d/axonwalld start >/dev/null 2>&1 || true
   fi
+  _wait_sec=0
+  while [ ! -S /run/axonwall/agent-api.sock ] && [ "$_wait_sec" -lt 15 ]; do
+    sleep 1
+    _wait_sec=$((_wait_sec + 1))
+  done
+
+  _failed_packs=""
+  for _pack_id in $(tr ',\n' '  ' < /etc/axonwall/starter-packs.seed); do
+    [ -z "$_pack_id" ] && continue
+    echo "[Axonwall Firstboot] Installing starter pack '${_pack_id}'..."
+    if ! axonwallctl plugin pack install "$_pack_id"; then
+      echo "[Axonwall Firstboot] Warning: starter pack '${_pack_id}' failed; keeping in /etc/axonwall/starter-packs.seed for retry" >&2
+      _failed_packs="${_failed_packs:+${_failed_packs} }${_pack_id}"
+    fi
+  done
+
+  if [ -z "$_failed_packs" ]; then
+    rm -f /etc/axonwall/starter-packs.seed
+  else
+    printf '%s\n' "$_failed_packs" | tr ' ' '\n' > /etc/axonwall/starter-packs.seed
+  fi
+fi
+
+# Commit /etc snapshot only if etckeeper-audit was already initialized
+if command -v etckeeper >/dev/null 2>&1 && [ -d /etc/.git ]; then
+  echo "[Axonwall Firstboot] Recording etckeeper snapshot for /etc..."
+  etckeeper commit "Axonwall firstboot /etc snapshot" || true
 fi
 
 # Ensure SSH host keys are generated and sshd is running
@@ -666,9 +888,15 @@ for _cand_if in "$LAN_IF" "$OPT1_IF" "$OPT2_IF" "$WAN_IF"; do
 done
 [ -z "$PRIMARY_IP" ] && PRIMARY_IP="192.168.1.1"
 
-cat << ISSUE_EOF > /etc/issue
+_ISSUE_TITLE="Axonwall Appliance (Alpine Linux Edition)"
+if [ "$MINIMAL_MODE" = "1" ]; then
+  _ISSUE_TITLE="Axonwall Minimal Edition (Alpine Linux — Reduced Attack Surface)"
+fi
+
+if [ ! -f /etc/axonwall/install-mode ] && [ ! -f /var/lib/axonwall/install-mode ] && ! grep -qE 'slot=A|slot=B|root=LABEL=axon_root|root=ZFS=' /proc/cmdline 2>/dev/null; then
+  cat << ISSUE_EOF > /etc/issue
 ================================================================================
-Axonwall Appliance (Alpine Linux Edition)
+${_ISSUE_TITLE}
 Web Console (LAN): https://${PRIMARY_IP}:2966
 WAN Inbound      : Blocked by default (Anti-Lockout enabled on LAN only)
 Appliance Console: Login with administrator credentials
@@ -677,5 +905,17 @@ Install to Disk  : Run 'axonwall-install' from shell or Console TUI
 \n (\l)
 
 ISSUE_EOF
+else
+  cat << ISSUE_EOF > /etc/issue
+================================================================================
+${_ISSUE_TITLE}
+Web Console (LAN): https://${PRIMARY_IP}:2966
+WAN Inbound      : Blocked by default (Anti-Lockout enabled on LAN only)
+Appliance Console: Login with administrator credentials
+================================================================================
+\n (\l)
+
+ISSUE_EOF
+fi
 
 echo "[Axonwall Firstboot] Provisioning complete."

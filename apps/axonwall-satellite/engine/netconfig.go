@@ -103,6 +103,19 @@ func (e *EdgeNetworkEngine) SetLinkUp(dev string, up bool) error {
 	return setInterfaceFlags(dev, up)
 }
 
+// SetLinkMAC sets an Ethernet interface hardware MAC address via ioctl SIOCSIFHWADDR.
+func (e *EdgeNetworkEngine) SetLinkMAC(dev, mac string) error {
+	dev = strings.TrimSpace(dev)
+	if dev == "" || !validRadioRegex.MatchString(dev) || len(dev) >= syscall.IFNAMSIZ {
+		return fmt.Errorf("invalid interface name %q", dev)
+	}
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil || len(hw) != 6 {
+		return fmt.Errorf("invalid MAC address %q: %v", mac, err)
+	}
+	return setInterfaceMAC(dev, hw)
+}
+
 // RemoveAddress deletes an assigned CIDR address from an interface via Netlink RTM_DELADDR.
 // A-M41 (round 2): removing an address that is already absent is success,
 // not an error — the desired state (address not present) already holds.
@@ -135,6 +148,11 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 
 	dev := strings.TrimSpace(spec.Device)
 
+	// 0. Create 802.1Q VLAN subinterface (<parent>.<vlanId>) if absent before setting MTU/addresses
+	if err := e.ensureVlanSubinterface(dev); err != nil {
+		return err
+	}
+
 	// 1. Set MTU via /sys/class/net/<dev>/mtu if specified
 	// A-L36: the old code discarded the write, so a hub-pushed MTU
 	// the kernel refused was acked as configured.
@@ -147,6 +165,9 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 
 	// 2. Set link UP or DOWN via ioctl SIOCSIFFLAGS
 	if err := setInterfaceFlags(dev, spec.Enabled); err != nil {
+		if !spec.Enabled {
+			return fmt.Errorf("failed to set interface %s down: %w", dev, err)
+		}
 		slog.Debug("Native ioctl link state note", "device", dev, "enabled", spec.Enabled, "note", err)
 	}
 
@@ -264,7 +285,7 @@ func (e *EdgeNetworkEngine) AddRoute(route EdgeRouteSpec) error {
 }
 
 // RemoveRoute deletes a static or default route from the kernel via native Netlink RTM_DELROUTE.
-// A route that is already gone is a success (ENOENT) — the desired end state is "route absent".
+// A route that is already gone is a success (ESRCH / ENOENT) — the desired end state is "route absent".
 // Unlike AddRoute it does not require the route device to exist: a deleted device takes its
 // routes with it, so a missing device means the route is already gone.
 func (e *EdgeNetworkEngine) RemoveRoute(route EdgeRouteSpec) error {
@@ -273,7 +294,7 @@ func (e *EdgeNetworkEngine) RemoveRoute(route EdgeRouteSpec) error {
 	}
 
 	if err := removeRouteNetlink(route); err != nil {
-		if errors.Is(err, syscall.ENOENT) {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
 			return nil
 		}
 		if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
@@ -345,6 +366,129 @@ func setInterfaceFlags(dev string, up bool) error {
 	_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.SIOCSIFFLAGS), uintptr(unsafe.Pointer(&ifr)))
 	if errno != 0 {
 		return errno
+	}
+	return nil
+}
+
+type ifreqHwAddr struct {
+	Name   [syscall.IFNAMSIZ]byte
+	Family uint16
+	Data   [14]byte
+	Pad    [8]byte
+}
+
+func setInterfaceMAC(dev string, hw net.HardwareAddr) error {
+	const (
+		siocsifhwaddr = 0x8924
+		arphrdEther   = 1
+	)
+	if len(dev) >= syscall.IFNAMSIZ {
+		return fmt.Errorf("device name too long: %s", dev)
+	}
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+
+	var ifr ifreqHwAddr
+	copy(ifr.Name[:], dev)
+	ifr.Family = arphrdEther
+	copy(ifr.Data[:], hw[:6])
+
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(siocsifhwaddr), uintptr(unsafe.Pointer(&ifr)))
+	if errno == syscall.EBUSY {
+		// SIOCSIFHWADDR returns EBUSY while IFF_UP is set; bounce link cleanly.
+		if downErr := setInterfaceFlags(dev, false); downErr != nil {
+			return downErr
+		}
+		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(siocsifhwaddr), uintptr(unsafe.Pointer(&ifr)))
+		if errno != 0 {
+			_ = setInterfaceFlags(dev, true)
+			return errno
+		}
+		return nil
+	}
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func parseVlanDeviceName(dev string) (parent string, vlanID uint16, isVlan bool) {
+	dot := strings.LastIndex(dev, ".")
+	if dot <= 0 || dot >= len(dev)-1 {
+		return "", 0, false
+	}
+	vid, err := strconv.Atoi(dev[dot+1:])
+	if err != nil || vid < 1 || vid > 4094 {
+		return "", 0, false
+	}
+	return dev[:dot], uint16(vid), true
+}
+
+func buildCreateVlanLinkNetlinkMessage(parentIndex int, vlanDev string, vlanID uint16) []byte {
+	const (
+		iflaIfname   = 3
+		iflaLink     = 5
+		iflaLinkInfo = 18
+		iflaInfoKind = 1
+		iflaInfoData = 2
+		iflaVlanID   = 1
+		nlaFNested   = 0x8000
+	)
+	// nlmsghdr (16B) + ifinfomsg (16B)
+	msg := make([]byte, 32)
+	msg = addRouteAttr(msg, iflaIfname, append([]byte(vlanDev), 0))
+	var linkIdx [4]byte
+	binary.NativeEndian.PutUint32(linkIdx[:], uint32(parentIndex))
+	msg = addRouteAttr(msg, iflaLink, linkIdx[:])
+
+	var vidBytes [2]byte
+	binary.NativeEndian.PutUint16(vidBytes[:], vlanID)
+	infoData := addRouteAttr(nil, iflaVlanID, vidBytes[:])
+	linkInfo := addRouteAttr(nil, iflaInfoKind, []byte("vlan\x00"))
+	linkInfo = addRouteAttr(linkInfo, iflaInfoData|nlaFNested, infoData)
+	msg = addRouteAttr(msg, iflaLinkInfo|nlaFNested, linkInfo)
+
+	binary.NativeEndian.PutUint32(msg[0:4], uint32(len(msg)))
+	binary.NativeEndian.PutUint16(msg[4:6], uint16(syscall.RTM_NEWLINK))
+	binary.NativeEndian.PutUint16(msg[6:8], uint16(syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE|syscall.NLM_F_EXCL|syscall.NLM_F_ACK))
+	binary.NativeEndian.PutUint32(msg[8:12], nlSeq.Add(1))
+	binary.NativeEndian.PutUint32(msg[12:16], uint32(os.Getpid()))
+	return msg
+}
+
+func (e *EdgeNetworkEngine) ensureVlanSubinterface(dev string) error {
+	parent, vid, isVlan := parseVlanDeviceName(dev)
+	if !isVlan {
+		return nil
+	}
+	if _, err := net.InterfaceByName(dev); err == nil {
+		return nil
+	}
+	if e.SysClassNetDir != "" {
+		if _, err := os.Stat(filepath.Join(e.SysClassNetDir, dev)); err == nil {
+			return nil
+		}
+	}
+	parentIface, err := net.InterfaceByName(parent)
+	if err != nil {
+		return fmt.Errorf("VLAN parent interface %q does not exist for %s: %w", parent, dev, err)
+	}
+	_ = setInterfaceFlags(parent, true)
+	nlMsg := buildCreateVlanLinkNetlinkMessage(parentIface.Index, dev, vid)
+	if nlErr := sendNetlinkRouteMessage(nlMsg); nlErr != nil && !errors.Is(nlErr, syscall.EEXIST) {
+		if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
+			if out, cmdErr := exec.Command(ipBin, "link", "add", "link", parent, "name", dev, "type", "vlan", "id", strconv.Itoa(int(vid))).CombinedOutput(); cmdErr != nil {
+				if _, statErr := net.InterfaceByName(dev); statErr != nil {
+					return fmt.Errorf("failed to create 802.1Q VLAN interface %s (parent %s, vlan %d): netlink: %v; ip fallback: %w (%s)",
+						dev, parent, vid, nlErr, cmdErr, strings.TrimSpace(string(out)))
+				}
+			}
+		} else {
+			return fmt.Errorf("failed to create 802.1Q VLAN interface %s via netlink: %w", dev, nlErr)
+		}
 	}
 	return nil
 }

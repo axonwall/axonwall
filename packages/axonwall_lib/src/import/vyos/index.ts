@@ -8,7 +8,7 @@ import type {
   DhcpSubnet,
   StaticRoute,
 } from '../../schemas/index.js';
-import type { ImportReport } from '../types.js';
+import type { ImportReport, ImportReviewItem } from '../types.js';
 
 export function tokenizeVyos(input: string): string[] {
   const tokens: string[] = [];
@@ -78,41 +78,59 @@ export function tokenizeVyos(input: string): string[] {
   return tokens;
 }
 
-export function parseVyosTokens(tokens: string[], index = 0): [any, number] {
-  const result: any = {};
+const FORBIDDEN_VYOS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_VYOS_DEPTH = 64;
+
+function assertSafeVyosKey(key: string): string {
+  if (FORBIDDEN_VYOS_KEYS.has(key)) {
+    throw new Error(`Forbidden VyOS configuration key: ${key}`);
+  }
+  return key;
+}
+
+function flushVyosWords(result: any, words: string[]): void {
+  if (words.length === 0) return;
+  const key = assertSafeVyosKey(words[0]);
+  const val = words.length === 2 ? words[1] : words.slice(1).join(' ');
+  if (result[key] === undefined) {
+    result[key] = val;
+  } else if (Array.isArray(result[key])) {
+    result[key].push(val);
+  } else {
+    result[key] = [result[key], val];
+  }
+  words.length = 0;
+}
+
+export function parseVyosTokens(tokens: string[], index = 0, depth = 0): [any, number] {
+  if (depth > MAX_VYOS_DEPTH) {
+    throw new Error(`VyOS configuration exceeds maximum nesting depth of ${MAX_VYOS_DEPTH}`);
+  }
+  const result: any = Object.create(null);
   const words: string[] = [];
 
   while (index < tokens.length) {
     const t = tokens[index];
 
     if (t === '}') {
+      // Flush trailing statement inside single-line blocks such as `source { address !10.0.0.0/8 }`.
+      flushVyosWords(result, words);
       return [result, index + 1];
     }
 
     if (t === ';') {
-      if (words.length > 0) {
-        const key = words[0];
-        const val = words.length === 2 ? words[1] : words.slice(1).join(' ');
-        if (result[key] === undefined) {
-          result[key] = val;
-        } else if (Array.isArray(result[key])) {
-          result[key].push(val);
-        } else {
-          result[key] = [result[key], val];
-        }
-        words.length = 0;
-      }
+      flushVyosWords(result, words);
       index++;
       continue;
     }
 
     if (t === '{') {
       index++;
-      const [child, nextIndex] = parseVyosTokens(tokens, index);
+      const [child, nextIndex] = parseVyosTokens(tokens, index, depth + 1);
       index = nextIndex;
 
       if (words.length === 1) {
-        const key = words[0];
+        const key = assertSafeVyosKey(words[0]);
         if (!result[key]) {
           result[key] = child;
         } else if (Array.isArray(result[key])) {
@@ -121,17 +139,18 @@ export function parseVyosTokens(tokens: string[], index = 0): [any, number] {
           result[key] = [result[key], child];
         }
       } else if (words.length === 2) {
-        const group = words[0];
-        const key = words[1];
-        if (!result[group]) result[group] = {};
+        const group = assertSafeVyosKey(words[0]);
+        const key = assertSafeVyosKey(words[1]);
+        if (!result[group]) result[group] = Object.create(null);
         result[group][key] = child;
       } else if (words.length > 2) {
         let cur = result;
         for (let w = 0; w < words.length - 1; w++) {
-          if (!cur[words[w]]) cur[words[w]] = {};
-          cur = cur[words[w]];
+          const seg = assertSafeVyosKey(words[w]);
+          if (!cur[seg]) cur[seg] = Object.create(null);
+          cur = cur[seg];
         }
-        cur[words[words.length - 1]] = child;
+        cur[assertSafeVyosKey(words[words.length - 1])] = child;
       }
       words.length = 0;
       continue;
@@ -141,11 +160,7 @@ export function parseVyosTokens(tokens: string[], index = 0): [any, number] {
     index++;
   }
 
-  if (words.length > 0) {
-    const key = words[0];
-    const val = words.length === 2 ? words[1] : words.slice(1).join(' ');
-    result[key] = val;
-  }
+  flushVyosWords(result, words);
 
   return [result, index];
 }
@@ -276,6 +291,51 @@ export function importVyosConfig(configText: string): ImportReport {
 
   // 3. Firewall Filter Rules
   const rules: FirewallRule[] = [];
+  const reviewItems: ImportReviewItem[] = [];
+  const parseVyosNegation = (raw: unknown): { value: string; negated: boolean } => {
+    const trimmed = String(raw ?? '').trim();
+    if (trimmed.startsWith('!')) {
+      return { value: trimmed.slice(1).trim(), negated: true };
+    }
+    return { value: trimmed, negated: false };
+  };
+
+  const parseVyosEndpoint = (
+    node: any,
+    defaultAddr: string,
+  ): { addr: string; port: string; negatedAddr: boolean; negatedPort: boolean } => {
+    let addr = defaultAddr;
+    let port = '';
+    let negatedAddr = false;
+    let negatedPort = false;
+    if (!node || typeof node !== 'object') {
+      return { addr, port, negatedAddr, negatedPort };
+    }
+    if (node.address) {
+      const parsed = parseVyosNegation(node.address);
+      addr = parsed.value || defaultAddr;
+      negatedAddr = parsed.negated && addr !== 'any' && addr !== 'wan_ip';
+    } else if (node.group?.['address-group']) {
+      const parsed = parseVyosNegation(node.group['address-group']);
+      addr = parsed.value ? `$${parsed.value.replace(/[^a-zA-Z0-9_]/g, '_')}` : defaultAddr;
+      negatedAddr = parsed.negated && addr !== 'any' && addr !== 'wan_ip';
+    } else if (node.group?.['network-group']) {
+      const parsed = parseVyosNegation(node.group['network-group']);
+      addr = parsed.value ? `$${parsed.value.replace(/[^a-zA-Z0-9_]/g, '_')}` : defaultAddr;
+      negatedAddr = parsed.negated && addr !== 'any' && addr !== 'wan_ip';
+    }
+    if (node.port) {
+      const parsed = parseVyosNegation(node.port);
+      port = parsed.value.replace(/:/g, '-');
+      if (parsed.negated) negatedPort = true;
+    } else if (node.group?.['port-group']) {
+      const parsed = parseVyosNegation(node.group['port-group']);
+      port = parsed.value ? `$${parsed.value.replace(/[^a-zA-Z0-9_]/g, '_')}` : '';
+      if (parsed.negated) negatedPort = true;
+    }
+    return { addr, port, negatedAddr, negatedPort };
+  };
+
   let sortOrder = 10;
   const fwChains = root.firewall?.name || root.firewall?.ipv4?.name || {};
   for (const [chainName, chainData] of Object.entries<any>(fwChains)) {
@@ -298,24 +358,43 @@ export function importVyosConfig(configText: string): ImportReport {
       else if (p === 'udp') proto = 'udp';
       else if (p.includes('icmp')) proto = 'icmp';
 
-      let src = 'any';
-      let srcPort = '';
-      if (r.source) {
-        if (r.source.address) src = String(r.source.address);
-        else if (r.source.group?.['address-group']) src = `$${String(r.source.group['address-group']).replace(/[^a-zA-Z0-9_]/g, '_')}`;
-        else if (r.source.group?.['network-group']) src = `$${String(r.source.group['network-group']).replace(/[^a-zA-Z0-9_]/g, '_')}`;
-        if (r.source.port) srcPort = String(r.source.port);
-        else if (r.source.group?.['port-group']) srcPort = `$${String(r.source.group['port-group']).replace(/[^a-zA-Z0-9_]/g, '_')}`;
-      }
+      const parsedSrc = parseVyosEndpoint(r.source, 'any');
+      const parsedDst = parseVyosEndpoint(r.destination, 'any');
+      const src = parsedSrc.addr;
+      const srcPort = parsedSrc.port;
+      const negatedSrc = parsedSrc.negatedAddr;
+      const dst = parsedDst.addr;
+      const dstPort = parsedDst.port;
+      const negatedDst = parsedDst.negatedAddr;
+      const negatedPort = parsedSrc.negatedPort || parsedDst.negatedPort;
 
-      let dst = 'any';
-      let dstPort = '';
-      if (r.destination) {
-        if (r.destination.address) dst = String(r.destination.address);
-        else if (r.destination.group?.['address-group']) dst = `$${String(r.destination.group['address-group']).replace(/[^a-zA-Z0-9_]/g, '_')}`;
-        else if (r.destination.group?.['network-group']) dst = `$${String(r.destination.group['network-group']).replace(/[^a-zA-Z0-9_]/g, '_')}`;
-        if (r.destination.port) dstPort = String(r.destination.port);
-        else if (r.destination.group?.['port-group']) dstPort = `$${String(r.destination.group['port-group']).replace(/[^a-zA-Z0-9_]/g, '_')}`;
+      const hasNegation = negatedSrc || negatedDst || negatedPort;
+      const ruleIndex = rules.length;
+      const baseDesc = r.description || `Rule ${ruleId} (${chainName})`;
+      const finalDesc = hasNegation ? `[REVIEW: Negated match] ${baseDesc}` : baseDesc;
+      const isEnabled = hasNegation ? false : r.disable === undefined;
+
+      if (hasNegation) {
+        const reason: ImportReviewItem['reason'] =
+          negatedSrc && negatedDst
+            ? 'negated_both'
+            : negatedSrc
+              ? 'negated_source'
+              : negatedDst
+                ? 'negated_destination'
+                : 'manual_review';
+        const matchSummary = `${action.toUpperCase()} ${proto} from ${negatedSrc ? `!${src}` : src} to ${negatedDst ? `!${dst}` : dst}`;
+        const explanation = `VyOS rule "${baseDesc}" uses an inverted (!) match (${matchSummary}${negatedPort ? ' / negated port' : ''}). Imported with enabled: false so it cannot silently activate with unintended negated semantics.`;
+        const suggestedResolution = `Review the negated source/destination/port rules and split into explicit ordered rules before enabling.`;
+        warnings.push(explanation + ' ' + suggestedResolution);
+        reviewItems.push({
+          ruleId: `rule-${ruleIndex + 1}`,
+          ruleIndex,
+          reason,
+          originalMatchSummary: matchSummary,
+          explanation,
+          suggestedResolution,
+        });
       }
 
       rules.push({
@@ -325,12 +404,14 @@ export function importVyosConfig(configText: string): ImportReport {
         quick: true,
         protocol: proto,
         source: src,
+        ...(negatedSrc ? { invertSource: true } : {}),
         sourcePort: srcPort,
         destination: dst,
+        ...(negatedDst ? { invertDestination: true } : {}),
         destinationPort: dstPort,
         log: r.log === 'enable',
-        enabled: r.disable === undefined,
-        description: r.description || `Rule ${ruleId} (${chainName})`,
+        enabled: isEnabled,
+        description: finalDesc,
         sortOrder,
       });
       sortOrder += 10;
@@ -342,23 +423,53 @@ export function importVyosConfig(configText: string): ImportReport {
   let natSort = 10;
 
   // Destination NAT (Port forwarding)
+  const extractVyosIface = (raw: unknown): string => {
+    if (typeof raw === 'string') return raw.toLowerCase();
+    if (raw && typeof raw === 'object') {
+      const obj = raw as Record<string, unknown>;
+      const candidate = obj.name || obj['interface-name'];
+      if (typeof candidate === 'string') return candidate.toLowerCase();
+    }
+    return 'wan';
+  };
+  const validNatProtos = new Set(['any', 'tcp', 'udp', 'tcp_udp', 'icmp', 'ipv6-icmp', 'esp', 'ah', 'gre']);
+  const normalizeVyosNatProto = (raw: unknown): any => {
+    const p = String(raw || 'tcp').toLowerCase();
+    if (p === 'all') return 'any';
+    if (p === 'tcp_udp' || p === 'tcp/udp') return 'tcp_udp';
+    if (p.includes('icmpv6')) return 'ipv6-icmp';
+    if (validNatProtos.has(p)) return p;
+    return 'tcp';
+  };
   const dnatRules = root.nat?.destination?.rule || {};
   for (const [rId, d] of Object.entries<any>(dnatRules)) {
     if (typeof d !== 'object' || !d) continue;
-    const iface = d['inbound-interface'] || 'wan';
+    const iface = extractVyosIface(d['inbound-interface']);
+    const dnatSrc = parseVyosEndpoint(d.source, 'any');
+    const dnatDst = parseVyosEndpoint(d.destination, 'wan_ip');
+    const isExclude = d.exclude !== undefined;
+    const hasNatReview =
+      dnatSrc.negatedAddr || dnatDst.negatedAddr || dnatSrc.negatedPort || dnatDst.negatedPort || isExclude;
+    const baseDesc = d.description || `DNAT Rule ${rId}`;
+    if (hasNatReview) {
+      warnings.push(
+        `VyOS DNAT rule "${baseDesc}" uses ${isExclude ? 'exclude' : 'negated source/destination/port'} which cannot be safely activated as a standard forward; imported with enabled: false.`,
+      );
+    }
+
     nat.push({
       type: 'dnat',
-      interface: iface.toLowerCase(),
-      protocol: (d.protocol as any) || 'tcp',
-      source: 'any',
-      sourcePort: '',
-      destination: 'wan_ip',
-      destinationPort: String(d.destination?.port || ''),
+      interface: iface,
+      protocol: normalizeVyosNatProto(d.protocol),
+      source: dnatSrc.addr,
+      sourcePort: dnatSrc.port,
+      destination: dnatDst.addr,
+      destinationPort: dnatDst.port,
       targetIp: d.translation?.address || '',
-      targetPort: String(d.translation?.port || ''),
+      targetPort: String(d.translation?.port || '').replace(/:/g, '-'),
       log: d.log === 'enable',
-      enabled: d.disable === undefined,
-      description: d.description || `DNAT Rule ${rId}`,
+      enabled: hasNatReview ? false : d.disable === undefined,
+      description: hasNatReview ? `[REVIEW: ${isExclude ? 'NAT exclude' : 'Negated NAT'}] ${baseDesc}` : baseDesc,
       sortOrder: natSort,
     });
     natSort += 10;
@@ -368,20 +479,33 @@ export function importVyosConfig(configText: string): ImportReport {
   const snatRules = root.nat?.source?.rule || {};
   for (const [rId, s] of Object.entries<any>(snatRules)) {
     if (typeof s !== 'object' || !s) continue;
-    const iface = s['outbound-interface'] || 'wan';
+    const iface = extractVyosIface(s['outbound-interface']);
     const isMasq = s.translation?.address === 'masquerade';
+    const snatSrc = parseVyosEndpoint(s.source, 'any');
+    const snatDst = parseVyosEndpoint(s.destination, 'any');
+    const isExclude = s.exclude !== undefined;
+    const hasNatReview =
+      snatSrc.negatedAddr || snatDst.negatedAddr || snatSrc.negatedPort || snatDst.negatedPort || isExclude;
+    const baseDesc = s.description || `SNAT Rule ${rId}`;
+    if (hasNatReview) {
+      warnings.push(
+        `VyOS SNAT rule "${baseDesc}" uses ${isExclude ? 'exclude' : 'negated source/destination/port'}; imported with enabled: false.`,
+      );
+    }
+
     nat.push({
       type: isMasq ? 'masquerade' : 'snat',
-      interface: iface.toLowerCase(),
-      protocol: 'any',
-      source: s.source?.address || 'any',
-      sourcePort: '',
-      destination: 'any',
-      destinationPort: '',
+      interface: iface,
+      protocol: s.protocol ? normalizeVyosNatProto(s.protocol) : 'any',
+      source: snatSrc.addr,
+      sourcePort: snatSrc.port,
+      destination: snatDst.addr,
+      destinationPort: snatDst.port,
       targetIp: !isMasq ? s.translation?.address : undefined,
+      ...(s.translation?.port ? { targetPort: String(s.translation.port).replace(/:/g, '-') } : {}),
       log: s.log === 'enable',
-      enabled: s.disable === undefined,
-      description: s.description || `SNAT Rule ${rId}`,
+      enabled: hasNatReview ? false : s.disable === undefined,
+      description: hasNatReview ? `[REVIEW: ${isExclude ? 'NAT exclude' : 'Negated NAT'}] ${baseDesc}` : baseDesc,
       sortOrder: natSort,
     });
     natSort += 10;
@@ -502,6 +626,7 @@ export function importVyosConfig(configText: string): ImportReport {
     dnsOverridesCount: 0,
     routesCount: routes.length,
     warnings,
+    reviewItems,
     state,
   };
 }

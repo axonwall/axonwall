@@ -9,6 +9,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,52 @@ import (
 
 var validUsernameRegex = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 var validGroupNameRegex = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+
+var privilegedSystemGroups = map[string]bool{
+	"root":         true,
+	"shadow":       true,
+	"disk":         true,
+	"kmem":         true,
+	"axonwall-api": true,
+	"axonwall":     true,
+	"sudo":         true,
+	"wheel":        true,
+	"adm":          true,
+	"nogroup":      true,
+}
+
+func (m *UserManager) validateRequestedUserGroups(groups []string) ([]string, error) {
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	sysGroups := make(map[string]bool)
+	if parsed, err := m.ParseGroups(); err == nil {
+		for _, g := range parsed {
+			if g.IsSystem {
+				sysGroups[g.Name] = true
+			}
+		}
+	}
+	var out []string
+	seen := make(map[string]bool, len(groups))
+	for _, raw := range groups {
+		g := strings.TrimSpace(raw)
+		if g == "" {
+			return nil, fmt.Errorf("invalid empty group name")
+		}
+		if !validGroupNameRegex.MatchString(g) {
+			return nil, fmt.Errorf("invalid group name: %s", g)
+		}
+		if privilegedSystemGroups[g] || sysGroups[g] {
+			return nil, fmt.Errorf("cannot assign privileged or system group %q", g)
+		}
+		if !seen[g] {
+			seen[g] = true
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
 
 var allowedLoginShells = map[string]bool{
 	"/bin/bash":                       true,
@@ -27,6 +74,25 @@ var allowedLoginShells = map[string]bool{
 	"/bin/false":                      true,
 	"/usr/bin/fish":                   true,
 	"/usr/local/bin/axonwall-opshell": true,
+}
+
+func validateLoginShellExists(shell string) error {
+	clean := strings.TrimSpace(shell)
+	if clean == "" || strings.ContainsAny(clean, "\n\r\x00") || !allowedLoginShells[clean] {
+		return fmt.Errorf("disallowed login shell: %s", shell)
+	}
+	// Non-interactive lock shells do not need an executable check beyond allowlist.
+	if clean == "/usr/sbin/nologin" || clean == "/bin/false" {
+		return nil
+	}
+	info, err := os.Stat(clean)
+	if err != nil || info.IsDir() {
+		if clean == "/usr/bin/zsh" || clean == "/bin/zsh" {
+			return fmt.Errorf("login shell %s is not installed on host (enable/install cli-workstation plugin or select /bin/bash)", clean)
+		}
+		return fmt.Errorf("login shell %s is not installed on host", clean)
+	}
+	return nil
 }
 
 type LocalUser struct {
@@ -162,19 +228,51 @@ func ResolveApplianceRole(groups []string, username string) string {
 	if groupSet["axonwall-readonly"] {
 		return "readonly"
 	}
+	if groupSet["axonwall-vpn"] {
+		return "vpn_user"
+	}
 	return "os_only"
 }
 
 // RoleToGroups returns the required POSIX groups for an appliance role
 func RoleToGroups(role string) []string {
+	return roleToGroupsFromFile(role, "/etc/group")
+}
+
+func roleToGroupsFromFile(role, groupPath string) []string {
 	switch role {
 	case "admin":
-		// Provide axonwall-admin and sudo/wheel
-		return []string{"axonwall-admin", "sudo", "adm"}
+		groups := []string{"axonwall-admin"}
+		hasWheel, hasSudo, hasAdm := false, false, false
+		if data, err := os.ReadFile(groupPath); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				name, _, _ := strings.Cut(strings.TrimSpace(line), ":")
+				switch name {
+				case "wheel":
+					hasWheel = true
+				case "sudo":
+					hasSudo = true
+				case "adm":
+					hasAdm = true
+				}
+			}
+		}
+		if hasWheel {
+			groups = append(groups, "wheel")
+		}
+		if hasSudo || !hasWheel {
+			groups = append(groups, "sudo")
+		}
+		if hasAdm || !hasWheel {
+			groups = append(groups, "adm")
+		}
+		return groups
 	case "operator":
 		return []string{"axonwall-operator", "adm"}
 	case "readonly":
 		return []string{"axonwall-readonly"}
+	case "vpn_user":
+		return []string{"axonwall-vpn"}
 	default:
 		return nil
 	}
@@ -539,17 +637,18 @@ func (m *UserManager) CreateUser(req CreateUserRequest) error {
 			shell = "/bin/sh"
 		}
 	}
-	if !allowedLoginShells[shell] {
-		return fmt.Errorf("disallowed login shell: %s", shell)
+	if err := validateLoginShellExists(shell); err != nil {
+		return err
 	}
 
 	// Determine groups to attach
+	validatedReqGroups, err := m.validateRequestedUserGroups(req.Groups)
+	if err != nil {
+		return err
+	}
 	groupsToAttach := make(map[string]bool)
-	for _, g := range req.Groups {
-		g = strings.TrimSpace(g)
-		if g != "" {
-			groupsToAttach[g] = true
-		}
+	for _, g := range validatedReqGroups {
+		groupsToAttach[g] = true
 	}
 
 	// Add role groups
@@ -560,13 +659,15 @@ func (m *UserManager) CreateUser(req CreateUserRequest) error {
 	}
 
 	// Ensure all required groups exist on system
-	for g := range groupsToAttach {
-		_ = m.EnsureGroupExists(g)
-	}
-
 	var groupList []string
 	for g := range groupsToAttach {
 		groupList = append(groupList, g)
+	}
+	sort.Strings(groupList)
+	for _, g := range groupList {
+		if err := m.EnsureGroupExists(g); err != nil {
+			return fmt.Errorf("failed to ensure group %q exists: %w", g, err)
+		}
 	}
 
 	// Execute useradd (Debian standard)
@@ -635,10 +736,60 @@ func (m *UserManager) UpdateUser(username string, req UpdateUserRequest) error {
 	if req.Comment != nil && strings.ContainsAny(*req.Comment, ":\n\r\x00") {
 		return fmt.Errorf("invalid characters in user comment")
 	}
-	if req.Shell != nil && !allowedLoginShells[strings.TrimSpace(*req.Shell)] {
-		return fmt.Errorf("disallowed login shell: %s", *req.Shell)
+	if req.Shell != nil {
+		if err := validateLoginShellExists(*req.Shell); err != nil {
+			return err
+		}
+	}
+	var validatedReqGroups []string
+	if req.Groups != nil {
+		var err error
+		validatedReqGroups, err = m.validateRequestedUserGroups(*req.Groups)
+		if err != nil {
+			return err
+		}
 	}
 	if req.Comment != nil || req.Shell != nil || req.Groups != nil || req.ApplianceRole != nil {
+		var resolvedGroups []string
+		if req.Groups != nil || req.ApplianceRole != nil {
+			groupMap := make(map[string]bool)
+			if req.Groups != nil {
+				for _, g := range validatedReqGroups {
+					groupMap[g] = true
+				}
+			} else {
+				// Keep existing groups
+				groups, _ := m.ParseGroups()
+				for _, g := range groups {
+					for _, mem := range g.Members {
+						if mem == username && g.Name != "axonwall-admin" && g.Name != "axonwall-operator" && g.Name != "axonwall-readonly" && g.Name != "axonwall-vpn" {
+							groupMap[g.Name] = true
+						}
+					}
+				}
+			}
+
+			if req.ApplianceRole != nil {
+				// Remove other appliance roles
+				delete(groupMap, "axonwall-admin")
+				delete(groupMap, "axonwall-operator")
+				delete(groupMap, "axonwall-readonly")
+				delete(groupMap, "axonwall-vpn")
+				for _, g := range RoleToGroups(*req.ApplianceRole) {
+					groupMap[g] = true
+				}
+			}
+
+			for g := range groupMap {
+				resolvedGroups = append(resolvedGroups, g)
+			}
+			sort.Strings(resolvedGroups)
+			for _, g := range resolvedGroups {
+				if err := m.EnsureGroupExists(g); err != nil {
+					return fmt.Errorf("failed to ensure group %q exists: %w", g, err)
+				}
+			}
+		}
 		if usermodPath, err := exec.LookPath("usermod"); err == nil {
 			var args []string
 			if req.Comment != nil {
@@ -648,46 +799,7 @@ func (m *UserManager) UpdateUser(username string, req UpdateUserRequest) error {
 				args = append(args, "-s", strings.TrimSpace(*req.Shell))
 			}
 			if req.Groups != nil || req.ApplianceRole != nil {
-				// Collect groups
-				groupMap := make(map[string]bool)
-				if req.Groups != nil {
-					for _, g := range *req.Groups {
-						g = strings.TrimSpace(g)
-						if g != "" {
-							groupMap[g] = true
-						}
-					}
-				} else {
-					// Keep existing groups
-					groups, _ := m.ParseGroups()
-					for _, g := range groups {
-						for _, mem := range g.Members {
-							if mem == username && g.Name != "axonwall-admin" && g.Name != "axonwall-operator" && g.Name != "axonwall-readonly" {
-								groupMap[g.Name] = true
-							}
-						}
-					}
-				}
-
-				if req.ApplianceRole != nil {
-					// Remove other appliance roles
-					delete(groupMap, "axonwall-admin")
-					delete(groupMap, "axonwall-operator")
-					delete(groupMap, "axonwall-readonly")
-					for _, g := range RoleToGroups(*req.ApplianceRole) {
-						groupMap[g] = true
-					}
-				}
-
-				for g := range groupMap {
-					_ = m.EnsureGroupExists(g)
-				}
-
-				var gList []string
-				for g := range groupMap {
-					gList = append(gList, g)
-				}
-				args = append(args, "-G", strings.Join(gList, ","))
+				args = append(args, "-G", strings.Join(resolvedGroups, ","))
 			}
 
 			if len(args) > 0 {
@@ -893,9 +1005,21 @@ sys.exit(0 if res == h else 1)`
 		return AuthUserResponse{Success: false, Message: "Invalid credentials"}
 	}
 
-	// Resolve user groups and role
-	_, userGroups, _ := m.parseGroupsInternal()
-	groups := userGroups[username]
+	// Resolve user groups and role (including primary GID from passwd)
+	gidToName, userGroups, _ := m.parseGroupsInternal()
+	groups := append([]string(nil), userGroups[username]...)
+	if primaryGroup := m.lookupPrimaryGroup(username, gidToName); primaryGroup != "" {
+		found := false
+		for _, g := range groups {
+			if g == primaryGroup {
+				found = true
+				break
+			}
+		}
+		if !found {
+			groups = append([]string{primaryGroup}, groups...)
+		}
+	}
 	role := ResolveApplianceRole(groups, username)
 
 	return AuthUserResponse{
@@ -904,4 +1028,25 @@ sys.exit(0 if res == h else 1)`
 		ApplianceRole: role,
 		Groups:        groups,
 	}
+}
+
+func (m *UserManager) lookupPrimaryGroup(username string, gidToName map[int]string) string {
+	data, err := os.ReadFile(m.passwdPath)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, ":")
+		if len(parts) >= 4 && parts[0] == username {
+			if gid, err := strconv.Atoi(parts[3]); err == nil {
+				return gidToName[gid]
+			}
+			return ""
+		}
+	}
+	return ""
 }

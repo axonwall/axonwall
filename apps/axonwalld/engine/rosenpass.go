@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +25,7 @@ const (
 )
 
 var validRosenpassPeerNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-var validWgDevNameRe = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,15}$`)
+var validWgDevNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$`)
 
 type RosenpassPeerKeyFile struct {
 	Name      string `json:"name"`
@@ -60,6 +62,44 @@ func ValidateRosenpassPeerName(name string) error {
 	return nil
 }
 
+// rosenpassPluginBinaryPath returns the plugin-dir path of the
+// bundled rosenpass binary (<stateDir>/rosenpass/bin/rosenpass).
+// The state dir follows the same rule as the daemon's
+// axonwallStateDir: AXONWALL_STATE_DIR when set, else
+// /var/lib/axonwall. Kept in this file (not on PluginManager)
+// because GenerateRosenpassKeypair / ProvisionRosenpassEnvironment
+// are free functions called from main.go as well as plugins.go.
+func rosenpassPluginBinaryPath() string {
+	stateDir := strings.TrimSpace(os.Getenv("AXONWALL_STATE_DIR"))
+	if stateDir == "" {
+		stateDir = "/var/lib/axonwall"
+	}
+	return filepath.Join(stateDir, "rosenpass", "bin", "rosenpass")
+}
+
+// resolveRosenpassBinary returns the rosenpass binary to run: the
+// plugin-dir bundled binary first (the migration from
+// /usr/local/bin), then any rosenpass on the system PATH (e.g. the
+// Alpine apk package at /usr/bin/rosenpass), else "".
+// R5-A-M3: a staged plugin-dir binary is returned only after it
+// verifies against bundled.json and the manifest pin; a tampered
+// binary or a missing record refuses the staged copy ("" — callers
+// treat that as "not installed" and fail closed) instead of
+// executing unverified bytes.
+func resolveRosenpassBinary() string {
+	if p := rosenpassPluginBinaryPath(); isExecutableFile(p) {
+		if err := verifyBundledBinaryFile(filepath.Dir(filepath.Dir(p)), "rosenpass", "rosenpass", filepath.Join("bin", "rosenpass")); err != nil {
+			log.Printf("[Rosenpass] Bundled rosenpass binary failed verification, refusing it: %v", err)
+			return ""
+		}
+		return p
+	}
+	if resolved, err := exec.LookPath("rosenpass"); err == nil && resolved != "" {
+		return resolved
+	}
+	return ""
+}
+
 func GenerateRosenpassKeypair(baseDir string, force bool) (string, int64, error) {
 	if baseDir == "" {
 		baseDir = DefaultRosenpassDir
@@ -94,7 +134,7 @@ func GenerateRosenpassKeypair(baseDir string, force bool) (string, int64, error)
 	_ = os.Remove(skPath)
 
 	generatedByBinary := false
-	if binPath, err := exec.LookPath("rosenpass"); err == nil && binPath != "" {
+	if binPath := resolveRosenpassBinary(); binPath != "" {
 		cmd := exec.Command(binPath, "gen-keys", "--secret-key", skPath, "--public-key", pkPath)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return "", 0, fmt.Errorf("rosenpass gen-keys failed: %s (%w)", string(out), err)
@@ -186,11 +226,15 @@ verbosity = "Quiet"
 			}
 		}
 		// A-M29: ExecStart must point at the rosenpass binary that is
-		// actually installed. The unit hardcoded /usr/bin/rosenpass
-		// (correct only for the Alpine apk package) while InstallPlugin
-		// downloads the binary to /usr/local/bin/rosenpass on Debian.
+		// actually installed. Resolution order (see
+		// resolveRosenpassBinary): the plugin-dir bundled binary
+		// first, then any rosenpass on PATH (e.g. the Alpine apk
+		// package at /usr/bin/rosenpass), else the /usr/bin
+		// fallback. The old /usr/local/bin download location is
+		// gone: InstallPlugin no longer writes it, and uninstall
+		// removes any legacy copy left there.
 		binPath := "/usr/bin/rosenpass"
-		if resolved, err := exec.LookPath("rosenpass"); err == nil && resolved != "" {
+		if resolved := resolveRosenpassBinary(); resolved != "" {
 			binPath = resolved
 		}
 		unitContent := fmt.Sprintf(`[Unit]
@@ -234,19 +278,34 @@ WantedBy=multi-user.target
 	return nil
 }
 
-// startAndVerifyService reloads systemd, enables and starts a unit, and
-// verifies it is actually active. It returns an error when systemd is
-// absent (no supported init to start the daemon under) or when any step
-// fails, so callers never report a service as "verified" while its daemon
-// never started (A-M29).
+var errNoSupportedInit = errors.New("systemd not available (no supported init)")
+
+// startAndVerifyService reloads systemd (or OpenRC on Alpine), enables/starts a unit,
+// and verifies it is actually active. Returns errNoSupportedInit (whose message retains
+// "systemd not available") when neither systemd nor OpenRC service scripts are present (A-M29).
 func startAndVerifyService(unit string) error {
 	if _, err := exec.LookPath("systemctl"); err != nil {
-		return fmt.Errorf("systemd not available; %s daemon was provisioned but not started (no supported init)", unit)
+		rcInitPath := filepath.Join("/etc/init.d", unit)
+		if _, statErr := os.Stat(rcInitPath); statErr == nil {
+			if rcBin, rcErr := exec.LookPath("rc-service"); rcErr == nil {
+				if _, updErr := exec.LookPath("rc-update"); updErr == nil {
+					_ = exec.Command("rc-update", "add", unit, "default").Run()
+				}
+				if out, startErr := exec.Command(rcBin, unit, "restart").CombinedOutput(); startErr != nil {
+					return fmt.Errorf("rc-service %s restart failed: %s (%w)", unit, strings.TrimSpace(string(out)), startErr)
+				}
+				if out, statOutErr := exec.Command(rcBin, unit, "status").CombinedOutput(); statOutErr != nil {
+					return fmt.Errorf("%s service is not active after OpenRC start: %s (%w)", unit, strings.TrimSpace(string(out)), statOutErr)
+				}
+				return nil
+			}
+		}
+		return fmt.Errorf("%w; %s daemon was provisioned but not started", errNoSupportedInit, unit)
 	}
-	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+	if out, err := exec.Command("systemctl", "--no-ask-password", "daemon-reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl daemon-reload failed: %s (%w)", strings.TrimSpace(string(out)), err)
 	}
-	if out, err := exec.Command("systemctl", "enable", "--now", unit+".service").CombinedOutput(); err != nil {
+	if out, err := exec.Command("systemctl", "--no-ask-password", "enable", "--now", unit+".service").CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl enable --now %s failed: %s (%w)", unit, strings.TrimSpace(string(out)), err)
 	}
 	if out, err := exec.Command("systemctl", "is-active", "--quiet", unit).Output(); err != nil {
@@ -323,7 +382,9 @@ func GetRosenpassStatus(baseDir string, wgDevice string) RosenpassStatus {
 	pkPath := filepath.Join(baseDir, "pq.pk")
 	skPath := filepath.Join(baseDir, "pq.sk")
 
-	_, binErr := exec.LookPath("rosenpass")
+	// BinaryInstalled is true when a runnable rosenpass exists:
+	// the plugin-dir bundled binary, or one on the system PATH.
+	binInstalled := resolveRosenpassBinary() != ""
 	serviceActive := false
 	if out, err := exec.Command("systemctl", "is-active", "rosenpass").Output(); err == nil {
 		if strings.TrimSpace(string(out)) == "active" {
@@ -332,7 +393,7 @@ func GetRosenpassStatus(baseDir string, wgDevice string) RosenpassStatus {
 	}
 
 	status := RosenpassStatus{
-		BinaryInstalled: binErr == nil,
+		BinaryInstalled: binInstalled,
 		ServiceActive:   serviceActive,
 		PublicKeyPath:   pkPath,
 		PeerKeys:        []RosenpassPeerKeyFile{},

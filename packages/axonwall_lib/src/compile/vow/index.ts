@@ -767,6 +767,39 @@ export const VOW_APP_CATALOG: VowAppDefinition[] = [
     namespace: 'airflow',
     isHelm: true,
   },
+
+  // Networking & Ingress
+  {
+    id: 'netbox',
+    name: 'NetBox DCIM & IPAM',
+    category: 'Networking & Ingress',
+    description: 'IP Address Management (IPAM) and Data Center Infrastructure Management (DCIM) source of truth',
+    enablerVar: 'NETBOX_ENABLED',
+    argoPath: 'argo/netbox',
+    subdomain: 'netbox',
+    port: 8080,
+    docsUrl: 'https://netboxlabs.com/docs/netbox/',
+    icon: 'Network',
+    estimatedMemoryMb: 1024,
+    dependencies: ['kubegres'],
+    namespace: 'netbox',
+    isHelm: true,
+  },
+  {
+    id: 'librenms',
+    name: 'LibreNMS SNMP & LLDP Monitoring',
+    category: 'Networking & Ingress',
+    description: 'SNMP, LLDP/CDP/FDB topology discovery, optical DOM/sensor telemetry, and alerting platform',
+    enablerVar: 'LIBRENMS_ENABLED',
+    argoPath: 'argo/librenms',
+    subdomain: 'librenms',
+    port: 8000,
+    docsUrl: 'https://docs.librenms.org/',
+    icon: 'Activity',
+    estimatedMemoryMb: 1024,
+    namespace: 'librenms',
+    isHelm: true,
+  },
 ];
 
 export const VOW_DEPLOYMENT_PRESETS: VowDeploymentPreset[] = [
@@ -1420,7 +1453,7 @@ export function compileVowEnablerEnv(config: VowConfig, baseDn = 'dc=axonwall,dc
  * Compiles the `.vow/authz.yaml` CASL authorization store configuration.
  */
 export function compileVowAuthzYaml(config: VowConfig, baseDn = 'dc=axonwall,dc=local'): string {
-  const role = config.defaultRole || 'admin';
+  const role = config.defaultRole || 'viewer';
   const ldap = config.ldapAuth ?? {
     enabled: true,
     autoBindLocalLdap: true,
@@ -1505,9 +1538,10 @@ export interface CompiledVowBundle {
 export function compileVowBundle(state: DesiredState): CompiledVowBundle {
   const k3sEnabled = isPluginEnabled('core-k3s', state);
   const vowConfig: VowConfig = state.vow ?? VowConfigSchema.parse({ enabled: false });
-  const vowRequested = Boolean(
-    vowConfig.enabled || state.plugins?.some((p) => p.id === 'vigilant-octo-waffle' && p.enabled)
-  );
+  const vowRequested =
+    state.vow?.enabled !== undefined
+      ? state.vow.enabled
+      : Boolean(state.plugins?.some((p) => p.id === 'vigilant-octo-waffle' && p.enabled));
   const baseDn =
     state.identity?.baseDn?.trim() || deriveRfc2247BaseDn(state.system?.domain || 'axonwall.local');
 

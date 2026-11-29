@@ -5,7 +5,35 @@ import os from 'node:os';
 import path from 'node:path';
 import { logger } from '../utils/logger.js';
 import { runInteractiveTerminal } from '../utils/terminal-runner.js';
-import { sanitizePathComponent } from './config.js';
+import { sanitizePathComponent, assertDnsLabel, assertCliTarget } from './config.js';
+import { getClusterContextArgs, getKubeExecutionEnv } from './k8s.js';
+
+function getSyncClusterContextArgs(clusterName) {
+  if (!clusterName) return [];
+  const clean = assertDnsLabel(clusterName, 'clusterName');
+  try {
+    const res = spawnSync('kubectl', ['config', 'get-contexts', '-o', 'name'], {
+      encoding: 'utf8',
+      env: getKubeExecutionEnv()
+    });
+    const contexts = String(res.stdout || '').split('\n').map(c => c.trim()).filter(Boolean);
+    if (contexts.includes(`k3d-${clean}`)) return ['--context', `k3d-${clean}`];
+    if (contexts.includes(`k3s-${clean}`)) return ['--context', `k3s-${clean}`];
+    if (contexts.includes('k3s')) return ['--context', 'k3s'];
+    if (contexts.includes('default')) return ['--context', 'default'];
+  } catch {
+    // Ignore context discovery failure
+  }
+  return [];
+}
+
+function assertContainerName(container) {
+  const clean = assertCliTarget(container, 'container');
+  if (/[./\\]/.test(clean)) {
+    throw new Error(`Invalid container '${container}': must not contain path separators or dots`);
+  }
+  return clean;
+}
 
 /**
  * Format age from ISO timestamp into concise human string (e.g. 12s, 4m, 2h, 5d)
@@ -96,22 +124,22 @@ export function computePodStatus(pod) {
  * @param {string} [options.namespace]
  * @returns {Promise<Array<Object>>}
  */
-export async function getPodsWide({ clusterName = 'vigilante-dev', namespace = null } = {}) {
+export async function getPodsWide({ clusterName = 'vigilante-dev', namespace = null, throwOnError = false } = {}) {
   const args = ['get', 'pods'];
   if (namespace && namespace !== 'all') {
-    args.push('-n', namespace);
+    args.push('-n', assertDnsLabel(namespace, 'namespace'));
   } else {
     args.push('-A');
   }
 
   if (clusterName) {
-    args.push('--context', `k3d-${clusterName}`);
+    args.push(...(await getClusterContextArgs(assertDnsLabel(clusterName, 'clusterName'))));
   }
 
   args.push('--request-timeout=4s', '-o', 'json');
 
   try {
-    const { stdout } = await execa('kubectl', args);
+    const { stdout } = await execa('kubectl', args, { env: getKubeExecutionEnv() });
     const parsed = JSON.parse(stdout || '{"items":[]}');
     const items = parsed.items || [];
 
@@ -150,6 +178,7 @@ export async function getPodsWide({ clusterName = 'vigilante-dev', namespace = n
     });
   } catch (err) {
     logger.debug('PODS:GET', `kubectl get pods query failed: ${err.message}`);
+    if (throwOnError) throw err;
     return [];
   }
 }
@@ -244,32 +273,36 @@ export function watchPodsWide({
 export function openInSystemPager(content, filenameHint = 'output.txt') {
   if (!content) return;
   const pager = process.env.PAGER || 'less -R';
-  const tmpFile = path.join(os.tmpdir(), `vigilante-${Date.now()}-${sanitizePathComponent(filenameHint)}`);
+  let tmpDir = null;
 
   try {
-    fsSync.writeFileSync(tmpFile, content, 'utf8');
+    tmpDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'vigilante-pager-'), { mode: 0o700 });
+    fsSync.chmodSync(tmpDir, 0o700);
+    const tmpFile = path.join(tmpDir, sanitizePathComponent(filenameHint));
+    fsSync.writeFileSync(tmpFile, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+
+    runInteractiveTerminal(() => {
+      try {
+        const parts = pager.trim().split(/\s+/);
+        const bin = parts[0];
+        const args = [...parts.slice(1), tmpFile];
+        spawnSync(bin, args, {
+          stdio: 'inherit'
+        });
+      } catch (err) {
+        logger.error('PODS:PAGER', `Failed to open pager: ${err.message}`, err);
+      }
+    });
   } catch (err) {
     logger.warn('PODS:PAGER', `Could not write temporary file: ${err.message}`);
-    return;
-  }
-
-  runInteractiveTerminal(() => {
-    try {
-      const parts = pager.trim().split(/\s+/);
-      const bin = parts[0];
-      const args = [...parts.slice(1), tmpFile];
-      spawnSync(bin, args, {
-        stdio: 'inherit'
-      });
-    } catch (err) {
-      logger.error('PODS:PAGER', `Failed to open pager: ${err.message}`, err);
+  } finally {
+    if (tmpDir) {
+      try {
+        fsSync.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup error
+      }
     }
-  });
-
-  try {
-    fsSync.unlinkSync(tmpFile);
-  } catch {
-    // Ignore cleanup error
   }
 }
 
@@ -285,18 +318,24 @@ export function openInSystemPager(content, filenameHint = 'output.txt') {
  */
 export async function getPodLogs({ clusterName = 'vigilante-dev', namespace = 'default', podName, container = null, tailLines = 100 } = {}) {
   if (!podName) return 'No pod specified';
-  const args = ['logs', podName, '-n', namespace, `--tail=${tailLines}`];
+  const cleanPod = assertDnsLabel(podName, 'podName');
+  const cleanNs = assertDnsLabel(namespace, 'namespace');
+  const lines = Number(tailLines);
+  if (!Number.isInteger(lines) || lines < 1 || lines > 10000) {
+    throw new Error(`Invalid tailLines '${tailLines}': expected integer between 1 and 10000`);
+  }
+  const args = ['logs', cleanPod, '-n', cleanNs, `--tail=${lines}`];
   if (container) {
-    args.push('-c', container);
+    args.push('-c', assertContainerName(container));
   }
   if (clusterName) {
-    args.push('--context', `k3d-${clusterName}`);
+    args.push(...(await getClusterContextArgs(assertDnsLabel(clusterName, 'clusterName'))));
   }
   try {
-    const { stdout } = await execa('kubectl', args);
+    const { stdout } = await execa('kubectl', args, { env: getKubeExecutionEnv() });
     return stdout || '(No logs returned)';
   } catch (err) {
-    return `Error retrieving logs for ${namespace}/${podName}: ${err.message}`;
+    return `Error retrieving logs for ${cleanNs}/${cleanPod}: ${err.message}`;
   }
 }
 
@@ -310,15 +349,17 @@ export async function getPodLogs({ clusterName = 'vigilante-dev', namespace = 'd
  */
 export async function describePod({ clusterName = 'vigilante-dev', namespace = 'default', podName } = {}) {
   if (!podName) return 'No pod specified';
-  const args = ['describe', 'pod', podName, '-n', namespace];
+  const cleanPod = assertDnsLabel(podName, 'podName');
+  const cleanNs = assertDnsLabel(namespace, 'namespace');
+  const args = ['describe', 'pod', cleanPod, '-n', cleanNs];
   if (clusterName) {
-    args.push('--context', `k3d-${clusterName}`);
+    args.push(...(await getClusterContextArgs(assertDnsLabel(clusterName, 'clusterName'))));
   }
   try {
-    const { stdout } = await execa('kubectl', args);
+    const { stdout } = await execa('kubectl', args, { env: getKubeExecutionEnv() });
     return stdout || '(No describe output returned)';
   } catch (err) {
-    return `Error describing ${namespace}/${podName}: ${err.message}`;
+    return `Error describing ${cleanNs}/${cleanPod}: ${err.message}`;
   }
 }
 
@@ -331,23 +372,19 @@ export async function describePod({ clusterName = 'vigilante-dev', namespace = '
  */
 export function describePodInteractive({ clusterName = 'vigilante-dev', namespace, podName }) {
   if (!podName || !namespace) return;
-  logger.info('PODS:DESCRIBE', `Running kubectl describe pod ${podName} -n ${namespace}`);
+  const cleanPod = assertDnsLabel(podName, 'podName');
+  const cleanNs = assertDnsLabel(namespace, 'namespace');
+  const cleanCluster = clusterName ? assertDnsLabel(clusterName, 'clusterName') : '';
+  logger.info('PODS:DESCRIBE', `Running kubectl describe pod ${cleanPod} -n ${cleanNs}`);
   let output = '';
   try {
-    const res = spawnSync('kubectl', [
-      'describe',
-      'pod',
-      podName,
-      '-n',
-      namespace,
-      '--context',
-      `k3d-${clusterName}`
-    ], { encoding: 'utf8' });
+    const args = ['describe', 'pod', cleanPod, '-n', cleanNs, ...getSyncClusterContextArgs(cleanCluster)];
+    const res = spawnSync('kubectl', args, { encoding: 'utf8', env: getKubeExecutionEnv() });
     output = res.stdout || res.stderr || 'No describe output available.';
   } catch (err) {
     output = `Failed to execute kubectl describe: ${err.message}`;
   }
-  openInSystemPager(output, `describe-${namespace}-${podName}.txt`);
+  openInSystemPager(output, `describe-${cleanNs}-${cleanPod}.txt`);
 }
 
 /**
@@ -359,24 +396,19 @@ export function describePodInteractive({ clusterName = 'vigilante-dev', namespac
  */
 export function viewPodLogsInteractive({ clusterName = 'vigilante-dev', namespace, podName }) {
   if (!podName || !namespace) return;
-  logger.info('PODS:LOGS', `Viewing kubectl logs for ${podName} -n ${namespace}`);
+  const cleanPod = assertDnsLabel(podName, 'podName');
+  const cleanNs = assertDnsLabel(namespace, 'namespace');
+  const cleanCluster = clusterName ? assertDnsLabel(clusterName, 'clusterName') : '';
+  logger.info('PODS:LOGS', `Viewing kubectl logs for ${cleanPod} -n ${cleanNs}`);
   let output = '';
   try {
-    const res = spawnSync('kubectl', [
-      'logs',
-      '--tail=5000',
-      podName,
-      '-n',
-      namespace,
-      '--context',
-      `k3d-${clusterName}`,
-      '--all-containers=true'
-    ], { encoding: 'utf8' });
+    const args = ['logs', '--tail=5000', cleanPod, '-n', cleanNs, ...getSyncClusterContextArgs(cleanCluster), '--all-containers=true'];
+    const res = spawnSync('kubectl', args, { encoding: 'utf8', env: getKubeExecutionEnv() });
     output = res.stdout || res.stderr || 'No logs available for this pod.';
   } catch (err) {
     output = `Failed to retrieve logs: ${err.message}`;
   }
-  openInSystemPager(output, `logs-${namespace}-${podName}.log`);
+  openInSystemPager(output, `logs-${cleanNs}-${cleanPod}.log`);
 }
 
 /**
@@ -393,21 +425,13 @@ export const streamPodLogsInteractive = viewPodLogsInteractive;
  */
 export function openPodShellInteractive({ clusterName = 'vigilante-dev', namespace, podName }) {
   if (!podName || !namespace) return;
-  logger.info('PODS:SHELL', `Opening shell into pod ${podName} -n ${namespace}`);
+  const cleanPod = assertDnsLabel(podName, 'podName');
+  const cleanNs = assertDnsLabel(namespace, 'namespace');
+  const cleanCluster = clusterName ? assertDnsLabel(clusterName, 'clusterName') : '';
+  logger.info('PODS:SHELL', `Opening shell into pod ${cleanPod} -n ${cleanNs}`);
   runInteractiveTerminal(() => {
-    console.log(`\x1b[1;32m=== Connecting interactive shell to pod: ${namespace}/${podName} (Type 'exit' to return to Vigilante) ===\x1b[0m\n`);
-    spawnSync('kubectl', [
-      'exec',
-      '-it',
-      podName,
-      '-n',
-      namespace,
-      '--context',
-      `k3d-${clusterName}`,
-      '--',
-      '/bin/sh',
-      '-c',
-      'command -v bash >/dev/null 2>&1 && exec bash || exec sh'
-    ], { stdio: 'inherit' });
+    console.log(`\x1b[1;32m=== Connecting interactive shell to pod: ${cleanNs}/${cleanPod} (Type 'exit' to return to Vigilante) ===\x1b[0m\n`);
+    const args = ['exec', '-it', cleanPod, '-n', cleanNs, ...getSyncClusterContextArgs(cleanCluster), '--', '/bin/sh', '-c', 'command -v bash >/dev/null 2>&1 && exec bash || exec sh'];
+    spawnSync('kubectl', args, { stdio: 'inherit', env: getKubeExecutionEnv() });
   });
 }

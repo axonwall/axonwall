@@ -18,7 +18,7 @@ export type InterfaceRole = z.infer<typeof InterfaceRoleSchema>;
 export const InterfaceSchema = z.object({
   id: z.string().uuid().optional(),
   name: z.string().min(1).max(32).regex(/^[a-zA-Z0-9_.-]+$/, 'Invalid interface name'), // e.g. "wan1", "wan2", "lan1", "lan2"
-  device: z.string().min(1).max(32).regex(/^[a-zA-Z0-9_.:-]+$/, 'Invalid device identifier'), // e.g. "eth0", "enp1s0", "ens18"
+  device: z.string().min(1).max(15).regex(/^[a-zA-Z0-9_.:-]+$/, 'Invalid device identifier'), // e.g. "eth0", "enp1s0", "ens18"
   role: InterfaceRoleSchema.optional(),
   ipv6Mode: z.enum(['disabled', 'auto', 'static', 'delegated', 'ula-only']).optional(),
   dhcpServer: z.boolean().optional(),
@@ -28,11 +28,15 @@ export const InterfaceSchema = z.object({
   ipv4Address: z.string().refine((val) => val === '' || isValidCIDR(val) || isValidIPv4(val), {
     message: 'Invalid IPv4 address or CIDR',
   }).optional(),
-  ipv4Gateway: z.string().optional(),
+  ipv4Gateway: z.string().refine((val) => val === '' || isValidIPv4(val), {
+    message: 'Invalid IPv4 gateway',
+  }).optional(),
   ipv6Address: z.string().refine((val) => val === '' || isValidCIDR(val) || isValidIPv6(val), {
     message: 'Invalid IPv6 address or CIDR',
   }).optional(),
-  ipv6Gateway: z.string().optional(),
+  ipv6Gateway: z.string().refine((val) => val === '' || isValidIPv6(val), {
+    message: 'Invalid IPv6 gateway',
+  }).optional(),
   mtu: z.number().int().min(576).max(65535).default(1500),
   macAddress: z.string().refine((val) => val === '' || isValidMAC(val), {
     message: 'Invalid MAC address',
@@ -66,7 +70,7 @@ export function isInterfaceAuthoritativeDhcp(
 export const AliasTypeSchema = z.enum(['host', 'network', 'port', 'mac', 'urltable', 'geoip', 'asn', 'fqdn']);
 
 export function isValidFirewallEndpoint(val: string): boolean {
-  if (!val || /[;#\r\n"'{}]/.test(val)) return false;
+  if (!val || /[;#\r\n"'{}]|[\s]/.test(val)) return false;
   if (val === 'any' || val === 'wan_ip' || val === 'lan_net' || val === 'self') return true;
   if (isValidIPv4(val) || isValidIPv6(val) || isValidCIDR(val)) return true;
   if (/^\$[a-zA-Z0-9_-]+$/.test(val)) return true;
@@ -74,8 +78,10 @@ export function isValidFirewallEndpoint(val: string): boolean {
 }
 
 export function isValidPortSpec(val: string): boolean {
-  if (!val || /[;#\r\n"'{}]/.test(val)) return false;
-  return isValidPortRange(val) || /^\$[a-zA-Z0-9_-]+$/.test(val);
+  if (!val || /[;#\r\n\t"'{}]/.test(val)) return false;
+  if (/^\$[a-zA-Z0-9_-]+$/.test(val)) return true;
+  if (/\s/.test(val.replace(/, */g, ','))) return false;
+  return isValidPortRange(val);
 }
 
 export const AliasSchema = z.object({
@@ -158,9 +164,9 @@ export const NatRuleSchema = z.object({
   targetIp: z.string().refine((v) => !v || isValidIPv4(v) || isValidIPv6(v) || isValidCIDR(v) || v === 'wan_ip', {
     message: 'Invalid NAT target IP',
   }).optional(), // translated internal IP or NPTv6 prefix
-  targetPort: z.string().refine((v) => !v || isValidPortSpec(v) || v === 'any', {
+  targetPort: z.string().refine((v) => !v || v === 'any' || (!v.includes(',') && !v.startsWith('$') && isValidPortRange(v)), {
     message: 'Invalid NAT target port',
-  }).optional(), // translated internal port
+  }).optional(), // translated internal port (single port or start-end range)
   natReflection: z.boolean().optional(), // hairpin NAT reflection override
   log: z.boolean().default(false),
   enabled: z.boolean().default(true),
@@ -256,7 +262,13 @@ export function normalizeAntiLockoutInterfaces(a?: { interface?: string; interfa
 export const SystemSettingsSchema = z.object({
   hostname: z.string().default('axonwall'),
   domain: z.string().default('local'),
-  dnsServers: z.array(z.string()).default(['1.1.1.1', '8.8.8.8']),
+  dnsServers: z
+    .array(
+      z.string().refine((val) => isValidIPv4(val) || isValidIPv6(val), {
+        message: 'Invalid DNS server IP',
+      }),
+    )
+    .default(['1.1.1.1', '8.8.8.8']),
   timezone: z.string().default('UTC'),
   flowtableOffload: z.boolean().default(true),
   sshEnabled: z.boolean().optional(),
@@ -326,6 +338,7 @@ export const DhcpConfigSchema = z.object({
   subnets: z.array(DhcpSubnetSchema).default([]),
   dhcp6Enabled: z.boolean().default(false).optional(),
   subnets6: z.array(Dhcp6SubnetSchema).default([]).optional(),
+  logLeases: z.boolean().default(false).optional(),
 });
 export type DhcpConfig = z.infer<typeof DhcpConfigSchema>;
 
@@ -366,6 +379,7 @@ export const DnsConfigSchema = z.object({
   blocklist: DnsBlocklistConfigSchema.optional(),
   autoRegisterVirtHosts: z.boolean().default(true).optional(),
   autoRegisterK3sIngresses: z.boolean().default(true).optional(),
+  logQueries: z.boolean().default(false).optional(),
 });
 export type DnsConfig = z.infer<typeof DnsConfigSchema>;
 
@@ -721,8 +735,8 @@ export type SuricataConfig = z.infer<typeof SuricataConfigSchema>;
 
 export const CaptivePortalZoneSchema = z.object({
   id: z.string().uuid().optional(),
-  name: z.string().min(1),
-  interface: z.string().min(1),
+  name: z.string().min(1).regex(/^[a-zA-Z0-9_-]+$/),
+  interface: z.string().min(1).regex(/^[a-zA-Z0-9_.:-]+$/),
   listenPort: z.number().int().default(8999),
   authServers: z.array(z.string()).default(['ldap_internal']),
   radiusSecret: z.string().optional(),
@@ -804,6 +818,7 @@ export const VrrpInstanceSchema = z.object({
   vrid: z.number().int().min(1).max(255).default(1),
   interface: z.string().min(1).default('eth0'),
   priority: z.number().int().min(1).max(255).default(100),
+  nopreempt: z.boolean().optional(),
   virtualIps: z.array(z.string()).default([]),
   authPassword: z.string().optional(),
 });
@@ -890,6 +905,97 @@ export const HighAvailabilityConfigSchema = z.object({
 });
 export type HighAvailabilityConfig = z.infer<typeof HighAvailabilityConfigSchema>;
 
+export const ObservabilityOffloadSchema = z.object({
+  enabled: z.boolean().default(false),
+  nodeId: z.string().max(128).optional(),
+  hubUrl: z.string().optional(),
+  collectorHost: z.string().optional(),
+  collectorPort: z.number().int().min(1).max(65535).default(2055),
+  ipfixTransport: z.enum(['udp', 'tcp', 'tls']).default('udp'),
+  ingestToken: z.string().optional(),
+  useHaMtls: z.boolean().default(false),
+  tlsCaCert: z.string().optional(),
+  tlsInsecureSkipVerify: z.boolean().default(false),
+  ipfix: z
+    .object({
+      enabled: z.boolean().default(true),
+      version: z.enum(['ipfix', 'netflow9']).default('ipfix'),
+      activeTimeoutSec: z.number().int().min(5).max(300).default(15),
+      samplingRate: z.number().int().min(1).max(65535).default(1),
+      interfaces: z.array(z.string()).default([]),
+      pushMetadata: z.boolean().default(true),
+    })
+    .prefault({}),
+  metrics: z
+    .object({
+      enabled: z.boolean().default(true),
+      remoteWriteUrl: z.string().optional(),
+      intervalSec: z.number().int().min(5).max(300).default(15),
+      exposeScrape: z.boolean().default(false),
+      scrapeBind: z.string().default('127.0.0.1'),
+      scrapePort: z.number().int().min(1).max(65535).default(9100),
+      scrapeToken: z.string().optional(),
+    })
+    .prefault({}),
+  logs: z
+    .object({
+      enabled: z.boolean().default(true),
+      victoriaLogsUrl: z.string().optional(),
+      flushIntervalSec: z.number().int().min(1).max(60).default(5),
+      batchSize: z.number().int().min(10).max(5000).default(256),
+      nflog: z
+        .object({
+          enabled: z.boolean().default(true),
+          group: z.number().int().min(0).max(65535).default(0),
+          rateLimitPerSec: z.number().int().min(0).max(100000).default(50),
+        })
+        .prefault({}),
+      journald: z
+        .object({
+          enabled: z.boolean().default(true),
+          units: z.array(z.string()).default([]),
+        })
+        .prefault({}),
+      suricata: z
+        .object({
+          enabled: z.boolean().default(true),
+        })
+        .prefault({}),
+      crowdsec: z
+        .object({
+          enabled: z.boolean().default(true),
+        })
+        .prefault({}),
+      keaDhcp: z
+        .object({
+          enabled: z.boolean().default(true),
+        })
+        .prefault({}),
+      unboundDns: z
+        .object({
+          enabled: z.boolean().default(false),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
+  buffer: z
+    .object({
+      maxMemoryMB: z.number().int().min(4).max(256).default(24),
+      diskSpoolEnabled: z.boolean().default(false),
+      diskSpoolDir: z.string().default('/var/lib/axonwall/telemetry-spool'),
+      diskSpoolMaxMB: z.number().int().min(16).max(4096).default(256),
+    })
+    .prefault({}),
+  activeMitigation: z
+    .object({
+      acceptRemoteBlocks: z.boolean().default(false),
+      maxTtlSec: z.number().int().min(60).max(86400).default(3600),
+      protectedCidrs: z.array(z.string()).default(['127.0.0.0/8', '10.8.0.0/24']),
+    })
+    .prefault({}),
+});
+export type ObservabilityOffloadConfig = z.infer<typeof ObservabilityOffloadSchema>;
+
 export const ObservabilityConfigSchema = z.object({
   metrics: z.object({
     enabled: z.boolean().default(true),
@@ -918,8 +1024,19 @@ export const ObservabilityConfigSchema = z.object({
     username: z.string().default('admin'),
     password: z.string().optional(),
   }).default({ enabled: false, url: 'http://127.0.0.1:8123', database: 'axonwall', username: 'admin' }),
+  victoriaMetrics: z.object({
+    enabled: z.boolean().default(false),
+    url: z.string().default('http://127.0.0.1:8428'),
+    bearerToken: z.string().optional(),
+  }).optional(),
+  victoriaLogs: z.object({
+    enabled: z.boolean().default(false),
+    url: z.string().default('http://127.0.0.1:9428'),
+    bearerToken: z.string().optional(),
+  }).optional(),
+  offload: ObservabilityOffloadSchema.optional(),
   ebpfApm: z.object({
-    enabled: z.boolean().default(true),
+    enabled: z.boolean().default(false),
     serviceMapEnabled: z.boolean().default(true),
     l7ProtocolDissection: z.boolean().default(true),
     tlsUprobesEnabled: z.boolean().default(false),
@@ -931,7 +1048,7 @@ export const ObservabilityConfigSchema = z.object({
     xdpSynFloodRateLimitPps: z.number().int().min(0).max(10000000).default(0).optional(),
     zfsArcZilTelemetryEnabled: z.boolean().default(true),
   }).default({
-    enabled: true,
+    enabled: false,
     serviceMapEnabled: true,
     l7ProtocolDissection: true,
     tlsUprobesEnabled: false,
@@ -962,6 +1079,14 @@ export const HaProxyHostRuleSchema = z.object({
 });
 export type HaProxyHostRule = z.infer<typeof HaProxyHostRuleSchema>;
 
+export const HaProxyPathRuleSchema = z.object({
+  matchType: z.enum(['beg', 'exact']).default('beg'),
+  path: z.string().min(1),
+  methods: z.array(z.enum(['GET', 'POST', 'HEAD', 'OPTIONS'])).optional(),
+  backend: z.string().min(1),
+});
+export type HaProxyPathRule = z.infer<typeof HaProxyPathRuleSchema>;
+
 export const HaProxyFrontendSchema = z.object({
   name: z.string().min(1),
   bindPort: z.number().int().min(1).max(65535),
@@ -969,6 +1094,10 @@ export const HaProxyFrontendSchema = z.object({
   defaultBackend: z.string().min(1),
   certName: z.string().optional(),
   hostRules: z.array(HaProxyHostRuleSchema).default([]).optional(),
+  strictHost: z.string().optional(),
+  pathRules: z.array(HaProxyPathRuleSchema).optional(),
+  silentDropUnmatched: z.boolean().optional(),
+  sanitizeProxyHeaders: z.boolean().optional(),
 });
 export type HaProxyFrontend = z.infer<typeof HaProxyFrontendSchema>;
 
@@ -984,6 +1113,7 @@ export const HaProxyBackendSchema = z.object({
   name: z.string().min(1),
   mode: z.enum(['http', 'tcp']).default('http'),
   balance: z.enum(['roundrobin', 'leastconn', 'source']).default('roundrobin'),
+  healthCheckPath: z.string().optional(),
   servers: z.array(HaProxyBackendServerSchema).default([]),
 });
 export type HaProxyBackend = z.infer<typeof HaProxyBackendSchema>;
@@ -1012,12 +1142,25 @@ export const FreeRadiusPluginConfigSchema = z.object({
 });
 export type FreeRadiusPluginConfig = z.infer<typeof FreeRadiusPluginConfigSchema>;
 
+export const SnmpV3UserSchema = z.object({
+  username: z.string().min(1).max(64),
+  authProtocol: z.enum(['SHA', 'SHA-256', 'SHA-512']).default('SHA-256'),
+  authPassword: z.string().min(8).max(128),
+  privProtocol: z.enum(['AES', 'AES-256']).default('AES'),
+  privPassword: z.string().min(8).max(128),
+  securityLevel: z.enum(['authPriv', 'authNoPriv']).default('authPriv'),
+});
+export type SnmpV3User = z.infer<typeof SnmpV3UserSchema>;
+
 export const SnmpPluginConfigSchema = z.object({
   enabled: z.boolean().default(false),
-  community: z.string().default('public'),
+  version: z.enum(['v2c', 'v3']).default('v3').optional(),
+  community: z.string().default(''),
   sysLocation: z.string().default('Axonwall Gateway'),
   sysContact: z.string().default('admin@local'),
   listenPort: z.number().int().default(161),
+  bindAddresses: z.array(z.string()).default(['127.0.0.1']).optional(),
+  v3Users: z.array(SnmpV3UserSchema).default([]).optional(),
 });
 export type SnmpPluginConfig = z.infer<typeof SnmpPluginConfigSchema>;
 
@@ -1041,8 +1184,221 @@ export const PluginLdapIntegrationSpecSchema = z.object({
 });
 export type PluginLdapIntegrationSpec = z.infer<typeof PluginLdapIntegrationSpecSchema>;
 
+// Plugin-bundled binaries: a general capability (not emacs-only) for
+// shipping a binary with a plugin instead of installing it system-wide.
+// The daemon downloads each entry into the plugin's own directory
+// (<baseDataDir>/<plugin-id>/), verifies its sha256, and extracts it
+// there; it never installs anything into the system. `binDirs` (below)
+// then puts the extracted tree's bin directories on PATH, for both
+// daemon invocations and interactive shells.
+//
+// `name` is the artifact identifier: for `kind: 'archive'` it is the
+// binary the archive provides (e.g. 'rosenpass'); for
+// `kind: 'binary'` it is the binary the raw file provides (e.g.
+// 'k3s'); for `kind: 'distroPackage'` it is the distro package name
+// (e.g. 'emacs-nox') — the binaries it contributes are found via
+// `binDirs` after extraction, not via `name`.
+// An archive entry extracts exactly one binary by default
+// (`extract: 'binary'`); with `extract: 'tree'` the whole archive is
+// extracted into the plugin dir after stripping `stripComponents`
+// leading path components, and every extracted file is recorded in
+// bundled.json. `oses` gates an entry to the listed host OS families;
+// a gated-out entry is skipped at install and ignored by
+// verification, never an error.
+// The `kind` discriminator is what lets the daemon tell the source
+// kinds apart unambiguously: an archive entry MUST carry `url` and
+// MUST NOT carry distro fields; a raw-binary entry MUST carry `url`
+// and MUST NOT carry distro fields, `format`, or `pathInArchive` (a
+// single file has no container and no member path); a
+// distro-package entry MUST carry `distro`/`package`/`version`/`arch`
+// and MUST NOT carry `url`.
+//
+// sha256 is REQUIRED on every entry (never optional). It must be a
+// 64-char lowercase/uppercase hex digest, except for the temporary
+// `SHA256_TODO_<name>` markers used while a hash is still being
+// resolved from the upstream index — those markers MUST be replaced
+// with the real digest before install, and the daemon MUST fail
+// closed (refuse to download/extract) on any entry whose sha256 is
+// still a SHA256_TODO_* marker or is not 64 hex chars.
+export const PluginBundledBinarySha256Schema = z
+  .string()
+  .regex(
+    /^(?:[0-9a-fA-F]{64}|SHA256_TODO_[A-Za-z0-9_-]+)$/,
+    'sha256 must be a 64-char hex digest, or a temporary SHA256_TODO_<name> marker to be replaced before install',
+  );
+
+const isValidHttpUrl = (val: string): boolean => {
+  if (!val || /\s/.test(val)) return false;
+  try {
+    const parsed = new URL(val);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+};
+
+const PluginBundledBinaryNameSchema = z
+  .string()
+  .min(1)
+  .regex(/^[a-zA-Z0-9._-]+$/, 'binary name must be a plain file name')
+  .refine((v) => v !== '.' && v !== '..', 'binary name must not be "." or ".."');
+
+const PluginBundledOSListSchema = z
+  .array(z.enum(['debian', 'alpine', 'arch']))
+  .refine((arr) => new Set(arr).size === arr.length, 'oses entries must be unique')
+  .optional();
+
+const isValidRelativeArchivePath = (val: string): boolean => {
+  if (!val || val.startsWith('/') || val.includes('\\') || /\s/.test(val)) return false;
+  const segments = val.split('/');
+  return !segments.some((seg) => seg === '' || seg === '..' || seg === '.');
+};
+
+export const PluginBundledArchiveBinarySchema = z
+  .object({
+    kind: z.literal('archive'),
+    name: PluginBundledBinaryNameSchema,
+    url: z
+      .string()
+      .min(1)
+      .refine(isValidHttpUrl, 'archive url must be an http(s) URL'),
+    sha256: PluginBundledBinarySha256Schema,
+    // Archive container: 'tar' (uncompressed tar, e.g. the rosenpass
+    // v0.2.3 release tarball), 'tar.gz'/'tgz', or 'zip'. Defaults to
+    // 'tar' when omitted.
+    format: z.enum(['tar', 'tar.gz', 'tgz', 'zip']).optional(),
+    // Path of the binary inside the archive, relative, no '..'. Defaults
+    // to `name` when omitted. Must be omitted with extract 'tree'
+    // (the strip selects the tree root there).
+    pathInArchive: z
+      .string()
+      .min(1)
+      .refine(isValidRelativeArchivePath, 'pathInArchive must be a clean relative path with no ".."')
+      .optional(),
+    // Extraction mode: 'binary' (default — exactly one member,
+    // pathInArchive, into bin/) or 'tree' (the whole archive into
+    // the plugin dir, preserving member paths after stripping
+    // stripComponents leading components — e.g. the neovim release
+    // tarball wraps everything under 'nvim-linux-x86_64/', so
+    // stripComponents 1 lands bin/nvim, lib/... and share/... at
+    // the plugin root). The whole tree is recorded in bundled.json
+    // and re-verified on use.
+    extract: z.enum(['binary', 'tree']).optional(),
+    // Leading path components stripped from every member during
+    // tree extraction. Only meaningful with extract 'tree'.
+    stripComponents: z.number().int().min(0).max(8).optional(),
+    // Host OS families this entry applies to ('debian', 'alpine',
+    // 'arch'). Omitted means every OS. An entry gated away from
+    // this host is skipped at install and ignored by verification
+    // (e.g. the glibc-linked neovim tarball is debian-only; on
+    // Alpine/Arch vim/neovim keep coming from the system packages).
+    oses: PluginBundledOSListSchema,
+  })
+  .refine((v) => v.extract !== 'tree' || v.pathInArchive === undefined, {
+    message: 'pathInArchive must be omitted with extract "tree" (the strip selects the tree root)',
+  })
+  .refine((v) => v.extract === 'tree' || v.stripComponents === undefined, {
+    message: 'stripComponents is only meaningful with extract "tree"',
+  });
+export type PluginBundledArchiveBinary = z.infer<typeof PluginBundledArchiveBinarySchema>;
+
+// Raw single-file binary: a direct download (no archive container),
+// sha256-verified and placed at <plugindir>/bin/<name> with mode
+// 0755 (e.g. k3s, which upstream ships as a bare static binary).
+// Strict: `format`, `pathInArchive` and every distro field are
+// rejected outright — they are meaningless for a single file — so a
+// manifest that confuses this kind with 'archive' or
+// 'distroPackage' fails validation instead of silently dropping
+// fields (zod objects strip unknown keys by default; the older
+// archive/distroPackage schemas rely on the daemon's validation for
+// that check).
+export const PluginBundledRawBinarySchema = z
+  .object({
+    kind: z.literal('binary'),
+    name: PluginBundledBinaryNameSchema,
+    url: z
+      .string()
+      .min(1)
+      .refine(isValidHttpUrl, 'binary url must be an http(s) URL'),
+    sha256: PluginBundledBinarySha256Schema,
+    oses: PluginBundledOSListSchema,
+  })
+  .strict();
+export type PluginBundledRawBinary = z.infer<typeof PluginBundledRawBinarySchema>;
+
+export const PluginBundledDistroPackageBinarySchema = z.object({
+  kind: z.literal('distroPackage'),
+  name: PluginBundledBinaryNameSchema,
+  sha256: PluginBundledBinarySha256Schema,
+  distro: z.literal('debian'),
+  // Distro package name, e.g. 'emacs-nox'. The .deb/.apk filename is
+  // derived from package + version + arch by the daemon (Debian
+  // filenames drop the epoch, e.g. version '1:30.1+1-6' becomes
+  // 'emacs-nox_30.1+1-6_amd64.deb' under pool/main/e/emacs/).
+  package: z.string().regex(/^[a-z0-9][a-z0-9+.-]*$/, 'Invalid Debian package name'),
+  // Debian *source* package name, e.g. 'gcc-14' for the binary
+  // package libgccjit0, or 'emacs' for emacs-nox /
+  // emacs-bin-common / emacs-common. The pool path is derived from
+  // the source, not the binary package name; when omitted it
+  // defaults to `package`. Required whenever the binary package is
+  // built from a differently-named source (libgccjit0 ← gcc-14,
+  // libisl23 ← isl, libmpc3 ← mpclib3, libmpfr6 ← mpfr4,
+  // libasound2t64 / libasound2-data ← alsa-lib, liblcms2-2 ←
+  // lcms2) — without it the daemon builds the wrong pool URL and
+  // the download 404s.
+  source: z.string().regex(/^[a-z0-9][a-z0-9+.-]*$/, 'Invalid Debian source package name').optional(),
+  // Full version including epoch where the distro uses one, e.g.
+  // '1:30.1+1-6' for Debian trixie emacs-nox.
+  version: z.string().regex(/^(?:\d+:)?[0-9][a-zA-Z0-9.+~:-]*$/, 'Invalid Debian version'),
+  // Target architecture, e.g. 'amd64' — or 'all' for
+  // architecture-independent packages such as emacs-common.
+  arch: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'Invalid Debian architecture'),
+  oses: PluginBundledOSListSchema,
+});
+export type PluginBundledDistroPackageBinary = z.infer<typeof PluginBundledDistroPackageBinarySchema>;
+
+export const PluginBundledBinarySchema = z.discriminatedUnion('kind', [
+  PluginBundledArchiveBinarySchema,
+  PluginBundledRawBinarySchema,
+  PluginBundledDistroPackageBinarySchema,
+]);
+export type PluginBundledBinary = z.infer<typeof PluginBundledBinarySchema>;
+
+// Directories the plugin owns that go on PATH, relative to the
+// per-plugin directory (e.g. 'usr/bin' for a tree extracted from
+// .debs with dpkg-deb -x, or 'bin' for an archive extracted at the
+// plugin root). Guard rules, enforced here: relative only — no
+// absolute paths, no '..' segments (no escaping the plugin dir), no
+// empty segments, no backslashes, no empty string.
+export const PluginBinDirSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (v) =>
+      !v.startsWith('/') &&
+      !v.includes('\\') &&
+      !v.split('/').some((seg) => seg === '' || seg === '..'),
+    'binDirs entries must be relative paths with no ".." and no absolute paths',
+  );
+export type PluginBinDir = z.infer<typeof PluginBinDirSchema>;
+
+// Extra environment variables the plugin's processes (and interactive
+// shells) get, on top of PATH. Keys MUST be valid env-var names
+// ([A-Za-z_][A-Za-z0-9_]*), enforced below. Values may reference the
+// plugin's own directory via the ${PLUGIN_DIR} placeholder, which the
+// daemon/shell integration expands to the per-plugin directory
+// (e.g. EMACSDATA='${PLUGIN_DIR}/usr/share/emacs/30.1' points at the
+// bundled Emacs data tree). Values are otherwise taken literally.
+export const PluginEnvSchema = z
+  .record(z.string(), z.string())
+  .refine(
+    (env) => Object.keys(env).every((k) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)),
+    'env keys must be valid environment variable names ([A-Za-z_][A-Za-z0-9_]*)',
+  );
+export type PluginEnv = z.infer<typeof PluginEnvSchema>;
+
 export const PluginManifestSchema = z.object({
-  id: z.string().min(1),
+  id: z.string().regex(/^[a-z0-9-]+$/, 'plugin id must match ^[a-z0-9-]+$'),
   name: z.string().min(1),
   version: z.string().min(1),
   category: PluginCategorySchema.default('extension').optional(),
@@ -1066,8 +1422,25 @@ export const PluginManifestSchema = z.object({
   packages: z.object({
     debian: z.array(z.string()).default([]),
     alpine: z.array(z.string()).default([]),
+    arch: z.array(z.string()).default([]),
   }).optional(),
   cliBinaries: z.array(z.string()).optional(),
+  // Bundled binaries shipped with the plugin (downloaded + verified +
+  // extracted into the plugin's own directory, never installed into
+  // the system). Additive alongside cliBinaries/RequiredBinaries,
+  // which keep working as-is.
+  binaries: z
+    .array(PluginBundledBinarySchema)
+    .refine(
+      (arr) => new Set(arr.map((b) => b.name)).size === arr.length,
+      'binaries entries must have unique names',
+    )
+    .optional(),
+  // Plugin-owned directories (relative to the per-plugin directory)
+  // added to PATH for daemon invocations and interactive shells.
+  binDirs: z.array(PluginBinDirSchema).optional(),
+  // Extra per-plugin environment variables (see PluginEnvSchema).
+  env: PluginEnvSchema.optional(),
 });
 export type PluginManifest = z.infer<typeof PluginManifestSchema>;
 
@@ -1142,8 +1515,16 @@ export const AiConfigSchema = z.object({
 });
 export type AiConfig = z.infer<typeof AiConfigSchema>;
 
+export const SATELLITE_SKU_PROFILES = [
+  'sku-vm-virtio',
+  'sku-x86-intel-n100-i226',
+  'sku-x86-enterprise-10g-25g',
+  'sku-arm64-router',
+  'generic-edge',
+] as const;
+
 export const SatelliteNodeSchema = z.object({
-  id: z.string(),
+  id: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/, 'Invalid satellite node ID'),
   name: z.string(),
   role: z.enum(['satellite', 'edge-ngfw']).default('satellite').optional(),
   edgePlacement: z.enum(['hosted', 'dedicated']).default('hosted').optional(),
@@ -1173,13 +1554,7 @@ export const SatelliteNodeSchema = z.object({
     isolateClients: z.boolean().default(false).optional(),
     allowInternet: z.boolean().default(true).optional(),
   })).optional(),
-  skuProfile: z.enum([
-    'sku-vm-virtio',
-    'sku-x86-intel-n100-i226',
-    'sku-x86-enterprise-10g-25g',
-    'sku-arm64-router',
-    'generic-edge',
-  ]).default('sku-vm-virtio').optional(),
+  skuProfile: z.enum(SATELLITE_SKU_PROFILES).default('sku-vm-virtio').optional(),
   fastpathOffload: z.boolean().default(true).optional(),
   wanInterface: z.string().default('eth0').optional(),
   lanInterface: z.string().default('eth1').optional(),
@@ -1225,7 +1600,7 @@ export const SatelliteNodeSchema = z.object({
     txBytesTotal: z.number().int().default(0),
     pid1Mode: z.boolean().optional(),
     kernelVersion: z.string().optional(),
-    skuProfile: z.string().optional(),
+    skuProfile: z.enum(SATELLITE_SKU_PROFILES).optional(),
   }).optional(),
   activePolicyVersion: z.number().int().default(1),
 });
@@ -1263,9 +1638,64 @@ export const ZeroTrustConfigSchema = z.object({
 });
 export type ZeroTrustConfig = z.infer<typeof ZeroTrustConfigSchema>;
 
+export const WELL_KNOWN_KNOCK_SEQUENCE: readonly number[] = [41821, 52913, 38477];
+
+// R5-D-M1: the sequence above is the publicly-known default that used to be
+// substituted silently at every layer. It must never be generated or used as
+// a fallback again — it is only kept so the compiler/UI can warn when a
+// stored sequence still equals it.
+export function isWellKnownKnockSequence(sequence: readonly number[] | undefined | null): boolean {
+  if (!sequence || sequence.length !== WELL_KNOWN_KNOCK_SEQUENCE.length) return false;
+  return WELL_KNOWN_KNOCK_SEQUENCE.every((p, i) => sequence[i] === p);
+}
+
+// R5-D-M1: per-box random knock sequence (3 distinct ports, 1024–65535).
+// Uses globalThis.crypto so it works in Node and in the browser console.
+export function generateRandomKnockSequence(count = 3): number[] {
+  const ports = new Set<number>();
+  const randomPort = (): number => {
+    const buf = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(buf);
+    return 1024 + (Number(buf[0]) % (65535 - 1024 + 1));
+  };
+  while (ports.size < count) ports.add(randomPort());
+  return [...ports];
+}
+
+export const HeadscalePortKnockSchema = z.object({
+  enabled: z.boolean().default(false),
+  protocol: z.enum(['tcp', 'udp']).default('udp'),
+  // R5-D-M1: no default sequence. Absent means "no sequence configured":
+  // the compiler disables knocking with a warning instead of substituting
+  // the publicly-known constant, and the console generates a random
+  // sequence at first enable.
+  sequence: z.array(z.number().int().min(1024).max(65535)).min(2).max(5).optional(),
+  stepTimeoutSec: z.number().int().min(3).max(60).default(15),
+  openDurationSec: z.number().int().min(60).max(86400).default(900),
+});
+export type HeadscalePortKnock = z.infer<typeof HeadscalePortKnockSchema>;
+
+export const HeadscaleWanInviteSchema = z.object({
+  enabled: z.boolean().default(false),
+  hostname: z.string().max(253).default(''),
+  bindPort: z.number().int().min(1).max(65535).default(8443),
+  certName: z.string().max(128).default('hub'),
+  autoWindow: z.boolean().default(true),
+  requirePin: z.boolean().default(false),
+  allowedCidrs: z.array(z.string()).default([]),
+  exposeHeadscaleControl: z.boolean().default(false),
+  portKnocking: HeadscalePortKnockSchema.optional(),
+});
+export type HeadscaleWanInvite = z.infer<typeof HeadscaleWanInviteSchema>;
+
 export const HeadscaleConfigSchema = z.object({
   enabled: z.boolean().default(false),
   magicDnsDomain: z.string().default('tailnet.axonwall.local'),
+  serverUrl: z.string().optional(),
+  portalUrl: z.string().optional(),
+  allowSelfRegistration: z.boolean().optional(),
+  defaultKeyExpiryHours: z.number().int().min(1).max(720).optional(),
+  wanInvite: HeadscaleWanInviteSchema.optional(),
 });
 export type HeadscaleConfig = z.infer<typeof HeadscaleConfigSchema>;
 
@@ -1277,7 +1707,7 @@ export const GeoIpConfigSchema = z.object({
   mode: GeoIpModeSchema.default('block'),
   direction: GeoIpDirectionSchema.default('in'),
   countries: z.array(z.string().length(2)).default([]),
-  excludedSubnets: z.array(z.string()).default(['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']),
+  excludedSubnets: z.array(z.string()).default(['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '127.0.0.0/8']),
   log: z.boolean().default(true),
   description: z.string().max(255).default(''),
 });
@@ -1287,7 +1717,7 @@ export const SsoProviderSchema = z.enum(['oidc', 'entra', 'okta', 'google']);
 
 export const SsoRoleMappingSchema = z.object({
   idpGroup: z.string().min(1),
-  role: z.enum(['admin', 'operator', 'readonly']),
+  role: z.enum(['admin', 'operator', 'readonly', 'vpn_user']),
 });
 export type SsoRoleMapping = z.infer<typeof SsoRoleMappingSchema>;
 
@@ -1422,17 +1852,22 @@ export const SmbShareSchema = z.object({
 });
 export type SmbShare = z.infer<typeof SmbShareSchema>;
 
-export const NfsExportSchema = z.object({
-  id: z.string().optional(),
-  path: z.string().min(1),
-  allowedNetworks: z.array(z.string()).default(['192.168.1.0/24']),
-  readOnly: z.boolean().default(false),
-  mapRootUser: z.enum(['root', 'nobody']).default('root'),
-  secFlavor: z.enum(['sys', 'krb5', 'krb5i', 'krb5p']).default('sys').optional(),
-  async: z.boolean().default(false),
-  enabled: z.boolean().default(true),
-  description: z.string().max(255).default(''),
-});
+export const NfsExportSchema = z
+  .object({
+    id: z.string().optional(),
+    path: z.string().min(1),
+    allowedNetworks: z.array(z.string().min(1)).default(['192.168.1.0/24']),
+    readOnly: z.boolean().default(false),
+    mapRootUser: z.enum(['root', 'nobody']).default('nobody'),
+    secFlavor: z.enum(['sys', 'krb5', 'krb5i', 'krb5p']).default('sys').optional(),
+    async: z.boolean().default(false),
+    enabled: z.boolean().default(true),
+    description: z.string().max(255).default(''),
+  })
+  .refine((exp) => !exp.enabled || exp.allowedNetworks.length > 0, {
+    message: 'Enabled NFS export must specify at least one allowed network CIDR',
+    path: ['allowedNetworks'],
+  });
 export type NfsExport = z.infer<typeof NfsExportSchema>;
 
 export const CloudSyncTaskSchema = z.object({
@@ -1463,7 +1898,16 @@ export type SmartSchedule = z.infer<typeof SmartScheduleSchema>;
 
 export const IscsiLunSchema = z.object({
   lunId: z.number().int().min(0).default(0),
-  zvolPath: z.string().min(1),
+  zvolPath: z
+    .string()
+    .min(1)
+    .regex(
+      /^\/dev\/zvol\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/,
+      'iSCSI LUN zvolPath must reside under /dev/zvol/<pool>/...',
+    )
+    .refine((v) => !v.includes('..'), {
+      message: 'iSCSI LUN zvolPath must not contain path traversal (..)',
+    }),
   blockSize: z.enum(['512', '4096']).default('4096'),
   readOnly: z.boolean().default(false),
 });
@@ -1566,6 +2010,57 @@ export const BpfTokenPresetSchema = z.enum([
 ]);
 export type BpfTokenPreset = z.infer<typeof BpfTokenPresetSchema>;
 
+function validateBpfTokenDelegationFields(
+  val: {
+    enabled?: boolean;
+    preset: BpfTokenPreset;
+    delegateCmds?: string;
+    delegateProgs?: string;
+    delegateMaps?: string;
+    delegateAttachs?: string;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  if (val.enabled === false || val.preset === 'disabled') return;
+  if (val.preset === 'custom') {
+    for (const field of ['delegateCmds', 'delegateProgs', 'delegateMaps', 'delegateAttachs'] as const) {
+      const tokens = (val[field] ?? '')
+        .split(':')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (tokens.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message: `Custom BPF_TOKEN preset requires explicit non-empty ${field}`,
+        });
+      }
+    }
+  }
+  if (val.delegateProgs) {
+    const progs = val.delegateProgs.split(':').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    for (const p of progs) {
+      if ((FORBIDDEN_RING0_BPF_PROGS as readonly string[]).includes(p) || p === 'any') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['delegateProgs'],
+          message: `BPF_TOKEN delegation rejects Ring-0 program type '${p}' (prevents bpf_probe_read_kernel() arbitrary host memory access)`,
+        });
+      }
+    }
+  }
+  for (const field of ['delegateCmds', 'delegateMaps', 'delegateAttachs'] as const) {
+    const v = val[field];
+    if (v && v.split(':').some((tok) => tok.trim().toLowerCase() === 'any')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [field],
+        message: `${field} cannot use wildcard 'any'; specify explicit least-privilege bitmasks`,
+      });
+    }
+  }
+}
+
 export const BpfTokenDelegationSpecSchema = z
   .object({
     enabled: z.boolean().default(false),
@@ -1576,44 +2071,22 @@ export const BpfTokenDelegationSpecSchema = z
     delegateAttachs: z.string().regex(/^[a-z0-9_:]*$/).optional(),
     auditViaBpfLsm: z.boolean().default(true),
   })
-  .superRefine((val, ctx) => {
-    if (!val.enabled || val.preset === 'disabled') return;
-    if (val.delegateProgs) {
-      const progs = val.delegateProgs.split(':').map((s) => s.trim().toLowerCase()).filter(Boolean);
-      for (const p of progs) {
-        if ((FORBIDDEN_RING0_BPF_PROGS as readonly string[]).includes(p) || p === 'any') {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ['delegateProgs'],
-            message: `BPF_TOKEN delegation rejects Ring-0 program type '${p}' (prevents bpf_probe_read_kernel() arbitrary host memory access)`,
-          });
-        }
-      }
-    }
-    for (const field of ['delegateCmds', 'delegateMaps', 'delegateAttachs'] as const) {
-      const v = val[field];
-      if (v && v.split(':').some((tok) => tok.trim().toLowerCase() === 'any')) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: [field],
-          message: `${field} cannot use wildcard 'any'; specify explicit least-privilege bitmasks`,
-        });
-      }
-    }
-  });
+  .superRefine(validateBpfTokenDelegationFields);
 export type BpfTokenDelegationSpec = z.infer<typeof BpfTokenDelegationSpecSchema>;
 
-export const K3sBpfTokenProfileSchema = z.object({
-  id: z.string().min(2).max(63).regex(/^[a-z0-9][a-z0-9._-]*$/),
-  preset: BpfTokenPresetSchema.default('network-dataplane'),
-  enabled: z.boolean().default(true),
-  delegateCmds: z.string().regex(/^[a-z0-9_:]*$/).optional(),
-  delegateProgs: z.string().regex(/^[a-z0-9_:]*$/).optional(),
-  delegateMaps: z.string().regex(/^[a-z0-9_:]*$/).optional(),
-  delegateAttachs: z.string().regex(/^[a-z0-9_:]*$/).optional(),
-  auditViaBpfLsm: z.boolean().default(true),
-  description: z.string().max(255).optional(),
-});
+export const K3sBpfTokenProfileSchema = z
+  .object({
+    id: z.string().min(2).max(63).regex(/^[a-z0-9][a-z0-9._-]*$/),
+    preset: BpfTokenPresetSchema.default('network-dataplane'),
+    enabled: z.boolean().default(true),
+    delegateCmds: z.string().regex(/^[a-z0-9_:]*$/).optional(),
+    delegateProgs: z.string().regex(/^[a-z0-9_:]*$/).optional(),
+    delegateMaps: z.string().regex(/^[a-z0-9_:]*$/).optional(),
+    delegateAttachs: z.string().regex(/^[a-z0-9_:]*$/).optional(),
+    auditViaBpfLsm: z.boolean().default(true),
+    description: z.string().max(255).optional(),
+  })
+  .superRefine(validateBpfTokenDelegationFields);
 export type K3sBpfTokenProfile = z.infer<typeof K3sBpfTokenProfileSchema>;
 
 export const K3sServiceLbPoolSchema = z.object({
@@ -1713,7 +2186,7 @@ export const VowConfigSchema = z.object({
   localTlsMkcert: z.boolean().default(true),
   syncUnboundDns: z.boolean().default(true),
   authzEnabled: z.boolean().default(true),
-  defaultRole: z.enum(['owner', 'admin', 'operator', 'viewer', 'webhook']).default('admin'),
+  defaultRole: z.enum(['owner', 'admin', 'operator', 'viewer', 'webhook']).default('viewer'),
   ldapAuth: VowLdapAuthSchema.default({
     enabled: true,
     autoBindLocalLdap: true,
@@ -1748,7 +2221,16 @@ export const VmDiskSchema = z.object({
   id: z.string().optional(),
   name: z.string().default('disk0'),
   pool: z.string().default('tank'),
-  zvol: z.string().optional(),
+  zvol: z
+    .string()
+    .regex(
+      /^\/dev\/zvol\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/,
+      'VM disk zvol must reside under /dev/zvol/<pool>/...',
+    )
+    .refine((v) => !v.includes('..'), {
+      message: 'VM disk zvol must not contain path traversal (..)',
+    })
+    .optional(),
   sizeGb: z.number().int().min(1).default(32),
   bus: VmDiskBusSchema.default('virtio'),
   cache: VmDiskCacheSchema.default('none'),
@@ -1768,7 +2250,10 @@ export const VirtioFsShareSchema = z.object({
   tag: z.string().min(1).max(36).regex(/^[a-zA-Z0-9_-]+$/, 'Invalid VirtioFS mount tag'),
   hostPath: z
     .string()
-    .regex(/^\/(?:mnt|tank|rpool|var\/lib\/axonwall)\/[a-zA-Z0-9._/-]+$/, 'VirtioFS hostPath must reside under /mnt, /tank, /rpool, or /var/lib/axonwall'),
+    .regex(/^\/mnt\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/, 'VirtioFS hostPath must reside strictly under /mnt/<pool>/...')
+    .refine((v) => !v.includes('..'), {
+      message: 'VirtioFS hostPath must not contain path traversal (..)',
+    }),
   cacheMode: z.enum(['auto', 'always', 'none']).default('auto'),
   readOnly: z.boolean().default(false),
 });
@@ -1846,13 +2331,57 @@ export const VirtualMachineSchema = z.object({
   disks: z.array(VmDiskSchema).default([]),
   virtioFsShares: z.array(VirtioFsShareSchema).default([]).optional(),
   diskless: z.boolean().default(false).optional(),
-  kernelPath: z.string().optional(),
-  initrdPath: z.string().optional(),
+  kernelPath: z
+    .string()
+    .regex(
+      /^\/(?:var\/lib\/axonwall\/kernels|boot)\/[a-zA-Z0-9._/-]+$/,
+      'VM kernelPath must reside under /var/lib/axonwall/kernels/ or /boot/',
+    )
+    .refine((v) => !v.includes('..'), {
+      message: 'VM kernelPath must not contain path traversal (..)',
+    })
+    .optional(),
+  initrdPath: z
+    .string()
+    .regex(
+      /^\/(?:var\/lib\/axonwall\/kernels|boot)\/[a-zA-Z0-9._/-]+$/,
+      'VM initrdPath must reside under /var/lib/axonwall/kernels/ or /boot/',
+    )
+    .refine((v) => !v.includes('..'), {
+      message: 'VM initrdPath must not contain path traversal (..)',
+    })
+    .optional(),
   kernelArgs: z.string().optional(),
-  fwCfg: z.array(z.object({ name: z.string(), file: z.string() })).optional(),
+  fwCfg: z
+    .array(
+      z.object({
+        name: z
+          .string()
+          .min(1)
+          .regex(/^[a-zA-Z0-9_./-]+$/, 'Invalid fwCfg name')
+          .refine((v) => !v.includes('..'), { message: 'fwCfg name must not contain ..' }),
+        file: z
+          .string()
+          .regex(
+            /^\/(?:var\/lib\/axonwall\/fwcfg|run\/axonwall\/fwcfg)\/[a-zA-Z0-9._/-]+$/,
+            'VM fwCfg file must reside under /var/lib/axonwall/fwcfg/ or /run/axonwall/fwcfg/',
+          )
+          .refine((v) => !v.includes('..'), { message: 'VM fwCfg file must not contain ..' }),
+      }),
+    )
+    .optional(),
   watchdog: z.enum(['none', 'i6300esb', 'ib700']).default('none').optional(),
   nics: z.array(VmNicSchema).default([]),
-  iso: z.string().optional(),
+  iso: z
+    .string()
+    .regex(
+      /^\/(?:var\/lib\/axonwall\/isos|mnt)\/[a-zA-Z0-9._/-]+$/,
+      'VM iso path must reside under /var/lib/axonwall/isos/ or /mnt/',
+    )
+    .refine((v) => !v.includes('..'), {
+      message: 'VM iso path must not contain path traversal (..)',
+    })
+    .optional(),
   cloudInit: CloudInitConfigSchema.optional(),
   pciPassthrough: z.array(z.string()).default([]),
   usbPassthrough: z.array(z.string()).default([]),
@@ -1919,8 +2448,8 @@ export type IsoImage = z.infer<typeof IsoImageSchema>;
 export const PciPassthroughDeviceSchema = z.object({
   id: z.string().optional(),
   bdf: z.string().regex(/^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$/),
-  vendorId: z.string().optional(),
-  deviceId: z.string().optional(),
+  vendorId: z.string().regex(/^[0-9a-fA-F]{4}$/).optional(),
+  deviceId: z.string().regex(/^[0-9a-fA-F]{4}$/).optional(),
   deviceClass: z.string().optional(),
   iommuGroup: z.number().int().min(0).default(0),
   driver: z.enum(['vfio-pci', 'host', 'other']).default('vfio-pci'),
@@ -2014,7 +2543,7 @@ export const VigilanteModuleConfigSchema = z.object({
   namespace: z.string().default('vigilante-soc'),
   storageClass: z.enum(['axonwall-replicated-ha', 'axonwall-zfs-local', 'default']).default('axonwall-zfs-local'),
   storageSizeGb: z.number().int().min(1).default(10),
-  ingressHostname: z.string().optional(),
+  ingressHostname: z.string().regex(/^[a-zA-Z0-9.-]+$/).optional(),
   customValuesYaml: z.string().default(''),
 });
 export type VigilanteModuleConfig = z.infer<typeof VigilanteModuleConfigSchema>;
@@ -2030,7 +2559,7 @@ export const VigilanteSoarPolicySchema = z.object({
 export type VigilanteSoarPolicy = z.infer<typeof VigilanteSoarPolicySchema>;
 
 export const McpServerConfigSchema = z.object({
-  enabled: z.boolean().default(true),
+  enabled: z.boolean().default(false),
   disabledReason: z.string().optional(),
 });
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
@@ -2069,19 +2598,75 @@ export const HostMalwareDefenseConfigSchema = z.object({
     z.string().regex(/^\/[a-zA-Z0-9._/-]+$/, 'Trusted BPF loader path must be a safe absolute path'),
   ).default([
     '/usr/sbin/bpftool',
+    '/usr/bin/bpftool',
     '/usr/local/bin/axonwalld',
+    '/usr/bin/axonwalld',
   ]),
   blockAfAlgAeadCopyfail: z.boolean().default(true),
   trustedAfAlgPaths: z.array(
     z.string().regex(/^\/[a-zA-Z0-9._/-]+$/, 'Trusted AF_ALG path must be a safe absolute path'),
   ).default([
     '/usr/sbin/cryptsetup',
+    '/usr/bin/cryptsetup',
   ]),
   progIdrKcoreDiffEnabled: z.boolean().default(true),
   pmuLbrBranchTracingEnabled: z.boolean().default(true),
   autoQuarantineOnCritical: z.boolean().default(true),
 });
 export type HostMalwareDefenseConfig = z.infer<typeof HostMalwareDefenseConfigSchema>;
+
+// =============================================================================
+// Axonwall Blackbox: Extreme eBPF Threat-LLM Harvester (Opt-In Dataset Engine)
+// =============================================================================
+
+export const ThreatTeacherLlmConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  endpoint: z.string().default('http://127.0.0.1:4100/v1/chat/completions'),
+  model: z.string().default('qwen2.5-14b-instruct'),
+  apiKey: z.string().optional(),
+  maxCallsPerHour: z.number().int().min(1).max(10000).default(30),
+});
+export type ThreatTeacherLlmConfig = z.infer<typeof ThreatTeacherLlmConfigSchema>;
+
+export const ThreatFleetShipperConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  endpoint: z.string().default(''),
+  region: z.string().default('us-east-1'),
+  bucket: z.string().default('axonwall-threat-corpus'),
+  prefix: z.string().default('nodes/'),
+  accessKey: z.string().optional(),
+  secretKey: z.string().optional(),
+  usePathStyle: z.boolean().default(true),
+  lastShippedAt: z.string().optional(),
+  lastShippedKey: z.string().optional(),
+  lastError: z.string().optional(),
+});
+export type ThreatFleetShipperConfig = z.infer<typeof ThreatFleetShipperConfigSchema>;
+
+export const ThreatHarvesterConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  captureMode: z.enum(['adaptive', 'firehose', 'honeypot_only']).default('adaptive'),
+  watchedInterfaces: z.array(z.string()).default([]),
+  firehoseInterfaces: z.array(z.string()).default([]),
+  firehoseNamespaces: z.array(z.string()).default([]),
+  canaryPorts: z
+    .array(z.number().int().min(1).max(65535))
+    .default([23, 2323, 3389, 4444, 5900, 6379, 9200, 27017]),
+  maxPayloadBytes: z.number().int().min(256).max(65536).default(4096),
+  correlationWindowSec: z.number().int().min(5).max(300).default(45),
+  benignSampleRate: z.number().min(0).max(1).default(0.005),
+  spoolDir: z.string().default('/var/lib/axonwall/threat-corpus'),
+  maxSpoolGb: z.number().int().min(1).max(10000).default(10),
+  pinGoldEpisodes: z.boolean().default(true),
+  enableTlsUprobes: z.boolean().default(false),
+  autoHoneypotTlsUprobes: z.boolean().default(true),
+  tlsUprobeAllowlist: z.array(z.string()).default([]),
+  anonymizeOnExport: z.boolean().default(true),
+  anonymizationSalt: z.string().optional(),
+  teacherLlm: ThreatTeacherLlmConfigSchema.prefault({}),
+  fleetShipper: ThreatFleetShipperConfigSchema.prefault({}),
+});
+export type ThreatHarvesterConfig = z.infer<typeof ThreatHarvesterConfigSchema>;
 
 export const VigilanteDeceptionConfigSchema = z.object({
   enabled: z.boolean().default(true),
@@ -2122,7 +2707,7 @@ export type VigilanteLdapAuthConfig = z.infer<typeof VigilanteLdapAuthSchema>;
 export const VigilanteConfigSchema = z.object({
   enabled: z.boolean().default(false),
   posture: z.enum(['monitoring', 'hybrid', 'enforcing']).default('hybrid'),
-  domain: z.string().default('vigilante.local'),
+  domain: z.string().regex(/^[a-zA-Z0-9.-]+$/).default('vigilante.local'),
   modules: z.array(VigilanteModuleConfigSchema).default([
     { id: 'vigil-soc', enabled: false, namespace: 'vigilante-soc', storageClass: 'axonwall-zfs-local', storageSizeGb: 20, customValuesYaml: '' },
     { id: 'opensearch', enabled: false, namespace: 'vigilante-soc', storageClass: 'axonwall-zfs-local', storageSizeGb: 50, customValuesYaml: '' },
@@ -2176,7 +2761,7 @@ export const VigilanteConfigSchema = z.object({
 });
 export type VigilanteConfig = z.infer<typeof VigilanteConfigSchema>;
 
-export const ApplianceRoleSchema = z.enum(['admin', 'operator', 'readonly', 'os_only']);
+export const ApplianceRoleSchema = z.enum(['admin', 'operator', 'readonly', 'vpn_user', 'os_only']);
 export type ApplianceRole = z.infer<typeof ApplianceRoleSchema>;
 
 export const LocalUserSchema = z.object({
@@ -2255,6 +2840,7 @@ export const PasswordPolicySchema = z.object({
 export type PasswordPolicy = z.infer<typeof PasswordPolicySchema>;
 
 export const IdentityConfigSchema = z.object({
+  ldapEnabled: z.boolean().optional(),
   baseDn: z.string().optional(), // Derived from system.domain on first bootstrap
   disableRootSshWhenAdminExists: z.boolean().default(true),
   passwordPolicy: PasswordPolicySchema.default({
@@ -2347,7 +2933,7 @@ export const EluvixConfigSchema = z.object({
   deploymentMode: z.enum(['systemd', 'docker', 'k3s-helm']).default('systemd'),
   listenPort: z.number().int().min(1).max(65535).default(3588),
   switchyardPort: z.number().int().min(1).max(65535).default(8080),
-  domain: z.string().default('eluvix.axonwall.local'),
+  domain: z.string().regex(/^[a-zA-Z0-9.-]+$/).default('eluvix.axonwall.local'),
   gitRepoUrl: z.string().default('git@github.com:Eluvixrouter/eluvix.git'),
   samePortTlsAutoUpgrade: z.boolean().default(true),
   syncUnboundDns: z.boolean().default(true),
@@ -2410,6 +2996,657 @@ export const EluvixConfigSchema = z.object({
   }),
 });
 export type EluvixConfig = z.infer<typeof EluvixConfigSchema>;
+
+export const NetBoxLdapAuthSchema = z.object({
+  enabled: z.boolean().default(true),
+  autoBindLocalLdap: z.boolean().default(true),
+  url: z.string().default('ldap://127.0.0.1:389'),
+  baseDn: z.string().optional(),
+  bindDn: z.string().optional(),
+  adminGroups: z.array(z.string()).default(['axonwall-admin', 'netbox-admin']),
+  operatorGroups: z.array(z.string()).default(['axonwall-operator', 'netbox-operator']),
+  readonlyGroups: z.array(z.string()).default(['axonwall-readonly', 'netbox-readonly']),
+});
+export type NetBoxLdapAuth = z.infer<typeof NetBoxLdapAuthSchema>;
+
+export const NetBoxSyncConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  autoSyncOnApply: z.boolean().default(false),
+  syncInterfaces: z.boolean().default(true),
+  syncVlans: z.boolean().default(true),
+  syncVrfs: z.boolean().default(true),
+  syncPrefixes: z.boolean().default(true),
+  syncDhcpLeases: z.boolean().default(true),
+  syncVirtualIps: z.boolean().default(true),
+  syncVirtualMachines: z.boolean().default(true),
+  syncK3sNodes: z.boolean().default(true),
+});
+export type NetBoxSyncConfig = z.infer<typeof NetBoxSyncConfigSchema>;
+
+const isOptionalHttpUrl = (v: string): boolean => {
+  const trimmed = v.trim();
+  if (!trimmed) return true;
+  if (/[\r\n\0\s]/.test(trimmed)) return false;
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+export const NetBoxConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  namespace: z.string().regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/).default('netbox'),
+  domain: z.string().regex(/^[a-zA-Z0-9.-]+$/).default('netbox.axonwall.local'),
+  image: z.string().min(1).regex(/^[^\s\r\n]+$/).default('netboxcommunity/netbox:v4.2'),
+  postgresImage: z.string().min(1).regex(/^[^\s\r\n]+$/).default('postgres:16-alpine'),
+  valkeyImage: z.string().min(1).regex(/^[^\s\r\n]+$/).default('valkey/valkey:8-alpine'),
+  storageClass: z.string().regex(/^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/).default('axonwall-zfs-local'),
+  postgresStorageGb: z.number().int().min(1).max(2000).default(20),
+  mediaStorageGb: z.number().int().min(1).max(2000).default(10),
+  replicas: z.number().int().min(1).max(5).default(1),
+  workerReplicas: z.number().int().min(1).max(5).default(1),
+  servicePort: z.number().int().min(1).max(65535).default(8080),
+  ingressEnabled: z.boolean().default(true),
+  ingressTls: z.boolean().default(true),
+  syncUnboundDns: z.boolean().default(true),
+  superuserUsername: z.string().regex(/^[a-zA-Z0-9._-]+$/).default('admin'),
+  superuserEmail: z.string().email().default('admin@axonwall.local'),
+  superuserPassword: z.string().optional(),
+  apiToken: z.string().optional(),
+  externalUrl: z
+    .string()
+    .refine(isOptionalHttpUrl, { message: 'externalUrl must be an http:// or https:// URL' })
+    .optional(),
+  siteName: z.string().min(1).max(100).default('Axonwall Appliance'),
+  siteSlug: z.string().regex(/^[a-z0-9-]+$/).default('axonwall-appliance'),
+  ldapAuth: NetBoxLdapAuthSchema.prefault({}),
+  sync: NetBoxSyncConfigSchema.prefault({}),
+});
+export type NetBoxConfig = z.infer<typeof NetBoxConfigSchema>;
+
+export const LibreNmsLdapAuthSchema = z.object({
+  enabled: z.boolean().default(true),
+  autoBindLocalLdap: z.boolean().default(true),
+  url: z.string().default('ldap://127.0.0.1:389'),
+  baseDn: z.string().optional(),
+  bindDn: z.string().optional(),
+  adminGroup: z.string().min(1).default('librenms-admin'),
+  operatorGroup: z.string().min(1).default('librenms-operator'),
+  readonlyGroup: z.string().min(1).default('librenms-readonly'),
+  inheritApplianceAdmins: z.boolean().default(true),
+});
+export type LibreNmsLdapAuth = z.infer<typeof LibreNmsLdapAuthSchema>;
+
+export const LibreNmsSnmpDefaultsSchema = z.object({
+  version: z.enum(['v2c', 'v3']).default('v2c'),
+  community: z.string().default('public'),
+  port: z.number().int().min(1).max(65535).default(161),
+  v3AuthLevel: z.enum(['noAuthNoPriv', 'authNoPriv', 'authPriv']).default('authPriv'),
+  v3AuthUser: z.string().optional(),
+  v3AuthAlgo: z.enum(['SHA', 'SHA-256', 'SHA-512', 'MD5']).default('SHA-256'),
+  v3AuthPass: z.string().optional(),
+  v3CryptoAlgo: z.enum(['AES', 'AES-256', 'DES']).default('AES'),
+  v3CryptoPass: z.string().optional(),
+});
+export type LibreNmsSnmpDefaults = z.infer<typeof LibreNmsSnmpDefaultsSchema>;
+
+export const LibreNmsDiscoverySubnetSchema = z.object({
+  cidr: z.string().min(1),
+  label: z.string().default(''),
+  enabled: z.boolean().default(true),
+});
+export type LibreNmsDiscoverySubnet = z.infer<typeof LibreNmsDiscoverySubnetSchema>;
+
+export const LibreNmsSyncConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  autoEnrollAxonwallHosts: z.boolean().default(true),
+  autoEnrollFleetSatellites: z.boolean().default(true),
+  autoEnrollTopologyPeers: z.boolean().default(true),
+  syncToNetBox: z.boolean().default(true),
+  pollIntervalSec: z.number().int().min(10).max(3600).default(300),
+});
+export type LibreNmsSyncConfig = z.infer<typeof LibreNmsSyncConfigSchema>;
+
+export const LibreNmsConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  mode: z.enum(['k3s', 'external']).default('k3s'),
+  namespace: z.string().regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/).default('librenms'),
+  domain: z.string().regex(/^[a-zA-Z0-9.-]+$/).default('librenms.axonwall.local'),
+  image: z.string().min(1).regex(/^[^\s\r\n]+$/).default('librenms/librenms:25.10.0'),
+  dbImage: z.string().min(1).regex(/^[^\s\r\n]+$/).default('mariadb:11.4'),
+  valkeyImage: z.string().min(1).regex(/^[^\s\r\n]+$/).default('valkey/valkey:8-alpine'),
+  servicePort: z.number().int().min(1).max(65535).default(8000),
+  storageClass: z.string().regex(/^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/).default('axonwall-zfs-local'),
+  dataVolumeSizeGb: z.number().int().min(5).max(4096).default(20),
+  dbVolumeSizeGb: z.number().int().min(5).max(4096).default(15),
+  syslogEnabled: z.boolean().default(true),
+  snmpTrapEnabled: z.boolean().default(true),
+  ingressEnabled: z.boolean().default(true),
+  ingressTls: z.boolean().default(true),
+  unboundAutoDns: z.boolean().default(true),
+  adminUsername: z.string().regex(/^[a-zA-Z0-9._-]+$/).default('admin'),
+  adminEmail: z.string().email().default('admin@axonwall.local'),
+  adminPassword: z.string().optional(),
+  externalUrl: z
+    .string()
+    .refine(isOptionalHttpUrl, { message: 'externalUrl must be an http:// or https:// URL' })
+    .optional(),
+  apiToken: z.string().optional(),
+  webhookSecret: z.string().optional(),
+  timezone: z.string().default('UTC'),
+  snmpDefaults: LibreNmsSnmpDefaultsSchema.prefault({}),
+  discoverySubnets: z.array(LibreNmsDiscoverySubnetSchema).default([]),
+  ldapAuth: LibreNmsLdapAuthSchema.prefault({}),
+  sync: LibreNmsSyncConfigSchema.prefault({}),
+});
+export type LibreNmsConfig = z.infer<typeof LibreNmsConfigSchema>;
+
+export const TopologyLayerSchema = z.enum(['physical', 'l2-l3', 'vpn', 'k3s', 'virt']);
+export type TopologyLayer = z.infer<typeof TopologyLayerSchema>;
+
+export const TopologyPortKindSchema = z.enum([
+  'physical-nic',
+  'sfp',
+  'wan-uplink',
+  'switch-port',
+  'vlan-if',
+  'tunnel',
+  'ingress',
+  'service',
+  'storage',
+  'virtual-nic',
+  'generic',
+]);
+export type TopologyPortKind = z.infer<typeof TopologyPortKindSchema>;
+
+export const TopologyPortSpecSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  kind: TopologyPortKindSchema.default('physical-nic'),
+  speedMbps: z.number().int().min(1).optional(),
+  mtu: z.number().int().min(68).max(65535).optional(),
+  vlanIds: z.array(z.number().int().min(1).max(4094)).default([]),
+  subnetCidr: z.string().optional(),
+  planned: z.boolean().default(false),
+});
+export type TopologyPortSpec = z.infer<typeof TopologyPortSpecSchema>;
+
+export const TopologyLldpConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  excludeWan: z.boolean().default(true),
+  interfaces: z
+    .array(z.string().regex(/^[a-zA-Z0-9_.:*-]+$/, 'Invalid LLDP interface pattern'))
+    .default([]),
+  systemDescription: z.string().optional(),
+});
+export type TopologyLldpConfig = z.infer<typeof TopologyLldpConfigSchema>;
+
+export const TopologyPollingConfigSchema = z.object({
+  localIntervalSec: z.number().int().min(2).max(300).default(5),
+  peerIntervalSec: z.number().int().min(5).max(600).default(10),
+  pauseWhenHidden: z.boolean().default(true),
+});
+export type TopologyPollingConfig = z.infer<typeof TopologyPollingConfigSchema>;
+
+export const TopologyPeerRoleSchema = z.enum([
+  'edge-ngfw',
+  'k3s-storage',
+  'vault',
+  'nas',
+  'satellite',
+  'generic',
+]);
+export type TopologyPeerRole = z.infer<typeof TopologyPeerRoleSchema>;
+
+export const TopologyPeerHostSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  role: TopologyPeerRoleSchema.default('generic'),
+  apiUrl: z.string().min(1),
+  apiToken: z.string().optional(),
+  tlsCaCert: z.string().optional(),
+  tlsCertSha256: z.string().optional(),
+  useHaMtls: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  site: z.string().optional(),
+  rack: z.string().optional(),
+});
+export type TopologyPeerHost = z.infer<typeof TopologyPeerHostSchema>;
+
+export const TopologyNodeKindSchema = z.enum([
+  'wan',
+  'switch',
+  'patch-panel',
+  'edge-ngfw',
+  'k3s-node',
+  'vault',
+  'nas',
+  'satellite',
+  'generic-host',
+  'vlan',
+  'bridge-bond',
+  'vip',
+  'vpn-overlay',
+  'haproxy',
+  'k3s-ingress',
+  'k3s-service',
+  'k3s-workload',
+  'k3s-pvc',
+  'k3s-netpol',
+  'k3s-crd',
+  'kvm-vm',
+  'lxc-container',
+]);
+export type TopologyNodeKind = z.infer<typeof TopologyNodeKindSchema>;
+
+export const TopologyCanvasNodeSchema = z.object({
+  id: z.string().min(1),
+  kind: TopologyNodeKindSchema,
+  label: z.string().min(1),
+  position: z.object({ x: z.number(), y: z.number() }).default({ x: 0, y: 0 }),
+  hostRef: z.string().optional(),
+  layer: TopologyLayerSchema.default('physical'),
+  managed: z.boolean().default(false),
+  ports: z.array(TopologyPortSpecSchema).default([]),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+});
+export type TopologyCanvasNode = z.infer<typeof TopologyCanvasNodeSchema>;
+
+export const TopologyCableMediumSchema = z.enum([
+  'rj45-cat6a',
+  'sfp-dac',
+  'fiber-om4',
+  'fiber-os2',
+  'ont-coax',
+  'vlan-trunk',
+  'l3-route',
+  'wireguard',
+  'headscale',
+  'ipsec',
+  'k3s-route',
+  'k3s-storage',
+  'virt-bridge',
+]);
+export type TopologyCableMedium = z.infer<typeof TopologyCableMediumSchema>;
+
+export const TopologyCableEdgeSchema = z.object({
+  id: z.string().min(1),
+  sourceNodeId: z.string().min(1),
+  sourcePortId: z.string().min(1),
+  targetNodeId: z.string().min(1),
+  targetPortId: z.string().min(1),
+  layer: TopologyLayerSchema.default('physical'),
+  medium: TopologyCableMediumSchema.default('rj45-cat6a'),
+  status: z.enum(['planned', 'installed', 'virtual']).default('planned'),
+  speedMbps: z.number().int().min(1).optional(),
+  lengthMeters: z.number().min(0).optional(),
+  color: z.string().optional(),
+  cableLabel: z.string().optional(),
+  vlanIds: z.array(z.number().int().min(1).max(4094)).default([]),
+  mtu: z.number().int().min(68).max(65535).optional(),
+  notes: z.string().optional(),
+});
+export type TopologyCableEdge = z.infer<typeof TopologyCableEdgeSchema>;
+
+export const TopologyScenarioSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().default(''),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  nodes: z.array(TopologyCanvasNodeSchema).default([]),
+  cables: z.array(TopologyCableEdgeSchema).default([]),
+});
+export type TopologyScenario = z.infer<typeof TopologyScenarioSchema>;
+
+export const TopologyLayerDefaultsSchema = z.object({
+  physical: z.boolean().default(true),
+  l2L3: z.boolean().default(true),
+  vpn: z.boolean().default(true),
+  k3s: z.boolean().default(true),
+  virt: z.boolean().default(false),
+});
+export type TopologyLayerDefaults = z.infer<typeof TopologyLayerDefaultsSchema>;
+
+export const TopologyConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  lldp: TopologyLldpConfigSchema.prefault({}),
+  polling: TopologyPollingConfigSchema.prefault({}),
+  peers: z.array(TopologyPeerHostSchema).default([]),
+  nodes: z.array(TopologyCanvasNodeSchema).default([]),
+  cables: z.array(TopologyCableEdgeSchema).default([]),
+  scenarios: z.array(TopologyScenarioSchema).default([]),
+  activeScenarioId: z.string().optional(),
+  layerDefaults: TopologyLayerDefaultsSchema.prefault({}),
+});
+export type TopologyConfig = z.infer<typeof TopologyConfigSchema>;
+
+export const NetFlowListenerProtocolSchema = z.enum(['auto', 'netflow', 'ipfix', 'sflow']);
+export type NetFlowListenerProtocol = z.infer<typeof NetFlowListenerProtocolSchema>;
+
+export const NetFlowTlsConfigSchema = z.object({
+  useHaPki: z.boolean().default(true),
+  requireClientCert: z.boolean().default(true),
+  certPath: z.string().default(''),
+  keyPath: z.string().default(''),
+  caPath: z.string().default(''),
+  serverName: z.string().optional(),
+  insecureSkipVerify: z.boolean().optional(),
+});
+export type NetFlowTlsConfig = z.infer<typeof NetFlowTlsConfigSchema>;
+
+export const NetFlowListenerSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  enabled: z.boolean().default(true),
+  protocol: NetFlowListenerProtocolSchema.default('auto'),
+  transport: z.enum(['udp', 'tcp', 'tls']).default('udp'),
+  bindAddress: z.string().min(1).default('0.0.0.0'),
+  port: z.number().int().min(1).max(65535).default(2055),
+  socketRecvBufferKB: z.number().int().min(64).max(131072).default(8192),
+  workers: z.number().int().min(1).max(32).default(4),
+  // R5-C-H1: explicit allowlist of exporter IPs/CIDRs. Empty means
+  // "allow all for collection" — but collection is not trust: blocking
+  // alert actions (xdp_block / vigilante_soar, incl. remote edge
+  // mitigation) fire ONLY for exporters on an explicit allowlist, so
+  // with an empty allowlist no blocking action can fire. Alert logging
+  // is unaffected.
+  allowedExporters: z.array(z.string()).default([]),
+  dropUnknownTemplates: z.boolean().default(false),
+  tls: NetFlowTlsConfigSchema.optional(),
+});
+export type NetFlowListener = z.infer<typeof NetFlowListenerSchema>;
+
+export const NetFlowExporterVendorSchema = z.enum([
+  'axonwall',
+  'cisco',
+  'juniper',
+  'arista',
+  'mikrotik',
+  'paloalto',
+  'fortinet',
+  'ubiquiti',
+  'linux',
+  'other',
+]);
+export type NetFlowExporterVendor = z.infer<typeof NetFlowExporterVendorSchema>;
+
+export const NetFlowExporterProfileSchema = z.object({
+  id: z.string().min(1),
+  ip: z.string().min(1),
+  name: z.string().min(1),
+  site: z.string().optional(),
+  vendor: NetFlowExporterVendorSchema.default('other'),
+  samplingRateOverride: z.number().int().min(0).max(1000000).default(0),
+  ifIndexAliases: z.record(z.string(), z.string()).default({}),
+  enabled: z.boolean().default(true),
+  expectedFpsMin: z.number().min(0).default(0),
+});
+export type NetFlowExporterProfile = z.infer<typeof NetFlowExporterProfileSchema>;
+
+export const NetFlowMetadataSyncSchema = z.object({
+  enabled: z.boolean().default(false),
+  targetUrl: z.string().optional(),
+  apiToken: z.string().optional(),
+  intervalSec: z.number().int().min(15).max(3600).default(60),
+});
+export type NetFlowMetadataSync = z.infer<typeof NetFlowMetadataSyncSchema>;
+
+export const NetFlowSelfExportTargetSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  enabled: z.boolean().default(true),
+  version: z.enum(['ipfix', 'netflow9']).default('ipfix'),
+  host: z.string().min(1).default('127.0.0.1'),
+  port: z.number().int().min(1).max(65535).default(2055),
+  transport: z.enum(['udp', 'tcp', 'tls']).default('udp'),
+  interfaces: z.array(z.string()).default([]),
+  activeTimeoutSec: z.number().int().min(5).max(3600).default(60),
+  inactiveTimeoutSec: z.number().int().min(5).max(600).default(15),
+  templateRefreshSec: z.number().int().min(30).max(3600).default(300),
+  samplingRate: z.number().int().min(1).max(100000).default(1),
+  observationDomainId: z.number().int().min(1).max(4294967295).default(1),
+  tls: NetFlowTlsConfigSchema.optional(),
+});
+export type NetFlowSelfExportTarget = z.infer<typeof NetFlowSelfExportTargetSchema>;
+
+export const NetFlowReplicatorProtocolSchema = z.enum(['netflow5', 'netflow9', 'ipfix', 'sflow5']);
+
+export const NetFlowReplicatorTargetSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  enabled: z.boolean().default(true),
+  destinationHost: z.string().min(1),
+  destinationPort: z.number().int().min(1).max(65535).default(2055),
+  spoofSourceIp: z.boolean().default(false),
+  filterExporters: z.array(z.string()).default([]),
+  filterProtocols: z.array(NetFlowReplicatorProtocolSchema).default([]),
+  rateLimitPps: z.number().int().min(0).default(0),
+});
+export type NetFlowReplicatorTarget = z.infer<typeof NetFlowReplicatorTargetSchema>;
+
+export const NetFlowStorageClickHouseSchema = z.object({
+  enabled: z.boolean().default(false),
+  url: z.string().default('http://127.0.0.1:8123'),
+  database: z.string().default('axonwall'),
+  table: z.string().default('netflow_flows'),
+  username: z.string().default('admin'),
+  password: z.string().optional(),
+  batchSize: z.number().int().min(100).max(100000).default(5000),
+  ttlDays: z.number().int().min(1).max(3650).default(30),
+});
+
+export const NetFlowStorageConfigSchema = z.object({
+  mode: z.enum(['local', 'clickhouse', 'hybrid']).default('local'),
+  dataDir: z.string().default('/var/lib/axonwall/netflow'),
+  retentionHours: z.number().int().min(1).max(8760).default(168),
+  maxDiskMB: z.number().int().min(64).max(1048576).default(4096),
+  hotRingSize: z.number().int().min(1000).max(500000).default(50000),
+  flushIntervalSec: z.number().int().min(5).max(300).default(15),
+  compression: z.enum(['zstd', 'gzip', 'none']).default('zstd'),
+  rollupIntervals: z.array(z.enum(['1m', '5m', '1h'])).default(['1m', '5m', '1h']),
+  clickhouse: NetFlowStorageClickHouseSchema.prefault({}),
+});
+export type NetFlowStorageConfig = z.infer<typeof NetFlowStorageConfigSchema>;
+
+export const NetFlowEnrichmentConfigSchema = z.object({
+  reverseDns: z.boolean().default(true),
+  dnsCacheTtlSec: z.number().int().min(60).max(86400).default(3600),
+  keaDhcpLeases: z.boolean().default(true),
+  unboundOverrides: z.boolean().default(true),
+  librenmsIfNames: z.boolean().default(true),
+  netboxInventory: z.boolean().default(true),
+  k3sPodServiceTagging: z.boolean().default(true),
+  frrBgpLookup: z.boolean().default(true),
+  natConntrackCorrelation: z.boolean().default(true),
+  geoipAsn: z.boolean().default(true),
+  geoipCityDbPath: z.string().default('/var/lib/axonwall/geoip/GeoLite2-City.mmdb'),
+  geoipAsnDbPath: z.string().default('/var/lib/axonwall/geoip/GeoLite2-ASN.mmdb'),
+  geoipAutoUpdate: z.boolean().default(false),
+  geoipUpdateIntervalHours: z.number().int().min(1).max(720).default(168),
+  geoipCityDownloadUrl: z.string().default(''),
+  geoipAsnDownloadUrl: z.string().default(''),
+  threatIntelMatch: z.boolean().default(true),
+  customPortApps: z.record(z.string(), z.string()).default({}),
+  internalCidrs: z
+    .array(z.string())
+    .default(['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7']),
+});
+export type NetFlowEnrichmentConfig = z.infer<typeof NetFlowEnrichmentConfigSchema>;
+
+export const NetFlowAlertRuleKindSchema = z.enum([
+  'volumetric_bps',
+  'volumetric_pps',
+  'port_scan',
+  'host_sweep',
+  'exfiltration',
+  'c2_beacon',
+  'syn_flood',
+  'threat_ioc',
+  'exporter_silent',
+  'baseline_zscore',
+  'first_seen_pair',
+  'custom_fql',
+]);
+export type NetFlowAlertRuleKind = z.infer<typeof NetFlowAlertRuleKindSchema>;
+
+export const NetFlowReportingConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  intervalHours: z.number().int().min(1).max(720).default(24),
+  format: z.enum(['json', 'csv', 'markdown']).default('markdown'),
+  groupBy: z.enum(['interface', 'exporter', 'vlan', 'subnet']).default('interface'),
+  rangeDays: z.number().int().min(1).max(90).default(7),
+  retentionCount: z.number().int().min(1).max(365).default(30),
+  webhookUrl: z.string().default(''),
+});
+export type NetFlowReportingConfig = z.infer<typeof NetFlowReportingConfigSchema>;
+
+export const NetFlowAlertActionSchema = z.enum([
+  'alert_log',
+  'webhook',
+  'vigilante_soar',
+  'xdp_block',
+]);
+export type NetFlowAlertAction = z.infer<typeof NetFlowAlertActionSchema>;
+
+export const NetFlowAlertRuleSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  enabled: z.boolean().default(true),
+  kind: NetFlowAlertRuleKindSchema.default('volumetric_bps'),
+  severity: z.enum(['info', 'warning', 'high', 'critical']).default('high'),
+  fqlFilter: z.string().optional(),
+  threshold: z.number().min(0).default(0),
+  windowSec: z.number().int().min(10).max(3600).default(60),
+  cooldownSec: z.number().int().min(30).max(86400).default(300),
+  actions: z.array(NetFlowAlertActionSchema).default(['alert_log']),
+  xdpBlockTtlSec: z.number().int().min(60).max(86400).default(900),
+  remoteEdgeMitigation: z.boolean().default(false).optional(),
+  webhookUrl: z.string().optional(),
+});
+export type NetFlowAlertRule = z.infer<typeof NetFlowAlertRuleSchema>;
+
+export const NetFlowSavedViewSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  fql: z.string().default(''),
+  range: z.string().default('1h'),
+  groupBy: z.string().default('protocol'),
+});
+export type NetFlowSavedView = z.infer<typeof NetFlowSavedViewSchema>;
+
+const DEFAULT_NETFLOW_LISTENERS: NetFlowListener[] = [
+  {
+    id: 'default-auto-2055',
+    name: 'Primary Multi-Protocol (v5/v9/IPFIX/sFlow)',
+    enabled: true,
+    protocol: 'auto',
+    transport: 'udp',
+    bindAddress: '0.0.0.0',
+    port: 2055,
+    socketRecvBufferKB: 8192,
+    workers: 4,
+    allowedExporters: [],
+    dropUnknownTemplates: false,
+  },
+];
+
+const DEFAULT_NETFLOW_SELF_TARGETS: NetFlowSelfExportTarget[] = [
+  {
+    id: 'local-loopback-ipfix',
+    name: 'Local Axonwall Collector (Loopback IPFIX)',
+    enabled: true,
+    version: 'ipfix',
+    host: '127.0.0.1',
+    port: 2055,
+    transport: 'udp',
+    interfaces: [],
+    activeTimeoutSec: 60,
+    inactiveTimeoutSec: 15,
+    templateRefreshSec: 300,
+    samplingRate: 1,
+    observationDomainId: 1,
+  },
+];
+
+const DEFAULT_NETFLOW_ALERT_RULES: NetFlowAlertRule[] = [
+  {
+    id: 'builtin-port-scan',
+    name: 'Port Scan (Unique Dst Ports / Source)',
+    enabled: true,
+    kind: 'port_scan',
+    severity: 'high',
+    threshold: 40,
+    windowSec: 60,
+    cooldownSec: 300,
+    actions: ['alert_log'],
+    xdpBlockTtlSec: 900,
+  },
+  {
+    id: 'builtin-volumetric-spike',
+    name: 'Volumetric Spike (>= 500 Mbps per Source)',
+    enabled: true,
+    kind: 'volumetric_bps',
+    severity: 'warning',
+    threshold: 500_000_000,
+    windowSec: 60,
+    cooldownSec: 300,
+    actions: ['alert_log'],
+    xdpBlockTtlSec: 900,
+  },
+  {
+    id: 'builtin-threat-ioc',
+    name: 'Threat Intel / Blocklist IOC Match',
+    enabled: true,
+    kind: 'threat_ioc',
+    severity: 'critical',
+    threshold: 1,
+    windowSec: 60,
+    cooldownSec: 300,
+    actions: ['alert_log'],
+    xdpBlockTtlSec: 900,
+  },
+];
+
+export const NetFlowConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  mode: z.enum(['collector', 'exporter', 'both']).default('both').optional(),
+  nodeId: z.string().max(128).optional(),
+  listeners: z.array(NetFlowListenerSchema).default(DEFAULT_NETFLOW_LISTENERS),
+  exporterProfiles: z.array(NetFlowExporterProfileSchema).default([]),
+  selfExport: z
+    .object({
+      enabled: z.boolean().default(true),
+      targets: z.array(NetFlowSelfExportTargetSchema).default(DEFAULT_NETFLOW_SELF_TARGETS),
+      metadataSync: NetFlowMetadataSyncSchema.optional(),
+    })
+    .default({ enabled: true, targets: DEFAULT_NETFLOW_SELF_TARGETS }),
+  replicator: z
+    .object({
+      enabled: z.boolean().default(false),
+      targets: z.array(NetFlowReplicatorTargetSchema).default([]),
+    })
+    .default({ enabled: false, targets: [] }),
+  storage: NetFlowStorageConfigSchema.prefault({}),
+  enrichment: NetFlowEnrichmentConfigSchema.prefault({}),
+  alerting: z
+    .object({
+      enabled: z.boolean().default(true),
+      rules: z.array(NetFlowAlertRuleSchema).default(DEFAULT_NETFLOW_ALERT_RULES),
+    })
+    .default({ enabled: true, rules: DEFAULT_NETFLOW_ALERT_RULES }),
+  topologyOverlay: z
+    .object({
+      enabled: z.boolean().default(true),
+      windowSec: z.number().int().min(10).max(600).default(60),
+    })
+    .default({ enabled: true, windowSec: 60 }),
+  reporting: NetFlowReportingConfigSchema.prefault({}),
+  savedViews: z.array(NetFlowSavedViewSchema).default([]),
+});
+export type NetFlowConfig = z.infer<typeof NetFlowConfigSchema>;
 
 export const HostedEdgeConfigSchema = z.object({
   enabled: z.boolean().default(false),
@@ -2512,7 +3749,12 @@ export const DesiredStateSchema = z.object({
   hostedEdge: HostedEdgeConfigSchema.optional(),
   vigilante: VigilanteConfigSchema.optional(),
   hostDefense: HostMalwareDefenseConfigSchema.optional(),
+  threatHarvester: ThreatHarvesterConfigSchema.optional(),
   eluvix: EluvixConfigSchema.optional(),
+  netbox: NetBoxConfigSchema.optional(),
+  librenms: LibreNmsConfigSchema.optional(),
+  topology: TopologyConfigSchema.optional(),
+  netflow: NetFlowConfigSchema.optional(),
   mcp: McpServerConfigSchema.optional(),
 });
 export type DesiredState = z.infer<typeof DesiredStateSchema>;

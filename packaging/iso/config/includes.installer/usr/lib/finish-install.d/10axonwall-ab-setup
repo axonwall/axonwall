@@ -39,9 +39,13 @@ ZFS_ARC_MAX_MB=0
 
 cleanup_secrets() {
   shred -u /var/lib/partman/axonwall-luks.pass /var/lib/partman/axonwall-k3s.token 2>/dev/null || rm -f /var/lib/partman/axonwall-luks.pass /var/lib/partman/axonwall-k3s.token 2>/dev/null || true
-  rm -f /tmp/axonwall-luks* /tmp/axonwall-k3s* /target/run/axonwall-luks* /target/tmp/axonwall-luks* 2>/dev/null || true
+  if [ -n "${TEMP_KEY:-}" ] && [ -f "${TEMP_KEY:-}" ]; then
+    shred -u "$TEMP_KEY" 2>/dev/null || rm -f "$TEMP_KEY" 2>/dev/null || true
+  fi
+  rm -f /tmp/axonwall-luks* /tmp/axonwall-k3s* /run/axonwall-luks* /target/run/axonwall-luks* /target/tmp/axonwall-luks* 2>/dev/null || true
   K3S_JOIN_TOKEN=""
-  unset K3S_JOIN_TOKEN
+  LUKS_PASSPHRASE=""
+  unset K3S_JOIN_TOKEN LUKS_PASSPHRASE
 }
 trap cleanup_secrets EXIT INT TERM
 
@@ -52,11 +56,36 @@ fi
 if [ -f /var/lib/partman/axonwall-k3s.token ]; then
   K3S_JOIN_TOKEN="$(cat /var/lib/partman/axonwall-k3s.token 2>/dev/null || true)"
 fi
-if [ -f /target/etc/axonwall/.k3s-edition ]; then
-  INSTALL_EDITION="k3s-storage"
-elif [ -f /target/etc/axonwall/.vault-edition ]; then
-  INSTALL_EDITION="vault"
-fi
+# D-M9 (marker): the canonical edition file is read first, then the
+# legacy markers — same order as axonwall-update. A non-empty value
+# that is not a known edition fails the install loudly. INSTALL_EDITION
+# is final after this block (nothing below reassigns it); the file is
+# written here so every d-i install carries it.
+_target_edition="$(tr -d ' \t\r\n' < /target/etc/axonwall/edition 2>/dev/null || true)"
+case "$_target_edition" in
+  axonwall|minimal|vault|k3s-storage)
+    if [ -z "${INSTALL_EDITION:-}" ] || [ "${INSTALL_EDITION:-axonwall}" = "axonwall" ]; then
+      INSTALL_EDITION="$_target_edition"
+    fi
+    ;;
+  "")
+    if [ -z "${INSTALL_EDITION:-}" ] || [ "${INSTALL_EDITION:-axonwall}" = "axonwall" ]; then
+      if [ -f /target/etc/axonwall/.k3s-edition ]; then
+        INSTALL_EDITION="k3s-storage"
+      elif [ -f /target/etc/axonwall/.vault-edition ]; then
+        INSTALL_EDITION="vault"
+      elif [ -f /target/etc/axonwall/.minimal-edition ]; then
+        INSTALL_EDITION="minimal"
+      fi
+    fi
+    ;;
+  *)
+    echo "[!] ERROR: /target/etc/axonwall/edition contains '${_target_edition}' (expected axonwall, minimal, vault, or k3s-storage); refusing to install with a corrupt edition record." >&2
+    exit 1
+    ;;
+esac
+mkdir -p /target/etc/axonwall
+printf '%s\n' "${INSTALL_EDITION:-axonwall}" > /target/etc/axonwall/edition
 
 if [ "$PARTITION_MODE" = "rolling" ]; then
   INSTALL_MODE="rolling"
@@ -235,14 +264,17 @@ if [ "$LUKS_ENABLED" = "1" ] && [ -b "$DATA_DEV" ] && command -v cryptsetup >/de
     umount /target/var/lib/axonwall 2>/dev/null || true
   fi
 
-  TEMP_KEY="/tmp/axonwall-luks.key"
-  rm -f "$TEMP_KEY"
-  if [ -n "$LUKS_PASSPHRASE" ]; then
-    printf '%s' "$LUKS_PASSPHRASE" > "$TEMP_KEY"
-  else
-    dd if=/dev/urandom of="$TEMP_KEY" bs=32 count=1 2>/dev/null
-  fi
-  chmod 0400 "$TEMP_KEY"
+  mkdir -p /run
+  TEMP_KEY="$(umask 077 && mktemp /run/axonwall-luks.XXXXXX)"
+  (
+    umask 077
+    if [ -n "$LUKS_PASSPHRASE" ]; then
+      printf '%s' "$LUKS_PASSPHRASE" > "$TEMP_KEY"
+    else
+      dd if=/dev/urandom of="$TEMP_KEY" bs=32 count=1 2>/dev/null
+    fi
+    chmod 0400 "$TEMP_KEY"
+  )
 
   if cryptsetup luksFormat --type luks2 --batch-mode --cipher aes-xts-plain64 -s 512 -d "$TEMP_KEY" "$DATA_DEV"; then
     # D2-M3: a failed open after a successful format used to be
@@ -290,15 +322,15 @@ if [ "$LUKS_ENABLED" = "1" ] && [ -b "$DATA_DEV" ] && command -v cryptsetup >/de
       if [ "$LUKS_TPM2" = "1" ] && command -v in-target >/dev/null 2>&1; then
         echo "[+] Enrolling hardware TPM 2.0 PCR policy for automated unlock..."
         mkdir -p /target/run
-        cp "$TEMP_KEY" /target/run/axonwall-luks-enroll.key
-        chmod 0400 /target/run/axonwall-luks-enroll.key
-        if in-target systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=0,2,7 --unlock-key-file=/run/axonwall-luks-enroll.key "$DATA_DEV" 2>/dev/null; then
+        _enroll_key="$(umask 077 && mktemp /target/run/axonwall-luks-enroll.XXXXXX)"
+        ( umask 077 && cp "$TEMP_KEY" "$_enroll_key" && chmod 0400 "$_enroll_key" )
+        if in-target systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=0,2,7 --unlock-key-file="/run/$(basename "$_enroll_key")" "$DATA_DEV" 2>/dev/null; then
           TPM2_SUCCESS=1
           echo "[+] Successfully enrolled TPM 2.0 token."
         else
           echo "[-] Warning: TPM 2.0 enrollment failed. Falling back to passphrase unlock at boot."
         fi
-        rm -f /target/run/axonwall-luks-enroll.key
+        shred -u "$_enroll_key" 2>/dev/null || rm -f "$_enroll_key"
       fi
 
       if [ "$TPM2_SUCCESS" = "1" ]; then
@@ -417,8 +449,168 @@ if [ ! -s /target/etc/axonwall/certs/hub.crt ] || [ ! -s /target/etc/axonwall/ce
   in-target chmod 0644 /etc/axonwall/certs/hub.crt 2>/dev/null || true
 fi
 
+# R5-D-M3: purge outcome is recorded in PURGE_REMAINING (space-separated
+# list of packages still installed afterwards). The function itself always
+# returns 0 so the vault/k3s call sites keep their existing behaviour; the
+# minimal block checks PURGE_REMAINING and aborts the install instead of
+# stamping the box minimal with NGFW packages still on disk.
+PURGE_REMAINING=""
+purge_debian_packages() {
+  _p_root="$1"
+  shift
+  PURGE_REMAINING=""
+  [ -x "${_p_root}/usr/bin/dpkg" ] || return 0
+  _to_purge=""
+  for _p_name in "$@"; do
+    _p_st="$(chroot "$_p_root" /usr/bin/dpkg-query -W -f='${Status}' "$_p_name" 2>/dev/null || true)"
+    case "$_p_st" in
+      *"install ok installed"*) _to_purge="${_to_purge} ${_p_name}" ;;
+    esac
+  done
+  [ -n "$_to_purge" ] || return 0
+  _purge_rc=0
+  if [ -x "${_p_root}/usr/bin/apt-get" ]; then
+    # shellcheck disable=SC2086
+    DEBIAN_FRONTEND=noninteractive chroot "$_p_root" /usr/bin/apt-get purge -y --auto-remove $_to_purge </dev/null >/dev/null 2>&1 || _purge_rc=$?
+    if [ "$_purge_rc" -ne 0 ]; then
+      echo "[-] WARNING: apt-get purge failed (rc=$_purge_rc) for:${_to_purge}; falling back to dpkg --purge"
+      # shellcheck disable=SC2086
+      chroot "$_p_root" /usr/bin/dpkg --purge $_to_purge </dev/null >/dev/null 2>&1 || _purge_rc=$?
+    fi
+  else
+    # shellcheck disable=SC2086
+    chroot "$_p_root" /usr/bin/dpkg --purge $_to_purge </dev/null >/dev/null 2>&1 || _purge_rc=$?
+  fi
+  # Verify: re-check every package the purge was asked to remove.
+  for _p_name in $_to_purge; do
+    _p_st="$(chroot "$_p_root" /usr/bin/dpkg-query -W -f='${Status}' "$_p_name" 2>/dev/null || true)"
+    case "$_p_st" in
+      *"install ok installed"*) PURGE_REMAINING="${PURGE_REMAINING} ${_p_name}" ;;
+    esac
+  done
+  if [ -n "$PURGE_REMAINING" ]; then
+    echo "[-] WARNING: purge failed (rc=$_purge_rc); still installed:${PURGE_REMAINING}"
+  fi
+  return 0
+}
+
+# 2a. Apply Vault Edition target staging & package isolation before Slot B sync
+if [ "${INSTALL_EDITION:-axonwall}" = "vault" ]; then
+  echo "[+] Configuring /target as Axonwall Vault Edition S3 Appliance..."
+  mkdir -p /target/etc/axonwall \
+           /target/etc/axonwall/certs \
+           /target/etc/systemd/network \
+           /target/etc/systemd/system/multi-user.target.wants \
+           /target/usr/local/bin \
+           /target/usr/sbin \
+           /target/usr/lib/sysusers.d \
+           /target/usr/lib/tmpfiles.d \
+           /target/var/lib/axonwall/vault \
+           /target/var/lib/axonwall/etc-axonwall
+  touch /target/etc/axonwall/.vault-edition /target/etc/axonwall/.vault-firstboot
+  rm -f /target/etc/axonwall/.firstboot \
+        /target/etc/axonwall/.k3s-firstboot \
+        /target/etc/axonwall/.k3s-edition \
+        /target/etc/axonwall/.minimal-edition \
+        /target/etc/axonwall/workstation.disabled \
+        /target/var/lib/axonwall/etc-axonwall/workstation.disabled
+
+  if ! in-target getent group axonwall-vault >/dev/null 2>&1; then
+    in-target groupadd --system axonwall-vault 2>/dev/null || true
+  fi
+  if ! in-target getent passwd axonwall-vault >/dev/null 2>&1; then
+    in-target useradd --system --gid axonwall-vault --home-dir /var/lib/axonwall/vault \
+      --no-create-home --shell /usr/sbin/nologin \
+      --comment "Axonwall Vault Service User" axonwall-vault 2>/dev/null || true
+  fi
+
+  if [ -d /target/usr/share/axonwall/vault ]; then
+    VSTAGE="/target/usr/share/axonwall/vault"
+    if [ -f "${VSTAGE}/weed" ]; then
+      cp -f "${VSTAGE}/weed" /target/usr/sbin/weed
+      chmod 0755 /target/usr/sbin/weed
+    fi
+    for vunit in seaweedfs.service axonwall-vault-firstboot.service axonwall-vault-provision.service; do
+      if [ -f "${VSTAGE}/${vunit}" ]; then
+        cp -f "${VSTAGE}/${vunit}" "/target/etc/systemd/system/${vunit}"
+        ln -sf "/etc/systemd/system/${vunit}" "/target/etc/systemd/system/multi-user.target.wants/${vunit}"
+      fi
+    done
+    [ -f "${VSTAGE}/axonwall-vault.sysusers" ] && cp -f "${VSTAGE}/axonwall-vault.sysusers" /target/usr/lib/sysusers.d/axonwall-vault.conf
+    [ -f "${VSTAGE}/axonwall-vault.tmpfiles" ] && cp -f "${VSTAGE}/axonwall-vault.tmpfiles" /target/usr/lib/tmpfiles.d/axonwall-vault.conf
+    [ -f "${VSTAGE}/nftables.conf" ] && cp -f "${VSTAGE}/nftables.conf" /target/etc/nftables.conf
+    ln -sf /lib/systemd/system/nftables.service /target/etc/systemd/system/multi-user.target.wants/nftables.service
+    ln -sf /lib/systemd/system/systemd-networkd.service /target/etc/systemd/system/multi-user.target.wants/systemd-networkd.service 2>/dev/null || true
+    for vbin in axonwall-vault-provision axonwall-vault-status axonwall-vault-firstboot; do
+      if [ -f "${VSTAGE}/${vbin}" ]; then
+        cp -f "${VSTAGE}/${vbin}" "/target/usr/local/bin/${vbin}"
+        chmod 0755 "/target/usr/local/bin/${vbin}"
+      fi
+    done
+  fi
+
+  # R4-D-L3: verify the edition payload actually landed in /target. Each
+  # staged copy above is a silent `if [ -f ... ]`, so an incomplete
+  # staged payload used to install "successfully" as a Vault box with no
+  # weed binary. Check the /target destinations (not the staging dir, so
+  # flavour ISOs whose payload is already in /target still pass) and
+  # abort loudly before the firewall units are removed below.
+  _vault_missing=""
+  [ -x /target/usr/sbin/weed ] || _vault_missing="${_vault_missing} /target/usr/sbin/weed"
+  for vunit in seaweedfs.service axonwall-vault-firstboot.service axonwall-vault-provision.service; do
+    [ -f "/target/etc/systemd/system/${vunit}" ] || _vault_missing="${_vault_missing} /target/etc/systemd/system/${vunit}"
+  done
+  for vbin in axonwall-vault-provision axonwall-vault-status axonwall-vault-firstboot; do
+    [ -x "/target/usr/local/bin/${vbin}" ] || _vault_missing="${_vault_missing} /target/usr/local/bin/${vbin}"
+  done
+  if [ -n "$_vault_missing" ]; then
+    echo "[-] ERROR: Vault Edition payload incomplete in /target; missing:${_vault_missing} -- aborting the install."
+    exit 1
+  fi
+
+  if [ -f /target/etc/axonwall/certs/hub.key ]; then
+    in-target chown root:axonwall-vault /etc/axonwall/certs/hub.key 2>/dev/null || true
+    in-target chmod 0640 /etc/axonwall/certs/hub.key 2>/dev/null || true
+    in-target chmod 0644 /etc/axonwall/certs/hub.crt 2>/dev/null || true
+  fi
+
+  for fw_unit in axonwall-firstboot.service axonwalld.service axonwall-controller.service axonwall-ui.service headscale.service axonwall-satellite.service k3s.service; do
+    rm -f "/target/etc/systemd/system/${fw_unit}" "/target/etc/systemd/system/multi-user.target.wants/${fw_unit}"
+  done
+
+  if [ -x /target/usr/bin/dpkg ]; then
+    echo "[+] Purging firewall packages from Vault /target..."
+    purge_debian_packages /target \
+      suricata kea-dhcp4-server kea-common unbound frr strongswan strongswan-charon strongswan-starter charon-systemd strongswan-swanctl \
+      openvpn conntrackd keepalived wireguard-tools samba samba-common-bin nfs-kernel-server open-iscsi \
+      slapd ldap-utils sssd-ldap sssd-common sssd-tools libnss-sss libpam-sss nodejs node-acorn node-corepack \
+      qemu-system-x86 qemu-utils ovmf xorriso bridge-utils
+  fi
+  rm -rf /target/opt/axonwall \
+         /target/usr/sbin/axonwalld \
+         /target/usr/sbin/headscale \
+         /target/usr/sbin/litestream \
+         /target/usr/sbin/axonwall-satellite \
+         /target/usr/share/axonwall/satellites \
+         /target/usr/share/axonwall/lockdown.nft \
+         /target/usr/lib/axonwall/edge \
+         /target/usr/local/bin/axonwall-firstboot \
+         /target/usr/local/bin/axonwallctl \
+         /target/usr/local/bin/axonwall-tui \
+         /target/usr/local/bin/axonwall-ha-notify \
+         /target/usr/local/bin/axonwall-cloud-init \
+         /target/usr/local/bin/axonwall-import \
+         /target/etc/headscale \
+         /target/usr/lib/sysusers.d/axonwall.conf \
+         /target/usr/lib/tmpfiles.d/axonwall.conf \
+         /target/etc/systemd/system/suricata.service.d
+
+  _cur_hn="$(cat /target/etc/hostname 2>/dev/null | tr -d '\r\n ' || true)"
+  if [ -z "$_cur_hn" ] || [ "$_cur_hn" = "axonwall" ]; then
+    echo "axonwall-vault" > /target/etc/hostname
+  fi
 # 2b. Apply K3s + ZFS Storage Host target staging & package purge before Slot B sync
-if [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ] || [ -f /target/etc/axonwall/.k3s-edition ]; then
+elif [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ]; then
   echo "[+] Configuring /target as Axonwall K3s + ZFS Storage Host (role=${K3S_ROLE:-server})..."
   mkdir -p /target/etc/axonwall \
            /target/etc/modprobe.d \
@@ -431,7 +623,10 @@ if [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ] || [ -f /target/etc/axonwa
   touch /target/etc/axonwall/.k3s-edition /target/etc/axonwall/.k3s-firstboot
   rm -f /target/etc/axonwall/.firstboot \
         /target/etc/axonwall/.vault-firstboot \
-        /target/etc/axonwall/.vault-edition
+        /target/etc/axonwall/.vault-edition \
+        /target/etc/axonwall/.minimal-edition \
+        /target/etc/axonwall/workstation.disabled \
+        /target/var/lib/axonwall/etc-axonwall/workstation.disabled
 
   # Compute dynamic zfs_arc_max bytes and write /target/etc/modprobe.d/zfs.conf
   _arc_override_mb="${ZFS_ARC_MAX_MB:-0}"
@@ -461,9 +656,16 @@ if [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ] || [ -f /target/etc/axonwa
 
   if [ -d /target/usr/share/axonwall/k3s-storage ]; then
     KSTAGE="/target/usr/share/axonwall/k3s-storage"
-    if [ -f "${KSTAGE}/k3s" ] && [ ! -x /target/usr/local/bin/k3s ]; then
-      cp -f "${KSTAGE}/k3s" /target/usr/local/bin/k3s
-      chmod 0755 /target/usr/local/bin/k3s
+    # k3s lives in the core-k3s plugin dir now (see axonwall-install
+    # for the same fallback). A staged bundled.json comes along when
+    # present so the daemon's verifyBundledBinaries passes without a
+    # re-download; when absent no record is written and the daemon
+    # downloads the missing binary on first core-k3s install.
+    if [ -f "${KSTAGE}/k3s" ] && [ ! -x /target/var/lib/axonwall/core-k3s/bin/k3s ]; then
+      mkdir -p /target/var/lib/axonwall/core-k3s/bin
+      cp -f "${KSTAGE}/k3s" /target/var/lib/axonwall/core-k3s/bin/k3s
+      chmod 0755 /target/var/lib/axonwall/core-k3s/bin/k3s
+      [ -f "${KSTAGE}/bundled.json" ] && cp -f "${KSTAGE}/bundled.json" /target/var/lib/axonwall/core-k3s/bundled.json
     fi
     for kunit in k3s.service k3s-agent.service axonwall-k3s-firstboot.service axonwall-k3s-verify.service; do
       if [ -f "${KSTAGE}/${kunit}" ]; then
@@ -484,28 +686,57 @@ if [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ] || [ -f /target/etc/axonwa
     done
   fi
 
-  if [ -x /target/usr/local/bin/k3s ]; then
+  # R4-D-L3: verify the edition payload actually landed in /target (same
+  # shape as the Vault check above). An incomplete staged payload used
+  # to install "successfully" as a k3s-storage box with no k3s binary.
+  # Check the /target destinations so flavour ISOs whose payload is
+  # already in /target still pass; abort loudly on anything missing.
+  _k3s_missing=""
+  [ -x /target/var/lib/axonwall/core-k3s/bin/k3s ] || _k3s_missing="${_k3s_missing} /target/var/lib/axonwall/core-k3s/bin/k3s"
+  for kunit in k3s.service k3s-agent.service axonwall-k3s-firstboot.service axonwall-k3s-verify.service; do
+    [ -f "/target/etc/systemd/system/${kunit}" ] || _k3s_missing="${_k3s_missing} /target/etc/systemd/system/${kunit}"
+  done
+  for kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status; do
+    [ -x "/target/usr/local/bin/${kbin}" ] || _k3s_missing="${_k3s_missing} /target/usr/local/bin/${kbin}"
+  done
+  if [ -n "$_k3s_missing" ]; then
+    echo "[-] ERROR: K3s Storage payload incomplete in /target; missing:${_k3s_missing} -- aborting the install."
+    exit 1
+  fi
+
+  if [ -x /target/var/lib/axonwall/core-k3s/bin/k3s ]; then
     for _klink in kubectl crictl ctr; do
-      if [ ! -e "/target/usr/local/bin/${_klink}" ] && [ ! -e "/target/usr/bin/${_klink}" ]; then
-        ln -sf k3s "/target/usr/local/bin/${_klink}"
+      if [ ! -e "/target/var/lib/axonwall/core-k3s/bin/${_klink}" ] && [ ! -e "/target/usr/bin/${_klink}" ]; then
+        ln -sf k3s "/target/var/lib/axonwall/core-k3s/bin/${_klink}"
       fi
     done
   fi
 
   _esc_sq() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
-  {
-    printf "K3S_ROLE='%s'\n" "$(_esc_sq "${K3S_ROLE:-server}")"
-    printf "K3S_SERVER_URL='%s'\n" "$(_esc_sq "${K3S_SERVER_URL:-}")"
-    printf "K3S_JOIN_TOKEN='%s'\n" "$(_esc_sq "${K3S_JOIN_TOKEN:-}")"
-    printf "ZFS_ARC_MAX_MB='%s'\n" "$(_esc_sq "${ZFS_ARC_MAX_MB:-0}")"
-  } > /target/etc/axonwall/k3s-storage.env
-  chmod 0600 /target/etc/axonwall/k3s-storage.env
-  cp -f /target/etc/axonwall/k3s-storage.env /target/var/lib/axonwall/etc-axonwall/k3s-storage.env 2>/dev/null || true
-  chmod 0600 /target/var/lib/axonwall/etc-axonwall/k3s-storage.env 2>/dev/null || true
+  (
+    umask 077
+    {
+      printf "K3S_ROLE='%s'\n" "$(_esc_sq "${K3S_ROLE:-server}")"
+      printf "K3S_SERVER_URL='%s'\n" "$(_esc_sq "${K3S_SERVER_URL:-}")"
+      printf "K3S_JOIN_TOKEN='%s'\n" "$(_esc_sq "${K3S_JOIN_TOKEN:-}")"
+      printf "ZFS_ARC_MAX_MB='%s'\n" "$(_esc_sq "${ZFS_ARC_MAX_MB:-0}")"
+    } > /target/etc/axonwall/k3s-storage.env
+    chmod 0600 /target/etc/axonwall/k3s-storage.env
+    cp -f /target/etc/axonwall/k3s-storage.env /target/var/lib/axonwall/etc-axonwall/k3s-storage.env 2>/dev/null || true
+    chmod 0600 /target/var/lib/axonwall/etc-axonwall/k3s-storage.env 2>/dev/null || true
+  )
 
   for fw_unit in axonwall-firstboot.service axonwalld.service axonwall-controller.service axonwall-ui.service headscale.service axonwall-satellite.service; do
     rm -f "/target/etc/systemd/system/${fw_unit}" "/target/etc/systemd/system/multi-user.target.wants/${fw_unit}"
   done
+  if [ -x /target/usr/bin/dpkg ]; then
+    echo "[+] Purging NGFW/router/UI packages from K3s Storage Host /target..."
+    purge_debian_packages /target \
+      suricata kea-dhcp4-server kea-common unbound frr strongswan strongswan-charon strongswan-starter charon-systemd strongswan-swanctl \
+      openvpn conntrackd keepalived samba samba-common-bin nfs-kernel-server open-iscsi \
+      slapd ldap-utils sssd-ldap sssd-common sssd-tools libnss-sss libpam-sss nodejs node-acorn node-corepack \
+      qemu-system-x86 qemu-utils ovmf xorriso
+  fi
   rm -rf /target/opt/axonwall \
          /target/usr/sbin/axonwalld \
          /target/usr/sbin/headscale \
@@ -520,28 +751,166 @@ if [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ] || [ -f /target/etc/axonwa
          /target/usr/local/bin/axonwall-cloud-init \
          /target/usr/local/bin/axonwall-import \
          /target/etc/headscale \
+         /target/usr/lib/sysusers.d/axonwall.conf \
+         /target/usr/lib/tmpfiles.d/axonwall.conf \
          /target/etc/systemd/system/suricata.service.d
-
-  if [ -x /target/usr/bin/dpkg ]; then
-    echo "[+] Purging NGFW/router/UI packages from K3s Storage Host /target..."
-    chroot /target /usr/bin/dpkg --purge --force-all \
-      suricata kea-dhcp4-server kea-common unbound frr strongswan strongswan-charon strongswan-starter \
-      openvpn conntrackd keepalived samba samba-common-bin nfs-kernel-server open-iscsi \
-      slapd ldap-utils sssd-ldap sssd-common sssd-tools libnss-sss libpam-sss nodejs \
-      qemu-system-x86 qemu-utils ovmf xorriso >/dev/null 2>&1 || true
-  fi
 
   _cur_hn="$(cat /target/etc/hostname 2>/dev/null | tr -d '\r\n ' || true)"
   if [ -z "$_cur_hn" ] || [ "$_cur_hn" = "axonwall" ]; then
     echo "axonwall-storage" > /target/etc/hostname
   fi
 
-  in-target update-initramfs -u -k all >/dev/null 2>&1 || true
+  # R4-D-L3: a failed initramfs regen here used to be swallowed, leaving
+  # the replicated Slot B / ZBM BE with a stale initramfs. It now aborts
+  # the install instead of replicating a stale initramfs.
+  in-target update-initramfs -u -k all >/dev/null 2>&1 || { echo "[-] ERROR: update-initramfs failed during K3s Storage staging; aborting the install rather than replicating a stale initramfs."; exit 1; }
+elif [ "${INSTALL_EDITION:-axonwall}" = "minimal" ]; then
+  echo "[+] Configuring /target as Axonwall Minimal Edition (reduced attack surface host)..."
+  mkdir -p /target/etc/axonwall /target/var/lib/axonwall /target/var/lib/axonwall/etc-axonwall
+  # R5-D-M3: the edition stamp is written only AFTER the purge below is
+  # verified — stamping first meant a failed purge still produced a box
+  # that claimed to be minimal with NGFW packages installed.
+  printf 'disabled=true\n' > /target/etc/axonwall/workstation.disabled
+  printf 'disabled=true\n' > /target/var/lib/axonwall/etc-axonwall/workstation.disabled
+  rm -f /target/etc/axonwall/.vault-edition \
+        /target/etc/axonwall/.vault-firstboot \
+        /target/etc/axonwall/.k3s-edition \
+        /target/etc/axonwall/.k3s-firstboot \
+        /target/etc/axonwall/k3s-storage.env \
+        /target/etc/axonwall/*.yaml \
+        /target/etc/axonwall/state.json \
+        /target/var/lib/axonwall/state.json
+  rm -rf /target/etc/axonwall/conf.d
+  printf '{"core-firewall":true,"core-nas":true,"core-k3s":true,"core-virt":true,"core-vigilante":true,"cli-workstation":true,"host-malware-rootkit":true,"coroot-ebpf-apm":true}\n' > /target/var/lib/axonwall/plugins-disabled.json
+
+  for min_unit in headscale.service axonwall-satellite.service k3s.service k3s-agent.service suricata.service kea-dhcp4-server.service kea-dhcp6-server.service kea-ctrl-agent.service unbound.service frr.service strongswan.service strongswan-starter.service openvpn.service conntrackd.service keepalived.service smbd.service nmbd.service winbind.service nfs-kernel-server.service nfs-server.service open-iscsi.service tgt.service libvirtd.service virtlogd.service lxc.service lxc-net.service sysstat.service rkhunter.timer; do
+    rm -f "/target/etc/systemd/system/${min_unit}" \
+          "/target/etc/systemd/system/multi-user.target.wants/${min_unit}" \
+          "/target/etc/systemd/system/timers.target.wants/${min_unit}" \
+          "/target/lib/systemd/system/${min_unit}" \
+          "/target/usr/lib/systemd/system/${min_unit}"
+  done
+
+  if [ -x /target/usr/bin/dpkg ]; then
+    echo "[+] Purging optional workstation, NGFW, virtualization, NAS, diagnostics, and security scanner packages from Minimal /target..."
+    purge_debian_packages /target \
+      suricata kea-dhcp4-server kea-common unbound dns-root-data frr strongswan strongswan-charon strongswan-starter charon-systemd strongswan-swanctl \
+      openvpn conntrackd keepalived wireguard-tools \
+      samba samba-common-bin nfs-kernel-server open-iscsi tgt \
+      qemu-system-x86 qemu-utils ovmf xorriso bridge-utils libvirt-clients lxc \
+      zsh zsh-autosuggestions zsh-syntax-highlighting vim neovim tmux fzf ripgrep fd-find bat git etckeeper \
+      nmap bind9-dnsutils bind9-host net-tools btop htop sysstat iotop iftop slurm mtr-tiny tcpdump \
+      kubectl mkcert starship zoxide \
+      rkhunter chkrootkit yara unhide lynis debsums bpftool python3-drgn linux-perf
+    # R5-D-M3: fail the install when any purge-list package remains — a
+    # box stamped minimal with NGFW packages still installed would pass
+    # every later "is this minimal?" check while carrying the full
+    # attack surface (and a later apt upgrade could resurrect the units
+    # removed above). Chosen over a firstboot warning: the edition claim
+    # must not be written on a box that is not minimal.
+    if [ -n "$PURGE_REMAINING" ]; then
+      echo "[-] ERROR: Minimal NGFW package purge failed; still installed:${PURGE_REMAINING}. Aborting the install rather than stamping a non-minimal box minimal."
+      exit 1
+    fi
+    echo "[+] Minimal purge verified: no purge-list package remains installed."
+  fi
+
+  # R5-D-M3: stamp the edition only now, after the purge is verified.
+  printf 'minimal\n' > /target/etc/axonwall/edition
+  touch /target/etc/axonwall/.minimal-edition /target/etc/axonwall/.firstboot
+
+  rm -rf /target/usr/sbin/headscale \
+         /target/usr/sbin/litestream \
+         /target/usr/sbin/axonwall-satellite \
+         /target/usr/share/axonwall/satellites \
+         /target/usr/share/axonwall/k3s \
+         /target/usr/lib/axonwall/edge \
+         /target/usr/share/axonwall/kernel-builder \
+         /target/usr/local/bin/axonwall-ha-notify \
+         /target/usr/local/bin/axonwall-import \
+         /target/usr/local/bin/axonwall-hunt-rootkits \
+         /target/usr/local/bin/hunt-io-uring-implants.sh \
+         /target/usr/local/bin/hunt-ebpf-rootkits.sh \
+         /target/usr/local/bin/audit_hidden_bpf_prog_idr.py \
+         /target/usr/local/bin/helm \
+         /target/usr/local/bin/kubectl \
+         /target/usr/local/bin/mkcert \
+         /target/usr/local/bin/k9s \
+         /target/usr/local/bin/starship \
+         /target/usr/local/bin/zoxide \
+         /target/usr/local/bin/bat \
+         /target/usr/local/bin/fd \
+         /target/usr/bin/k3s \
+         /target/usr/bin/helm \
+         /target/usr/bin/kubectl \
+         /target/usr/bin/k9s \
+         /target/usr/bin/zsh \
+         /target/bin/zsh \
+         /target/usr/share/oh-my-zsh \
+         /target/etc/zsh \
+         /target/usr/share/axonwall/zshenv \
+         /target/etc/skel/.zshrc \
+         /target/root/.zshrc \
+         /target/root/.oh-my-zsh \
+         /target/etc/vim/vimrc.local \
+         /target/etc/tmux.conf \
+         /target/etc/axonwall/starship.toml \
+         /target/etc/axonwall/yara \
+         /target/etc/rkhunter.conf.local \
+         /target/etc/headscale \
+         /target/etc/systemd/system/suricata.service.d \
+         /target/var/lib/axonwall/core-k3s \
+         /target/var/lib/axonwall/cli-workstation \
+         /target/var/lib/axonwall/headscale
+
+  if [ -f /target/etc/passwd ]; then
+    sed -i 's|:/usr/bin/zsh$|:/bin/bash|g; s|:/bin/zsh$|:/bin/bash|g' /target/etc/passwd 2>/dev/null || true
+  fi
+  if [ -f /target/etc/default/useradd ]; then
+    if grep -q '^SHELL=' /target/etc/default/useradd 2>/dev/null; then
+      sed -i 's|^SHELL=.*|SHELL=/bin/bash|' /target/etc/default/useradd 2>/dev/null || true
+    else
+      echo 'SHELL=/bin/bash' >> /target/etc/default/useradd
+    fi
+  fi
+  if [ -f /target/etc/adduser.conf ]; then
+    if grep -q '^DSHELL=' /target/etc/adduser.conf 2>/dev/null; then
+      sed -i 's|^DSHELL=.*|DSHELL=/bin/bash|' /target/etc/adduser.conf 2>/dev/null || true
+    else
+      echo 'DSHELL=/bin/bash' >> /target/etc/adduser.conf
+    fi
+  fi
+  if [ -f /target/etc/shells ]; then
+    sed -i '\|^/usr/bin/zsh$|d; \|^/bin/zsh$|d' /target/etc/shells 2>/dev/null || true
+  fi
+  if [ -f /target/etc/cloud/cloud.cfg.d/90_axonwall.cfg ]; then
+    sed -i 's|shell:[[:space:]]*/usr/bin/zsh|shell: /bin/bash|g' /target/etc/cloud/cloud.cfg.d/90_axonwall.cfg 2>/dev/null || true
+  fi
+
+  _cur_hn="$(cat /target/etc/hostname 2>/dev/null | tr -d '\r\n ' || true)"
+  if [ -z "$_cur_hn" ] || [ "$_cur_hn" = "axonwall" ]; then
+    echo "axonwall-minimal" > /target/etc/hostname
+  fi
+else
+  rm -f /target/etc/axonwall/.vault-edition \
+        /target/etc/axonwall/.vault-firstboot \
+        /target/etc/axonwall/.k3s-edition \
+        /target/etc/axonwall/.k3s-firstboot \
+        /target/etc/axonwall/.minimal-edition \
+        /target/etc/axonwall/workstation.disabled \
+        /target/var/lib/axonwall/etc-axonwall/workstation.disabled
+  touch /target/etc/axonwall/.firstboot
 fi
 rm -rf /target/usr/share/axonwall/vault /target/usr/share/axonwall/k3s-storage
 if [ "${INSTALL_EDITION:-axonwall}" = "vault" ]; then
   rm -rf /target/usr/share/axonwall/k3s
 fi
+
+# Persist install-mode BEFORE replicating Slot A -> Slot B so standby Slot B
+# carries the exact same install-mode marker on first switch.
+mkdir -p /target/etc/axonwall /target/var/lib/axonwall 2>/dev/null || true
+echo "${INSTALL_MODE}" > /target/etc/axonwall/install-mode 2>/dev/null || true
+echo "${INSTALL_MODE}" > /target/var/lib/axonwall/install-mode 2>/dev/null || true
 
 # 3. Synchronize Slot A to Slot B for instant standby readiness
 # Unmount /target/media/cdrom* bind mount now (after pkgsel/grub-installer/10apt-cdrom-setup have finished)
@@ -554,6 +923,16 @@ deb https://deb.debian.org/debian trixie main contrib non-free non-free-firmware
 deb https://deb.debian.org/debian-security trixie-security main contrib non-free non-free-firmware
 deb https://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware
 APT_EOF
+
+# Ensure Axonwall Plymouth graphical boot theme is active in /target initramfs before Slot B / ZBM BE replication
+# R4-D-L3: the theme regen only warns loudly (a cosmetic theme miss must
+# not fail an otherwise good install), but a failed initramfs regen must
+# abort -- it runs right before Slot B / ZBM replication, and a swallowed
+# failure would replicate a stale initramfs to the standby slot / BE.
+if ! in-target /usr/sbin/plymouth-set-default-theme axonwall >/dev/null 2>&1; then
+  echo "[-] WARNING: plymouth-set-default-theme failed; continuing with the default boot theme."
+fi
+in-target update-initramfs -u -k all >/dev/null 2>&1 || { echo "[-] ERROR: update-initramfs failed before Slot B / ZBM replication; aborting the install rather than replicating a stale initramfs."; exit 1; }
 
 # Ensure stable /boot/vmlinuz and /boot/initrd.img symlinks exist on Slot A before replication
 if [ -d /target/boot ]; then
@@ -608,14 +987,29 @@ if [ "$INSTALL_MODE" = "ab" ] && [ -b "$ROOT_B_DEV" ]; then
         --exclude=/dev/* \
         --exclude=/run/* \
         --exclude=/tmp/* \
+        --exclude=/etc/machine-id \
+        --exclude=/etc/ssh/ssh_host_* \
+        --exclude=/var/lib/dbus/machine-id \
+        --exclude=/var/lib/cloud/data \
+        --exclude=/var/lib/cloud/instance \
+        --exclude=/var/lib/cloud/instances \
         /target/ "$STAGE_B/" 2>/dev/null; then
         SYNC_OK=1
       fi
     else
-      if tar -C /target --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' --exclude='./tmp/*' --exclude='./run/*' --exclude='./mnt/*' --exclude='./media/*' --exclude='./lost+found' --exclude='./var/lib/axonwall/*' --exclude='./boot/efi/*' -cf - . | tar -C "$STAGE_B" -xf -; then
+      if tar -C /target --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' --exclude='./tmp/*' --exclude='./run/*' --exclude='./mnt/*' --exclude='./media/*' --exclude='./lost+found' --exclude='./var/lib/axonwall/*' --exclude='./boot/efi/*' --exclude='./etc/machine-id' --exclude='./etc/ssh/ssh_host_*' --exclude='./var/lib/dbus/machine-id' --exclude='./var/lib/cloud/data' --exclude='./var/lib/cloud/instance' --exclude='./var/lib/cloud/instances' -cf - . | tar -C "$STAGE_B" -xf -; then
         SYNC_OK=1
       fi
     fi
+    # D-M1: sanitize machine identity on the standby copy, exactly as
+    # the firstboot clone does, so slot B generates its own machine-id,
+    # SSH host keys and cloud-init state on its first boot. (At install
+    # time these are usually still empty/absent, so this is normally a
+    # no-op safety net.) The cloud-init *seed* is copied separately
+    # below and is deliberately not removed here.
+    : > "$STAGE_B/etc/machine-id" 2>/dev/null || true
+    rm -f "$STAGE_B/var/lib/dbus/machine-id" "$STAGE_B"/etc/ssh/ssh_host_* 2>/dev/null || true
+    rm -rf "$STAGE_B/var/lib/cloud/data" "$STAGE_B/var/lib/cloud/instance" "$STAGE_B/var/lib/cloud/instances" 2>/dev/null || true
 
     # Configure Slot B's /etc/fstab for independent booting
     if [ -f "$STAGE_B/etc/fstab" ]; then
@@ -723,7 +1117,7 @@ mkdir -p /target/etc/axonwall /target/var/lib/axonwall/home /target/var/lib/axon
 echo "${INSTALL_MODE}" > /target/etc/axonwall/install-mode 2>/dev/null || true
 echo "${INSTALL_MODE}" > /target/var/lib/axonwall/install-mode 2>/dev/null || true
 
-if [ "$INSTALL_MODE" = "ab" ]; then
+if [ "$INSTALL_MODE" = "ab" ] || [ "$INSTALL_MODE" = "zbm" ]; then
   if [ -d /target/home ] && [ -n "$(ls -A /target/home 2>/dev/null || true)" ]; then
     cp -a /target/home/. /target/var/lib/axonwall/home/ 2>/dev/null || true
   fi
@@ -733,7 +1127,29 @@ chmod 0755 /target/var/lib/axonwall /target/var/lib/axonwall/home 2>/dev/null ||
 if [ -f /target/etc/fstab ]; then
   sed -i '\#/mnt/standby#d' /target/etc/fstab 2>/dev/null || true
   sed -i '\#/mnt/tank#d' /target/etc/fstab 2>/dev/null || true
-  if [ "$INSTALL_MODE" = "zbm" ] || [ "$INSTALL_MODE" = "rolling" ]; then
+  if [ "$INSTALL_MODE" = "zbm" ]; then
+    if [ "$LUKS_ENABLED" = "1" ] && grep -qE '[[:space:]]/var/lib/axonwall[[:space:]]' /target/etc/fstab 2>/dev/null; then
+      _zbm_data_line="$(grep -E '[[:space:]]/var/lib/axonwall[[:space:]]' /target/etc/fstab | head -n1)"
+    elif [ "$LUKS_ENABLED" = "1" ]; then
+      _zbm_data_line="/dev/mapper/axon_crypt_data /var/lib/axonwall   ${DATA_FSTYPE:-ext4}    defaults,noatime        0 2"
+    else
+      _zbm_data_line="zroot/data/axonwall /var/lib/axonwall   zfs     defaults,noatime        0 0"
+    fi
+    _zbm_log_line=""
+    if [ "$LOGS_ENABLED" = "1" ] && [ "${LOGS_GB:-0}" -gt 0 ]; then
+      _zbm_log_line="zroot/var-log       /var/log            zfs     defaults,noatime        0 0"
+    elif [ "$LOGS_ENABLED" = "1" ] && [ -b "${LOGS_DEV:-}" ]; then
+      _zbm_log_line="LABEL=axon_logs     /var/log            ${LOGS_FSTYPE:-xfs}  defaults,noatime  0 2"
+    fi
+    cat << FSTAB_EOF > /target/etc/fstab
+# /etc/fstab: ZFSBootMenu Root-on-ZFS (/ is mounted automatically from BE)
+LABEL=AXON_EFI      /boot/efi           vfat    umask=0077              0 2
+${_zbm_data_line}
+/var/lib/axonwall/home /home            none    bind,nofail             0 0
+tmpfs               /tmp                tmpfs   nosuid,nodev            0 0
+FSTAB_EOF
+    [ -n "$_zbm_log_line" ] && echo "$_zbm_log_line" >> /target/etc/fstab
+  elif [ "$INSTALL_MODE" = "rolling" ]; then
     sed -i -E 's|^[^#[:space:]]+([[:space:]]+/[[:space:]]+)|LABEL=axon_root\1|' /target/etc/fstab 2>/dev/null || true
     if [ "$LOGS_ENABLED" = "1" ] && [ -b "$LOGS_DEV" ] && ! grep -qE '[[:space:]]/var/log[[:space:]]' /target/etc/fstab; then
       echo "LABEL=axon_logs  /var/log  ${LOGS_FSTYPE:-xfs}  defaults,noatime  0  2" >> /target/etc/fstab
@@ -787,12 +1203,22 @@ if [ "$SYSTEM_RAID_MODE" = "mirror" ] && [ -n "$SYSTEM_RAID_DISKS" ]; then
     sleep 1
 
     # Clone EFI System Partition & install redundant GRUB bootloader on secondary disk
+    # D-M12: a failed secondary-disk install used to be swallowed, silently
+    # losing boot redundancy (the box still boots from disk 1 until disk 1
+    # fails). Fail the install loudly instead -- this hook runs under
+    # `set -e`, so a failure aborts here with the error visible.
     SEC_EFI=$(part_dev "$sec_disk" 2)
     if [ -b "$EFI_DEV" ] && [ -b "$SEC_EFI" ]; then
-      dd if="$EFI_DEV" of="$SEC_EFI" bs=1M conv=fsync 2>/dev/null || true
+      dd if="$EFI_DEV" of="$SEC_EFI" bs=1M conv=fsync
     fi
-    in-target grub-install --target=i386-pc "$sec_disk" 2>/dev/null || true
-    in-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram 2>/dev/null || true
+    if [ "$INSTALL_MODE" != "zbm" ]; then
+      if [ -d /target/usr/lib/grub/i386-pc ]; then
+        in-target grub-install --target=i386-pc "$sec_disk"
+      fi
+      if [ -d /target/usr/lib/grub/x86_64-efi ]; then
+        in-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram
+      fi
+    fi
 
     # Replicate Slot A & Slot B onto secondary disk or assemble mdadm mirror
     SEC_ROOT_A=""
@@ -847,7 +1273,191 @@ for extra_d in $ZFS_EXTRA_DISKS; do
   fi
 done
 
-# 6. Resolve ZFS RAID Topology & Persist / Bootstrap Initial ZFS Pool ('zroot' in ZBM mode, 'tank' otherwise)
+# 6. Prepare ZFSBootMenu assets on /target BEFORE cloning into $INIT_BE, then bootstrap ZFS pool ('zroot' in ZBM mode, 'tank' otherwise)
+if [ "$INSTALL_MODE" = "zbm" ]; then
+  echo "[+] Preparing ZFSBootMenu v3.1.0 Root-on-ZFS hooks, tools & bootloader on /target before BE clone..."
+  mkdir -p /target/etc/zfs
+  printf '\x0c\xb1\xba\x00' > /target/etc/hostid
+  printf '\x0c\xb1\xba\x00' > /etc/hostid
+  cat << 'KCONF_EOF' > /target/etc/kernel-img.conf
+do_symlinks = yes
+link_in_boot = yes
+relative_links = yes
+KCONF_EOF
+  rm -rf /target/boot/grub /target/boot/efi/EFI/debian /target/boot/efi/EFI/grub /target/etc/grub.d/40_axonwall_ab 2>/dev/null || true
+  mkdir -p /target/boot/efi/EFI/ZBM /target/boot/efi/EFI/BOOT /target/etc/zfsbootmenu/dracut.conf.d \
+           /target/etc/zfsbootmenu/hooks/early-setup.d /target/etc/zfsbootmenu/hooks/setup.d \
+           /target/boot/efi/EFI/ZBM/hooks/early-setup.d /target/boot/efi/EFI/ZBM/hooks/setup.d
+
+  SPLASH_BMP="splash.bmp"
+  if [ "${INSTALL_EDITION:-axonwall}" = "vault" ] || [ -f /target/etc/axonwall/.vault-edition ]; then
+    SPLASH_BMP="splash-vault.bmp"
+  fi
+  for bcand in \
+    "/etc/zfsbootmenu/${SPLASH_BMP}" \
+    "/etc/axonwall/branding/${SPLASH_BMP}" \
+    "/target/etc/zfsbootmenu/${SPLASH_BMP}" \
+    "/target/etc/axonwall/branding/${SPLASH_BMP}" \
+    "/etc/zfsbootmenu/splash.bmp" \
+    "/etc/axonwall/branding/splash.bmp"; do
+    if [ -f "$bcand" ]; then
+      cp -f "$bcand" /target/etc/zfsbootmenu/splash.bmp 2>/dev/null || true
+      cp -f "$bcand" /target/boot/efi/EFI/ZBM/splash.bmp 2>/dev/null || true
+      break
+    fi
+  done
+
+  for f_cfg in /etc/zfsbootmenu/config.yaml /target/etc/zfsbootmenu/config.yaml; do
+    if [ -f "$f_cfg" ]; then
+      cp -f "$f_cfg" /target/etc/zfsbootmenu/config.yaml
+      break
+    fi
+  done
+  for f_col in /etc/zfsbootmenu/dracut.conf.d/colors.conf /target/etc/zfsbootmenu/dracut.conf.d/colors.conf; do
+    if [ -f "$f_col" ]; then
+      cp -f "$f_col" /target/etc/zfsbootmenu/dracut.conf.d/colors.conf
+      break
+    fi
+  done
+
+  for f_th in /etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh /etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh /target/etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh /target/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh; do
+    if [ -f "$f_th" ]; then
+      cp -f "$f_th" /target/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh
+      cp -f "$f_th" /target/etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh
+      cp -f "$f_th" /target/boot/efi/EFI/ZBM/hooks/early-setup.d/15-axonwall-theme.sh
+      cp -f "$f_th" /target/boot/efi/EFI/ZBM/hooks/early-setup.d/90-axonwall-theme.sh
+      chmod +x /target/etc/zfsbootmenu/hooks/early-setup.d/*.sh /target/boot/efi/EFI/ZBM/hooks/early-setup.d/*.sh 2>/dev/null || true
+      break
+    fi
+  done
+  for f_wd in /etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh /target/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh; do
+    if [ -f "$f_wd" ]; then
+      cp -f "$f_wd" /target/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh
+      cp -f "$f_wd" /target/boot/efi/EFI/ZBM/hooks/setup.d/20-axonwall-watchdog.sh
+      chmod +x /target/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh /target/boot/efi/EFI/ZBM/hooks/setup.d/20-axonwall-watchdog.sh 2>/dev/null || true
+      break
+    fi
+  done
+
+  mkdir -p /target/usr/local/bin /target/usr/lib/axonwall
+  if [ -f /usr/local/bin/axonwall-zbm-theme ]; then
+    cp -f /usr/local/bin/axonwall-zbm-theme /target/usr/local/bin/
+    chmod +x /target/usr/local/bin/axonwall-zbm-theme
+  fi
+  if [ -x /target/usr/local/bin/axonwall-zbm-theme ]; then
+    ln -sf axonwall-zbm-theme /target/usr/local/bin/generate-zbm
+    ln -sf axonwall-zbm-theme /target/usr/local/bin/zbm-kcl
+  fi
+  [ -f /usr/lib/axonwall/theme-zbm-uki.py ] && cp -f /usr/lib/axonwall/theme-zbm-uki.py /target/usr/lib/axonwall/ && chmod +x /target/usr/lib/axonwall/theme-zbm-uki.py
+
+  if [ -f /target/usr/lib/zfsbootmenu/vmlinuz.efi ]; then
+    THEMED_DONE=0
+    if [ -f /target/usr/lib/axonwall/theme-zbm-uki.py ] && [ -f /target/etc/zfsbootmenu/splash.bmp ] && in-target sh -c 'command -v python3 >/dev/null 2>&1'; then
+      if in-target python3 /usr/lib/axonwall/theme-zbm-uki.py /usr/lib/zfsbootmenu/vmlinuz.efi \
+        -o /boot/efi/EFI/ZBM/VMLINUZ.EFI \
+        -s /etc/zfsbootmenu/splash.bmp \
+        --extract-linux /boot/efi/EFI/ZBM/vmlinuz-bootmenu \
+        --extract-initrd /boot/efi/EFI/ZBM/initramfs-bootmenu.img 2>/dev/null; then
+        THEMED_DONE=1
+      fi
+    elif command -v python3 >/dev/null 2>&1 && [ -x /usr/lib/axonwall/theme-zbm-uki.py ] && [ -f /target/etc/zfsbootmenu/splash.bmp ]; then
+      if python3 /usr/lib/axonwall/theme-zbm-uki.py /target/usr/lib/zfsbootmenu/vmlinuz.efi \
+        -o /target/boot/efi/EFI/ZBM/VMLINUZ.EFI \
+        -s /target/etc/zfsbootmenu/splash.bmp \
+        --extract-linux /target/boot/efi/EFI/ZBM/vmlinuz-bootmenu \
+        --extract-initrd /target/boot/efi/EFI/ZBM/initramfs-bootmenu.img 2>/dev/null; then
+        THEMED_DONE=1
+      fi
+    fi
+    if [ "$THEMED_DONE" = "0" ]; then
+      cp -f /target/usr/lib/zfsbootmenu/vmlinuz.efi /target/boot/efi/EFI/ZBM/VMLINUZ.EFI 2>/dev/null || true
+    fi
+    cp -f /target/boot/efi/EFI/ZBM/VMLINUZ.EFI /target/boot/efi/EFI/ZBM/VMLINUZ-BACKUP.EFI 2>/dev/null || true
+    cp -f /target/boot/efi/EFI/ZBM/VMLINUZ.EFI /target/boot/efi/EFI/BOOT/BOOTX64.EFI 2>/dev/null || true
+
+    cat << 'ZBM_SYSLINUX_EOF' > /target/boot/efi/EFI/ZBM/syslinux.cfg
+SERIAL 0 9600
+DEFAULT zbm
+PROMPT 0
+TIMEOUT 5
+
+LABEL zbm
+  LINUX /EFI/ZBM/vmlinuz-bootmenu
+  INITRD /EFI/ZBM/initramfs-bootmenu.img
+  APPEND zfsbootmenu quiet loglevel=3 net.ifnames=0 zbm.timeout=5 zbm.autosize=1 zbm.hookroot=LABEL=AXON_EFI//EFI/ZBM/hooks console=ttyS0,9600 console=tty1
+
+LABEL zbm_backup
+  LINUX /EFI/ZBM/vmlinuz-bootmenu
+  INITRD /EFI/ZBM/initramfs-bootmenu.img
+  APPEND zfsbootmenu zbm.force_import=1 loglevel=3 net.ifnames=0 zbm.timeout=5 zbm.autosize=1 zbm.hookroot=LABEL=AXON_EFI//EFI/ZBM/hooks console=ttyS0,9600 console=tty1
+ZBM_SYSLINUX_EOF
+    cp -f /target/boot/efi/EFI/ZBM/syslinux.cfg /target/boot/efi/syslinux.cfg 2>/dev/null || true
+
+    EFI_DEV="$(awk '$2 == "/target/boot/efi" {print $1; exit}' /proc/mounts 2>/dev/null || true)"
+    [ -z "$EFI_DEV" ] && EFI_DEV="/dev/disk/by-label/AXON_EFI"
+    [ -e "$EFI_DEV" ] && EFI_DEV="$(readlink -f "$EFI_DEV" 2>/dev/null || echo "$EFI_DEV")"
+    EFI_DISK=""
+    EFI_PART_NUM="1"
+    case "$EFI_DEV" in
+      /dev/nvme*n*p[0-9]*|/dev/mmcblk*p[0-9]*|/dev/loop*p[0-9]*|/dev/nbd*p[0-9]*|/dev/md*p[0-9]*)
+        EFI_DISK="$(printf '%s' "$EFI_DEV" | sed -E 's/p([0-9]+)$//')"
+        EFI_PART_NUM="$(printf '%s' "$EFI_DEV" | sed -E 's/^.*p([0-9]+)$/\1/')"
+        ;;
+      /dev/*[0-9])
+        EFI_DISK="$(printf '%s' "$EFI_DEV" | sed -E 's/[0-9]+$//')"
+        EFI_PART_NUM="$(printf '%s' "$EFI_DEV" | sed -E 's/^.*[^0-9]([0-9]+)$/\1/')"
+        ;;
+    esac
+    if in-target sh -c 'command -v extlinux >/dev/null 2>&1'; then
+      in-target extlinux --install /boot/efi/EFI/ZBM 2>/dev/null || in-target extlinux --install /boot/efi 2>/dev/null || true
+    fi
+    GPTMBR_BIN=""
+    for mbr_cand in \
+      /target/usr/lib/SYSLINUX/gptmbr.bin \
+      /target/usr/lib/syslinux/mbr/gptmbr.bin \
+      /target/usr/share/syslinux/gptmbr.bin \
+      /usr/lib/SYSLINUX/gptmbr.bin \
+      /usr/lib/syslinux/mbr/gptmbr.bin \
+      /usr/share/syslinux/gptmbr.bin; do
+      if [ -f "$mbr_cand" ]; then
+        GPTMBR_BIN="$mbr_cand"
+        break
+      fi
+    done
+    if [ -n "$EFI_DISK" ] && [ -b "$EFI_DISK" ]; then
+      if [ -n "$GPTMBR_BIN" ]; then
+        dd if="$GPTMBR_BIN" of="$EFI_DISK" bs=440 count=1 conv=notrunc 2>/dev/null || true
+      fi
+      in-target sgdisk --attributes="${EFI_PART_NUM}:set:2" "$EFI_DISK" >/dev/null 2>&1 || true
+      if [ -d /sys/firmware/efi/efivars ] && in-target sh -c 'command -v efibootmgr >/dev/null 2>&1'; then
+        in-target efibootmgr -c -d "$EFI_DISK" -p "$EFI_PART_NUM" -L "Axonwall ZFSBootMenu" -l '\EFI\ZBM\VMLINUZ.EFI' 2>/dev/null || true
+      fi
+    fi
+    if [ "$SYSTEM_RAID_MODE" = "mirror" ] && [ -n "$SYSTEM_RAID_DISKS" ]; then
+      for sec_disk in $SYSTEM_RAID_DISKS; do
+        [ "$sec_disk" = "$TARGET_DISK" ] || [ ! -b "$sec_disk" ] && continue
+        SEC_EFI=$(part_dev "$sec_disk" 2)
+        if [ -b "$SEC_EFI" ]; then
+          _sec_mnt="/tmp/zbm_sec_efi"
+          mkdir -p "$_sec_mnt"
+          if mount "$SEC_EFI" "$_sec_mnt" 2>/dev/null; then
+            cp -rf /target/boot/efi/EFI "$_sec_mnt/" 2>/dev/null || true
+            cp -f /target/boot/efi/syslinux.cfg "$_sec_mnt/syslinux.cfg" 2>/dev/null || true
+            sync
+            umount "$_sec_mnt" 2>/dev/null || true
+          fi
+          rmdir "$_sec_mnt" 2>/dev/null || true
+        fi
+        if [ -n "$GPTMBR_BIN" ]; then
+          dd if="$GPTMBR_BIN" of="$sec_disk" bs=440 count=1 conv=notrunc 2>/dev/null || true
+        fi
+        in-target sgdisk --attributes="2:set:2" "$sec_disk" >/dev/null 2>&1 || true
+      done
+    fi
+  fi
+fi
+
+# 6b. Resolve ZFS RAID Topology & Persist / Bootstrap Initial ZFS Pool ('zroot' in ZBM mode, 'tank' otherwise)
 if [ -n "$ZFS_VDEVS" ]; then
   VDEV_COUNT=$(echo "$ZFS_VDEVS" | wc -w | tr -d ' ')
   RESOLVED_TOPOLOGY="$ZFS_RAID_TOPOLOGY"
@@ -924,6 +1534,7 @@ ZFS_JSON_EOF
     ZPOOL_ARGS="$RESOLVED_TOPOLOGY"
   fi
   if [ "$INSTALL_MODE" = "zbm" ]; then
+    modprobe zfs 2>/dev/null || true
     if in-target zpool create -f \
       -o ashift=12 \
       -o autotrim=on \
@@ -938,6 +1549,20 @@ ZFS_JSON_EOF
       in-target zfs create -o canmount=off -o mountpoint=none zroot/ROOT 2>/dev/null || true
       in-target zfs create -o canmount=noauto -o mountpoint=/ "$INIT_BE" 2>/dev/null || true
       in-target zfs create -o mountpoint=/mnt/tank zroot/tank 2>/dev/null || true
+      if [ "$LUKS_ENABLED" != "1" ]; then
+        in-target zfs create -o canmount=off -o mountpoint=none zroot/data 2>/dev/null || true
+        in-target zfs create -o mountpoint=legacy zroot/data/axonwall 2>/dev/null || true
+        mkdir -p /mnt/zbm_data 2>/dev/null || true
+        if mount -t zfs zroot/data/axonwall /mnt/zbm_data 2>/dev/null; then
+          cp -a /target/var/lib/axonwall/. /mnt/zbm_data/ 2>/dev/null || true
+          chmod 3775 /mnt/zbm_data 2>/dev/null || true
+          umount /mnt/zbm_data 2>/dev/null || true
+        fi
+        rmdir /mnt/zbm_data 2>/dev/null || true
+      fi
+      if [ "$LOGS_ENABLED" = "1" ] && [ "${LOGS_GB:-0}" -gt 0 ]; then
+        in-target zfs create -o mountpoint=legacy -o "quota=${LOGS_GB}G" zroot/var-log 2>/dev/null || true
+      fi
       # D2-M5: the BE copy is verified BEFORE bootfs and the watchdog
       # properties point at it. The old order armed bootfs first and
       # snapshotted a possibly partial copy; a failed copy left a ZBM
@@ -946,7 +1571,9 @@ ZFS_JSON_EOF
       BE_COPY_OK=0
       if mount -t zfs -o zfsutil "$INIT_BE" /mnt/zbm_root 2>/dev/null; then
         if command -v rsync >/dev/null 2>&1; then
-          if rsync -aAX --exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' --exclude='/run/*' --exclude='/tmp/*' --exclude='/mnt/*' --exclude='/boot/efi/*' /target/ /mnt/zbm_root/ 2>/dev/null; then
+          if rsync -aAX --exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' --exclude='/run/*' --exclude='/tmp/*' --exclude='/mnt/*' --exclude='/boot/efi/*' --exclude='/var/lib/axonwall/*' /target/ /mnt/zbm_root/ 2>/dev/null; then
+            mkdir -p /mnt/zbm_root/var/lib/axonwall /mnt/zbm_root/boot/efi /mnt/zbm_root/var/log
+            chmod 3775 /mnt/zbm_root/var/lib/axonwall 2>/dev/null || true
             BE_COPY_OK=1
           fi
         else
@@ -956,12 +1583,14 @@ ZFS_JSON_EOF
         fi
         umount /mnt/zbm_root 2>/dev/null || true
       fi
+      rmdir /mnt/zbm_root 2>/dev/null || true
       if [ "$BE_COPY_OK" != "1" ]; then
         echo "[-] ERROR: failed to populate Boot Environment ${INIT_BE} (copy from /target failed); refusing to arm an empty or partial BE."
         echo "[-] ERROR: aborting the install — a ZBM install without a populated Boot Environment cannot boot."
         exit 1
       fi
       in-target zpool set bootfs="$INIT_BE" zroot 2>/dev/null || true
+      in-target zfs set "org.zfsbootmenu:commandline=ro quiet splash plymouth.ignore-serial-consoles lsm=landlock,lockdown,yama,integrity,apparmor,bpf console=ttyS0,9600 console=tty0" zroot/ROOT 2>/dev/null || true
       in-target zfs set "org.axonwall:active_be=${INIT_BE}" zroot/ROOT 2>/dev/null || true
       in-target zfs set "org.axonwall:fallback_be=${INIT_BE}" zroot/ROOT 2>/dev/null || true
       in-target zfs set "org.axonwall:bootcount=0" zroot/ROOT 2>/dev/null || true
@@ -989,112 +1618,9 @@ ZFS_JSON_EOF
   fi
 fi
 
-# 7. Initialize Bootloader (ZFSBootMenu Root-on-ZFS vs Rolling Single-Root vs A/B boot counting)
+# 7. Initialize Bootloader (Rolling Single-Root vs A/B boot counting; ZBM configured above before BE clone)
 if [ "$INSTALL_MODE" = "zbm" ]; then
-  echo "[+] Configuring ZFSBootMenu v3.1.0 Root-on-ZFS hooks & bootloader (removing GRUB)..."
-  rm -rf /target/boot/grub /target/boot/efi/EFI/debian /target/boot/efi/EFI/grub /target/etc/grub.d/40_axonwall_ab 2>/dev/null || true
-  mkdir -p /target/boot/efi/EFI/ZBM /target/boot/efi/EFI/BOOT /target/etc/zfsbootmenu/dracut.conf.d \
-           /target/etc/zfsbootmenu/hooks/early-setup.d /target/etc/zfsbootmenu/hooks/setup.d \
-           /target/boot/efi/EFI/ZBM/hooks/early-setup.d /target/boot/efi/EFI/ZBM/hooks/setup.d
-
-  # Stage splash bitmap
-  SPLASH_BMP="splash.bmp"
-  if [ "${INSTALL_EDITION:-axonwall}" = "vault" ] || [ -f /target/etc/axonwall/.vault-edition ]; then
-    SPLASH_BMP="splash-vault.bmp"
-  fi
-  for bcand in \
-    "/etc/zfsbootmenu/${SPLASH_BMP}" \
-    "/etc/axonwall/branding/${SPLASH_BMP}" \
-    "/target/etc/zfsbootmenu/${SPLASH_BMP}" \
-    "/target/etc/axonwall/branding/${SPLASH_BMP}" \
-    "/etc/zfsbootmenu/splash.bmp" \
-    "/etc/axonwall/branding/splash.bmp"; do
-    if [ -f "$bcand" ]; then
-      cp -f "$bcand" /target/etc/zfsbootmenu/splash.bmp 2>/dev/null || true
-      cp -f "$bcand" /target/boot/efi/EFI/ZBM/splash.bmp 2>/dev/null || true
-      break
-    fi
-  done
-
-  # Stage ZBM configuration and dracut theme configs
-  for f_cfg in /etc/zfsbootmenu/config.yaml /target/etc/zfsbootmenu/config.yaml; do
-    if [ -f "$f_cfg" ]; then
-      cp -f "$f_cfg" /target/etc/zfsbootmenu/config.yaml
-      break
-    fi
-  done
-  for f_col in /etc/zfsbootmenu/dracut.conf.d/colors.conf /target/etc/zfsbootmenu/dracut.conf.d/colors.conf; do
-    if [ -f "$f_col" ]; then
-      cp -f "$f_col" /target/etc/zfsbootmenu/dracut.conf.d/colors.conf
-      break
-    fi
-  done
-
-  # Stage theme and watchdog hooks
-  for f_th in /etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh /etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh /target/etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh /target/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh; do
-    if [ -f "$f_th" ]; then
-      cp -f "$f_th" /target/etc/zfsbootmenu/hooks/early-setup.d/15-axonwall-theme.sh
-      cp -f "$f_th" /target/etc/zfsbootmenu/hooks/early-setup.d/90-axonwall-theme.sh
-      cp -f "$f_th" /target/boot/efi/EFI/ZBM/hooks/early-setup.d/15-axonwall-theme.sh
-      cp -f "$f_th" /target/boot/efi/EFI/ZBM/hooks/early-setup.d/90-axonwall-theme.sh
-      chmod +x /target/etc/zfsbootmenu/hooks/early-setup.d/*.sh /target/boot/efi/EFI/ZBM/hooks/early-setup.d/*.sh 2>/dev/null || true
-      break
-    fi
-  done
-  for f_wd in /etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh /target/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh; do
-    if [ -f "$f_wd" ]; then
-      cp -f "$f_wd" /target/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh
-      cp -f "$f_wd" /target/boot/efi/EFI/ZBM/hooks/setup.d/20-axonwall-watchdog.sh
-      chmod +x /target/etc/zfsbootmenu/hooks/setup.d/20-axonwall-watchdog.sh /target/boot/efi/EFI/ZBM/hooks/setup.d/20-axonwall-watchdog.sh 2>/dev/null || true
-      break
-    fi
-  done
-
-  # Install UKI onto EFI partition (with .splash, embedded initramfs hooks, and BIOS Syslinux extraction)
-  if [ -f /target/usr/lib/zfsbootmenu/vmlinuz.efi ]; then
-    THEMED_DONE=0
-    if command -v python3 >/dev/null 2>&1 && [ -x /usr/lib/axonwall/theme-zbm-uki.py ] && [ -f /target/etc/zfsbootmenu/splash.bmp ]; then
-      if python3 /usr/lib/axonwall/theme-zbm-uki.py /target/usr/lib/zfsbootmenu/vmlinuz.efi \
-        -o /target/boot/efi/EFI/ZBM/VMLINUZ.EFI \
-        -s /target/etc/zfsbootmenu/splash.bmp \
-        --extract-linux /target/boot/efi/EFI/ZBM/vmlinuz-bootmenu \
-        --extract-initrd /target/boot/efi/EFI/ZBM/initramfs-bootmenu.img 2>/dev/null; then
-        THEMED_DONE=1
-      fi
-    fi
-    if [ "$THEMED_DONE" = "0" ]; then
-      cp -f /target/usr/lib/zfsbootmenu/vmlinuz.efi /target/boot/efi/EFI/ZBM/VMLINUZ.EFI 2>/dev/null || true
-    fi
-    cp -f /target/boot/efi/EFI/ZBM/VMLINUZ.EFI /target/boot/efi/EFI/ZBM/VMLINUZ-BACKUP.EFI 2>/dev/null || true
-    cp -f /target/boot/efi/EFI/ZBM/VMLINUZ.EFI /target/boot/efi/EFI/BOOT/BOOTX64.EFI 2>/dev/null || true
-
-    cat << 'ZBM_SYSLINUX_EOF' > /target/boot/efi/EFI/ZBM/syslinux.cfg
-DEFAULT zbm
-PROMPT 0
-TIMEOUT 5
-
-LABEL zbm
-  LINUX /EFI/ZBM/vmlinuz-bootmenu
-  INITRD /EFI/ZBM/initramfs-bootmenu.img
-  APPEND zfsbootmenu quiet loglevel=3 net.ifnames=0 zbm.timeout=5 zbm.autosize=1 zbm.hookroot=LABEL=AXON_EFI//EFI/ZBM/hooks console=ttyS0,115200 console=tty1
-
-LABEL zbm_backup
-  LINUX /EFI/ZBM/vmlinuz-bootmenu
-  INITRD /EFI/ZBM/initramfs-bootmenu.img
-  APPEND zfsbootmenu zbm.force_import=1 loglevel=3 net.ifnames=0 zbm.timeout=5 zbm.autosize=1 zbm.hookroot=LABEL=AXON_EFI//EFI/ZBM/hooks console=ttyS0,115200 console=tty1
-ZBM_SYSLINUX_EOF
-    cp -f /target/boot/efi/EFI/ZBM/syslinux.cfg /target/boot/efi/syslinux.cfg 2>/dev/null || true
-  fi
-
-  # Install CLI tools
-  mkdir -p /target/usr/local/bin /target/usr/lib/axonwall
-  if [ -f /usr/local/bin/axonwall-zbm-theme ]; then
-    cp -f /usr/local/bin/axonwall-zbm-theme /target/usr/local/bin/
-    chmod +x /target/usr/local/bin/axonwall-zbm-theme
-    ln -sf axonwall-zbm-theme /target/usr/local/bin/generate-zbm
-    ln -sf axonwall-zbm-theme /target/usr/local/bin/zbm-kcl
-  fi
-  [ -f /usr/lib/axonwall/theme-zbm-uki.py ] && cp -f /usr/lib/axonwall/theme-zbm-uki.py /target/usr/lib/axonwall/ && chmod +x /target/usr/lib/axonwall/theme-zbm-uki.py
+  true
 elif [ "$INSTALL_MODE" = "rolling" ]; then
   echo "[+] Configuring standard Debian GRUB bootloader for Rolling Single-Root mode..."
   mkdir -p /target/boot/grub
@@ -1261,7 +1787,27 @@ GRUB_COLOR_HIGHLIGHT="light-green/dark-gray"
 CFG_EOF
 
   # 10. Refresh GRUB configuration
-  in-target update-grub 2>/dev/null || true
+  # D-H3: if update-grub itself fails, the target keeps the stock grub.cfg
+  # d-i generated before 40_axonwall_ab was installed -- exactly the
+  # outcome the section-7 guard exists to prevent. Fail the install
+  # loudly (hook runs under `set -e`) instead of swallowing the failure
+  # and printing success with no A/B slot logic.
+  in-target update-grub
+
+  if [ "$INSTALL_MODE" = "ab" ] && [ -b "${ROOT_B_DEV:-}" ] && [ "${SYNC_OK:-0}" = "1" ]; then
+    STAGE_B_GRUB="/tmp/stage_slot_b_grub"
+    mkdir -p "$STAGE_B_GRUB"
+    if mount "$ROOT_B_DEV" "$STAGE_B_GRUB" 2>/dev/null; then
+      mkdir -p "$STAGE_B_GRUB/etc/grub.d" "$STAGE_B_GRUB/etc/default/grub.d" "$STAGE_B_GRUB/boot/grub"
+      [ -f /target/etc/grub.d/40_axonwall_ab ] && cp -af /target/etc/grub.d/40_axonwall_ab "$STAGE_B_GRUB/etc/grub.d/40_axonwall_ab" 2>/dev/null || true
+      [ -d /target/etc/default/grub.d ] && cp -af /target/etc/default/grub.d/. "$STAGE_B_GRUB/etc/default/grub.d/" 2>/dev/null || true
+      [ -f /target/etc/kernel-img.conf ] && cp -af /target/etc/kernel-img.conf "$STAGE_B_GRUB/etc/kernel-img.conf" 2>/dev/null || true
+      [ -d /target/boot/grub ] && cp -af /target/boot/grub/. "$STAGE_B_GRUB/boot/grub/" 2>/dev/null || true
+      sync
+      umount "$STAGE_B_GRUB" 2>/dev/null || true
+    fi
+    rmdir "$STAGE_B_GRUB" 2>/dev/null || true
+  fi
 fi
 
 # 10. Clean up sensitive installer state files & persist installation log into target

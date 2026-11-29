@@ -1,20 +1,22 @@
 'use server';
 
-import fs from 'node:fs';
-import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { getSession } from './auth';
-import { assertActionPermitted } from './auth-guard';
+import { assertActionPermitted, assertInteractiveSession } from './auth-guard';
+import { assertPluginEnabled } from './plugin-guard';
 import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
 import {
   AXONWALL_YAML_FILENAMES,
-  serializeDesiredStateToYamlFiles,
   parseDesiredStateFromYamlFiles,
 } from '@axonwall/lib/yaml';
 import { applyDesiredState } from './agent';
-import { callAgentApi } from './agent-client';
-
-const GITOPS_DIR = process.env.GITOPS_DIR || '/var/lib/axonwall/gitops';
+import { callAgentApi, callAgentApiResponse } from './agent-client';
+import {
+  GITOPS_DIR,
+  GIT_BASE_ARGS,
+  ensureGitOpsRepo,
+  recordGitOpsChangeInternal,
+} from './gitops-internal';
 
 export interface GitCommitRecord {
   hash: string;
@@ -80,6 +82,7 @@ export interface EtckeeperCommitLog {
 export async function getEtckeeperStatus(): Promise<EtckeeperStatus | null> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('etckeeper-audit');
   const resp = await callAgentApi<EtckeeperStatus & { error?: string }>('/v1/system/etckeeper/status', 'GET');
   if (!resp || resp.error) {
     return null;
@@ -90,6 +93,7 @@ export async function getEtckeeperStatus(): Promise<EtckeeperStatus | null> {
 export async function getEtckeeperConfig(): Promise<EtckeeperConfig | null> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('etckeeper-audit');
   const resp = await callAgentApi<EtckeeperConfig & { error?: string }>('/v1/system/etckeeper/config', 'GET');
   if (!resp || resp.error) {
     return null;
@@ -101,8 +105,10 @@ export async function saveEtckeeperConfig(
   config: Partial<EtckeeperConfig>
 ): Promise<{ success: boolean; message: string; config?: EtckeeperConfig }> {
   const session = await getSession();
+  assertInteractiveSession(session);
   assertActionPermitted(session, 'admin');
-  const resp = await callAgentApi<{
+  await assertPluginEnabled('etckeeper-audit');
+  const resp = await callAgentApiResponse<{
     success?: boolean;
     message?: string;
     error?: string;
@@ -128,12 +134,13 @@ export async function initEtckeeper(): Promise<{
 }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
-  const resp = await callAgentApi<{
+  await assertPluginEnabled('etckeeper-audit');
+  const resp = await callAgentApiResponse<{
     success?: boolean;
     message?: string;
     error?: string;
     status?: EtckeeperStatus;
-  }>('/v1/system/etckeeper/init', 'POST', {});
+  }>('/v1/system/etckeeper/init', 'POST', {}, 60_000);
   if (resp && resp.success) {
     return {
       success: true,
@@ -153,6 +160,7 @@ export async function getEtckeeperHistory(
 ): Promise<EtckeeperCommitLog[]> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('etckeeper-audit');
   const params = new URLSearchParams();
   if (limit > 0) params.set('limit', String(limit));
   if (pathFilter && pathFilter.trim()) {
@@ -169,6 +177,7 @@ export async function getEtckeeperHistory(
 export async function getEtckeeperDiff(commitHash?: string): Promise<string> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('etckeeper-audit');
   if (commitHash !== undefined && commitHash !== '') {
     if (!/^[0-9a-fA-F]{4,64}$/.test(commitHash)) {
       throw new Error('Invalid commit hash format');
@@ -179,6 +188,12 @@ export async function getEtckeeperDiff(commitHash?: string): Promise<string> {
     `/v1/system/etckeeper/diff${q}`,
     'GET'
   );
+  // C-M5: a null response means the daemon did not answer. Returning the
+  // "no changes" string here told the operator /etc was clean when its
+  // state was simply unknown. Throw so callers show a load failure.
+  if (!resp) {
+    throw new Error('Daemon unavailable: could not load etckeeper diff from axonwalld.');
+  }
   if (resp?.error) {
     return `Error loading diff: ${resp.error}`;
   }
@@ -188,8 +203,9 @@ export async function getEtckeeperDiff(commitHash?: string): Promise<string> {
 export async function commitEtckeeper(message: string): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('etckeeper-audit');
   const author = session.username || 'admin';
-  const resp = await callAgentApi<{ success?: boolean; message?: string; error?: string }>(
+  const resp = await callAgentApiResponse<{ success?: boolean; message?: string; error?: string }>(
     '/v1/system/etckeeper/commit',
     'POST',
     { message, author }
@@ -203,30 +219,6 @@ export async function commitEtckeeper(message: string): Promise<{ success: boole
   };
 }
 
-const GIT_BASE_ARGS = [
-  '-c',
-  `safe.directory=${GITOPS_DIR}`,
-  '-c',
-  'user.name=Axonwall System',
-  '-c',
-  'user.email=gitops@axonwall.internal',
-];
-
-function ensureGitOpsRepo() {
-  try {
-    if (!fs.existsSync(GITOPS_DIR)) {
-      fs.mkdirSync(GITOPS_DIR, { recursive: true, mode: 0o775 });
-    }
-    const gitDir = path.join(GITOPS_DIR, '.git');
-    if (!fs.existsSync(gitDir)) {
-      execFileSync('git', [...GIT_BASE_ARGS, 'init', '--initial-branch=main'], { cwd: GITOPS_DIR, stdio: 'ignore' });
-      execFileSync('git', [...GIT_BASE_ARGS, 'config', 'user.name', 'Axonwall System'], { cwd: GITOPS_DIR, stdio: 'ignore' });
-      execFileSync('git', [...GIT_BASE_ARGS, 'config', 'user.email', 'gitops@axonwall.internal'], { cwd: GITOPS_DIR, stdio: 'ignore' });
-      execFileSync('git', [...GIT_BASE_ARGS, 'config', 'core.sharedRepository', 'group'], { cwd: GITOPS_DIR, stdio: 'ignore' });
-    }
-  } catch {}
-}
-
 export async function recordGitOpsChange(
   state: DesiredState,
   _author = 'admin',
@@ -235,29 +227,7 @@ export async function recordGitOpsChange(
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
-  try {
-    ensureGitOpsRepo();
-    const yamlFiles = serializeDesiredStateToYamlFiles(state);
-    for (const [filename, content] of Object.entries(yamlFiles)) {
-      fs.writeFileSync(path.join(GITOPS_DIR, filename), content, { mode: 0o660 });
-    }
-
-    const stateFile = path.join(GITOPS_DIR, 'state.json');
-    fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), { mode: 0o660 });
-
-    execFileSync('git', [...GIT_BASE_ARGS, 'add', ...AXONWALL_YAML_FILENAMES, 'state.json'], { cwd: GITOPS_DIR, stdio: 'ignore' });
-    const safeAuthor = (session.username || 'admin').replace(/[^a-zA-Z0-9._-]/g, '') || 'admin';
-    const safeMsg = (commitMsg || 'Firewall state updated').replace(/[\r\n]+/g, ' ').slice(0, 200);
-    execFileSync('git', [...GIT_BASE_ARGS, 'commit', '-m', safeMsg, `--author=${safeAuthor} <${safeAuthor}@axonwall.local>`], {
-      cwd: GITOPS_DIR,
-      stdio: 'ignore',
-    });
-
-    const hash = execFileSync('git', [...GIT_BASE_ARGS, 'rev-parse', 'HEAD'], { cwd: GITOPS_DIR, encoding: 'utf8' }).trim();
-    return hash;
-  } catch {
-    return null;
-  }
+  return recordGitOpsChangeInternal(state, session.username || 'admin', commitMsg);
 }
 
 export async function getGitOpsHistory(): Promise<GitOpsHistory> {

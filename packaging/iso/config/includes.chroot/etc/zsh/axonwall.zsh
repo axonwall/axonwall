@@ -13,7 +13,17 @@ export _AXONWALL_ZSH_LOADED=1
 export EDITOR="vim"
 export VISUAL="vim"
 export PAGER="less -FRX"
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Preserve any PATH entries added earlier (e.g. plugin bin dirs from
+# /etc/zsh/zshenv): add each system dir only if missing, instead of
+# resetting PATH outright. The old hard reset wiped plugin PATH
+# entries in non-login interactive zsh (tmux panes, `zsh` started
+# from another shell), which zlogin never heals — only login shells
+# were restored. This loop is idempotent and preserves order.
+for _d in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do
+  case ":$PATH:" in *":$_d:"*) ;; *) PATH="$PATH:$_d";; esac
+done
+export PATH
+unset _d
 
 # Auto-detect K3s kubeconfig if present so kubectl / helm / k9s work immediately
 if [[ -z "${KUBECONFIG:-}" ]]; then
@@ -111,6 +121,7 @@ _axonwall_lan_cidr() {
 # ==============================================================================
 alias tui='axonwall-tui'
 alias webtui='axonwall-tui'
+alias k9='k9s'
 alias nui='axonwall-config'
 alias cfg='axonwall-config'
 alias superedit='axonwall-config'
@@ -225,7 +236,7 @@ if [[ -o interactive ]] && [[ -z "${AXONWALL_BANNER_SHOWN:-}" ]]; then
   echo "  • \033[1;33maxonwall-tui\033[0m   : Full Interactive Ink TUI (10-Tab Console + NastyMap + Ops)"
   echo "  • \033[1;33maxonwall-config\033[0m: Neovim Super Configurator (\033[36mnui\033[0m / \033[36maxonwallctl config\033[0m — Zero-Chrome Form + Vim Motions)"
   echo "  • \033[1;33maxonwallctl\033[0m    : YAML CLI (\033[36mstatus\033[0m | \033[36mdiff\033[0m | \033[36mapply\033[0m | \033[36mconfirm\033[0m | \033[36mplugin\033[0m | \033[36mmcp\033[0m)"
-  echo "  • \033[1;33mOh My Zsh\033[0m      : \033[36mkubectl\033[0m (\033[36mk\033[0m/\033[36mkgp\033[0m/\033[36mklf\033[0m), \033[36mhelm\033[0m, \033[36mzfs\033[0m/\033[36mzpool\033[0m, \033[36mnft\033[0m, \033[36mwg\033[0m, \033[36mvirsh\033[0m, \033[36msystemd\033[0m, \033[36mgit\033[0m"
+  echo "  • \033[1;33mOh My Zsh\033[0m      : \033[36mkubectl\033[0m (\033[36mk\033[0m/\033[36mkgp\033[0m/\033[36mklf\033[0m), \033[36mk9s\033[0m (\033[36mk9\033[0m), \033[36mhelm\033[0m, \033[36mzfs\033[0m/\033[36mzpool\033[0m, \033[36mnft\033[0m, \033[36mwg\033[0m, \033[36mvirsh\033[0m, \033[36msystemd\033[0m, \033[36mgit\033[0m"
   echo "  • \033[1;33mfconf / flog\033[0m   : Fuzzy-edit \033[36m/etc/axonwall/*.yaml\033[0m or search logs (\033[36mfzf\033[0m)"
   if [[ -f /run/axonwall/commit-confirm.pending ]]; then
     echo "  \033[1;33;41m ⚠ COMMIT-CONFIRM TIMER ACTIVE: Run 'confirm' (or 'axonwallctl confirm') now! \033[0m"

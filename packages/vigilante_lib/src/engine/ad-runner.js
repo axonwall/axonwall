@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import http from 'node:http';
 import net from 'node:net';
+import { assertSafeOutboundTarget, safeFetch, createPinnedLookup } from './ssrf.js';
 import { logger } from '../utils/logger.js';
 
 export const SLA_STATUS = {
@@ -283,22 +283,33 @@ export class AttackDefenseRunner {
     // Phase 4: POINT_CALCULATION (Defense, Attack & SLA scoring)
     // --------------------------------------------------------------------------
     this.currentPhase = AD_TICK_PHASES.POINT_CALCULATION;
+    // Award defense points for the PREVIOUS tick only after teams have had
+    // the full tick window to steal and submit its flags.
+    const prevRound = this.rounds.length > 0 ? this.rounds[this.rounds.length - 1] : null;
+    if (prevRound && !prevRound.defenseScored) {
+      for (const team of teams) {
+        for (const svc of this.services) {
+          const prevRec = prevRound.services[team.id]?.[svc.id];
+          if (!prevRec) continue;
+          const isUp = prevRec.slaStatus === SLA_STATUS.UP;
+          const wasCaptured = prevRec.capturedBy.length > 0;
+          if (isUp && !wasCaptured) {
+            prevRec.defensePoints = this.defensePointsPerTick;
+            team.adDefenseScore += this.defensePointsPerTick;
+            team.score += this.defensePointsPerTick;
+          }
+        }
+      }
+      prevRound.defenseScored = true;
+    }
+
     for (const team of teams) {
       for (const svc of this.services) {
         const sRecord = tickRecord.services[team.id][svc.id];
-        const isUp = sRecord.slaStatus === SLA_STATUS.UP;
         const isFaulty = sRecord.slaStatus === SLA_STATUS.FAULTY;
         const isDown = sRecord.slaStatus === SLA_STATUS.DOWN;
-        const wasCaptured = sRecord.capturedBy.length > 0;
 
-        // Defense points: Awarded if service passed SLA AND was not captured
-        if (isUp && !wasCaptured) {
-          sRecord.defensePoints = this.defensePointsPerTick;
-          team.adDefenseScore += this.defensePointsPerTick;
-          team.score += this.defensePointsPerTick;
-        }
-
-        // SLA penalties
+        // SLA penalties apply immediately for the current tick's probe result
         if (isDown) {
           sRecord.penalty = this.slaPenaltyDown;
           team.adSlaScore -= this.slaPenaltyDown;
@@ -343,11 +354,13 @@ export class AttackDefenseRunner {
     }
 
     return probeServiceSla({
-      host: '127.0.0.1',
+      host: team.host || team.ip || service.host || '127.0.0.1',
       port: service.port,
       serviceType: service.protocol || 'HTTP',
       path: service.healthEndpoint || '/',
-      timeoutMs: this.slaTimeoutMs
+      timeoutMs: this.slaTimeoutMs,
+      allowPrivate: true,
+      allowLoopback: true
     });
   }
 
@@ -399,7 +412,9 @@ export class AttackDefenseRunner {
       secretKey: this.tournament.secretKey
     });
 
-    if (flag.trim() !== expectedFlag) {
+    const providedBuf = Buffer.from(String(flag).trim(), 'utf8');
+    const expectedBuf = Buffer.from(expectedFlag, 'utf8');
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
       return { success: false, reason: 'Invalid flag signature' };
     }
 
@@ -431,11 +446,11 @@ export class AttackDefenseRunner {
       timestamp: new Date().toISOString()
     };
 
-    const curRound = this.rounds[this.rounds.length - 1];
-    if (curRound) {
-      curRound.captures.push(captureEvent);
-      if (curRound.services[victimTeamId]?.[serviceId]) {
-        curRound.services[victimTeamId][serviceId].capturedBy.push(attackerTeam.name);
+    const flagRound = this.rounds.find(r => r.tick === flagTick) || this.rounds[this.rounds.length - 1];
+    if (flagRound) {
+      flagRound.captures.push(captureEvent);
+      if (flagRound.services[victimTeamId]?.[serviceId]) {
+        flagRound.services[victimTeamId][serviceId].capturedBy.push(attackerTeam.name);
       }
     }
 
@@ -511,54 +526,99 @@ export async function probeServiceSla({
   port,
   serviceType = 'HTTP',
   path = '/health',
-  timeoutMs = 1500
+  timeoutMs = 1500,
+  allowPrivate,
+  allowLoopback,
+  dnsLookup,
+  failOnDnsError,
+  maxBytes
 } = {}) {
+  const rawHost = String(host ?? '127.0.0.1').trim();
+  const bareHost = rawHost.replace(/^\[|\]$/g, '');
+  if (
+    !rawHost ||
+    rawHost.startsWith('-') ||
+    /[/?#@\s\u0000-\u001f\\]/.test(rawHost) ||
+    (!net.isIP(bareHost) && !/^[a-zA-Z0-9.-]+$/.test(rawHost))
+  ) {
+    throw new Error(`Invalid SLA probe host '${host}'`);
+  }
+
+  const portNum = Number(port);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error(`Invalid SLA probe port '${port}'`);
+  }
+
+  const cleanPath = String(path ?? '/health');
+  if (!cleanPath.startsWith('/') || /[\s\u0000-\u001f]/.test(cleanPath)) {
+    throw new Error(`Invalid SLA probe path '${path}'`);
+  }
+
+  const validatedTarget = await assertSafeOutboundTarget(bareHost, {
+    label: 'SLA probe host',
+    allowBareHost: true,
+    allowPrivate,
+    allowLoopback,
+    allowMetadata: false,
+    dnsLookup,
+    failOnDnsError
+  });
+  const { hostname: cleanHost, addresses } = validatedTarget;
+  const pinnedLookup = createPinnedLookup(addresses);
+
+  const boundedTimeout = Math.max(50, Math.min(60000, Number.isFinite(Number(timeoutMs)) ? Number(timeoutMs) : 1500));
+  const authority = net.isIP(cleanHost) === 6 ? `[${cleanHost}]` : cleanHost;
   const start = Date.now();
 
   if (serviceType && serviceType.toUpperCase() === 'TCP') {
     return new Promise((resolve) => {
       const socket = new net.Socket();
-      let timer = setTimeout(() => {
+      const timer = setTimeout(() => {
         socket.destroy();
-        resolve({ status: SLA_STATUS.DOWN, latencyMs: timeoutMs, target: `${host}:${port}` });
-      }, timeoutMs);
+        resolve({ status: SLA_STATUS.DOWN, latencyMs: boundedTimeout, target: `${authority}:${portNum}` });
+      }, boundedTimeout);
 
-      socket.connect(port, host, () => {
+      socket.connect({ port: portNum, host: cleanHost, lookup: pinnedLookup }, () => {
         clearTimeout(timer);
         const latencyMs = Date.now() - start;
         socket.destroy();
-        resolve({ status: SLA_STATUS.UP, latencyMs, target: `${host}:${port}` });
+        resolve({ status: SLA_STATUS.UP, latencyMs, target: `${authority}:${portNum}` });
       });
 
       socket.on('error', () => {
         clearTimeout(timer);
-        resolve({ status: SLA_STATUS.DOWN, latencyMs: Date.now() - start, target: `${host}:${port}` });
+        resolve({ status: SLA_STATUS.DOWN, latencyMs: Date.now() - start, target: `${authority}:${portNum}` });
       });
     });
   }
 
-  // HTTP probe
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      resolve({ status: SLA_STATUS.DOWN, latencyMs: timeoutMs, target: `http://${host}:${port}${path}` });
-    }, timeoutMs);
-
-    const req = http.get(`http://${host}:${port}${path}`, (res) => {
-      clearTimeout(timer);
-      const latencyMs = Date.now() - start;
-      const status = res.statusCode >= 200 && res.statusCode < 300 ? SLA_STATUS.UP : SLA_STATUS.FAULTY;
-      resolve({ status, statusCode: res.statusCode, latencyMs, target: `http://${host}:${port}${path}` });
+  // HTTP probe (pinned DNS, redirect: 'error', no unbounded response buffering)
+  const targetUrl = `http://${authority}:${portNum}${cleanPath}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), boundedTimeout);
+  try {
+    const res = await safeFetch(targetUrl, {
+      method: 'GET',
+      redirect: 'error',
+      signal: controller.signal
+    }, {
+      validatedTarget: { ...validatedTarget, url: new URL(targetUrl) },
+      label: 'SLA probe host',
+      allowBareHost: true,
+      allowPrivate,
+      allowLoopback,
+      allowMetadata: false,
+      maxBytes
     });
-
-    req.on('error', () => {
-      clearTimeout(timer);
-      resolve({ status: SLA_STATUS.DOWN, latencyMs: Date.now() - start, target: `http://${host}:${port}${path}` });
-    });
-
-    req.setTimeout(timeoutMs, () => {
-      req.destroy();
-      resolve({ status: SLA_STATUS.DOWN, latencyMs: timeoutMs, target: `http://${host}:${port}${path}` });
-    });
-  });
+    await res.body?.cancel?.().catch(() => {});
+    const latencyMs = Date.now() - start;
+    const status = res.status >= 200 && res.status < 300 ? SLA_STATUS.UP : SLA_STATUS.FAULTY;
+    return { status, statusCode: res.status, latencyMs, target: targetUrl };
+  } catch {
+    const latencyMs = Math.min(boundedTimeout, Date.now() - start);
+    return { status: SLA_STATUS.DOWN, latencyMs, target: targetUrl };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 

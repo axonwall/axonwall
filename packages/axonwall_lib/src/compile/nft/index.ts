@@ -6,12 +6,16 @@ import {
   type Interface,
   type MdnsReflectorConfig,
   type UpnpConfig,
+  type HaProxyFrontend,
+  ThreatHarvesterConfigSchema,
+  isWellKnownKnockSequence,
   normalizeAntiLockoutInterfaces,
   inferInterfaceRole,
   isValidFirewallEndpoint,
+  isValidPortSpec,
 } from '../../schemas/index.js';
 import { sanitizeIdentifier, isValidDevice, isValidIPv4, isValidIPv6, isValidCIDR, isValidMAC, isValidPortRange } from '../../util/index.js';
-import { resolveCapabilities } from '../../plugins/index.js';
+import { isPluginEnabled, resolveCapabilities } from '../../plugins/index.js';
 import { compileSuricata } from '../suricata/index.js';
 import { compileCrowdSec } from '../crowdsec/index.js';
 import { compileGeoIp, COUNTRY_CIDR_TABLE } from '../geoip/index.js';
@@ -24,20 +28,348 @@ import { compileWireGuard } from '../wireguard/index.js';
 import { compileRosenpass } from '../rosenpass/index.js';
 import { compileVigilanteBundle } from '../vigilante/index.js';
 import { compileVowBundle } from '../vow/index.js';
-import { compileHaProxy } from '../haproxy/index.js';
+import { compileNetBoxBundle } from '../netbox/index.js';
+import { compileLibreNmsBundle } from '../librenms/index.js';
+import { compileTopologyBundle } from '../topology/index.js';
+import { compileNetFlowBundle, resolveNetFlowConfig } from '../netflow/index.js';
+import { compileObservabilityBundle } from '../observability/index.js';
+import { compileHaProxy, sanitizeHaProxyHostname } from '../haproxy/index.js';
 import { compileFreeRadiusClients } from '../freeradius/index.js';
-import { compileSnmpd } from '../snmp/index.js';
+import { compileSnmpd, compileSnmpdPersistentUsers } from '../snmp/index.js';
 import { compileNutUps } from '../nut/index.js';
 import { compileTrafficShaper } from '../tc/index.js';
 import { compileIpsec } from '../ipsec/index.js';
 import { compileOpenVpn } from '../openvpn/index.js';
 import { compileVirtBundle } from '../virt/index.js';
+import { compileCaptivePortal } from '../../captive/index.js';
+
+function buildNetFlowInputRules(state: DesiredState, lanExpr?: string): string[] {
+  const resolved = resolveNetFlowConfig(state);
+  if (!resolved.enabled || resolved.mode === 'exporter') {
+    return [];
+  }
+  const out: string[] = [];
+  for (const l of resolved.listeners ?? []) {
+    if (!l.enabled) continue;
+    const bind = (l.bindAddress || '').trim();
+    if (bind === '127.0.0.1' || bind === '::1') continue;
+    const proto = l.transport === 'udp' ? 'udp' : 'tcp';
+    if (l.transport === 'tls') {
+      out.push(`    ${proto} dport ${l.port} accept comment "netflow-tls-${sanitizeIdentifier(l.id)}"`);
+    } else if (!lanExpr) {
+      out.push(`    ${proto} dport ${l.port} accept comment "netflow-${sanitizeIdentifier(l.id)}"`);
+    } else {
+      out.push(`    iifname ${lanExpr} ${proto} dport ${l.port} accept comment "netflow-${sanitizeIdentifier(l.id)}"`);
+    }
+  }
+  return out;
+}
+
+function buildObservabilityScrapeRules(state: DesiredState, trustExpr?: string): string[] {
+  const metricsCfg = state.observability?.offload?.metrics;
+  if (!metricsCfg?.exposeScrape) return [];
+  const bind = (metricsCfg.scrapeBind || '127.0.0.1').trim();
+  if (bind === '127.0.0.1' || bind === '::1') return [];
+  const port = Number.isInteger(metricsCfg.scrapePort) ? metricsCfg.scrapePort : 9100;
+  if (!trustExpr) {
+    return [`    tcp dport ${port} accept comment "observability-metrics-scrape"`];
+  }
+  return [`    iifname ${trustExpr} tcp dport ${port} accept comment "observability-metrics-scrape"`];
+}
 
 export interface CompileResult {
   nftScript: string;
   files: { path: string; content: string; fileMode: number }[];
   reloadServices: string[];
   warnings: string[];
+}
+
+interface ResolvedHeadscaleWanInvite {
+  enabled: boolean;
+  bindPort: number;
+  hostname: string;
+  certName: string;
+  autoWindow: boolean;
+  requirePin: boolean;
+  exposeHeadscaleControl: boolean;
+  rawAllowedCidrsCount: number;
+  allowedV4: string[];
+  allowedV6: string[];
+  knockEnabled: boolean;
+  knockProtocol: 'tcp' | 'udp';
+  knockSequence: number[];
+  knockStepTimeoutSec: number;
+  knockOpenDurationSec: number;
+}
+
+function resolveHeadscaleWanInviteSettings(
+  state: DesiredState,
+  warnings: string[],
+): ResolvedHeadscaleWanInvite {
+  const hs = state.headscale;
+  const wan = hs?.wanInvite;
+  const enabled = Boolean(hs?.enabled && wan?.enabled);
+
+  const rawPort = wan?.bindPort ?? 8443;
+  const bindPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 8443;
+  if (enabled && bindPort !== rawPort) {
+    warnings.push(`Invalid Headscale WAN invite bindPort '${rawPort}'; defaulted to 8443.`);
+  }
+
+  const hostname = sanitizeHaProxyHostname(wan?.hostname);
+  if (enabled && !hostname) {
+    warnings.push(
+      'Headscale WAN invite listener is enabled without a public hostname; SNI/Host strict pinning will not be enforced until a hostname is set.',
+    );
+  }
+
+  const certName = (wan?.certName || 'hub').trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'hub';
+  const autoWindow = wan?.autoWindow !== false;
+  const requirePin = Boolean(wan?.requirePin);
+  const exposeHeadscaleControl = Boolean(wan?.exposeHeadscaleControl);
+
+  const rawCidrs = (wan?.allowedCidrs ?? []).map((c) => c.trim()).filter(Boolean);
+  const allowedV4: string[] = [];
+  const allowedV6: string[] = [];
+  for (const entry of rawCidrs) {
+    if (isValidIPv4(entry) || (isValidCIDR(entry) && !entry.includes(':'))) {
+      allowedV4.push(entry);
+    } else if (isValidIPv6(entry) || (isValidCIDR(entry) && entry.includes(':'))) {
+      allowedV6.push(entry);
+    } else if (enabled) {
+      warnings.push(`Ignored invalid Headscale WAN invite allowedCidr entry '${entry}'.`);
+    }
+  }
+
+  const rawKnock = wan?.portKnocking;
+  let knockEnabled = Boolean(enabled && rawKnock?.enabled);
+  const knockProtocol: 'tcp' | 'udp' = rawKnock?.protocol === 'tcp' ? 'tcp' : 'udp';
+  // R5-D-M1: no fallback sequence. A missing/empty sequence disables
+  // knocking with a warning instead of substituting the publicly-known
+  // default; an explicit sequence equal to that default compiles but warns.
+  const candidateSeq = (rawKnock?.sequence ?? []).filter(
+    (p) => Number.isInteger(p) && p >= 1024 && p <= 65535,
+  );
+  const distinctSeq = new Set(candidateSeq);
+
+  if (knockEnabled) {
+    if (candidateSeq.length < 2 || candidateSeq.length > 5 || distinctSeq.size !== candidateSeq.length) {
+      warnings.push(
+        'Headscale WAN invite port knocking requires 2 to 5 distinct ports in 1024-65535; knocking rules disabled until corrected.',
+      );
+      knockEnabled = false;
+    } else if (distinctSeq.has(bindPort)) {
+      warnings.push(
+        `Headscale WAN invite knock sequence cannot include the HTTPS invite port (${bindPort}); knocking rules disabled.`,
+      );
+      knockEnabled = false;
+    } else if (isWellKnownKnockSequence(candidateSeq)) {
+      warnings.push(
+        'Headscale WAN invite port-knock sequence is the publicly-known default (41821, 52913, 38477); anyone who has read the repository knows it. Generate a new random sequence before relying on knocking.',
+      );
+    }
+  }
+
+  const rawStep = rawKnock?.stepTimeoutSec ?? 15;
+  const knockStepTimeoutSec = Number.isInteger(rawStep) ? Math.min(60, Math.max(3, rawStep)) : 15;
+  const rawOpen = rawKnock?.openDurationSec ?? 900;
+  const knockOpenDurationSec = Number.isInteger(rawOpen) ? Math.min(86400, Math.max(60, rawOpen)) : 900;
+
+  if (enabled && exposeHeadscaleControl && autoWindow) {
+    warnings.push(
+      'Headscale WAN invite co-hosts control plane endpoints while autoWindow is enabled: closing the invite window also closes WAN control-plane access on that port.',
+    );
+  }
+
+  return {
+    enabled,
+    bindPort,
+    hostname,
+    certName,
+    autoWindow,
+    requirePin,
+    exposeHeadscaleControl,
+    rawAllowedCidrsCount: rawCidrs.length,
+    allowedV4,
+    allowedV6,
+    knockEnabled,
+    knockProtocol,
+    knockSequence: candidateSeq,
+    knockStepTimeoutSec,
+    knockOpenDurationSec,
+  };
+}
+
+function buildHeadscaleWanInviteNft(
+  cfg: ResolvedHeadscaleWanInvite,
+  wanDevicesSet: string[],
+  lanDevicesSet: string[],
+): { setLines: string[]; chainLines: string[]; inputJumpLines: string[] } {
+  if (!cfg.enabled) {
+    return { setLines: [], chainLines: [], inputJumpLines: [] };
+  }
+
+  const setLines: string[] = [];
+  const chainLines: string[] = [];
+  const inputJumpLines: string[] = [];
+
+  setLines.push('  # Headscale WAN Invite Access sets');
+  if (cfg.autoWindow) {
+    setLines.push('  set headscale_wan_window_ports {');
+    setLines.push('    type inet_service;');
+    setLines.push('    flags timeout;');
+    setLines.push('  }');
+  }
+  if (cfg.allowedV4.length > 0) {
+    setLines.push('  set headscale_wan_allowed_v4 {');
+    setLines.push('    type ipv4_addr;');
+    setLines.push('    flags interval;');
+    setLines.push('    auto-merge;');
+    setLines.push(`    elements = { ${cfg.allowedV4.join(', ')} };`);
+    setLines.push('  }');
+  }
+  if (cfg.allowedV6.length > 0) {
+    setLines.push('  set headscale_wan_allowed_v6 {');
+    setLines.push('    type ipv6_addr;');
+    setLines.push('    flags interval;');
+    setLines.push('    auto-merge;');
+    setLines.push(`    elements = { ${cfg.allowedV6.join(', ')} };`);
+    setLines.push('  }');
+  }
+  if (cfg.knockEnabled) {
+    const seqLen = cfg.knockSequence.length;
+    for (let stage = 1; stage < seqLen; stage += 1) {
+      setLines.push(`  set headscale_knock_s${stage}_v4 {`);
+      setLines.push('    type ipv4_addr;');
+      setLines.push('    size 1024;');
+      setLines.push('    flags dynamic, timeout;');
+      setLines.push(`    timeout ${cfg.knockStepTimeoutSec}s;`);
+      setLines.push('  }');
+      setLines.push(`  set headscale_knock_s${stage}_v6 {`);
+      setLines.push('    type ipv6_addr;');
+      setLines.push('    size 1024;');
+      setLines.push('    flags dynamic, timeout;');
+      setLines.push(`    timeout ${cfg.knockStepTimeoutSec}s;`);
+      setLines.push('  }');
+    }
+    setLines.push('  set headscale_knock_allow_v4 {');
+    setLines.push('    type ipv4_addr;');
+    setLines.push('    size 1024;');
+    setLines.push('    flags dynamic, timeout;');
+    setLines.push(`    timeout ${cfg.knockOpenDurationSec}s;`);
+    setLines.push('  }');
+    setLines.push('  set headscale_knock_allow_v6 {');
+    setLines.push('    type ipv6_addr;');
+    setLines.push('    size 1024;');
+    setLines.push('    flags dynamic, timeout;');
+    setLines.push(`    timeout ${cfg.knockOpenDurationSec}s;`);
+    setLines.push('  }');
+  }
+  setLines.push('');
+
+  chainLines.push('  chain headscale_wan_invite {');
+  if (cfg.rawAllowedCidrsCount > 0) {
+    if (cfg.allowedV4.length === 0 && cfg.allowedV6.length === 0) {
+      // Fail closed when operator configured CIDRs but all were invalid.
+      chainLines.push('    return');
+    } else {
+      if (cfg.allowedV4.length > 0) {
+        chainLines.push('    ip saddr != @headscale_wan_allowed_v4 return');
+      } else {
+        chainLines.push('    meta nfproto ipv4 return');
+      }
+      if (cfg.allowedV6.length > 0) {
+        chainLines.push('    ip6 saddr != @headscale_wan_allowed_v6 return');
+      } else {
+        chainLines.push('    meta nfproto ipv6 return');
+      }
+    }
+  }
+
+  if (cfg.knockEnabled) {
+    const seqLen = cfg.knockSequence.length;
+    const matchPort = (port: number): string =>
+      cfg.knockProtocol === 'tcp'
+        ? `tcp flags & (fin|syn|rst|ack) == syn tcp dport ${port}`
+        : `udp dport ${port}`;
+    const dropKnockPort = (port: number): string =>
+      cfg.knockProtocol === 'tcp' ? `tcp dport ${port}` : `udp dport ${port}`;
+
+    // Evaluate knock stages in reverse order so one packet cannot advance multiple stages.
+    // Separate rate-limited dynamic set updates from unconditional port drops so floods above 10/s still drop.
+    for (let idx = seqLen - 1; idx >= 0; idx -= 1) {
+      const port = cfg.knockSequence[idx]!;
+      const pMatch = matchPort(port);
+      const pDrop = dropKnockPort(port);
+      if (idx === seqLen - 1) {
+        chainLines.push(
+          `    ip saddr @headscale_knock_s${idx}_v4 ${pMatch} meter headscale_knock_rl_unlock_v4 size 1024 { ip saddr limit rate 10/second } update @headscale_knock_allow_v4 { ip saddr timeout ${cfg.knockOpenDurationSec}s } comment "headscale-knock-unlock-v4"`,
+        );
+        chainLines.push(
+          `    ip6 saddr @headscale_knock_s${idx}_v6 ${pMatch} meter headscale_knock_rl_unlock_v6 size 1024 { ip6 saddr limit rate 10/second } update @headscale_knock_allow_v6 { ip6 saddr timeout ${cfg.knockOpenDurationSec}s } comment "headscale-knock-unlock-v6"`,
+        );
+        chainLines.push(`    ${pDrop} drop comment "headscale-knock-unlock-drop"`);
+      } else if (idx > 0) {
+        const nextStage = idx + 1;
+        chainLines.push(
+          `    ip saddr @headscale_knock_s${idx}_v4 ${pMatch} meter headscale_knock_rl_s${nextStage}_v4 size 1024 { ip saddr limit rate 10/second } update @headscale_knock_s${nextStage}_v4 { ip saddr timeout ${cfg.knockStepTimeoutSec}s } comment "headscale-knock-s${nextStage}-v4"`,
+        );
+        chainLines.push(
+          `    ip6 saddr @headscale_knock_s${idx}_v6 ${pMatch} meter headscale_knock_rl_s${nextStage}_v6 size 1024 { ip6 saddr limit rate 10/second } update @headscale_knock_s${nextStage}_v6 { ip6 saddr timeout ${cfg.knockStepTimeoutSec}s } comment "headscale-knock-s${nextStage}-v6"`,
+        );
+        chainLines.push(`    ${pDrop} drop comment "headscale-knock-s${nextStage}-drop"`);
+      } else {
+        // R5-D-L5: the per-source meters below are per-IP, so spoofed
+        // sources each get their own 10/s budget and can jointly fill the
+        // 1024-entry stage sets, evicting legitimate knockers. A global
+        // cap on first-knock packets (20/s across all sources) bounds new
+        // stage-1 entries to ~300 per 15s step timeout — below the set
+        // size — so a flood cannot fill the sets. Legitimate knocking is
+        // a handful of packets per second at most; this is a DoS guard,
+        // not a bypass fix.
+        chainLines.push(
+          `    meta nfproto ipv4 ${pMatch} limit rate over 20/second drop comment "headscale-knock-s1-global-rate-v4"`,
+        );
+        chainLines.push(
+          `    meta nfproto ipv6 ${pMatch} limit rate over 20/second drop comment "headscale-knock-s1-global-rate-v6"`,
+        );
+        chainLines.push(
+          `    meta nfproto ipv4 ${pMatch} meter headscale_knock_rl_s1_v4 size 1024 { ip saddr limit rate 10/second } update @headscale_knock_s1_v4 { ip saddr timeout ${cfg.knockStepTimeoutSec}s } comment "headscale-knock-s1-v4"`,
+        );
+        chainLines.push(
+          `    meta nfproto ipv6 ${pMatch} meter headscale_knock_rl_s1_v6 size 1024 { ip6 saddr limit rate 10/second } update @headscale_knock_s1_v6 { ip6 saddr timeout ${cfg.knockStepTimeoutSec}s } comment "headscale-knock-s1-v6"`,
+        );
+        chainLines.push(`    ${pDrop} drop comment "headscale-knock-s1-drop"`);
+      }
+    }
+  }
+
+  const portExpr = cfg.autoWindow ? '@headscale_wan_window_ports' : `${cfg.bindPort}`;
+  if (cfg.knockEnabled) {
+    chainLines.push(
+      `    ip saddr @headscale_knock_allow_v4 tcp dport ${portExpr} accept comment "headscale-wan-invite-knock-v4"`,
+    );
+    chainLines.push(
+      `    ip6 saddr @headscale_knock_allow_v6 tcp dport ${portExpr} accept comment "headscale-wan-invite-knock-v6"`,
+    );
+  } else {
+    chainLines.push(`    tcp dport ${portExpr} accept comment "headscale-wan-invite"`);
+  }
+  chainLines.push('  }');
+  chainLines.push('');
+
+  if (lanDevicesSet.length > 0) {
+    const lanExpr = lanDevicesSet.length === 1 ? lanDevicesSet[0]! : `{ ${lanDevicesSet.join(', ')} }`;
+    inputJumpLines.push(`    iifname ${lanExpr} tcp dport ${cfg.bindPort} accept comment "headscale-wan-invite-lan"`);
+  }
+  if (wanDevicesSet.length > 0) {
+    const wanExpr = wanDevicesSet.length === 1 ? wanDevicesSet[0]! : `{ ${wanDevicesSet.join(', ')} }`;
+    inputJumpLines.push(`    iifname ${wanExpr} jump headscale_wan_invite`);
+  } else {
+    inputJumpLines.push('    jump headscale_wan_invite');
+  }
+
+  return { setLines, chainLines, inputJumpLines };
 }
 
 function buildNasAndK3sInputRules(
@@ -125,8 +457,14 @@ function buildNasAndK3sInputRules(
     hostRules.push(`    ${devSet}meta l4proto { tcp, udp } th dport { 111, 2049 } accept comment "nas-nfsv4"`);
     hostRules.push(`    ${devSet}tcp dport 3260 accept comment "nas-iscsi"`);
     if (state.nas?.s3?.enabled) {
-      const s3Port = state.nas.s3.listenPort || 9000;
-      const s3Console = state.nas.s3.consolePort || 9001;
+      const s3Port =
+        Number.isInteger(state.nas.s3.listenPort) && state.nas.s3.listenPort >= 1 && state.nas.s3.listenPort <= 65535
+          ? state.nas.s3.listenPort
+          : 9000;
+      const s3Console =
+        Number.isInteger(state.nas.s3.consolePort) && state.nas.s3.consolePort >= 1 && state.nas.s3.consolePort <= 65535
+          ? state.nas.s3.consolePort
+          : 9001;
       hostRules.push(`    ${devSet}tcp dport { ${s3Port}, ${s3Console} } accept comment "nas-s3-minio"`);
     }
   }
@@ -277,8 +615,9 @@ function compileMiniupnpdConf(cfg: UpnpConfig, ifDeviceMap: Map<string, string>)
     const safePorts = acl.externalPorts.replace(/[^0-9-]/g, '');
     const safeIntPorts = (acl.internalPorts || '1024-65535').replace(/[^0-9-]/g, '');
     const safeSub = acl.internalCidr.replace(/[^0-9a-fA-F:./]/g, '');
-    if (safePorts && safeSub) {
-      lines.push(`${acl.action} ${safePorts} ${safeSub} ${safeIntPorts}`);
+    const safeAction = acl.action === 'deny' ? 'deny' : 'allow';
+    if (safePorts && safeIntPorts && isValidPortRange(safePorts) && isValidPortRange(safeIntPorts) && isValidCIDR(safeSub)) {
+      lines.push(`${safeAction} ${safePorts} ${safeSub} ${safeIntPorts}`);
     }
   }
   lines.push('deny 0-65535 0.0.0.0/0 0-65535', '');
@@ -425,8 +764,13 @@ export function compileNftables(state: DesiredState): CompileResult {
   }
 
   // Compile IPsec & Traffic Shaper early so XFRM/TC commands are included in netdev reconciliation
-  const ipsecCompiled = state.ipsec?.enabled ? compileIpsec(state.ipsec) : undefined;
-  const tcCompiled = state.trafficShaper?.enabled ? compileTrafficShaper(state.trafficShaper) : undefined;
+  const ipsecCompiled =
+    isPluginEnabled('ipsec-strongswan', state) && state.ipsec?.enabled
+      ? compileIpsec(state.ipsec)
+      : undefined;
+  const tcCompiled = state.trafficShaper?.enabled
+    ? compileTrafficShaper(state.trafficShaper, state.interfaces)
+    : undefined;
 
   if (
     (state.vlans?.length ?? 0) > 0 ||
@@ -524,7 +868,11 @@ export function compileNftables(state: DesiredState): CompileResult {
   }
 
   // Emit Vigilant Octo Waffle (VOW) K3s GitOps & App Platform configuration
-  if (state.vow?.enabled || state.plugins?.some((p) => p.id === 'vigilant-octo-waffle' && p.enabled)) {
+  const vowRequested =
+    state.vow?.enabled !== undefined
+      ? state.vow.enabled
+      : Boolean(state.plugins?.some((p) => p.id === 'vigilant-octo-waffle' && p.enabled));
+  if (vowRequested) {
     const vowCompiled = compileVowBundle(state);
     files.push({
       path: '/etc/axonwall/managed/vow_config.json',
@@ -540,9 +888,145 @@ export function compileNftables(state: DesiredState): CompileResult {
     }
   }
 
+  // Emit NetBox DCIM & IPAM K3s deployment bundle and Unbound overrides when configured/enabled
+  const netboxRequested =
+    state.netbox?.enabled !== undefined
+      ? state.netbox.enabled
+      : Boolean(state.plugins?.some((p) => p.id === 'netbox' && p.enabled));
+  if (state.netbox || netboxRequested) {
+    const netboxCompiled = compileNetBoxBundle(state);
+    files.push({
+      path: '/etc/axonwall/managed/netbox_config.json',
+      content: JSON.stringify(
+        {
+          ...netboxCompiled,
+          apiToken: state.netbox?.apiToken,
+          superuserPassword: state.netbox?.superuserPassword,
+        },
+        null,
+        2,
+      ),
+      fileMode: 0o600,
+    });
+    if (
+      capabilities.firewallEnabled &&
+      state.dns?.enabled &&
+      netboxCompiled.enabled &&
+      state.netbox?.syncUnboundDns !== false &&
+      netboxCompiled.unboundOverrides
+    ) {
+      files.push({
+        path: '/etc/unbound/unbound.conf.d/netbox.conf',
+        content: netboxCompiled.unboundOverrides,
+        fileMode: 0o644,
+      });
+    }
+  }
+
+  // Emit LibreNMS SNMP/LLDP monitoring bundle and Unbound overrides when configured/enabled
+  const librenmsRequested =
+    state.librenms?.enabled !== undefined
+      ? state.librenms.enabled
+      : Boolean(state.plugins?.some((p) => p.id === 'librenms' && p.enabled));
+  if (state.librenms || librenmsRequested) {
+    const librenmsCompiled = compileLibreNmsBundle(state);
+    files.push({
+      path: '/etc/axonwall/managed/librenms_config.json',
+      content: JSON.stringify(
+        {
+          ...librenmsCompiled,
+          apiToken: state.librenms?.apiToken,
+          webhookSecret: state.librenms?.webhookSecret,
+          adminPassword: state.librenms?.adminPassword,
+          snmpV3AuthPass: state.librenms?.snmpDefaults?.v3AuthPass,
+          snmpV3CryptoPass: state.librenms?.snmpDefaults?.v3CryptoPass,
+          snmpCommunity: state.librenms?.snmpDefaults?.community,
+        },
+        null,
+        2,
+      ),
+      fileMode: 0o600,
+    });
+    if (
+      capabilities.firewallEnabled &&
+      state.dns?.enabled &&
+      librenmsCompiled.enabled &&
+      librenmsCompiled.mode === 'k3s' &&
+      state.librenms?.unboundAutoDns !== false &&
+      librenmsCompiled.unboundOverrides
+    ) {
+      files.push({
+        path: '/etc/unbound/unbound.conf.d/librenms.conf',
+        content: librenmsCompiled.unboundOverrides,
+        fileMode: 0o644,
+      });
+    }
+  }
+
+  // Emit Topology Studio configuration (including peer endpoints & WAN-excluded lldpd config)
+  const topologyRequested =
+    state.topology?.enabled !== undefined
+      ? state.topology.enabled
+      : Boolean(state.plugins?.some((p) => p.id === 'topology-studio' && p.enabled));
+  if (state.topology || topologyRequested) {
+    const topoCompiled = compileTopologyBundle(state);
+    files.push({
+      path: '/etc/axonwall/managed/topology_config.json',
+      content: JSON.stringify(topoCompiled, null, 2),
+      fileMode: 0o600,
+    });
+  }
+
+  // Emit NetFlow / IPFIX / sFlow Collector & Analytics Studio configuration
+  const netflowRequested =
+    state.netflow?.enabled !== undefined
+      ? state.netflow.enabled
+      : Boolean(state.plugins?.some((p) => p.id === 'netflow-collector' && p.enabled));
+  if (
+    state.netflow ||
+    netflowRequested ||
+    state.observability?.flowExport?.enabled ||
+    state.observability?.offload?.enabled
+  ) {
+    const netflowCompiled = compileNetFlowBundle(state);
+    files.push({
+      path: '/etc/axonwall/managed/netflow_config.json',
+      content: JSON.stringify(netflowCompiled, null, 2),
+      fileMode: 0o600,
+    });
+  }
+
+  // Emit unified Edge Observability & Telemetry Offload configuration
+  const observabilityCompiled = compileObservabilityBundle(state);
+  files.push({
+    path: '/etc/axonwall/managed/observability_config.json',
+    content: JSON.stringify(observabilityCompiled, null, 2),
+    fileMode: 0o600,
+  });
+
+  // Emit Axonwall Blackbox (ebpf-threat-harvester) configuration when opted-in
+  const threatHarvesterPlugin = state.plugins?.find((p) => p.id === 'ebpf-threat-harvester');
+  if (state.threatHarvester || threatHarvesterPlugin?.enabled) {
+    const parsedHarvester = ThreatHarvesterConfigSchema.parse({
+      ...(state.threatHarvester ?? {}),
+      enabled: state.threatHarvester?.enabled ?? Boolean(threatHarvesterPlugin?.enabled),
+    });
+    files.push({
+      path: '/etc/axonwall/managed/threat_harvester_config.json',
+      content: JSON.stringify(parsedHarvester, null, 2),
+      fileMode: 0o600,
+    });
+  }
+
   // Emit Kea DHCPv4 + DHCPv6 + radvd configurations only when core-firewall is enabled
+  const logKeaLeases = Boolean(
+    state.dhcp?.logLeases ||
+      (state.observability?.offload?.enabled &&
+        state.observability?.offload?.logs?.enabled !== false &&
+        state.observability?.offload?.logs?.keaDhcp?.enabled !== false),
+  );
   if (capabilities.firewallEnabled && state.dhcp) {
-    const kea = compileKeaDhcp4(state.dhcp, state.interfaces);
+    const kea = compileKeaDhcp4(state.dhcp, state.interfaces, { logLeases: logKeaLeases });
     files.push({
       path: '/etc/kea/kea-dhcp4.conf',
       content: kea.keaDhcp4Config,
@@ -568,9 +1052,17 @@ export function compileNftables(state: DesiredState): CompileResult {
   }
 
   // Emit Unbound DNS Resolver configuration (with Converged KVM/LXC/K3s Auto-DNS)
+  const logUnboundQueries = Boolean(
+    state.dns?.logQueries ||
+      (state.observability?.offload?.enabled &&
+        state.observability?.offload?.logs?.enabled !== false &&
+        state.observability?.offload?.logs?.unboundDns?.enabled),
+  );
   if (capabilities.firewallEnabled && state.dns?.enabled) {
     const convergedRecords = synthesizeConvergedDnsRecords(state);
-    const unbound = compileUnbound(state.dns, state.headscale, convergedRecords);
+    const unbound = compileUnbound(state.dns, state.headscale, convergedRecords, {
+      logQueries: logUnboundQueries,
+    });
     files.push({
       path: '/etc/unbound/unbound.conf.d/axonwall.conf',
       content: unbound.unboundConfig,
@@ -581,7 +1073,7 @@ export function compileNftables(state: DesiredState): CompileResult {
 
   // Emit FRRouting (FRR) configuration (only when core-firewall is enabled),
   // automatically integrating K3s Bare-Metal ServiceLB BGP pools when BGP is active.
-  if (capabilities.firewallEnabled && state.frr?.enabled) {
+  if (capabilities.firewallEnabled && isPluginEnabled('frr-routing', state) && state.frr?.enabled) {
     let effectiveFrr = state.frr;
     const bgpLbPools = (state.k3s?.serviceLbPools ?? []).filter(
       (p) => p.mode === 'bgp' || p.mode === 'both',
@@ -613,7 +1105,7 @@ export function compileNftables(state: DesiredState): CompileResult {
         },
       };
     }
-    const frr = compileFrr(effectiveFrr);
+    const frr = compileFrr(effectiveFrr, state.interfaces);
     files.push({
       path: '/etc/frr/frr.conf',
       content: frr.frrConf,
@@ -637,8 +1129,8 @@ export function compileNftables(state: DesiredState): CompileResult {
     reloadServices.push('strongswan');
   }
 
-  // Emit OpenVPN 2.6 DCO server configurations when enabled
-  if (state.openvpn?.enabled) {
+  // Emit OpenVPN 2.6 DCO server configurations & Client-Specific Overrides when enabled
+  if (isPluginEnabled('openvpn', state) && state.openvpn?.enabled) {
     const ovpnCompiled = compileOpenVpn(state.openvpn);
     for (const srv of ovpnCompiled.servers) {
       const safeSrv = srv.name.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -647,6 +1139,15 @@ export function compileNftables(state: DesiredState): CompileResult {
         content: srv.serverConf,
         fileMode: 0o600,
       });
+      for (const [cn, ccdContent] of Object.entries(srv.ccdFiles)) {
+        const safeCn = cn.replace(/[^a-zA-Z0-9_.-]/g, '_');
+        if (!safeCn || safeCn.includes('..') || safeCn.startsWith('.')) continue;
+        files.push({
+          path: `/etc/openvpn/ccd/${safeSrv}/${safeCn}`,
+          content: ccdContent,
+          fileMode: 0o600,
+        });
+      }
       reloadServices.push(`openvpn-server@${safeSrv}`);
     }
   }
@@ -698,18 +1199,20 @@ export function compileNftables(state: DesiredState): CompileResult {
     reloadServices.push('rosenpass');
   }
 
-  // Emit HAProxy configuration (merging converged K3s exposeViaHaproxy & ingressHostname TLS workloads if present)
+  // Resolve Headscale WAN Invite settings and verify HAProxy injectability BEFORE emitting
+  // headscale_wan_config.json or nftables WAN invite rules so collisions never open an unproxied port.
+  const wanInviteCfg = resolveHeadscaleWanInviteSettings(state, warnings);
   const k3sHaproxyWorkloads = (state.k3s?.workloads ?? []).filter(
     (w) => w.enabled && (w.exposeViaHaproxy || Boolean(w.ingressHostname)) && w.port > 0,
   );
-  if (state.haproxy?.enabled || k3sHaproxyWorkloads.length > 0) {
+  if (state.haproxy?.enabled || k3sHaproxyWorkloads.length > 0 || wanInviteCfg.enabled) {
     const baseHaproxy = state.haproxy ?? {
       enabled: true,
       mode: 'http' as const,
       frontends: [],
       backends: [],
     };
-    const mergedFrontends = baseHaproxy.frontends.map((fe) => ({
+    const mergedFrontends: HaProxyFrontend[] = baseHaproxy.frontends.map((fe) => ({
       ...fe,
       hostRules: [...(fe.hostRules ?? [])],
     }));
@@ -747,8 +1250,8 @@ export function compileNftables(state: DesiredState): CompileResult {
       const existingTlsFe = mergedFrontends.find((f) => f.bindPort === 8443 || (f.ssl && f.bindPort === 443));
       if (existingTlsFe) {
         for (const hr of convergedHostRules) {
-          if (!existingTlsFe.hostRules.some((r) => r.hostname === hr.hostname)) {
-            existingTlsFe.hostRules.push(hr);
+          if (!existingTlsFe.hostRules?.some((r) => r.hostname === hr.hostname)) {
+            existingTlsFe.hostRules = [...(existingTlsFe.hostRules ?? []), hr];
           }
         }
       } else {
@@ -763,13 +1266,115 @@ export function compileNftables(state: DesiredState): CompileResult {
       }
     }
 
-    files.push({
-      path: '/etc/haproxy/haproxy.cfg',
-      content: compileHaProxy({ ...baseHaproxy, enabled: true, frontends: mergedFrontends, backends: mergedBackends }),
-      fileMode: 0o644,
-    });
-    reloadServices.push('haproxy');
+    if (wanInviteCfg.enabled) {
+      if (baseHaproxy.mode !== 'http') {
+        warnings.push(
+          `HAProxy global mode is '${baseHaproxy.mode}'; Headscale WAN invite path allowlisting requires 'http' mode. Skipped fe_headscale_wan_invite injection.`,
+        );
+        wanInviteCfg.enabled = false;
+        wanInviteCfg.knockEnabled = false;
+      } else {
+        const collidingFe = mergedFrontends.find((f) => f.bindPort === wanInviteCfg.bindPort);
+        if (collidingFe) {
+          warnings.push(
+            `Port ${wanInviteCfg.bindPort} is already in use by HAProxy frontend '${collidingFe.name}'; choose a different WAN invite bindPort such as 8444 or 9443.`,
+          );
+          wanInviteCfg.enabled = false;
+          wanInviteCfg.knockEnabled = false;
+        } else {
+          if (!mergedBackends.some((b) => b.name === 'be_axonwall_invite_ui')) {
+            mergedBackends.push({
+              name: 'be_axonwall_invite_ui',
+              mode: 'http',
+              balance: 'roundrobin',
+              servers: [{ name: 'local_ui', address: '127.0.0.1', port: 3000, check: true }],
+            });
+          }
+          const pathRules: NonNullable<HaProxyFrontend['pathRules']> = [
+            { matchType: 'beg', path: '/invite/', methods: ['GET', 'HEAD'], backend: 'be_axonwall_invite_ui' },
+            { matchType: 'beg', path: '/_next/static/', methods: ['GET', 'HEAD'], backend: 'be_axonwall_invite_ui' },
+            { matchType: 'exact', path: '/favicon.ico', methods: ['GET', 'HEAD'], backend: 'be_axonwall_invite_ui' },
+            { matchType: 'exact', path: '/logo.svg', methods: ['GET', 'HEAD'], backend: 'be_axonwall_invite_ui' },
+            { matchType: 'exact', path: '/logo-icon.svg', methods: ['GET', 'HEAD'], backend: 'be_axonwall_invite_ui' },
+            {
+              matchType: 'exact',
+              path: '/api/v1/vpn/mesh/invites/preview',
+              methods: ['POST'],
+              backend: 'be_axonwall_invite_ui',
+            },
+            {
+              matchType: 'exact',
+              path: '/api/v1/vpn/mesh/invites/redeem',
+              methods: ['POST'],
+              backend: 'be_axonwall_invite_ui',
+            },
+          ];
+          if (wanInviteCfg.exposeHeadscaleControl) {
+            if (!mergedBackends.some((b) => b.name === 'be_headscale_control')) {
+              mergedBackends.push({
+                name: 'be_headscale_control',
+                mode: 'http',
+                balance: 'roundrobin',
+                healthCheckPath: '/health',
+                servers: [{ name: 'local_headscale', address: '127.0.0.1', port: 8080, check: true }],
+              });
+            }
+            pathRules.push(
+              { matchType: 'exact', path: '/ts2021', methods: ['GET', 'POST'], backend: 'be_headscale_control' },
+              { matchType: 'exact', path: '/key', methods: ['GET'], backend: 'be_headscale_control' },
+              { matchType: 'beg', path: '/noise', methods: ['GET', 'POST'], backend: 'be_headscale_control' },
+              { matchType: 'beg', path: '/machine/', methods: ['GET', 'POST'], backend: 'be_headscale_control' },
+              { matchType: 'beg', path: '/register/', methods: ['GET', 'POST'], backend: 'be_headscale_control' },
+              { matchType: 'beg', path: '/derp', methods: ['GET', 'POST'], backend: 'be_headscale_control' },
+              { matchType: 'exact', path: '/bootstrap-dns', methods: ['GET'], backend: 'be_headscale_control' },
+            );
+          }
+          mergedFrontends.push({
+            name: 'fe_headscale_wan_invite',
+            bindPort: wanInviteCfg.bindPort,
+            ssl: true,
+            certName: wanInviteCfg.certName,
+            defaultBackend: 'be_axonwall_invite_ui',
+            strictHost: wanInviteCfg.hostname || undefined,
+            pathRules,
+            silentDropUnmatched: true,
+            sanitizeProxyHeaders: true,
+          });
+        }
+      }
+    }
+
+    if (state.haproxy?.enabled || k3sHaproxyWorkloads.length > 0 || wanInviteCfg.enabled) {
+      files.push({
+        path: '/etc/haproxy/haproxy.cfg',
+        content: compileHaProxy({ ...baseHaproxy, enabled: true, frontends: mergedFrontends, backends: mergedBackends }),
+        fileMode: 0o644,
+      });
+      reloadServices.push('haproxy');
+    }
   }
+
+  // Always emit Headscale WAN Invite Access configuration so axonwalld tracks effective state on enable, disable, collision, and rollback
+  files.push({
+    path: '/etc/axonwall/managed/headscale_wan_config.json',
+    content: JSON.stringify(
+      {
+        enabled: wanInviteCfg.enabled,
+        bindPort: wanInviteCfg.bindPort,
+        hostname: wanInviteCfg.hostname,
+        autoWindow: wanInviteCfg.autoWindow,
+        requirePin: wanInviteCfg.requirePin,
+        portKnockingEnabled: wanInviteCfg.knockEnabled,
+        knockProtocol: wanInviteCfg.knockProtocol,
+        knockSequence: wanInviteCfg.knockSequence,
+        knockStepTimeoutSec: wanInviteCfg.knockStepTimeoutSec,
+        knockOpenDurationSec: wanInviteCfg.knockOpenDurationSec,
+      },
+      null,
+      2,
+    ),
+    fileMode: 0o600,
+  });
 
   // Emit FreeRADIUS clients configuration when enabled
   if (state.freeradius?.enabled) {
@@ -783,11 +1388,24 @@ export function compileNftables(state: DesiredState): CompileResult {
 
   // Emit Net-SNMP snmpd configuration when enabled
   if (state.snmp?.enabled) {
+    const lanAddrs = state.interfaces
+      .filter((i) => i.enabled && inferInterfaceRole(i) === 'lan' && i.ipv4Address)
+      .map((i) => i.ipv4Address!.split('/')[0]!.trim())
+      .filter((ip) => isValidIPv4(ip) || isValidIPv6(ip));
+    const defaultBind = Array.from(new Set(['127.0.0.1', ...lanAddrs]));
     files.push({
       path: '/etc/snmp/snmpd.conf',
-      content: compileSnmpd(state.snmp),
+      content: compileSnmpd(state.snmp, defaultBind),
       fileMode: 0o640,
     });
+    const persistentUsersConf = compileSnmpdPersistentUsers(state.snmp);
+    if (persistentUsersConf) {
+      files.push({
+        path: '/var/lib/snmp/snmpd.conf',
+        content: persistentUsersConf,
+        fileMode: 0o600,
+      });
+    }
     reloadServices.push('snmpd');
   }
 
@@ -808,6 +1426,16 @@ export function compileNftables(state: DesiredState): CompileResult {
     reloadServices.push('nut-client');
   }
 
+  const wanInterfaces = state.interfaces.filter(
+    (i) => i.enabled && inferInterfaceRole(i) === 'wan' && isValidDevice(i.device),
+  );
+  const wanDevicesSet = Array.from(new Set(wanInterfaces.map((i) => `"${i.device}"`)));
+  const lanInterfacesForWanGate = state.interfaces.filter(
+    (i) => i.enabled && inferInterfaceRole(i) !== 'wan' && isValidDevice(i.device),
+  );
+  const lanDevicesSetForWanGate = Array.from(new Set(lanInterfacesForWanGate.map((i) => `"${i.device}"`)));
+  const wanInviteNft = buildHeadscaleWanInviteNft(wanInviteCfg, wanDevicesSet, lanDevicesSetForWanGate);
+
   // When core-firewall plugin is disabled, emit a clean Host-Mode Appliance Ruleset
   if (!capabilities.firewallEnabled) {
     lines.push('#!/usr/sbin/nft -f');
@@ -818,6 +1446,12 @@ export function compileNftables(state: DesiredState): CompileResult {
     lines.push('table inet axonwall {}');
     lines.push('flush table inet axonwall');
     lines.push('table inet axonwall {');
+    if (wanInviteNft.setLines.length > 0) {
+      lines.push(...wanInviteNft.setLines);
+    }
+    if (wanInviteNft.chainLines.length > 0) {
+      lines.push(...wanInviteNft.chainLines);
+    }
     lines.push('  chain input {');
     lines.push('    type filter hook input priority filter; policy drop;');
     lines.push('    ct state established,related accept');
@@ -826,24 +1460,29 @@ export function compileNftables(state: DesiredState): CompileResult {
     lines.push('    icmp type { echo-request, echo-reply, destination-unreachable, time-exceeded } accept');
     lines.push('    icmpv6 type { echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept');
 
-    if (state.system.antiLockout?.enabled) {
+    if (state.system.antiLockout?.enabled && (state.system.antiLockout.ports?.length ?? 0) > 0) {
       const ifaceList = normalizeAntiLockoutInterfaces(state.system.antiLockout);
-      const ports = state.system.antiLockout.ports.join(', ');
-      const seenDevs = new Set<string>();
+      const validPorts = Array.from(
+        new Set(state.system.antiLockout.ports.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)),
+      );
+      if (validPorts.length > 0) {
+        const ports = validPorts.join(', ');
+        const seenDevs = new Set<string>();
 
-      // In Host Mode (core-firewall disabled), there is no untrusted WAN router perimeter:
-      // allow anti-lockout on configured anti-lockout interfaces AND all enabled host interfaces
-      // so 1-NIC nodes (where eth0 is named 'wan') are never locked out of SSH/Web Console.
-      const hostCandidates = [
-        ...ifaceList,
-        ...state.interfaces.filter((i) => i.enabled).map((i) => i.name),
-      ];
-      for (const ifaceName of hostCandidates) {
-        const dev = ifDeviceMap.get(ifaceName) || ifaceName;
-        if (isValidDevice(dev) && !seenDevs.has(dev)) {
-          seenDevs.add(dev);
-          const comment = ifaceName === 'lan' ? 'anti-lockout' : `anti-lockout-${ifaceName}`;
-          lines.push(`    iifname "${dev}" tcp dport { ${ports} } accept comment "${comment}"`);
+        // In Host Mode (core-firewall disabled), there is no untrusted WAN router perimeter:
+        // allow anti-lockout on configured anti-lockout interfaces AND all enabled host interfaces
+        // so 1-NIC nodes (where eth0 is named 'wan') are never locked out of SSH/Web Console.
+        const hostCandidates = [
+          ...ifaceList,
+          ...state.interfaces.filter((i) => i.enabled).map((i) => i.name),
+        ];
+        for (const ifaceName of hostCandidates) {
+          const dev = ifDeviceMap.get(ifaceName) || ifaceName;
+          if (isValidDevice(dev) && !seenDevs.has(dev)) {
+            seenDevs.add(dev);
+            const comment = ifaceName === 'lan' ? 'anti-lockout' : `anti-lockout-${ifaceName}`;
+            lines.push(`    iifname "${dev}" tcp dport { ${ports} } accept comment "${comment}"`);
+          }
         }
       }
     }
@@ -872,12 +1511,19 @@ export function compileNftables(state: DesiredState): CompileResult {
     if (state.headscale?.enabled) {
       lines.push('    udp dport 41641 accept comment "headscale-mesh"');
       lines.push('    iifname "tailscale0" accept comment "tailscale-mesh-input"');
+      if (wanInviteNft.inputJumpLines.length > 0) {
+        lines.push(...wanInviteNft.inputJumpLines);
+      }
     }
 
     // Hypervisor (core-virt) bridge input in Host Mode
     if (capabilities.virtEnabled) {
       lines.push('    iifname "vmbr*" accept comment "virt-bridge-input"');
     }
+
+    // NetFlow / IPFIX / sFlow collector listeners & Prometheus scrape in Host Mode
+    lines.push(...buildNetFlowInputRules(state));
+    lines.push(...buildObservabilityScrapeRules(state));
 
     lines.push('  }');
     lines.push('');
@@ -919,19 +1565,45 @@ export function compileNftables(state: DesiredState): CompileResult {
     };
   }
 
-  const suricataConfig = state.suricata
-    ? {
-        ...state.suricata,
-        interfaces: state.suricata.interfaces
-          .map((i) => ifDeviceMap.get(i) || i)
-          .filter(isValidDevice),
-      }
-    : undefined;
+  const suricataConfig =
+    isPluginEnabled('suricata-ids', state) && state.suricata
+      ? {
+          ...state.suricata,
+          interfaces: state.suricata.interfaces
+            .map((i) => ifDeviceMap.get(i) || i)
+            .filter(isValidDevice),
+        }
+      : undefined;
   const suricataCompiled = compileSuricata(suricataConfig);
-  const crowdsecCompiled = compileCrowdSec(state.crowdsec);
+  const crowdsecEnabled = isPluginEnabled('crowdsec-bouncer', state) && Boolean(state.crowdsec?.enabled);
+  const crowdsecCompiled = compileCrowdSec(
+    crowdsecEnabled ? state.crowdsec : undefined,
+  );
   const geoipCompiled = compileGeoIp(state.geoip);
 
-  if (state.suricata?.enabled) {
+  // Compile Captive Portal redirection rules when enabled (mapping zone interface names -> OS device names)
+  let captiveNftRules: string[] = [];
+  const captiveAllowPorts: Array<{ dev: string; port: number; safeZoneName: string }> = [];
+  if (isPluginEnabled('captive-portal', state) && state.captivePortal?.enabled && (state.captivePortal.zones?.length ?? 0) > 0) {
+    const resolvedZones = [];
+    for (const z of state.captivePortal.zones) {
+      if (!z.enabled) continue;
+      const dev = ifDeviceMap.get(z.interface) || z.interface;
+      if (!isValidDevice(dev)) {
+        warnings.push(`Skipped captive portal zone "${z.name}" with invalid interface "${z.interface}".`);
+        continue;
+      }
+      const port = Math.max(1, Math.min(65535, Math.trunc(Number(z.listenPort) || 8999)));
+      const safeZoneName = sanitizeIdentifier(z.name || 'portal');
+      resolvedZones.push({ ...z, interface: dev });
+      captiveAllowPorts.push({ dev, port, safeZoneName });
+    }
+    if (resolvedZones.length > 0) {
+      captiveNftRules = compileCaptivePortal({ ...state.captivePortal, zones: resolvedZones }).nftRules;
+    }
+  }
+
+  if (isPluginEnabled('suricata-ids', state) && state.suricata?.enabled) {
     files.push({
       path: '/etc/suricata/suricata.yaml',
       content: suricataCompiled.suricataYaml,
@@ -940,7 +1612,7 @@ export function compileNftables(state: DesiredState): CompileResult {
     reloadServices.push('suricata');
   }
 
-  if (state.crowdsec?.enabled) {
+  if (isPluginEnabled('crowdsec-bouncer', state) && state.crowdsec?.enabled) {
     files.push({
       path: '/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml',
       content: crowdsecCompiled.bouncerYaml,
@@ -974,7 +1646,11 @@ export function compileNftables(state: DesiredState): CompileResult {
   lines.push('  }');
   lines.push('');
 
-  if (state.crowdsec?.enabled) {
+  if (wanInviteNft.setLines.length > 0) {
+    lines.push(...wanInviteNft.setLines);
+  }
+
+  if (crowdsecEnabled) {
     lines.push('  # CrowdSec integration');
     lines.push(crowdsecCompiled.nftSetDefinition.split('\n').map(l => '  ' + l).join('\n'));
     lines.push('');
@@ -987,6 +1663,7 @@ export function compileNftables(state: DesiredState): CompileResult {
   }
 
   const emittedSets = new Map<string, { setType: string; isV6: boolean; hasDualV6?: boolean }>();
+  const emittedServiceSetElements = new Map<string, string[]>();
 
   if (state.aliases.length > 0) {
     lines.push('  # Aliases & Dynamic Sets');
@@ -1007,7 +1684,8 @@ export function compileNftables(state: DesiredState): CompileResult {
       }
 
       const emitSetBlock = (targetSetName: string, setType: string, entries: string[]) => {
-        const elements = entries.join(', ');
+        const deduped = Array.from(new Set(entries));
+        const elements = deduped.join(', ');
         lines.push(`  set ${targetSetName} {`);
         lines.push(`    type ${setType};`);
         if (
@@ -1019,24 +1697,32 @@ export function compileNftables(state: DesiredState): CompileResult {
           alias.type === 'asn'
         ) {
           lines.push('    flags interval;');
+          lines.push('    auto-merge;');
         }
         lines.push(`    elements = { ${elements} };`);
         lines.push('  }');
       };
 
       if (alias.type === 'port') {
-        const validPorts = rawExpanded.filter((e) => isValidPortRange(e));
+        const validPorts = Array.from(new Set(rawExpanded.filter((e) => isValidPortRange(e))));
         if (validPorts.length === 0) continue;
         emitSetBlock(setName, 'inet_service', validPorts);
         emittedSets.set(setName, { setType: 'inet_service', isV6: false });
+        emittedServiceSetElements.set(setName, validPorts);
       } else if (alias.type === 'mac') {
-        const validMacs = rawExpanded.filter((e) => isValidMAC(e));
+        const validMacs = Array.from(
+          new Set(rawExpanded.filter((e) => isValidMAC(e)).map((e) => e.replace(/-/g, ':').toLowerCase())),
+        );
         if (validMacs.length === 0) continue;
         emitSetBlock(setName, 'ether_addr', validMacs);
         emittedSets.set(setName, { setType: 'ether_addr', isV6: false });
       } else {
-        const v4Entries = rawExpanded.filter((e) => !e.includes(':') && (isValidIPv4(e) || isValidCIDR(e)));
-        const v6Entries = rawExpanded.filter((e) => e.includes(':') && (isValidIPv6(e) || isValidCIDR(e)));
+        const v4Entries = Array.from(
+          new Set(rawExpanded.filter((e) => !e.includes(':') && (isValidIPv4(e) || isValidCIDR(e)))),
+        );
+        const v6Entries = Array.from(
+          new Set(rawExpanded.filter((e) => e.includes(':') && (isValidIPv6(e) || isValidCIDR(e)))),
+        );
         if (v4Entries.length > 0 && v6Entries.length > 0) {
           emitSetBlock(setName, 'ipv4_addr', v4Entries);
           emitSetBlock(`${setName}_v6`, 'ipv6_addr', v6Entries);
@@ -1055,9 +1741,13 @@ export function compileNftables(state: DesiredState): CompileResult {
   }
 
   // 3. Flowtable for hardware/software fastpath offloading
-  const enabledDevices = state.interfaces
-    .filter((i) => i.enabled && isValidDevice(i.device))
-    .map((i) => `"${i.device}"`);
+  const enabledDevices = Array.from(
+    new Set(
+      state.interfaces
+        .filter((i) => i.enabled && isValidDevice(i.device))
+        .map((i) => `"${i.device}"`),
+    ),
+  );
 
   if (state.system.flowtableOffload && enabledDevices.length > 0) {
     lines.push('  # Flowtable Fastpath');
@@ -1090,7 +1780,13 @@ export function compileNftables(state: DesiredState): CompileResult {
   const lanInterfaces = state.interfaces.filter(
     (i) => i.enabled && inferInterfaceRole(i) !== 'wan' && isValidDevice(i.device),
   );
-  const lanDevicesSet = lanInterfaces.map((i) => `"${i.device}"`);
+  const lanDevicesSet = Array.from(new Set(lanInterfaces.map((i) => `"${i.device}"`)));
+
+  const isDualStackAlias = (endpoint?: string): boolean => {
+    if (!endpoint || !endpoint.startsWith('$')) return false;
+    const setName = `set_${sanitizeIdentifier(endpoint.slice(1))}`;
+    return Boolean(emittedSets.get(setName)?.hasDualV6);
+  };
 
   // 4. Chains definition
   const sortedNat = [...state.nat].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
@@ -1109,6 +1805,13 @@ export function compileNftables(state: DesiredState): CompileResult {
         const dev = iface.device;
         lines.push(`    iifname "${dev}" tcp dport 443 redirect to :${tlsConfig.transparentProxyPort} comment "tls-decryption-intercept"`);
       }
+    }
+  }
+
+  if (captiveNftRules.length > 0) {
+    lines.push('    # Captive Portal HTTP/HTTPS Interception');
+    for (const cRule of captiveNftRules) {
+      lines.push(`    ${cRule}`);
     }
   }
 
@@ -1151,20 +1854,50 @@ export function compileNftables(state: DesiredState): CompileResult {
     }
 
     if (nat.type !== 'dnat') continue;
-    if (nat.sourcePort?.startsWith('$') && !emittedSets.has(`set_${sanitizeIdentifier(nat.sourcePort.slice(1))}`)) continue;
-    if (nat.destinationPort?.startsWith('$') && !emittedSets.has(`set_${sanitizeIdentifier(nat.destinationPort.slice(1))}`)) continue;
+    if (!isValidIPv4(nat.targetIp) && !isValidIPv6(nat.targetIp)) continue;
+    if (nat.sourcePort && nat.sourcePort !== 'any' && !isValidPortSpec(nat.sourcePort)) continue;
+    if (nat.destinationPort && nat.destinationPort !== 'any' && !isValidPortSpec(nat.destinationPort)) continue;
+    if (
+      nat.targetPort &&
+      nat.targetPort !== 'any' &&
+      (nat.targetPort.includes(',') || nat.targetPort.startsWith('$') || !isValidPortRange(nat.targetPort))
+    ) {
+      continue;
+    }
+    if (nat.sourcePort?.startsWith('$') && emittedSets.get(`set_${sanitizeIdentifier(nat.sourcePort.slice(1))}`)?.setType !== 'inet_service') continue;
+    if (nat.destinationPort?.startsWith('$') && emittedSets.get(`set_${sanitizeIdentifier(nat.destinationPort.slice(1))}`)?.setType !== 'inet_service') continue;
 
+    const isV6 = nat.targetIp.includes(':');
     const addrClauses: string[] = [];
     if (nat.source && nat.source !== 'any') {
-      const srcClause = resolveEndpointClause(nat.source, 'saddr', state.interfaces, state.aliases, emittedSets);
+      const srcClause = resolveEndpointClause(
+        nat.source,
+        'saddr',
+        state.interfaces,
+        state.aliases,
+        emittedSets,
+        false,
+        isV6 && isDualStackAlias(nat.source),
+      );
       if (srcClause === null) continue;
       if (srcClause) addrClauses.push(srcClause);
     }
     if (nat.destination && nat.destination !== 'any' && nat.destination !== 'wan_ip') {
-      const dstClause = resolveEndpointClause(nat.destination, 'daddr', state.interfaces, state.aliases, emittedSets);
+      const dstClause = resolveEndpointClause(
+        nat.destination,
+        'daddr',
+        state.interfaces,
+        state.aliases,
+        emittedSets,
+        false,
+        isV6 && isDualStackAlias(nat.destination),
+      );
       if (dstClause === null) continue;
       if (dstClause) addrClauses.push(dstClause);
     }
+    const hasIp4Clause = addrClauses.some((c) => c.startsWith('ip '));
+    const hasIp6Clause = addrClauses.some((c) => c.startsWith('ip6 '));
+    if ((isV6 && hasIp4Clause) || (!isV6 && hasIp6Clause)) continue;
 
     const hasDport = Boolean(nat.destinationPort && nat.destinationPort !== 'any');
     const hasSport = Boolean(nat.sourcePort && nat.sourcePort !== 'any');
@@ -1187,7 +1920,6 @@ export function compileNftables(state: DesiredState): CompileResult {
       protoMatch = `meta l4proto ${nat.protocol}`;
     }
     const hasTargetPort = Boolean(nat.targetPort && nat.targetPort !== 'any');
-    const isV6 = nat.targetIp.includes(':');
     const family = isV6 ? 'ip6' : 'ip';
     const formattedIp = isV6 && hasTargetPort ? `[${nat.targetIp}]` : nat.targetIp;
     const dnatTarget = hasTargetPort ? `${formattedIp}:${nat.targetPort}` : formattedIp;
@@ -1223,6 +1955,10 @@ export function compileNftables(state: DesiredState): CompileResult {
   lines.push('  }');
   lines.push('');
 
+  if (wanInviteNft.chainLines.length > 0) {
+    lines.push(...wanInviteNft.chainLines);
+  }
+
   // Input chain (traffic to the firewall host itself)
   lines.push('  chain input {');
   lines.push('    type filter hook input priority filter; policy drop;');
@@ -1233,25 +1969,34 @@ export function compileNftables(state: DesiredState): CompileResult {
   lines.push('    icmpv6 type { echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept');
 
   // Anti-Lockout Rule (Evaluated BEFORE dynamic AI/SOAR blocklists so management access can never be locked out)
-  if (state.system.antiLockout?.enabled) {
+  if (state.system.antiLockout?.enabled && (state.system.antiLockout.ports?.length ?? 0) > 0) {
     const ifaceList = normalizeAntiLockoutInterfaces(state.system.antiLockout);
-    const ports = state.system.antiLockout.ports.join(', ');
-    for (const ifaceName of ifaceList) {
-      if (!isWanInterfaceName(ifaceName)) {
-        const dev = ifDeviceMap.get(ifaceName) || ifaceName;
-        if (isValidDevice(dev)) {
-          lines.push(`    # Anti-Lockout: Allow management access from ${ifaceName}`);
-          const comment = ifaceName === 'lan' ? 'anti-lockout' : `anti-lockout-${ifaceName}`;
-          lines.push(`    iifname "${dev}" tcp dport { ${ports} } accept comment "${comment}"`);
+    const validPorts = Array.from(
+      new Set(state.system.antiLockout.ports.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)),
+    );
+    if (validPorts.length > 0) {
+      const ports = validPorts.join(', ');
+      const seenDevs = new Set<string>();
+      for (const ifaceName of ifaceList) {
+        if (!isWanInterfaceName(ifaceName)) {
+          const dev = ifDeviceMap.get(ifaceName) || ifaceName;
+          if (isValidDevice(dev) && !seenDevs.has(dev)) {
+            seenDevs.add(dev);
+            lines.push(`    # Anti-Lockout: Allow management access from ${ifaceName}`);
+            const comment = ifaceName === 'lan' ? 'anti-lockout' : `anti-lockout-${ifaceName}`;
+            lines.push(`    iifname "${dev}" tcp dport { ${ports} } accept comment "${comment}"`);
+          }
+        } else {
+          warnings.push("Anti-Lockout interface was set to 'wan'; suppressed generation on WAN for appliance security.");
         }
-      } else {
-        warnings.push("Anti-Lockout interface was set to 'wan'; suppressed generation on WAN for appliance security.");
       }
     }
   }
 
-  if (state.crowdsec?.enabled) {
-    lines.push(`    ${crowdsecCompiled.nftRule} comment "crowdsec-drop"`);
+  if (crowdsecEnabled && crowdsecCompiled.nftRule) {
+    for (const csLine of crowdsecCompiled.nftRule.split('\n').map((l) => l.trim()).filter(Boolean)) {
+      lines.push(`    ${csLine} comment "crowdsec-drop"`);
+    }
   }
   if (state.geoip?.enabled && geoipCompiled.inputRules.length > 0) {
     for (const rule of geoipCompiled.inputRules) {
@@ -1264,6 +2009,15 @@ export function compileNftables(state: DesiredState): CompileResult {
 
   // NAS & K3s Core Role Listeners (when enabled alongside Firewall)
   lines.push(...buildNasAndK3sInputRules(state, ifDeviceMap, capabilities.nasEnabled, capabilities.k3sEnabled));
+
+  // Captive Portal local web listener allow rules (for redirected HTTP/HTTPS guest traffic)
+  const seenCaptiveAllows = new Set<string>();
+  for (const cp of captiveAllowPorts) {
+    const key = `${cp.dev}:${cp.port}`;
+    if (seenCaptiveAllows.has(key)) continue;
+    seenCaptiveAllows.add(key);
+    lines.push(`    iifname "${cp.dev}" tcp dport ${cp.port} accept comment "captive-${cp.safeZoneName}-portal"`);
+  }
 
   // DHCPv6 server, mDNS reflector, UPnP IGD, IPsec IKEv2, and OpenVPN DCO listeners
   if ((state.dhcp?.dhcp6Enabled || (state.dhcp?.subnets6?.length ?? 0) > 0) && lanDevicesSet.length > 0) {
@@ -1278,20 +2032,54 @@ export function compileNftables(state: DesiredState): CompileResult {
     const lanExpr = lanDevicesSet.length === 1 ? lanDevicesSet[0]! : `{ ${lanDevicesSet.join(', ')} }`;
     lines.push(`    iifname ${lanExpr} udp dport { 1900, 5351 } accept comment "upnp-natpmp-discovery"`);
   }
-  if (state.ipsec?.enabled) {
+  const ipsecEnabled = isPluginEnabled('ipsec-strongswan', state) && Boolean(state.ipsec?.enabled);
+  const openvpnEnabled = isPluginEnabled('openvpn', state) && Boolean(state.openvpn?.enabled);
+  if (ipsecEnabled) {
     lines.push('    udp dport { 500, 4500 } accept comment "ipsec-ikev2"');
     lines.push('    meta l4proto esp accept comment "ipsec-esp"');
   }
-  if (state.openvpn?.enabled) {
+  if (openvpnEnabled && state.openvpn) {
     for (const srv of state.openvpn.servers ?? []) {
       if (!srv.enabled) continue;
       lines.push(`    ${srv.protocol} dport ${srv.port} accept comment "openvpn-${sanitizeIdentifier(srv.name)}"`);
     }
   }
 
-  // WireGuard listener
+  const isFloating = (ifaceName: string) => ifaceName === 'any' || ifaceName === 'floating';
+  const hasExplicitWg0Interface = state.interfaces.some((i) => i.enabled && i.device === 'wg0');
+  const wgExplicitRules = state.rules.filter(
+    (r) => r.enabled && (r.interface === 'wg0' || r.interface === 'wireguard'),
+  );
+  const hasExplicitWgInboundRules = wgExplicitRules.some((r) => r.direction !== 'out');
+  const hasExplicitWgOutboundRules =
+    wgExplicitRules.some((r) => r.direction === 'out') ||
+    (hasExplicitWgInboundRules && state.rules.some((r) => r.enabled && r.direction === 'out' && isFloating(r.interface)));
+
+  const hasExplicitTs0Interface = state.interfaces.some((i) => i.enabled && i.device === 'tailscale0');
+  const tsExplicitRules = state.rules.filter(
+    (r) => r.enabled && (r.interface === 'tailscale0' || r.interface === 'tailscale'),
+  );
+  const hasExplicitTsInboundRules = tsExplicitRules.some((r) => r.direction !== 'out');
+  const hasExplicitTsOutboundRules =
+    tsExplicitRules.some((r) => r.direction === 'out') ||
+    (hasExplicitTsInboundRules && state.rules.some((r) => r.enabled && r.direction === 'out' && isFloating(r.interface)));
+
+  const nflogOptions: RuleFormatOptions = {
+    nflogEnabled: Boolean(
+      state.observability?.offload?.enabled &&
+      state.observability?.offload?.logs?.enabled !== false &&
+      state.observability?.offload?.logs?.nflog?.enabled !== false,
+    ),
+    nflogGroup: state.observability?.offload?.logs?.nflog?.group ?? 0,
+    nflogRateLimitPerSec: state.observability?.offload?.logs?.nflog?.rateLimitPerSec ?? 50,
+  };
+
+  // WireGuard listener (& tunnel input when wg0 has no explicit interface or inbound rules)
   if (state.wireguard?.enabled) {
     lines.push(`    udp dport ${state.wireguard.listenPort} accept comment "wireguard-service"`);
+    if (!hasExplicitWg0Interface && !hasExplicitWgInboundRules) {
+      lines.push('    iifname "wg0" accept comment "wireguard-tunnel-input"');
+    }
   }
 
   // Rosenpass Post-Quantum Dual-KEM listener
@@ -1306,10 +2094,34 @@ export function compileNftables(state: DesiredState): CompileResult {
     lines.push(`    udp dport ${rpPort} accept comment "rosenpass-pq-kem"`);
   }
 
-  // Headscale listener (WireGuard hole punching)
+  // Headscale listener (WireGuard hole punching) & WAN Invite Gate & Tailscale default input fallback
   if (state.headscale?.enabled) {
     lines.push(`    udp dport 41641 accept comment "headscale-mesh"`);
+    if (wanInviteNft.inputJumpLines.length > 0) {
+      lines.push(...wanInviteNft.inputJumpLines);
+    }
+    if (!hasExplicitTs0Interface && !hasExplicitTsInboundRules) {
+      lines.push('    iifname "tailscale0" accept comment "tailscale-mesh-input"');
+    }
   }
+
+  // NetFlow / IPFIX / sFlow collector listeners & Prometheus scrape on trusted LAN/WireGuard interfaces
+  const trustedTelemetryDevices = Array.from(
+    new Set([
+      ...lanDevicesSet,
+      ...(state.wireguard?.enabled ? ['"wg0"'] : []),
+    ]),
+  );
+  const nfLanExpr =
+    trustedTelemetryDevices.length === 0
+      ? undefined
+      : trustedTelemetryDevices.length === 1
+        ? trustedTelemetryDevices[0]!
+        : `{ ${trustedTelemetryDevices.join(', ')} }`;
+  if (nfLanExpr || (state.netflow?.listeners ?? []).some((l) => l.enabled && l.transport === 'tls')) {
+    lines.push(...buildNetFlowInputRules(state, nfLanExpr || '__no_lan__').filter((r) => !r.includes('__no_lan__')));
+  }
+  lines.push(...buildObservabilityScrapeRules(state, nfLanExpr));
 
   // Interface dispatcher for input
   for (const iface of state.interfaces) {
@@ -1318,7 +2130,10 @@ export function compileNftables(state: DesiredState): CompileResult {
     const safeChainName = sanitizeIdentifier(iface.name);
     lines.push(`    iifname "${dev}" jump input_${safeChainName}`);
   }
-  if (state.headscale?.enabled) {
+  if (state.wireguard?.enabled && !hasExplicitWg0Interface && hasExplicitWgInboundRules) {
+    lines.push(`    iifname "wg0" jump input_wireguard`);
+  }
+  if (state.headscale?.enabled && !hasExplicitTs0Interface && hasExplicitTsInboundRules) {
     lines.push(`    iifname "tailscale0" jump input_tailscale`);
   }
   lines.push('  }');
@@ -1326,18 +2141,29 @@ export function compileNftables(state: DesiredState): CompileResult {
 
   // Collect per-VNIC Hypervisor Security Group bindings
   const virtSecGroups = state.virt?.securityGroups ?? [];
-  const virtSgNames = new Set(virtSecGroups.map((sg) => sg.name));
-  const vnicSgJumps: Array<{ devName: string; sgChain: string }> = [];
+  const virtSgMap = new Map<string, (typeof virtSecGroups)[number]>();
+  for (const sg of virtSecGroups) {
+    const sgChain = sanitizeIdentifier(sg.name);
+    if (!virtSgMap.has(sg.name)) {
+      virtSgMap.set(sg.name, sg);
+    }
+    void sgChain;
+  }
+  const hostDevSet = new Set(Array.from(ifDeviceMap.values()));
+  const vnicSgJumps: Array<{ devName: string; sgChain: string; sgName: string }> = [];
+  const seenVnicBindings = new Set<string>();
   if (virtSecGroups.length > 0 && state.virt) {
     for (const vm of state.virt.vms ?? []) {
       if (!vm.enabled) continue;
       (vm.nics ?? []).forEach((nic, idx) => {
+        const devName = nic.vnet && isValidDevice(nic.vnet) ? nic.vnet : `tap${vm.vmid}i${idx}`;
         for (const sgName of nic.securityGroups ?? []) {
-          if (virtSgNames.has(sgName)) {
-            vnicSgJumps.push({
-              devName: `tap${vm.vmid}i${idx}`,
-              sgChain: sanitizeIdentifier(sgName),
-            });
+          if (virtSgMap.has(sgName)) {
+            const sgChain = sanitizeIdentifier(sgName);
+            const bindKey = `${devName}::${sgChain}`;
+            if (seenVnicBindings.has(bindKey)) continue;
+            seenVnicBindings.add(bindKey);
+            vnicSgJumps.push({ devName, sgChain, sgName });
           }
         }
       });
@@ -1345,12 +2171,18 @@ export function compileNftables(state: DesiredState): CompileResult {
     for (const ct of state.virt.containers ?? []) {
       if (!ct.enabled) continue;
       (ct.nics ?? []).forEach((nic, idx) => {
+        const customVnet =
+          nic.vnet && isValidDevice(nic.vnet) && !hostDevSet.has(nic.vnet) && !/^eth\d+$/.test(nic.vnet)
+            ? nic.vnet
+            : '';
+        const devName = customVnet || `veth${ct.ctid}i${idx}`;
         for (const sgName of nic.securityGroups ?? []) {
-          if (virtSgNames.has(sgName)) {
-            vnicSgJumps.push({
-              devName: `veth${ct.ctid}i${idx}`,
-              sgChain: sanitizeIdentifier(sgName),
-            });
+          if (virtSgMap.has(sgName)) {
+            const sgChain = sanitizeIdentifier(sgName);
+            const bindKey = `${devName}::${sgChain}`;
+            if (seenVnicBindings.has(bindKey)) continue;
+            seenVnicBindings.add(bindKey);
+            vnicSgJumps.push({ devName, sgChain, sgName });
           }
         }
       });
@@ -1360,11 +2192,9 @@ export function compileNftables(state: DesiredState): CompileResult {
   // Forward chain (routed traffic between interfaces)
   lines.push('  chain forward {');
   lines.push('    type filter hook forward priority filter; policy drop;');
-  // Suricata IPS rules
-  lines.push(...suricataCompiled.nftRules.map(r => '    ' + r));
-  if (state.geoip?.enabled && geoipCompiled.forwardRules.length > 0) {
-    for (const rule of geoipCompiled.forwardRules) {
-      lines.push(`    ${rule}`);
+  if (crowdsecEnabled && crowdsecCompiled.nftRule) {
+    for (const csLine of crowdsecCompiled.nftRule.split('\n').map((l) => l.trim()).filter(Boolean)) {
+      lines.push(`    ${csLine} comment "crowdsec-drop"`);
     }
   }
   lines.push('    ip saddr @blocked_ips drop comment "ai-micro-segmentation"');
@@ -1380,10 +2210,18 @@ export function compileNftables(state: DesiredState): CompileResult {
   }
 
   if (state.system.flowtableOffload && enabledDevices.length > 0) {
-    lines.push('    meta l4proto { tcp, udp } flow add @ft_fastpath');
+    lines.push('    meta l4proto { tcp, udp } ct state established flow add @ft_fastpath');
   }
   lines.push('    ct state established,related accept');
   lines.push('    ct state invalid drop');
+
+  // GeoIP forward rules run AFTER established/related accept so allow-mode replies to approved outbound flows are not dropped
+  if (state.geoip?.enabled && geoipCompiled.forwardRules.length > 0) {
+    for (const rule of geoipCompiled.forwardRules) {
+      lines.push(`    ${rule}`);
+    }
+  }
+
   if (state.upnp?.enabled) {
     lines.push('    jump upnp_forward');
   }
@@ -1403,27 +2241,30 @@ export function compileNftables(state: DesiredState): CompileResult {
     lines.push('    iifname "vmbr*" accept comment "virt-bridge-forward"');
     lines.push('    oifname "vmbr*" accept comment "virt-bridge-forward"');
   }
-  if (state.ipsec?.enabled) {
+  if (ipsecEnabled) {
     lines.push('    iifname "xfrm*" accept comment "ipsec-xfrm-forward"');
     lines.push('    oifname "xfrm*" accept comment "ipsec-xfrm-forward"');
   }
-  if (state.openvpn?.enabled) {
+  if (openvpnEnabled) {
     lines.push('    iifname "ovpn*" accept comment "openvpn-dco-forward"');
     lines.push('    oifname "ovpn*" accept comment "openvpn-dco-forward"');
   }
-
-  const isFloating = (ifaceName: string) => ifaceName === 'any' || ifaceName === 'floating';
-  const hasOutboundRulesFor = (ifaceName: string) =>
-    state.rules.some((r) => r.enabled && r.direction === 'out' && (r.interface === ifaceName || isFloating(r.interface)));
-
-  // Outbound interface dispatcher for transit traffic (evaluated before inbound accept jumps)
-  for (const iface of state.interfaces) {
-    if (!iface.enabled || !isValidDevice(iface.device)) continue;
-    if (hasOutboundRulesFor(iface.name)) {
-      const safeChainName = sanitizeIdentifier(iface.name);
-      lines.push(`    oifname "${iface.device}" jump forward_out_${safeChainName}`);
-    }
+  if (state.wireguard?.enabled && !hasExplicitWg0Interface && !hasExplicitWgInboundRules) {
+    lines.push('    iifname "wg0" accept comment "wireguard-forward"');
+    lines.push('    oifname "wg0" accept comment "wireguard-forward"');
   }
+  if (state.headscale?.enabled && !hasExplicitTs0Interface && !hasExplicitTsInboundRules) {
+    lines.push('    iifname "tailscale0" accept comment "tailscale-forward"');
+    lines.push('    oifname "tailscale0" accept comment "tailscale-forward"');
+  }
+
+  const matchesInterfaceRule = (r: FirewallRule, iface: Interface) =>
+    r.interface === iface.name ||
+    (iface.device === 'wg0' && (r.interface === 'wg0' || r.interface === 'wireguard')) ||
+    (iface.device === 'tailscale0' && (r.interface === 'tailscale0' || r.interface === 'tailscale'));
+
+  const hasOutboundRulesFor = (iface: Interface) =>
+    state.rules.some((r) => r.enabled && r.direction === 'out' && (matchesInterfaceRule(r, iface) || isFloating(r.interface)));
 
   // Inbound interface dispatcher for forward
   for (const iface of state.interfaces) {
@@ -1432,21 +2273,63 @@ export function compileNftables(state: DesiredState): CompileResult {
     const safeChainName = sanitizeIdentifier(iface.name);
     lines.push(`    iifname "${dev}" jump forward_${safeChainName}`);
   }
-  if (state.headscale?.enabled) {
+  if (state.wireguard?.enabled && !hasExplicitWg0Interface && hasExplicitWgInboundRules) {
+    lines.push(`    iifname "wg0" jump forward_wireguard`);
+  }
+  if (state.headscale?.enabled && !hasExplicitTs0Interface && hasExplicitTsInboundRules) {
     lines.push(`    iifname "tailscale0" jump forward_tailscale`);
   }
   lines.push('  }');
   lines.push('');
+
+  // Post-ingress Forward Egress base chain (ensures both ingress forward_* AND egress forward_out_* policies enforce on transit traffic)
+  const forwardEgressIfaceLines: string[] = [];
+  for (const iface of state.interfaces) {
+    if (!iface.enabled || !isValidDevice(iface.device)) continue;
+    if (hasOutboundRulesFor(iface)) {
+      const safeChainName = sanitizeIdentifier(iface.name);
+      forwardEgressIfaceLines.push(`    oifname "${iface.device}" jump forward_out_${safeChainName}`);
+    }
+  }
+  if (state.wireguard?.enabled && !hasExplicitWg0Interface && hasExplicitWgOutboundRules) {
+    forwardEgressIfaceLines.push(`    oifname "wg0" jump forward_out_wireguard`);
+  }
+  if (state.headscale?.enabled && !hasExplicitTs0Interface && hasExplicitTsOutboundRules) {
+    forwardEgressIfaceLines.push(`    oifname "tailscale0" jump forward_out_tailscale`);
+  }
+  if (forwardEgressIfaceLines.length > 0) {
+    lines.push('  chain forward_egress {');
+    lines.push('    type filter hook forward priority filter + 5; policy accept;');
+    lines.push('    ct state established,related accept');
+    lines.push(...forwardEgressIfaceLines);
+    lines.push('  }');
+    lines.push('');
+  }
+
+  // Dedicated post-filter Suricata IPS base chain (evaluates AFTER forward & forward_egress so NF_ACCEPT / queue bypass never skips firewall policy)
+  if (suricataCompiled.nftRules.length > 0) {
+    lines.push('  chain forward_suricata {');
+    lines.push('    type filter hook forward priority filter + 10; policy accept;');
+    lines.push(...suricataCompiled.nftRules.map((r) => `    ${r}`));
+    lines.push('  }');
+    lines.push('');
+  }
 
   // Output chain
   lines.push('  chain output {');
   lines.push('    type filter hook output priority filter; policy accept;');
   for (const iface of state.interfaces) {
     if (!iface.enabled || !isValidDevice(iface.device)) continue;
-    if (hasOutboundRulesFor(iface.name)) {
+    if (hasOutboundRulesFor(iface)) {
       const safeChainName = sanitizeIdentifier(iface.name);
       lines.push(`    oifname "${iface.device}" jump output_${safeChainName}`);
     }
+  }
+  if (state.wireguard?.enabled && !hasExplicitWg0Interface && hasExplicitWgOutboundRules) {
+    lines.push(`    oifname "wg0" jump output_wireguard`);
+  }
+  if (state.headscale?.enabled && !hasExplicitTs0Interface && hasExplicitTsOutboundRules) {
+    lines.push(`    oifname "tailscale0" jump output_tailscale`);
   }
   lines.push('  }');
   lines.push('');
@@ -1496,28 +2379,57 @@ export function compileNftables(state: DesiredState): CompileResult {
 
     if (nat.type !== 'masquerade' && !(nat.type === 'snat' && nat.targetIp)) continue;
 
+    let resolvedSnatTarget = '';
+    let snatIsV6 = false;
+    if (nat.type === 'snat' && nat.targetIp) {
+      resolvedSnatTarget = nat.targetIp.trim();
+      if (resolvedSnatTarget === 'wan_ip') {
+        resolvedSnatTarget = resolveWanIpv4(nat.interface);
+      }
+      if (!resolvedSnatTarget || !(isValidIPv4(resolvedSnatTarget) || isValidIPv6(resolvedSnatTarget) || isValidCIDR(resolvedSnatTarget))) {
+        continue;
+      }
+      snatIsV6 = resolvedSnatTarget.includes(':');
+    }
+
     const matchClauses: string[] = [`oifname "${ifaceDev}"`];
     if (nat.source && nat.source !== 'any') {
-      const srcClause = resolveEndpointClause(nat.source, 'saddr', state.interfaces, state.aliases, emittedSets);
+      const srcClause = resolveEndpointClause(
+        nat.source,
+        'saddr',
+        state.interfaces,
+        state.aliases,
+        emittedSets,
+        false,
+        nat.type === 'snat' && snatIsV6 && isDualStackAlias(nat.source),
+      );
       if (srcClause === null) continue;
       if (srcClause) matchClauses.push(srcClause);
     }
     if (nat.destination && nat.destination !== 'any' && nat.destination !== 'wan_ip') {
-      const dstClause = resolveEndpointClause(nat.destination, 'daddr', state.interfaces, state.aliases, emittedSets);
+      const dstClause = resolveEndpointClause(
+        nat.destination,
+        'daddr',
+        state.interfaces,
+        state.aliases,
+        emittedSets,
+        false,
+        nat.type === 'snat' && snatIsV6 && isDualStackAlias(nat.destination),
+      );
       if (dstClause === null) continue;
       if (dstClause) matchClauses.push(dstClause);
     }
 
+    const hasIp4Clause = matchClauses.some((c) => c.startsWith('ip '));
+    const hasIp6Clause = matchClauses.some((c) => c.startsWith('ip6 '));
+    if (hasIp4Clause && hasIp6Clause) continue;
+
     if (nat.type === 'masquerade') {
       lines.push(`    ${matchClauses.join(' ')} masquerade comment "outbound-nat"`);
-    } else if (nat.type === 'snat' && nat.targetIp) {
-      let resolvedTarget = nat.targetIp;
-      if (resolvedTarget === 'wan_ip') {
-        resolvedTarget = resolveWanIpv4(nat.interface);
-      }
-      if (!resolvedTarget || /[;\r\n#{}'"]/.test(resolvedTarget)) continue;
-      const family = resolvedTarget.includes(':') ? 'ip6' : 'ip';
-      lines.push(`    ${matchClauses.join(' ')} snat ${family} to ${resolvedTarget} comment "outbound-snat"`);
+    } else if (nat.type === 'snat' && resolvedSnatTarget) {
+      if ((snatIsV6 && hasIp4Clause) || (!snatIsV6 && hasIp6Clause)) continue;
+      const family = snatIsV6 ? 'ip6' : 'ip';
+      lines.push(`    ${matchClauses.join(' ')} snat ${family} to ${resolvedSnatTarget} comment "outbound-snat"`);
     }
   }
   if (state.upnp?.enabled) {
@@ -1553,12 +2465,12 @@ export function compileNftables(state: DesiredState): CompileResult {
     // For WAN interfaces, local input rules MUST be explicitly assigned to the WAN interface.
     // Floating ('any' / 'floating') rules apply to forwarded transit traffic, but do not open local host input on WAN.
     const inputRules = state.rules
-      .filter((r) => r.enabled && (r.interface === iface.name || (!isWan && isFloating(r.interface))))
+      .filter((r) => r.enabled && (matchesInterfaceRule(r, iface) || (!isWan && isFloating(r.interface))))
       .sort((a, b) => a.sortOrder - b.sortOrder);
 
     // Forward chain evaluates interface-specific and floating transit rules
     const forwardRules = state.rules
-      .filter((r) => r.enabled && (r.interface === iface.name || isFloating(r.interface)))
+      .filter((r) => r.enabled && (matchesInterfaceRule(r, iface) || isFloating(r.interface)))
       .sort((a, b) => a.sortOrder - b.sortOrder);
 
     const outboundRules = forwardRules.filter((r) => r.direction === 'out');
@@ -1567,7 +2479,7 @@ export function compileNftables(state: DesiredState): CompileResult {
     lines.push(`  chain input_${safeChainName} {`);
     for (const rule of inputRules) {
       if (rule.direction === 'in') {
-        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets)) {
+        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
           lines.push(`    ${stmt}`);
         }
       }
@@ -1579,7 +2491,7 @@ export function compileNftables(state: DesiredState): CompileResult {
     lines.push(`  chain forward_${safeChainName} {`);
     for (const rule of forwardRules) {
       if (rule.direction !== 'out') {
-        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets)) {
+        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
           lines.push(`    ${stmt}`);
         }
       }
@@ -1591,7 +2503,7 @@ export function compileNftables(state: DesiredState): CompileResult {
     if (outboundRules.length > 0) {
       lines.push(`  chain forward_out_${safeChainName} {`);
       for (const rule of outboundRules) {
-        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets)) {
+        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
           lines.push(`    ${stmt}`);
         }
       }
@@ -1600,7 +2512,7 @@ export function compileNftables(state: DesiredState): CompileResult {
 
       lines.push(`  chain output_${safeChainName} {`);
       for (const rule of outboundRules) {
-        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets)) {
+        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
           lines.push(`    ${stmt}`);
         }
       }
@@ -1621,12 +2533,33 @@ export function compileNftables(state: DesiredState): CompileResult {
     },
     addrDir: 'saddr' | 'daddr',
   ): string => {
-    const parts: string[] = [];
-    if (sgRule.cidr && sgRule.cidr !== 'any' && !/[;\r\n#{}'"]/.test(sgRule.cidr)) {
-      const fam = sgRule.cidr.includes(':') ? 'ip6' : 'ip';
-      parts.push(`${fam} ${addrDir} ${sgRule.cidr}`);
+    if (sgRule.action !== 'accept' && sgRule.action !== 'drop' && sgRule.action !== 'reject') {
+      return '';
     }
-    const hasPort = Boolean(sgRule.port && sgRule.port !== 'any' && !/[;\r\n#{}'"]/.test(sgRule.port));
+    if (
+      sgRule.protocol !== 'any' &&
+      sgRule.protocol !== 'tcp' &&
+      sgRule.protocol !== 'udp' &&
+      sgRule.protocol !== 'icmp' &&
+      sgRule.protocol !== 'ipv6-icmp'
+    ) {
+      return '';
+    }
+    const parts: string[] = [];
+    if (sgRule.cidr && sgRule.cidr !== 'any') {
+      const cidrVal = sgRule.cidr.trim();
+      if (!(isValidIPv4(cidrVal) || isValidIPv6(cidrVal) || isValidCIDR(cidrVal))) return '';
+      const fam = cidrVal.includes(':') ? 'ip6' : 'ip';
+      parts.push(`${fam} ${addrDir} ${cidrVal}`);
+    }
+    const hasPort = Boolean(sgRule.port && sgRule.port !== 'any');
+    if (hasPort) {
+      if (!isValidPortSpec(sgRule.port)) return '';
+      if (sgRule.port.startsWith('$')) {
+        const setName = `set_${sanitizeIdentifier(sgRule.port.slice(1))}`;
+        if (emittedSets.get(setName)?.setType !== 'inet_service') return '';
+      }
+    }
     if (sgRule.protocol === 'tcp' || sgRule.protocol === 'udp') {
       if (hasPort) {
         parts.push(`${sgRule.protocol} dport ${formatPort(sgRule.port)}`);
@@ -1644,54 +2577,186 @@ export function compileNftables(state: DesiredState): CompileResult {
     return parts.join(' ');
   };
 
+  const emittedSgChains = new Set<string>();
+  const virtSgChainBlocks: string[] = [];
+  const referencedSgServiceSets = new Set<string>();
   for (const sg of virtSecGroups) {
     const sgChain = sanitizeIdentifier(sg.name);
-    lines.push(`  chain virt_sg_${sgChain}_in {`);
+    if (emittedSgChains.has(sgChain)) continue;
+    emittedSgChains.add(sgChain);
+
+    const block: string[] = [];
+    block.push(`  chain virt_sg_${sgChain}_in {`);
+    block.push('    ct state established,related accept');
+    block.push('    ct state invalid drop');
     for (const rule of (sg.rules ?? []).filter((r) => r.direction === 'in')) {
-      lines.push(`    ${formatSgRule(rule, 'saddr')}`);
+      const stmt = formatSgRule(rule, 'saddr');
+      if (stmt) {
+        block.push(`    ${stmt}`);
+        if (rule.port?.startsWith('$')) {
+          referencedSgServiceSets.add(`set_${sanitizeIdentifier(rule.port.slice(1))}`);
+        }
+      }
     }
-    lines.push('  }');
-    lines.push('');
+    block.push('    drop comment "virt-sg-default-drop"');
+    block.push('  }');
+    block.push('');
 
-    lines.push(`  chain virt_sg_${sgChain}_out {`);
+    block.push(`  chain virt_sg_${sgChain}_out {`);
+    block.push('    ct state established,related accept');
+    block.push('    ct state invalid drop');
     for (const rule of (sg.rules ?? []).filter((r) => r.direction === 'out')) {
-      lines.push(`    ${formatSgRule(rule, 'daddr')}`);
+      const stmt = formatSgRule(rule, 'daddr');
+      if (stmt) {
+        block.push(`    ${stmt}`);
+        if (rule.port?.startsWith('$')) {
+          referencedSgServiceSets.add(`set_${sanitizeIdentifier(rule.port.slice(1))}`);
+        }
+      }
     }
-    lines.push('  }');
-    lines.push('');
-  }
+    block.push('    drop comment "virt-sg-default-drop"');
+    block.push('  }');
+    block.push('');
 
-  // Tailscale pseudo-interface chains
-  if (state.headscale?.enabled) {
+    virtSgChainBlocks.push(...block);
+  }
+  lines.push(...virtSgChainBlocks);
+
+  // Tailscale pseudo-interface chains (when custom rules exist for tailscale0/tailscale)
+  if (state.headscale?.enabled && !hasExplicitTs0Interface && (hasExplicitTsInboundRules || hasExplicitTsOutboundRules)) {
     const tsRules = state.rules
-      .filter((r) => r.enabled && (r.interface === 'tailscale' || isFloating(r.interface)))
+      .filter((r) => r.enabled && (r.interface === 'tailscale0' || r.interface === 'tailscale' || isFloating(r.interface)))
       .sort((a, b) => a.sortOrder - b.sortOrder);
 
-    lines.push(`  chain input_tailscale {`);
-    for (const rule of tsRules) {
-      if (rule.direction === 'in') {
-        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets)) {
-          lines.push(`    ${stmt}`);
+    if (hasExplicitTsInboundRules) {
+      lines.push(`  chain input_tailscale {`);
+      for (const rule of tsRules) {
+        if (rule.direction === 'in') {
+          for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
+            lines.push(`    ${stmt}`);
+          }
         }
       }
-    }
-    lines.push('  }');
-    lines.push('');
+      lines.push('  }');
+      lines.push('');
 
-    lines.push(`  chain forward_tailscale {`);
-    for (const rule of tsRules) {
-      if (rule.direction !== 'out') {
-        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets)) {
+      lines.push(`  chain forward_tailscale {`);
+      for (const rule of tsRules) {
+        if (rule.direction !== 'out') {
+          for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
+            lines.push(`    ${stmt}`);
+          }
+        }
+      }
+      lines.push('  }');
+      lines.push('');
+    }
+
+    if (hasExplicitTsOutboundRules) {
+      const tsOutRules = tsRules.filter((r) => r.direction === 'out');
+      lines.push(`  chain forward_out_tailscale {`);
+      for (const rule of tsOutRules) {
+        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
           lines.push(`    ${stmt}`);
         }
       }
+      lines.push('  }');
+      lines.push('');
+
+      lines.push(`  chain output_tailscale {`);
+      for (const rule of tsOutRules) {
+        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
+          lines.push(`    ${stmt}`);
+        }
+      }
+      lines.push('  }');
+      lines.push('');
     }
-    lines.push('  }');
-    lines.push('');
+  }
+
+  // WireGuard pseudo-interface chains (when custom rules exist for wg0/wireguard)
+  if (state.wireguard?.enabled && !hasExplicitWg0Interface && (hasExplicitWgInboundRules || hasExplicitWgOutboundRules)) {
+    const wgRules = state.rules
+      .filter((r) => r.enabled && (r.interface === 'wg0' || r.interface === 'wireguard' || isFloating(r.interface)))
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+
+    if (hasExplicitWgInboundRules) {
+      lines.push(`  chain input_wireguard {`);
+      for (const rule of wgRules) {
+        if (rule.direction === 'in') {
+          for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
+            lines.push(`    ${stmt}`);
+          }
+        }
+      }
+      lines.push('  }');
+      lines.push('');
+
+      lines.push(`  chain forward_wireguard {`);
+      for (const rule of wgRules) {
+        if (rule.direction !== 'out') {
+          for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
+            lines.push(`    ${stmt}`);
+          }
+        }
+      }
+      lines.push('  }');
+      lines.push('');
+    }
+
+    if (hasExplicitWgOutboundRules) {
+      const wgOutRules = wgRules.filter((r) => r.direction === 'out');
+      lines.push(`  chain forward_out_wireguard {`);
+      for (const rule of wgOutRules) {
+        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
+          lines.push(`    ${stmt}`);
+        }
+      }
+      lines.push('  }');
+      lines.push('');
+
+      lines.push(`  chain output_wireguard {`);
+      for (const rule of wgOutRules) {
+        for (const stmt of formatRuleStatements(rule, state.aliases, state.interfaces, emittedSets, nflogOptions)) {
+          lines.push(`    ${stmt}`);
+        }
+      }
+      lines.push('  }');
+      lines.push('');
+    }
   }
 
   lines.push('}');
   lines.push('');
+
+  // Dedicated L2 Bridge Security Group table for bridged VM/LXC tap & veth ports
+  if (vnicSgJumps.length > 0 && virtSgChainBlocks.length > 0) {
+    lines.push('table bridge axonwall_virt {}');
+    lines.push('flush table bridge axonwall_virt');
+    lines.push('table bridge axonwall_virt {');
+    for (const setName of referencedSgServiceSets) {
+      const els = emittedServiceSetElements.get(setName);
+      if (!els || els.length === 0) continue;
+      lines.push(`  set ${setName} {`);
+      lines.push('    type inet_service;');
+      lines.push('    flags interval;');
+      lines.push('    auto-merge;');
+      lines.push(`    elements = { ${els.join(', ')} };`);
+      lines.push('  }');
+    }
+    lines.push('  chain forward {');
+    lines.push('    type filter hook forward priority filter; policy accept;');
+    lines.push('    ether type arp accept');
+    for (const binding of vnicSgJumps) {
+      lines.push(`    iifname "${binding.devName}" jump virt_sg_${binding.sgChain}_out`);
+      lines.push(`    oifname "${binding.devName}" jump virt_sg_${binding.sgChain}_in`);
+    }
+    lines.push('  }');
+    lines.push('');
+    lines.push(...virtSgChainBlocks);
+    lines.push('}');
+    lines.push('');
+  }
 
   return {
     nftScript: lines.join('\n'),
@@ -1758,13 +2823,16 @@ export function compileSatelliteNftables(node: any): CompileResult {
     comment?: string;
   }> = Array.isArray(node?.ipv6Allow) ? node.ipv6Allow : [];
 
+  const safeNodeId = String(node?.id ?? 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeSkuProfile = String(node?.skuProfile || 'generic').replace(/[^a-zA-Z0-9._-]/g, '_');
+
   lines.push('#!/usr/sbin/nft -f');
   lines.push(
     isEdgeNgfw
       ? `# Axonwall Auto-Generated Super-Slim Edge NGFW (PID 1 UKI) nftables configuration`
       : '# Axonwall Auto-Generated Satellite nftables configuration',
   );
-  lines.push(`# Node: ${node.id} | Role: ${isEdgeNgfw ? 'edge-ngfw' : 'satellite'} | SKU: ${node.skuProfile || 'generic'} | Generated: ${new Date().toISOString()}`);
+  lines.push(`# Node: ${safeNodeId} | Role: ${isEdgeNgfw ? 'edge-ngfw' : 'satellite'} | SKU: ${safeSkuProfile} | Generated: ${new Date().toISOString()}`);
   lines.push('');
   lines.push('flush ruleset');
   lines.push('table inet axonwall {');
@@ -1799,7 +2867,7 @@ export function compileSatelliteNftables(node: any): CompileResult {
       if (!pf || (pf.proto !== 'tcp' && pf.proto !== 'udp')) continue;
       if (!Number.isInteger(pf.wanPort) || pf.wanPort < 1 || pf.wanPort > 65535) continue;
       if (!Number.isInteger(pf.targetPort) || pf.targetPort < 1 || pf.targetPort > 65535) continue;
-      if (!pf.targetIp || /[;\r\n#{}'"]/.test(pf.targetIp)) continue;
+      if (!pf.targetIp || !isValidIPv4(pf.targetIp)) continue;
       const safeComment = pf.comment
         ? pf.comment.replace(/[\r\n]+/g, ' ').replace(/[\\"]/g, "'").trim()
         : `port-forward-${pf.wanPort}`;
@@ -1851,7 +2919,8 @@ export function compileSatelliteNftables(node: any): CompileResult {
   if (isEdgeNgfw) {
     // Must be the LAST input rule: a terminal drop placed earlier would shadow the
     // WireGuard / Headscale accepts above and cut the edge off from the Hub.
-    lines.push(`    iifname "${wanDev}" limit rate 10/second log prefix "axonwall-rule:wan-drop: " drop comment "log-and-drop-wan-input"`);
+    lines.push(`    iifname "${wanDev}" limit rate 10/second log prefix "axonwall-rule:wan-drop: "`);
+    lines.push(`    iifname "${wanDev}" drop comment "log-and-drop-wan-input"`);
   }
 
   lines.push('  }');
@@ -1903,7 +2972,7 @@ export function compileSatelliteNftables(node: any): CompileResult {
     for (const pf of portForwards) {
       if (!pf || (pf.proto !== 'tcp' && pf.proto !== 'udp')) continue;
       if (!Number.isInteger(pf.targetPort) || pf.targetPort < 1 || pf.targetPort > 65535) continue;
-      if (!pf.targetIp || /[;\r\n#{}'"]/.test(pf.targetIp)) continue;
+      if (!pf.targetIp || !isValidIPv4(pf.targetIp)) continue;
       const safeComment = pf.comment
         ? pf.comment.replace(/[\r\n]+/g, ' ').replace(/[\\"]/g, "'").trim()
         : `allow-dnat-${pf.wanPort}`;
@@ -1913,13 +2982,20 @@ export function compileSatelliteNftables(node: any): CompileResult {
     }
 
     for (const rule of ipv6Allow) {
-      if (!rule || !rule.dstIp6 || /[;\r\n#{}'"]/.test(rule.dstIp6)) continue;
+      if (
+        !rule ||
+        !rule.dstIp6 ||
+        !(isValidIPv6(rule.dstIp6) || (rule.dstIp6.includes(':') && isValidCIDR(rule.dstIp6)))
+      ) {
+        continue;
+      }
       const safeComment = rule.comment
         ? rule.comment.replace(/[\r\n]+/g, ' ').replace(/[\\"]/g, "'").trim()
         : 'ipv6-pinhole';
       if (rule.proto === 'ipv6-icmp') {
         lines.push(`    ip6 daddr ${rule.dstIp6} meta l4proto ipv6-icmp accept comment "${safeComment}"`);
-      } else if ((rule.proto === 'tcp' || rule.proto === 'udp') && rule.dstPort) {
+      } else if ((rule.proto === 'tcp' || rule.proto === 'udp') && rule.dstPort !== undefined) {
+        if (!Number.isInteger(rule.dstPort) || rule.dstPort < 1 || rule.dstPort > 65535) continue;
         lines.push(`    ip6 daddr ${rule.dstIp6} ${rule.proto} dport ${rule.dstPort} accept comment "${safeComment}"`);
       } else if (rule.proto === 'tcp' || rule.proto === 'udp') {
         lines.push(`    ip6 daddr ${rule.dstIp6} meta l4proto ${rule.proto} accept comment "${safeComment}"`);
@@ -1989,7 +3065,7 @@ function resolveEndpointClause(
     const setName = forceV6Set ? `${baseSetName}_v6` : baseSetName;
     if (emittedSets) {
       const setInfo = emittedSets.get(setName);
-      if (!setInfo) return null;
+      if (!setInfo || setInfo.setType === 'inet_service') return null;
       if (setInfo.setType === 'ether_addr') {
         return `ether ${dir} ${op}@${setName}`;
       }
@@ -2028,6 +3104,10 @@ function resolveEndpointClause(
     return `ip ${dir} ${op}${lanCidr}`;
   }
 
+  if (!(isValidIPv4(endpoint) || isValidIPv6(endpoint) || isValidCIDR(endpoint))) {
+    return null;
+  }
+
   if (endpoint.includes(':')) {
     return `ip6 ${dir} ${op}${endpoint}`;
   }
@@ -2042,11 +3122,18 @@ function formatPort(val: string): string {
 
 const SAFE_DSCP_REGEX = /^(?:[0-9]|[1-5][0-9]|6[0-3]|cs[0-7]|ef|af[1-4][1-3]|va|le)$/i;
 
+interface RuleFormatOptions {
+  nflogEnabled?: boolean;
+  nflogGroup?: number;
+  nflogRateLimitPerSec?: number;
+}
+
 function formatRuleStatements(
   rule: FirewallRule,
   aliases: Alias[],
   interfaces: Interface[] = [],
   emittedSets?: Map<string, { setType: string; isV6: boolean; hasDualV6?: boolean }>,
+  options?: RuleFormatOptions,
 ): string[] {
   const srcDual =
     Boolean(rule.source?.startsWith('$')) &&
@@ -2056,41 +3143,41 @@ function formatRuleStatements(
     Boolean(emittedSets?.get(`set_${sanitizeIdentifier(rule.destination!.slice(1))}`)?.hasDualV6);
 
   if (srcDual || dstDual) {
-    const v4Stmt = formatSingleRuleStatement(rule, aliases, interfaces, emittedSets, false);
-    const v6Stmt = formatSingleRuleStatement(rule, aliases, interfaces, emittedSets, true);
-    return [v4Stmt, v6Stmt].filter(Boolean);
+    const v4Stmts = formatSingleRuleStatements(rule, aliases, interfaces, emittedSets, false, options);
+    const v6Stmts = formatSingleRuleStatements(rule, aliases, interfaces, emittedSets, true, options);
+    return [...v4Stmts, ...v6Stmts].filter(Boolean);
   }
 
-  const single = formatSingleRuleStatement(rule, aliases, interfaces, emittedSets, false);
-  return single ? [single] : [];
+  return formatSingleRuleStatements(rule, aliases, interfaces, emittedSets, false, options).filter(Boolean);
 }
 
-function formatSingleRuleStatement(
+function formatSingleRuleStatements(
   rule: FirewallRule,
   aliases: Alias[],
   interfaces: Interface[] = [],
   emittedSets?: Map<string, { setType: string; isV6: boolean; hasDualV6?: boolean }>,
   forceDualV6 = false,
-): string {
-  const parts: string[] = [];
+  options?: RuleFormatOptions,
+): string[] {
+  const matchParts: string[] = [];
 
   if (
     (rule.source && (!isValidFirewallEndpoint(rule.source) || /[;\r\n#{}'"]/.test(rule.source))) ||
     (rule.destination && (!isValidFirewallEndpoint(rule.destination) || /[;\r\n#{}'"]/.test(rule.destination))) ||
-    (rule.sourcePort && /[;\r\n#{}'"]/.test(rule.sourcePort)) ||
-    (rule.destinationPort && /[;\r\n#{}'"]/.test(rule.destinationPort))
+    (rule.sourcePort && rule.sourcePort !== 'any' && !isValidPortSpec(rule.sourcePort)) ||
+    (rule.destinationPort && rule.destinationPort !== 'any' && !isValidPortSpec(rule.destinationPort))
   ) {
-    return '';
+    return [];
   }
 
-  // Verify port aliases exist in emittedSets before emitting rule
+  // Verify port aliases exist as inet_service sets before emitting rule
   if (rule.sourcePort?.startsWith('$')) {
     const setName = `set_${sanitizeIdentifier(rule.sourcePort.slice(1))}`;
-    if (emittedSets && !emittedSets.has(setName)) return '';
+    if (emittedSets && emittedSets.get(setName)?.setType !== 'inet_service') return [];
   }
   if (rule.destinationPort?.startsWith('$')) {
     const setName = `set_${sanitizeIdentifier(rule.destinationPort.slice(1))}`;
-    if (emittedSets && !emittedSets.has(setName)) return '';
+    if (emittedSets && emittedSets.get(setName)?.setType !== 'inet_service') return [];
   }
 
   // Source Address
@@ -2108,8 +3195,8 @@ function formatSingleRuleStatement(
       Boolean(rule.invertSource),
       srcUseV6,
     );
-    if (srcClause === null) return '';
-    if (srcClause) parts.push(srcClause);
+    if (srcClause === null) return [];
+    if (srcClause) matchParts.push(srcClause);
   }
 
   // Destination Address
@@ -2127,22 +3214,22 @@ function formatSingleRuleStatement(
       Boolean(rule.invertDestination),
       dstUseV6,
     );
-    if (dstClause === null) return '';
-    if (dstClause) parts.push(dstClause);
+    if (dstClause === null) return [];
+    if (dstClause) matchParts.push(dstClause);
   }
 
   // Reject mixed IPv4 + IPv6 in a single nftables rule statement
-  const hasIp4Clause = parts.some((p) => p.startsWith('ip '));
-  const hasIp6Clause = parts.some((p) => p.startsWith('ip6 '));
+  const hasIp4Clause = matchParts.some((p) => p.startsWith('ip '));
+  const hasIp6Clause = matchParts.some((p) => p.startsWith('ip6 '));
   if (hasIp4Clause && hasIp6Clause) {
-    return '';
+    return [];
   }
 
   // DSCP / DiffServ matching
   if (rule.dscp !== undefined && SAFE_DSCP_REGEX.test(String(rule.dscp).trim())) {
     const dscpToken = String(rule.dscp).trim().toLowerCase();
     const dscpFamily = hasIp6Clause || rule.protocol === 'ipv6-icmp' ? 'ip6' : 'ip';
-    parts.push(`${dscpFamily} dscp ${dscpToken}`);
+    matchParts.push(`${dscpFamily} dscp ${dscpToken}`);
   }
 
   // Protocol & Ports
@@ -2151,44 +3238,39 @@ function formatSingleRuleStatement(
 
   if (rule.protocol === 'tcp' || rule.protocol === 'udp') {
     if (hasSport || hasDport) {
-      if (hasSport) parts.push(`${rule.protocol} sport ${formatPort(rule.sourcePort!)}`);
-      if (hasDport) parts.push(`${rule.protocol} dport ${formatPort(rule.destinationPort!)}`);
+      if (hasSport) matchParts.push(`${rule.protocol} sport ${formatPort(rule.sourcePort!)}`);
+      if (hasDport) matchParts.push(`${rule.protocol} dport ${formatPort(rule.destinationPort!)}`);
     } else {
-      parts.push(`meta l4proto ${rule.protocol}`);
+      matchParts.push(`meta l4proto ${rule.protocol}`);
     }
   } else if (rule.protocol === 'tcp_udp') {
-    parts.push('meta l4proto { tcp, udp }');
-    if (hasSport) parts.push(`th sport ${formatPort(rule.sourcePort!)}`);
-    if (hasDport) parts.push(`th dport ${formatPort(rule.destinationPort!)}`);
+    matchParts.push('meta l4proto { tcp, udp }');
+    if (hasSport) matchParts.push(`th sport ${formatPort(rule.sourcePort!)}`);
+    if (hasDport) matchParts.push(`th dport ${formatPort(rule.destinationPort!)}`);
   } else if (rule.protocol === 'ipv6-icmp') {
-    parts.push('meta l4proto ipv6-icmp');
+    matchParts.push('meta l4proto ipv6-icmp');
   } else if (rule.protocol !== 'any') {
-    parts.push(`meta l4proto ${rule.protocol}`);
+    matchParts.push(`meta l4proto ${rule.protocol}`);
   }
 
-  // Per-rule PPS Rate Limiting
+  // Per-rule PPS Rate Limiting (applied strictly to the verdict statement)
+  let rateLimitPpsClause = '';
   if (rule.rateLimitPps && Number.isInteger(rule.rateLimitPps) && rule.rateLimitPps > 0) {
-    if (rule.action === 'pass') {
-      parts.push(`limit rate ${rule.rateLimitPps}/second`);
-    } else {
-      parts.push(`limit rate over ${rule.rateLimitPps}/second`);
-    }
+    rateLimitPpsClause =
+      rule.action === 'pass'
+        ? `limit rate ${rule.rateLimitPps}/second`
+        : `limit rate over ${rule.rateLimitPps}/second`;
   }
 
-  // Logging
-  if (rule.log) {
-    const safeRuleId = (rule.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || 'log';
-    parts.push(`log prefix "axonwall-rule:${safeRuleId}: " group 0`);
-  }
-
-  // Policy Routing: Mark packets for Linux ip rule / multi-WAN routing tables
+  // Policy Routing: Mark packets for Linux ip rule / multi-WAN routing tables (bit 0 cleared to avoid Suricata 0x1 loop-guard collision)
+  let markClause = '';
   if (rule.action === 'pass') {
     if (rule.gatewayGroup) {
-      const markHex = `0x${hashStringToInt(rule.gatewayGroup, 0x1000, 0x7fff).toString(16)}`;
-      parts.push(`meta mark set ${markHex}`);
+      const markVal = hashStringToInt(rule.gatewayGroup, 0x1000, 0x7fff) & ~1;
+      markClause = `meta mark set 0x${markVal.toString(16)}`;
     } else if (rule.gateway) {
-      const markHex = `0x${hashStringToInt(rule.gateway, 0x100, 0xfff).toString(16)}`;
-      parts.push(`meta mark set ${markHex}`);
+      const markVal = hashStringToInt(rule.gateway, 0x100, 0xfff) & ~1;
+      markClause = `meta mark set 0x${markVal.toString(16)}`;
     }
   }
 
@@ -2198,15 +3280,50 @@ function formatSingleRuleStatement(
     block: 'drop',
     reject: 'reject',
   };
-  parts.push(actionMap[rule.action] || 'drop');
+  const actionStr = actionMap[rule.action] || 'drop';
 
   // Comment
+  let commentClause = '';
   if (rule.description) {
     const safeDesc = rule.description.replace(/[\r\n]+/g, ' ').replace(/[\\"]/g, "'").trim();
-    parts.push(`comment "${safeDesc}"`);
+    commentClause = `comment "${safeDesc}"`;
   }
 
-  return parts.join(' ');
+  // Logging: when rate-limited, emit a non-terminating log statement BEFORE the verdict rule so packets above rateLimit still execute the verdict
+  if (rule.log) {
+    const safeRuleId = (rule.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || 'log';
+    const nflogGroup =
+      typeof options?.nflogGroup === 'number' && Number.isInteger(options.nflogGroup) && options.nflogGroup >= 0
+        ? options.nflogGroup
+        : 0;
+    const logStmt = options?.nflogEnabled
+      ? `log prefix "axonwall-rule:${safeRuleId}: " group ${nflogGroup}`
+      : `log prefix "axonwall-rule:${safeRuleId}: "`;
+    const rateLimit =
+      typeof options?.nflogRateLimitPerSec === 'number' &&
+      Number.isInteger(options.nflogRateLimitPerSec) &&
+      options.nflogRateLimitPerSec >= 0
+        ? options.nflogRateLimitPerSec
+        : 50;
+
+    if (rateLimit > 0) {
+      const logLine = [...matchParts, `limit rate ${rateLimit}/second`, logStmt].filter(Boolean).join(' ');
+      const verdictLine = [...matchParts, rateLimitPpsClause, markClause, actionStr, commentClause]
+        .filter(Boolean)
+        .join(' ');
+      return [logLine, verdictLine];
+    }
+
+    const singleLine = [...matchParts, rateLimitPpsClause, logStmt, markClause, actionStr, commentClause]
+      .filter(Boolean)
+      .join(' ');
+    return [singleLine];
+  }
+
+  const verdictLine = [...matchParts, rateLimitPpsClause, markClause, actionStr, commentClause]
+    .filter(Boolean)
+    .join(' ');
+  return [verdictLine];
 }
 
 function hashStringToInt(str: string, min: number, max: number): number {

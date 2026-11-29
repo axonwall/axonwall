@@ -12,10 +12,38 @@ import {
   LxcContainerSchema,
 } from '@axonwall/lib/schemas';
 import { compileVmProcess, compileLxcContainer } from '@axonwall/lib';
-import { getCurrentDesiredState, applyDesiredState } from './agent';
-import { callAgentApi } from './agent-client';
+import { getCurrentDesiredState, applyDesiredState, getDesiredStateFingerprint } from './agent';
+import { getDesiredStateInternal } from './desired-state-internal';
+import { callAgentApi, callAgentApiResponse } from './agent-client';
 import { getSession } from './auth';
 import { assertActionPermitted } from './auth-guard';
+import { assertPluginEnabled } from './plugin-guard';
+import { assertSafeOutboundUrl } from './ssrf-guard';
+
+// C-M8: these server actions used to apply with no expectedFingerprint, so
+// two concurrent VM/container creates both read S0, both appended, and the
+// last writer silently dropped the first item while both callers reported
+// success. Callers pass the fingerprint their page loaded with; the apply
+// is refused on mismatch instead of overwriting newer on-disk state.
+export type FingerprintOptions = { expectedFingerprint?: string };
+
+function fingerprintArg(options?: FingerprintOptions) {
+  return options?.expectedFingerprint ? { expectedFingerprint: options.expectedFingerprint } : undefined;
+}
+
+// Fail fast before any daemon side effect (stop/unregister in the delete
+// paths runs before the apply). The in-apply check remains the
+// authoritative guard against a writer landing between this check and the
+// apply.
+async function assertFingerprintCurrent(options?: FingerprintOptions): Promise<void> {
+  if (!options?.expectedFingerprint) return;
+  const { fingerprint } = await getDesiredStateFingerprint();
+  if (fingerprint !== options.expectedFingerprint) {
+    throw new Error(
+      'Configuration changed since it was loaded; reload the latest configuration and retry instead of overwriting it.'
+    );
+  }
+}
 
 export interface VMStatusItem {
   vmid: number;
@@ -90,6 +118,7 @@ export interface TaskItem {
 export async function getVirtConfigAction(): Promise<VirtConfig> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-virt');
 
   const state = await getCurrentDesiredState();
   return (
@@ -110,6 +139,7 @@ export async function getVirtConfigAction(): Promise<VirtConfig> {
 export async function getVmListAction(): Promise<VMStatusItem[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-virt');
 
   const state = await getCurrentDesiredState();
   const configuredVms = state.virt?.vms ?? [];
@@ -161,10 +191,11 @@ export async function vmPowerAction(
 ): Promise<{ success: boolean; upid?: string; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('core-virt');
 
   // Register spec with daemon on start if configured
   if (action === 'start') {
-    const state = await getCurrentDesiredState();
+    const state = await getDesiredStateInternal();
     const vm = state.virt?.vms?.find((v) => v.vmid === vmid);
     // D1: never start a VM with no configured spec — the daemon would boot
     // a generic diskless VM (2 vCPU / 2048 MB, no disks, no NICs) that is
@@ -179,7 +210,7 @@ export async function vmPowerAction(
     // D1: the register result used to be discarded, so a failed register
     // was invisible and the power POST booted the daemon's fallback spec.
     // Abort the start when registration fails or the daemon is unreachable.
-    const registerResp = await callAgentApi<{ success: boolean; message?: string }>(
+    const registerResp = await callAgentApiResponse<{ success: boolean; message?: string }>(
       '/v1/virt/vms',
       'POST',
       {
@@ -205,7 +236,8 @@ export async function vmPowerAction(
               }
             : null,
         },
-      }
+      },
+      30_000
     );
     if (!registerResp || registerResp.success === false) {
       return {
@@ -217,10 +249,11 @@ export async function vmPowerAction(
     }
   }
 
-  const daemonResp = await callAgentApi<{ success: boolean; upid?: string; message?: string }>(
+  const daemonResp = await callAgentApiResponse<{ success: boolean; upid?: string; message?: string }>(
     '/v1/virt/vms',
     'POST',
-    { action, vmid, force }
+    { action, vmid, force },
+    60_000
   );
 
   if (daemonResp) {
@@ -238,10 +271,12 @@ export async function vmPowerAction(
 }
 
 export async function saveVmAction(
-  vm: VirtualMachine
+  vm: VirtualMachine,
+  options?: FingerprintOptions
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
 
   // Validate ranges server-side (vmid 100–99999, cores 1–128, memory >= 128
   // MB, …): the form's min/max attributes are client-side only, and NaN or
@@ -298,7 +333,7 @@ export async function saveVmAction(
   // propagating the throw, so the page's res.success check reports it
   // instead of surfacing an unhandled rejection. Anything else rethrows.
   try {
-    await applyDesiredState(updatedState);
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
   } catch (err: any) {
     if (
       err?.message?.includes('axonwalld is unreachable') ||
@@ -314,7 +349,7 @@ export async function saveVmAction(
   // D1: the register result used to be discarded. The config is saved, so
   // the save still succeeds — but a failed registration must be visible,
   // or the next start silently boots the daemon's generic fallback spec.
-  const registerResp = await callAgentApi<{ success: boolean; message?: string }>('/v1/virt/vms', 'POST', {
+  const registerResp = await callAgentApiResponse<{ success: boolean; message?: string }>('/v1/virt/vms', 'POST', {
     action: 'register',
     vmid: vm.vmid,
     spec: {
@@ -350,10 +385,12 @@ export async function saveVmAction(
 }
 
 export async function deleteVmAction(
-  vmid: number
+  vmid: number,
+  options?: FingerprintOptions
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
 
   const state = await getCurrentDesiredState();
   if (!state.virt?.vms) {
@@ -363,16 +400,22 @@ export async function deleteVmAction(
     return { success: false, message: `VM ${vmid} is not configured — nothing deleted.` };
   }
 
+  // C-M8: refuse a stale fingerprint before the daemon unregister below —
+  // otherwise the VM is unregistered and then the apply is refused, which
+  // leaves the config and the daemon disagreeing.
+  await assertFingerprintCurrent(options);
+
   // D2: deregister with the daemon BEFORE removing the config, and refuse
   // to pretend the delete happened when the daemon cannot be reached —
   // otherwise the registration (and disk) survive and re-creating the ID
   // resurrects the old VM. Best-effort stop first so a running VM is not
   // left orphaned after its spec is gone.
-  await callAgentApi('/v1/virt/vms', 'POST', { action: 'stop', vmid, force: true });
-  const unregisterResp = await callAgentApi<{ success: boolean; message?: string }>(
+  await callAgentApi('/v1/virt/vms', 'POST', { action: 'stop', vmid, force: true }, 60_000);
+  const unregisterResp = await callAgentApiResponse<{ success: boolean; message?: string }>(
     '/v1/virt/vms',
     'POST',
-    { action: 'unregister', vmid }
+    { action: 'unregister', vmid },
+    30_000
   );
   if (!unregisterResp || unregisterResp.success === false) {
     return {
@@ -394,7 +437,7 @@ export async function deleteVmAction(
   // propagating the throw, so the page's res.success check reports it
   // instead of surfacing an unhandled rejection. Anything else rethrows.
   try {
-    await applyDesiredState(updatedState);
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
   } catch (err: any) {
     if (
       err?.message?.includes('axonwalld is unreachable') ||
@@ -413,6 +456,7 @@ export async function deleteVmAction(
 export async function getContainerListAction(): Promise<ContainerStatusItem[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-virt');
 
   const state = await getCurrentDesiredState();
   const configuredCts = state.virt?.containers ?? [];
@@ -462,6 +506,7 @@ export async function containerPowerAction(
 ): Promise<{ success: boolean; upid?: string; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('core-virt');
 
   if (action === 'start' || action === 'reboot' || action === 'reset') {
     const state = await getCurrentDesiredState();
@@ -475,7 +520,7 @@ export async function containerPowerAction(
       };
     }
     const compiled = compileLxcContainer(ct);
-    const registerResp = await callAgentApi<{ success: boolean; message?: string }>(
+    const registerResp = await callAgentApiResponse<{ success: boolean; message?: string }>(
       '/v1/virt/containers',
       'POST',
       {
@@ -490,7 +535,8 @@ export async function containerPowerAction(
           rootfsPath: compiled.rootfsPath,
           features: ct.features,
         },
-      }
+      },
+      30_000
     );
     if (!registerResp || registerResp.success === false) {
       return {
@@ -503,13 +549,6 @@ export async function containerPowerAction(
   }
 
   if (action === 'reboot' || action === 'reset') {
-    // D19: the old code awaited the stop but discarded its result, so
-    // rebooting a stopped container reported "restarted" when nothing
-    // was running to restart. Check the live status first: a container
-    // that is not running is started (not restarted) and the stop is
-    // skipped. (The daemon runs stop/start as async tasks, so a stop
-    // response cannot report an lxc-stop failure — the live status is
-    // what makes the restarted/started distinction honest.)
     let wasRunning: boolean | null = null;
     const liveResp = await callAgentApi<{ containers: { ctid: number; status: string }[] }>(
       '/v1/virt/containers'
@@ -519,10 +558,11 @@ export async function containerPowerAction(
       wasRunning = live?.status === 'running';
     }
     if (wasRunning === false) {
-      const startResp = await callAgentApi<{ success: boolean; upid?: string; message?: string }>(
+      const startResp = await callAgentApiResponse<{ success: boolean; upid?: string; message?: string }>(
         '/v1/virt/containers',
         'POST',
-        { action: 'start', ctid, force }
+        { action: 'start', ctid, force },
+        60_000
       );
       if (startResp) {
         return {
@@ -536,10 +576,11 @@ export async function containerPowerAction(
         message: `Daemon unavailable: failed to start container ${ctid}.`,
       };
     }
-    const stopResp = await callAgentApi<{ success: boolean; upid?: string; message?: string }>(
+    const stopResp = await callAgentApiResponse<{ success: boolean; upid?: string; message?: string }>(
       '/v1/virt/containers',
       'POST',
-      { action: 'stop', ctid, force: true }
+      { action: 'stop', ctid, force: true },
+      60_000
     );
     // D19: surface a stop failure instead of masking it with the
     // start result.
@@ -555,10 +596,11 @@ export async function containerPowerAction(
         message: stopResp.message || `Failed to stop container ${ctid} for restart.`,
       };
     }
-    const startResp = await callAgentApi<{ success: boolean; upid?: string; message?: string }>(
+    const startResp = await callAgentApiResponse<{ success: boolean; upid?: string; message?: string }>(
       '/v1/virt/containers',
       'POST',
-      { action: 'start', ctid, force }
+      { action: 'start', ctid, force },
+      60_000
     );
     if (startResp) {
       return {
@@ -573,10 +615,11 @@ export async function containerPowerAction(
     };
   }
 
-  const daemonResp = await callAgentApi<{ success: boolean; upid?: string; message?: string }>(
+  const daemonResp = await callAgentApiResponse<{ success: boolean; upid?: string; message?: string }>(
     '/v1/virt/containers',
     'POST',
-    { action, ctid, force }
+    { action, ctid, force },
+    60_000
   );
 
   if (daemonResp) {
@@ -594,10 +637,12 @@ export async function containerPowerAction(
 }
 
 export async function saveContainerAction(
-  container: LxcContainer
+  container: LxcContainer,
+  options?: FingerprintOptions
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
 
   // Validate ranges server-side (ctid 100–99999, cores 1–128, memory >= 256
   // MB, …): the form's min/max attributes are client-side only.
@@ -653,7 +698,7 @@ export async function saveContainerAction(
   // propagating the throw, so the page's res.success check reports it
   // instead of surfacing an unhandled rejection. Anything else rethrows.
   try {
-    await applyDesiredState(updatedState);
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
   } catch (err: any) {
     if (
       err?.message?.includes('axonwalld is unreachable') ||
@@ -668,7 +713,7 @@ export async function saveContainerAction(
   const compiled = compileLxcContainer(container);
   // D1 (container shape): surface a failed registration instead of
   // discarding it — the config is saved, but the daemon may not know it.
-  const registerResp = await callAgentApi<{ success: boolean; message?: string }>('/v1/virt/containers', 'POST', {
+  const registerResp = await callAgentApiResponse<{ success: boolean; message?: string }>('/v1/virt/containers', 'POST', {
     action: 'register',
     ctid: container.ctid,
     spec: {
@@ -680,7 +725,7 @@ export async function saveContainerAction(
       rootfsPath: compiled.rootfsPath,
       features: container.features,
     },
-  });
+  }, 30_000);
 
   return {
     success: true,
@@ -693,10 +738,12 @@ export async function saveContainerAction(
 }
 
 export async function deleteContainerAction(
-  ctid: number
+  ctid: number,
+  options?: FingerprintOptions
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
 
   const state = await getCurrentDesiredState();
   if (!state.virt?.containers) {
@@ -706,12 +753,15 @@ export async function deleteContainerAction(
     return { success: false, message: `Container ${ctid} is not configured — nothing deleted.` };
   }
 
+  // C-M8: refuse a stale fingerprint before the daemon stop below.
+  await assertFingerprintCurrent(options);
+
   // D2: best-effort stop so a running container is not left orphaned.
   // There is no daemon container-unregister action (the daemon handler only
   // knows register/start/stop), so the registration and rootfs CANNOT be
   // removed from here — say so explicitly instead of implying a clean
   // delete. Re-creating this CTID will reuse the old rootfs.
-  await callAgentApi('/v1/virt/containers', 'POST', { action: 'stop', ctid, force: true });
+  await callAgentApi('/v1/virt/containers', 'POST', { action: 'stop', ctid, force: true }, 60_000);
 
   const updatedState = {
     ...state,
@@ -726,7 +776,7 @@ export async function deleteContainerAction(
   // propagating the throw, so the page's res.success check reports it
   // instead of surfacing an unhandled rejection. Anything else rethrows.
   try {
-    await applyDesiredState(updatedState);
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
   } catch (err: any) {
     if (
       err?.message?.includes('axonwalld is unreachable') ||
@@ -745,6 +795,7 @@ export async function deleteContainerAction(
 export async function getPciInventoryAction(): Promise<PciDeviceItem[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-virt');
 
   const daemonResp = await callAgentApi<{ devices: PciDeviceItem[] }>('/v1/virt/pci');
   // C25: a daemon outage used to render as "No PCI devices detected",
@@ -774,27 +825,11 @@ function validateIsoFilename(filename: string): void {
   }
 }
 
-function validateIsoDownloadUrl(rawUrl: string): void {
-  let parsed: URL;
-  try {
-    parsed = new URL((rawUrl || '').trim());
-  } catch {
-    throw new Error('Invalid ISO download URL');
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('ISO download URL must use http: or https:');
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '0.0.0.0' ||
-    host.startsWith('127.') ||
-    host.startsWith('169.254.') ||
-    host === 'metadata.google.internal'
-  ) {
-    throw new Error('ISO download from loopback or link-local/metadata addresses is prohibited');
-  }
+async function validateIsoDownloadUrl(rawUrl: string): Promise<void> {
+  await assertSafeOutboundUrl((rawUrl || '').trim(), {
+    allowHttp: true,
+    allowPrivate: false,
+  });
 }
 
 function validatePciBdf(bdf: string): void {
@@ -808,9 +843,10 @@ export async function bindPciVfioAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
   validatePciBdf(bdf);
 
-  const daemonResp = await callAgentApi<{ success: boolean; message?: string }>('/v1/virt/pci', 'POST', {
+  const daemonResp = await callAgentApiResponse<{ success: boolean; message?: string }>('/v1/virt/pci', 'POST', {
     action: 'bind',
     bdf,
   });
@@ -833,9 +869,10 @@ export async function unbindPciVfioAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
   validatePciBdf(bdf);
 
-  const daemonResp = await callAgentApi<{ success: boolean; message?: string }>('/v1/virt/pci', 'POST', {
+  const daemonResp = await callAgentApiResponse<{ success: boolean; message?: string }>('/v1/virt/pci', 'POST', {
     action: 'unbind',
     bdf,
   });
@@ -859,13 +896,9 @@ export async function configureSriovAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
   validatePciBdf(bdf);
 
-  // A negative count is not a no-op: the daemon writes 0 to sriov_numvfs
-  // (teardown) and then skips re-allocation, destroying every VF while
-  // reporting success. Reject before anything reaches the daemon. The upper
-  // bound is enforced when the inventory knows this device's total; a
-  // missing inventory entry must not block the daemon's own check.
   if (!Number.isInteger(numVfs) || numVfs < 0) {
     throw new Error(`Invalid SR-IOV VF count for ${bdf}: expected an integer >= 0, got ${numVfs}`);
   }
@@ -873,8 +906,6 @@ export async function configureSriovAction(
   try {
     devices = await getPciInventoryAction();
   } catch {
-    // Inventory unavailable (daemon down): the daemon call below fails
-    // closed, and the daemon still enforces its own upper bound.
     devices = [];
   }
   const device = devices.find((d) => d.bdf === bdf);
@@ -884,7 +915,7 @@ export async function configureSriovAction(
     );
   }
 
-  const daemonResp = await callAgentApi<{ success: boolean; message?: string }>('/v1/virt/pci', 'POST', {
+  const daemonResp = await callAgentApiResponse<{ success: boolean; message?: string }>('/v1/virt/pci', 'POST', {
     action: 'sriov',
     bdf,
     numVfs,
@@ -906,6 +937,7 @@ export async function configureSriovAction(
 export async function getIsoListAction(pool?: string): Promise<IsoItem[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-virt');
   if (pool) {
     validatePoolName(pool);
   }
@@ -927,14 +959,16 @@ export async function downloadIsoAction(
 ): Promise<{ success: boolean; upid?: string; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
   validatePoolName(pool);
   validateIsoFilename(filename);
-  validateIsoDownloadUrl(url);
+  await validateIsoDownloadUrl(url);
 
-  const daemonResp = await callAgentApi<{ success: boolean; upid?: string; message?: string }>(
+  const daemonResp = await callAgentApiResponse<{ success: boolean; upid?: string; message?: string }>(
     '/v1/virt/isos',
     'POST',
-    { url, filename, pool, sha256 }
+    { url, filename, pool, sha256 },
+    120_000
   );
 
   if (!daemonResp) {
@@ -954,6 +988,7 @@ export async function downloadIsoAction(
 export async function getBackupListAction(pool?: string): Promise<BackupItem[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-virt');
   if (pool) {
     validatePoolName(pool);
   }
@@ -975,14 +1010,16 @@ export async function triggerBackupAction(
 ): Promise<{ success: boolean; upid?: string; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('core-virt');
   if (pool) {
     validatePoolName(pool);
   }
 
-  const daemonResp = await callAgentApi<{ success: boolean; upid?: string; message?: string }>(
+  const daemonResp = await callAgentApiResponse<{ success: boolean; upid?: string; message?: string }>(
     '/v1/virt/backups',
     'POST',
-    { targetType, targetId, pool: pool || 'tank', destType: destType || 'local-zfs' }
+    { targetType, targetId, pool: pool || 'tank', destType: destType || 'local-zfs' },
+    120_000
   );
 
   if (!daemonResp) {
@@ -1007,15 +1044,17 @@ export async function restoreBackupAction(
 ): Promise<{ success: boolean; upid?: string; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
   if (pool) validatePoolName(pool);
   if (!archivePath || archivePath.includes('..')) {
     throw new Error('Invalid backup archive path');
   }
 
-  const daemonResp = await callAgentApi<{ success: boolean; upid?: string; message?: string; error?: string }>(
+  const daemonResp = await callAgentApiResponse<{ success: boolean; upid?: string; message?: string; error?: string }>(
     '/v1/virt/backups',
     'POST',
-    { action: 'restore', archivePath, targetType, targetId, pool: pool || 'tank' }
+    { action: 'restore', archivePath, targetType, targetId, pool: pool || 'tank' },
+    120_000
   );
   if (!daemonResp) {
     return { success: false, message: `Daemon unavailable: backup restore for ${targetType} ${targetId} did not run.` };
@@ -1033,13 +1072,15 @@ export async function pruneBackupsAction(
 ): Promise<{ success: boolean; pruned?: number; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
   validatePoolName(pool || 'tank');
   const safeKeep = Math.max(1, Math.min(365, Math.floor(Number(keepLast) || 5)));
 
-  const daemonResp = await callAgentApi<{ success: boolean; pruned?: number; message?: string; error?: string }>(
+  const daemonResp = await callAgentApiResponse<{ success: boolean; pruned?: number; message?: string; error?: string }>(
     '/v1/virt/backups',
     'POST',
-    { action: 'prune', pool: pool || 'tank', keepLast: safeKeep }
+    { action: 'prune', pool: pool || 'tank', keepLast: safeKeep },
+    120_000
   );
   if (!daemonResp) {
     return { success: false, message: 'Daemon unavailable: GFS backup retention prune did not run.' };
@@ -1062,13 +1103,15 @@ export async function manageWorkloadSnapshotAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('core-virt');
   if (!/^[a-zA-Z0-9_.-]{1,64}$/.test((label || '').trim())) {
     throw new Error('Snapshot label must be 1–64 alphanumeric, dash, dot, or underscore characters');
   }
-  const daemonResp = await callAgentApi<{ success: boolean; message?: string; error?: string }>(
+  const daemonResp = await callAgentApiResponse<{ success: boolean; message?: string; error?: string }>(
     '/v1/virt/snapshots',
     'POST',
-    { action, targetType, targetId, label: label.trim() }
+    { action, targetType, targetId, label: label.trim() },
+    120_000
   );
   if (!daemonResp) {
     return {
@@ -1090,14 +1133,16 @@ export async function cloneVmAction(
 ): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
   const cleanName = (newName || '').trim().toLowerCase().replace(/[^a-z0-9_.-]/g, '-');
   if (!cleanName) {
     throw new Error('Clone name is required');
   }
-  const daemonResp = await callAgentApi<{ success: boolean; message?: string; error?: string }>(
+  const daemonResp = await callAgentApiResponse<{ success: boolean; message?: string; error?: string }>(
     '/v1/virt/clone',
     'POST',
-    { sourceVmid, newVmid, newName: cleanName, linked }
+    { sourceVmid, newVmid, newName: cleanName, linked },
+    120_000
   );
   if (!daemonResp) {
     return {
@@ -1117,14 +1162,16 @@ export async function liveMigrateVmAction(
 ): Promise<{ success: boolean; upid?: string; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-virt');
   const peer = (targetPeerIp || '').trim();
   if (!/^[a-zA-Z0-9.:-]+$/.test(peer)) {
     throw new Error('Invalid target peer IP/hostname');
   }
-  const daemonResp = await callAgentApi<{ success: boolean; upid?: string; message?: string; error?: string }>(
+  const daemonResp = await callAgentApiResponse<{ success: boolean; upid?: string; message?: string; error?: string }>(
     '/v1/virt/migrate',
     'POST',
-    { vmid, targetPeerIp: peer }
+    { vmid, targetPeerIp: peer },
+    120_000
   );
   if (!daemonResp) {
     return {
@@ -1150,6 +1197,7 @@ export async function getVmQgaInterfacesAction(
 ): Promise<{ success: boolean; interfaces: QgaGuestInterface[]; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-virt');
   const daemonResp = await callAgentApi<{ success?: boolean; interfaces?: QgaGuestInterface[]; error?: string }>(
     `/v1/virt/qga?vmid=${encodeURIComponent(String(vmid))}`
   );
@@ -1168,6 +1216,7 @@ export async function exportVmLibvirtXmlAction(
 ): Promise<{ success: boolean; xml?: string; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-virt');
   const daemonResp = await callAgentApi<{ success?: boolean; xml?: string; domainXml?: string; error?: string }>(
     `/v1/virt/libvirt-xml?vmid=${encodeURIComponent(String(vmid))}`
   );
@@ -1184,6 +1233,7 @@ export async function exportVmLibvirtXmlAction(
 export async function getTaskListAction(): Promise<TaskItem[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-virt');
 
   const daemonResp = await callAgentApi<{ tasks: TaskItem[] }>('/v1/tasks');
   // C25: never render an empty task list for a daemon outage.

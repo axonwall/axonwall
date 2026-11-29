@@ -13,12 +13,93 @@ import type {
 } from '../../schemas/index.js';
 import type { ImportReport, ImportReviewItem } from '../types.js';
 
+function isXmlFlagSet(val: unknown): boolean {
+  return val === '' || val === '1' || val === 1 || val === true || val === 'true' || val === 'yes';
+}
+
+function normalizeXmlPort(raw: unknown, aliasMap: Map<string, string>): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const alias = aliasMap.get(s);
+  if (alias) return `$${alias}`;
+  const lower = s.toLowerCase();
+  const named: Record<string, string> = {
+    http: '80',
+    https: '443',
+    ssh: '22',
+    telnet: '23',
+    smtp: '25',
+    domain: '53',
+    dns: '53',
+    bootps: '67',
+    bootpc: '68',
+    tftp: '69',
+    ntp: '123',
+    snmp: '161',
+    ldap: '389',
+    ldaps: '636',
+    rdp: '3389',
+    'ms-wbt-server': '3389',
+  };
+  if (named[lower]) return named[lower];
+  return s.replace(/:/g, '-');
+}
+
+function parseXmlEndpoint(
+  endpoint: any,
+  aliasMap: Map<string, string>,
+  defaultAddr: string,
+  mapWanIp = false,
+): { addr: string; port: string; negated: boolean } {
+  let addr = defaultAddr;
+  let port = '';
+  let negated = false;
+
+  if (typeof endpoint === 'string') {
+    const rawAddr = endpoint.trim();
+    if (rawAddr) {
+      const aliasMatch = aliasMap.get(rawAddr);
+      addr = aliasMatch ? `$${aliasMatch}` : rawAddr;
+    }
+    return { addr, port, negated };
+  }
+
+  if (endpoint && typeof endpoint === 'object') {
+    if (endpoint.any !== undefined) {
+      addr = defaultAddr;
+    } else if (endpoint.network) {
+      const rawNet = String(endpoint.network).trim();
+      if (rawNet === '(self)') {
+        addr = 'self';
+      } else if (mapWanIp && (rawNet.toLowerCase() === 'wanip' || rawNet.toLowerCase() === 'wan_ip')) {
+        addr = 'wan_ip';
+      } else {
+        addr = `$${rawNet.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+      }
+    } else if (endpoint.address) {
+      const rawAddr = String(endpoint.address).trim();
+      const aliasMatch = aliasMap.get(rawAddr);
+      addr = aliasMatch ? `$${aliasMatch}` : rawAddr;
+    }
+    if (endpoint.not !== undefined && addr !== 'any' && addr !== 'wan_ip') {
+      negated = true;
+    }
+    if (endpoint.port) {
+      port = normalizeXmlPort(endpoint.port, aliasMap);
+    }
+  }
+
+  return { addr, port, negated };
+}
+
 export function importPfsenseConfig(xmlContent: string): ImportReport {
   const warnings: string[] = [];
   const reviewItems: ImportReviewItem[] = [];
   const parser = new XMLParser({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
+    parseTagValue: false,
+    processEntities: false,
     isArray: (name) => {
       return [
         'alias',
@@ -77,7 +158,7 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
       }
 
       // In pfSense, presence of <enable> (even empty string or undefined in core WAN/LAN) denotes enabled
-      const isEnabled = ifData.enable !== undefined && ifData.enable !== '0';
+      const isEnabled = ifData.enable === undefined ? true : isXmlFlagSet(ifData.enable);
 
       let ip6 = '';
       if (ifData.ipaddrv6 && ifData.ipaddrv6 !== 'none' && ifData.ipaddrv6 !== 'track6') {
@@ -102,8 +183,9 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
 
   // 2. VLANs
   const vlans: Vlan[] = [];
-  if (root.vlans?.tag) {
-    const rawTags = Array.isArray(root.vlans.tag) ? root.vlans.tag : [root.vlans.tag];
+  const rawVlanEntries = root.vlans?.vlan || root.vlans?.tag;
+  if (rawVlanEntries) {
+    const rawTags = Array.isArray(rawVlanEntries) ? rawVlanEntries : [rawVlanEntries];
     for (const t of rawTags) {
       if (!t.tag) continue;
       const tagNum = Number.parseInt(String(t.tag), 10);
@@ -121,15 +203,21 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
 
   // 3. Aliases
   const aliases: Alias[] = [];
+  const aliasMap = new Map<string, string>();
   if (root.aliases?.alias) {
     const rawAliases = Array.isArray(root.aliases.alias) ? root.aliases.alias : [root.aliases.alias];
     for (const a of rawAliases) {
       if (!a.name) continue;
+      const origName = String(a.name).trim();
+      const safeName = origName.replace(/[^a-zA-Z0-9_]/g, '_');
+      aliasMap.set(origName, safeName);
+      aliasMap.set(safeName, safeName);
+
       let rawEntries: string[] = [];
-      if (typeof a.address === 'string') {
-        rawEntries = a.address.split(/[\s,]+/).filter(Boolean);
-      } else if (typeof a.content === 'string') {
-        rawEntries = a.content.split(/[\s,]+/).filter(Boolean);
+      if (a.address !== undefined && a.address !== null && String(a.address).trim() !== '') {
+        rawEntries = String(a.address).split(/[\s,]+/).filter(Boolean);
+      } else if (a.content !== undefined && a.content !== null && String(a.content).trim() !== '') {
+        rawEntries = String(a.content).split(/[\s,]+/).filter(Boolean);
       }
 
       let aliasType: 'host' | 'network' | 'port' | 'mac' | 'urltable' = 'host';
@@ -140,11 +228,11 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
       else if (pType.includes('url')) aliasType = 'urltable';
 
       aliases.push({
-        name: a.name.replace(/[^a-zA-Z0-9_]/g, '_'),
+        name: safeName,
         type: aliasType,
-        entries: rawEntries,
-        description: a.descr || '',
-        enabled: a.enabled !== '0',
+        entries: aliasType === 'port' ? rawEntries.map((e) => e.replace(/:/g, '-')) : rawEntries,
+        description: a.descr ? String(a.descr) : '',
+        enabled: a.enabled !== '0' && a.enabled !== 0 && a.enabled !== 'no',
       });
     }
   }
@@ -155,7 +243,26 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
     const rawRules = Array.isArray(root.filter.rule) ? root.filter.rule : [root.filter.rule];
     let sortOrder = 10;
     for (const r of rawRules) {
-      const action = r.type === 'block' ? 'block' : r.type === 'reject' ? 'reject' : 'pass';
+      const rawType = String(r.type ?? '').trim().toLowerCase();
+      if (rawType === 'match') {
+        warnings.push(
+          `Skipped non-terminal pfSense "match" rule${r.descr ? ` ("${r.descr}")` : ''}: queue/tag match rules do not pass or block traffic.`,
+        );
+        continue;
+      }
+      let action: 'pass' | 'block' | 'reject';
+      let hasUnknownType = false;
+      if (rawType === 'pass') {
+        action = 'pass';
+      } else if (rawType === 'block') {
+        action = 'block';
+      } else if (rawType === 'reject') {
+        action = 'reject';
+      } else {
+        action = 'block';
+        hasUnknownType = true;
+      }
+
       let iface = r.interface ? String(r.interface).toLowerCase() : 'any';
       if (r.floating === 'yes' || r.floating === '1') {
         iface = 'any';
@@ -169,57 +276,40 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
       else if (rawProto.includes('icmp')) proto = 'icmp';
       else if (rawProto === 'esp') proto = 'esp';
 
-      // Source parsing
-      let src = 'any';
-      let srcPort = '';
-      let negatedSrc = false;
-      if (r.source) {
-        if (r.source.any !== undefined) {
-          src = 'any';
-        } else if (r.source.network) {
-          const rawNet = String(r.source.network);
-          src = rawNet === '(self)' ? 'self' : `$${rawNet.replace(/[^a-zA-Z0-9_]/g, '_')}`;
-        } else if (r.source.address) {
-          src = String(r.source.address);
-        }
-        if (r.source.not !== undefined && src !== 'any') {
-          negatedSrc = true;
-        }
-        if (r.source.port) {
-          srcPort = String(r.source.port);
-        }
-      }
-
-      // Destination parsing
-      let dst = 'any';
-      let dstPort = '';
-      let negatedDst = false;
-      if (r.destination) {
-        if (r.destination.any !== undefined) {
-          dst = 'any';
-        } else if (r.destination.network) {
-          const rawNet = String(r.destination.network);
-          dst = rawNet === '(self)' ? 'self' : `$${rawNet.replace(/[^a-zA-Z0-9_]/g, '_')}`;
-        } else if (r.destination.address) {
-          dst = String(r.destination.address);
-        }
-        if (r.destination.not !== undefined && dst !== 'any') {
-          negatedDst = true;
-        }
-        if (r.destination.port) {
-          dstPort = String(r.destination.port);
-        }
-      }
+      // Source & destination parsing
+      const parsedSrc = parseXmlEndpoint(r.source, aliasMap, 'any');
+      const parsedDst = parseXmlEndpoint(r.destination, aliasMap, 'any');
+      const src = parsedSrc.addr;
+      const srcPort = parsedSrc.port;
+      const negatedSrc = parsedSrc.negated;
+      const dst = parsedDst.addr;
+      const dstPort = parsedDst.port;
+      const negatedDst = parsedDst.negated;
 
       const hasNegation = negatedSrc || negatedDst;
       const ruleIndex = rules.length;
       const baseDescr = r.descr ? String(r.descr) : '';
-      const finalDescr = hasNegation
-        ? `[REVIEW: Negated match] ${baseDescr}`.trim()
-        : baseDescr;
-      const isEnabled = hasNegation
-        ? false
-        : r.disabled !== '1' && r.disabled !== 'yes';
+      const reviewPrefixes: string[] = [];
+      if (hasUnknownType) reviewPrefixes.push(`Unknown rule type "${rawType || 'missing'}"`);
+      if (hasNegation) reviewPrefixes.push('Negated match');
+      const finalDescr =
+        reviewPrefixes.length > 0 ? `[REVIEW: ${reviewPrefixes.join('; ')}] ${baseDescr}`.trim() : baseDescr;
+      const isEnabled = hasNegation || hasUnknownType ? false : !isXmlFlagSet(r.disabled);
+
+      if (hasUnknownType) {
+        const matchSummary = `TYPE=${rawType || 'missing'} ${proto} from ${src} to ${dst}`;
+        const explanation = `pfSense rule "${baseDescr || sortOrder}" has unrecognized or missing <type> "${rawType || 'missing'}" (${matchSummary}). Imported fail-closed with action: block and enabled: false.`;
+        const suggestedResolution = `Verify the intended rule action (pass, block, or reject) in pfSense before enabling.`;
+        warnings.push(explanation + ' ' + suggestedResolution);
+        reviewItems.push({
+          ruleId: String(r.tracker || `rule-${ruleIndex + 1}`),
+          ruleIndex,
+          reason: 'manual_review',
+          originalMatchSummary: matchSummary,
+          explanation,
+          suggestedResolution,
+        });
+      }
 
       if (hasNegation) {
         const reason: ImportReviewItem['reason'] =
@@ -253,7 +343,9 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
         destination: dst,
         destinationPort: dstPort,
         gateway: r.gateway ? String(r.gateway) : undefined,
-        log: Boolean(r.log),
+        ...(negatedSrc ? { invertSource: true } : {}),
+        ...(negatedDst ? { invertDestination: true } : {}),
+        log: isXmlFlagSet(r.log),
         enabled: isEnabled,
         description: finalDescr,
         sortOrder,
@@ -267,24 +359,40 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
   let natSort = 10;
 
   // Port Forward (DNAT)
+  const validNatProtos = new Set(['any', 'tcp', 'udp', 'tcp_udp', 'icmp', 'ipv6-icmp', 'esp', 'ah', 'gre']);
   if (root.nat?.rule) {
     const rawNat = Array.isArray(root.nat.rule) ? root.nat.rule : [root.nat.rule];
     for (const n of rawNat) {
       const iface = (n.interface || 'wan').toLowerCase();
       const localPort = n['local-port'] || n.local_port || n.destination?.port || '';
+      const rawNatProto = String(n.protocol || 'tcp').toLowerCase();
+      let natProto = rawNatProto === 'tcp/udp' || rawNatProto === 'tcp_udp' ? 'tcp_udp' : rawNatProto === 'icmpv6' ? 'ipv6-icmp' : rawNatProto;
+      if (!validNatProtos.has(natProto)) natProto = 'tcp';
+
+      const dnatSrc = parseXmlEndpoint(n.source, aliasMap, 'any');
+      const dnatDst = parseXmlEndpoint(n.destination, aliasMap, 'wan_ip', true);
+      const isNoRdr = n.nordr !== undefined && isXmlFlagSet(n.nordr);
+      const hasNatReview = dnatSrc.negated || dnatDst.negated || isNoRdr;
+      const baseNatDescr = n.descr ? String(n.descr) : '';
+      if (hasNatReview) {
+        warnings.push(
+          `pfSense DNAT rule "${baseNatDescr || natSort}" uses ${isNoRdr ? '<nordr/> exclusion' : 'negated source/destination matching'} which cannot be safely activated as a standard forward; imported with enabled: false.`,
+        );
+      }
+
       nat.push({
         type: 'dnat',
         interface: iface,
-        protocol: (n.protocol as any) || 'tcp',
-        source: 'any',
-        sourcePort: '',
-        destination: 'wan_ip',
-        destinationPort: String(n.destination?.port || localPort || ''),
-        targetIp: n.target || '',
-        targetPort: String(localPort || ''),
-        log: Boolean(n.log),
-        enabled: n.disabled !== '1' && n.disabled !== 'yes',
-        description: n.descr || '',
+        protocol: natProto as any,
+        source: dnatSrc.addr,
+        sourcePort: dnatSrc.port,
+        destination: dnatDst.addr,
+        destinationPort: normalizeXmlPort(n.destination?.port || localPort || '', aliasMap),
+        targetIp: n.target ? String(n.target) : '',
+        targetPort: normalizeXmlPort(localPort || '', aliasMap),
+        log: isXmlFlagSet(n.log),
+        enabled: hasNatReview ? false : !isXmlFlagSet(n.disabled),
+        description: hasNatReview ? `[REVIEW: ${isNoRdr ? 'No-RDR' : 'Negated NAT'}] ${baseNatDescr}`.trim() : baseNatDescr,
         sortOrder: natSort,
       });
       natSort += 10;
@@ -296,22 +404,29 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
     const rawOutbound = Array.isArray(root.nat.outbound.rule) ? root.nat.outbound.rule : [root.nat.outbound.rule];
     for (const o of rawOutbound) {
       const iface = (o.interface || 'wan').toLowerCase();
-      let src = 'any';
-      if (o.source?.network) src = o.source.network;
-      else if (o.source?.address) src = o.source.address;
+      const outSrc = parseXmlEndpoint(o.source, aliasMap, 'any');
+      const outDst = parseXmlEndpoint(o.destination, aliasMap, 'any');
+      const isNoNat = o.nonat !== undefined && isXmlFlagSet(o.nonat);
+      const hasOutReview = outSrc.negated || outDst.negated || isNoNat;
+      const baseOutDescr = o.descr ? String(o.descr) : 'Outbound NAT';
+      if (hasOutReview) {
+        warnings.push(
+          `pfSense Outbound NAT rule "${baseOutDescr}" uses ${isNoNat ? '<nonat/> exclusion' : 'negated source/destination matching'}; imported with enabled: false.`,
+        );
+      }
 
       nat.push({
         type: o.target ? 'snat' : 'masquerade',
         interface: iface,
         protocol: 'any',
-        source: src,
-        sourcePort: '',
-        destination: 'any',
-        destinationPort: '',
-        targetIp: o.target || undefined,
-        log: Boolean(o.log),
-        enabled: o.disabled !== '1' && o.disabled !== 'yes',
-        description: o.descr || 'Outbound NAT',
+        source: outSrc.addr,
+        sourcePort: outSrc.port,
+        destination: outDst.addr,
+        destinationPort: outDst.port,
+        targetIp: o.target ? String(o.target) : undefined,
+        log: isXmlFlagSet(o.log),
+        enabled: hasOutReview ? false : !isXmlFlagSet(o.disabled),
+        description: hasOutReview ? `[REVIEW: ${isNoNat ? 'No-NAT' : 'Negated NAT'}] ${baseOutDescr}` : baseOutDescr,
         sortOrder: natSort,
       });
       natSort += 10;
@@ -322,7 +437,7 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
   const subnets: DhcpSubnet[] = [];
   if (root.dhcpd) {
     for (const [ifKey, dData] of Object.entries<any>(root.dhcpd)) {
-      if (typeof dData !== 'object' || !dData || dData.enable === undefined) continue;
+      if (typeof dData !== 'object' || !dData || !isXmlFlagSet(dData.enable)) continue;
       const range = dData.range || {};
       const staticMappings = [];
       if (dData.staticmap) {
@@ -394,16 +509,16 @@ export function importPfsenseConfig(xmlContent: string): ImportReport {
   if (root.gateways?.gateway_item) {
     const rawGw = Array.isArray(root.gateways.gateway_item) ? root.gateways.gateway_item : [root.gateways.gateway_item];
     for (const g of rawGw) {
-      if (g.name && g.gateway) {
+      if (g.name && g.gateway && String(g.gateway).trim().toLowerCase() !== 'dynamic') {
         gateways.push({
-          name: g.name,
+          name: String(g.name),
           interface: (g.interface || 'wan').toLowerCase(),
-          gatewayIp: g.gateway,
-          monitorIp: g.monitor || undefined,
+          gatewayIp: String(g.gateway).trim(),
+          monitorIp: g.monitor ? String(g.monitor) : undefined,
           weight: g.weight ? Number.parseInt(String(g.weight), 10) : 1,
-          isDefault: Boolean(g.defaultgw),
-          enabled: !g.disabled,
-          description: g.descr || '',
+          isDefault: isXmlFlagSet(g.defaultgw) || Boolean(g.defaultgw),
+          enabled: !isXmlFlagSet(g.disabled),
+          description: g.descr ? String(g.descr) : '',
         });
       }
     }

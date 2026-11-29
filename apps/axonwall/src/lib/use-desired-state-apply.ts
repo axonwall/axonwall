@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef } from 'react';
 import {
-  applyDesiredState,
+  applyDesiredStateAction,
   getDesiredStateFingerprint,
 } from '@/server/agent';
 import type { DesiredState } from '@axonwall/lib/schemas';
@@ -32,8 +32,12 @@ export type ApplyDesiredStateResult = {
  * since it was loaded…" error; callers surface it through their usual
  * error channel and must reload before retrying.
  */
-export function useDesiredStateApply() {
+export function useDesiredStateApply(options?: {
+  onConfigChanged?: () => void | Promise<void>;
+}) {
   const fingerprintRef = useRef<string | null>(null);
+  const onConfigChangedRef = useRef(options?.onConfigChanged);
+  onConfigChangedRef.current = options?.onConfigChanged;
 
   const refreshFingerprint = useCallback(async () => {
     try {
@@ -46,6 +50,15 @@ export function useDesiredStateApply() {
 
   useEffect(() => {
     void refreshFingerprint();
+    if (typeof window === 'undefined') return;
+    const handleConfigChanged = () => {
+      void refreshFingerprint();
+      void onConfigChangedRef.current?.();
+    };
+    window.addEventListener('axonwall:config-changed', handleConfigChanged);
+    return () => {
+      window.removeEventListener('axonwall:config-changed', handleConfigChanged);
+    };
   }, [refreshFingerprint]);
 
   const getFingerprint = useCallback(() => fingerprintRef.current, []);
@@ -55,13 +68,19 @@ export function useDesiredStateApply() {
       state: DesiredState,
       confirmTimeoutSeconds = 120
     ): Promise<ApplyDesiredStateResult> => {
-      const res = await applyDesiredState(
+      const rpc = await applyDesiredStateAction(
         state,
         confirmTimeoutSeconds,
         fingerprintRef.current ? { expectedFingerprint: fingerprintRef.current } : undefined
       );
+      if (!rpc.ok) {
+        throw new Error(rpc.error);
+      }
       await refreshFingerprint();
-      return res;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('axonwall:status-refresh'));
+      }
+      return rpc.result;
     },
     [refreshFingerprint]
   );

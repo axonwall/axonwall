@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback } from 'react';
+import { PluginDisabledGate } from '@/components/PluginDisabledGate';
 import {
   Radio,
   Server,
@@ -18,7 +19,20 @@ import {
 } from 'lucide-react';
 import { MeshGraph } from './MeshGraph';
 import { getCurrentDesiredState } from '@/server/agent';
+import {
+  blockFleetTargetAction,
+  getLiveFleetSatellitesAction,
+  triggerFleetSyncAction,
+  unblockFleetTargetAction,
+  type LiveFleetSatellite,
+} from '@/server/fleet';
 import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
+import { mergeSatelliteNodesForPersist } from '@/lib/state-preservation';
+import {
+  buildFleetZtpSnippets,
+  isValidInterfaceName,
+  isValidNodeId,
+} from '@/lib/shell-quote';
 
 interface WifiRadioInfo {
   radio: string;
@@ -70,10 +84,10 @@ function formatUptime(seconds: number): string {
   return `${mins}m`;
 }
 
-export default function FleetPage() {
-  const { applyState } = useDesiredStateApply();
+function FleetPageContent() {
   const [satellites, setSatellites] = useState<SatelliteNodeView[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [listenPort, setListenPort] = useState(2966);
   const [heartbeatIntervalSec, setHeartbeatIntervalSec] = useState(30);
   const [watchdogTimeoutSec, setWatchdogTimeoutSec] = useState(60);
@@ -96,6 +110,16 @@ export default function FleetPage() {
   // showing a change as applied when it was not.
   const [saveError, setSaveError] = useState<string | null>(null);
   const [hubHostname, setHubHostname] = useState('127.0.0.1');
+  const [controllerStatus, setControllerStatus] = useState<{
+    reachable: boolean;
+    error?: string;
+    liveCount: number;
+  }>({ reachable: false, liveCount: 0 });
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [blockTarget, setBlockTarget] = useState('');
+  const [blockTtl, setBlockTtl] = useState(300);
+  const [blockReason, setBlockReason] = useState('Central operator block');
+  const [blockSubmitting, setBlockSubmitting] = useState(false);
 
   useEffect(() => {
     if (typeof window !== 'undefined' && window.location.hostname) {
@@ -105,14 +129,33 @@ export default function FleetPage() {
 
   const loadFleetState = useCallback(async () => {
     try {
-      const state = await getCurrentDesiredState();
+      const [state, liveRes] = await Promise.all([
+        getCurrentDesiredState(),
+        getLiveFleetSatellitesAction().catch((err: any) => ({
+          reachable: false,
+          error: err?.message || 'Controller unreachable',
+          data: undefined,
+        })),
+      ]);
       if (state.fleet) {
         setListenPort(state.fleet.listenPort ?? 2966);
         setHeartbeatIntervalSec(state.fleet.defaultHeartbeatIntervalSec ?? 30);
         setWatchdogTimeoutSec(state.fleet.watchdogTimeoutSec ?? 60);
       }
+
+      const liveSats = liveRes.reachable ? liveRes.data?.satellites ?? [] : [];
+      const liveById = new Map<string, LiveFleetSatellite>(liveSats.map((ls) => [ls.id, ls]));
+      setControllerStatus({
+        reachable: liveRes.reachable,
+        error: liveRes.error,
+        liveCount: liveSats.length,
+      });
+
       const nodes = state.fleet?.nodes ?? [];
+      const seen = new Set<string>();
       const loaded: SatelliteNodeView[] = nodes.map((s) => {
+        seen.add(s.id);
+        const live = liveById.get(s.id);
         const wifiRadios: WifiRadioInfo[] = (s.wifi ?? []).map((w) => ({
           radio: w.radio,
           ssid: w.ssid,
@@ -121,33 +164,73 @@ export default function FleetPage() {
           clientsCount: w.clientsCount ?? 0,
           enabled: w.enabled ?? true,
         }));
-        const role = s.role ?? 'satellite';
+        const role = live?.role ?? s.role ?? 'satellite';
+        const isLiveOnline = Boolean(live && !live.disconnectedAt);
         return {
           id: s.id,
           name: s.name,
           role,
-          skuProfile: s.skuProfile,
-          fastpathOffload: s.fastpathOffload ?? true,
-          wanInterface: s.wanInterface || 'eth0',
-          lanInterface: s.lanInterface || 'eth1',
-          arch: s.arch ?? 'unknown',
+          skuProfile: (live?.skuProfile as SatelliteNodeView['skuProfile']) ?? s.skuProfile,
+          fastpathOffload: live?.fastpathOffload ?? s.fastpathOffload ?? true,
+          wanInterface: live?.wanInterface || s.wanInterface || 'eth0',
+          lanInterface: live?.lanInterface || s.lanInterface || 'eth1',
+          arch: (live?.arch as SatelliteNodeView['arch']) ?? s.arch ?? 'unknown',
           os: s.os || (role === 'edge-ngfw' ? 'AxonWall Edge UKI (PID 1 Go)' : 'Linux'),
-          ip: s.ip || '—',
-          tunnelIp: s.wireguard?.tunnelIp || '—',
-          wgConnected: Boolean(s.wireguard?.connected || s.status === 'online'),
-          status: s.status ?? 'enrolling',
-          cpuPercent: s.metrics?.cpuUsagePercent ?? 0,
-          memPercent: s.metrics?.memUsagePercent ?? 0,
-          activeConns: s.metrics?.activeConns ?? 0,
+          ip: live?.ip || s.ip || '—',
+          tunnelIp: live?.wireguard?.tunnelIp || live?.tunnelIp || s.wireguard?.tunnelIp || '—',
+          wgConnected: isLiveOnline || Boolean(s.wireguard?.connected || s.status === 'online'),
+          status: isLiveOnline
+            ? live?.lastApplyError
+              ? 'degraded'
+              : 'online'
+            : live?.disconnectedAt
+              ? 'offline'
+              : s.status ?? 'enrolling',
+          cpuPercent: live?.metrics?.cpuUsagePercent ?? s.metrics?.cpuUsagePercent ?? 0,
+          memPercent: live?.metrics?.memUsagePercent ?? s.metrics?.memUsagePercent ?? 0,
+          activeConns: live?.metrics?.activeConns ?? s.metrics?.activeConns ?? 0,
           offloadedConns: s.metrics?.offloadedConns ?? 0,
-          pid1Mode: s.metrics?.pid1Mode ?? role === 'edge-ngfw',
-          uptimeSeconds: s.metrics?.uptimeSeconds ?? 0,
+          pid1Mode: live?.metrics?.pid1Mode ?? s.metrics?.pid1Mode ?? role === 'edge-ngfw',
+          uptimeSeconds: live?.metrics?.uptimeSeconds ?? s.metrics?.uptimeSeconds ?? 0,
           wifiRadios,
           wifiClients: wifiRadios.reduce((sum, w) => sum + (w.clientsCount || 0), 0),
-          lastSeen: s.lastSeen || 'Never',
+          lastSeen: live?.lastSeen || s.lastSeen || 'Never',
           activePolicyVersion: s.activePolicyVersion ?? 1,
         };
       });
+
+      for (const live of liveSats) {
+        if (seen.has(live.id)) continue;
+        const role = live.role ?? 'satellite';
+        const isLiveOnline = !live.disconnectedAt;
+        loaded.push({
+          id: live.id,
+          name: live.id,
+          role,
+          skuProfile: live.skuProfile as SatelliteNodeView['skuProfile'],
+          fastpathOffload: live.fastpathOffload ?? true,
+          wanInterface: live.wanInterface || 'eth0',
+          lanInterface: live.lanInterface || 'eth1',
+          arch: (live.arch as SatelliteNodeView['arch']) || 'unknown',
+          os: role === 'edge-ngfw' ? 'AxonWall Edge UKI (PID 1 Go)' : 'Linux',
+          ip: live.ip || '—',
+          tunnelIp: live.wireguard?.tunnelIp || live.tunnelIp || '—',
+          wgConnected: isLiveOnline,
+          status: isLiveOnline ? (live.lastApplyError ? 'degraded' : 'online') : 'offline',
+          cpuPercent: live.metrics?.cpuUsagePercent ?? 0,
+          memPercent: live.metrics?.memUsagePercent ?? 0,
+          activeConns: live.metrics?.activeConns ?? 0,
+          offloadedConns: 0,
+          pid1Mode: live.metrics?.pid1Mode ?? role === 'edge-ngfw',
+          uptimeSeconds: live.metrics?.uptimeSeconds ?? 0,
+          wifiRadios: [],
+          wifiClients: 0,
+          lastSeen: live.lastSeen || 'Just now',
+          activePolicyVersion: 1,
+        });
+      }
+
+      setLoadError(null);
       setSatellites(loaded);
       setSelectedSat((prev) => {
         if (prev) {
@@ -156,66 +239,48 @@ export default function FleetPage() {
         }
         return loaded[0] ?? null;
       });
-    } catch {
-      // Keep current state on transient error
+    } catch (err: any) {
+      // Keep current state on transient error, but block writes so stale/empty state cannot wipe fleet.nodes.
+      setLoadError(err?.message || 'Failed to load fleet state.');
     } finally {
       setIsLoading(false);
     }
   }, []);
 
+  const { applyState } = useDesiredStateApply({
+    onConfigChanged: () => {
+      void loadFleetState();
+    },
+  });
+
   useEffect(() => {
     loadFleetState();
   }, [loadFleetState]);
 
-  const persistSatellites = async (nextSatellites: SatelliteNodeView[]) => {
+  const persistSatellites = async (nextSatellites: SatelliteNodeView[]): Promise<boolean> => {
+    if (loadError) {
+      setSaveError('Cannot save fleet changes while fleet state failed to load. Retry loading first.');
+      return false;
+    }
     setIsSaving(true);
     setSaveError(null);
     try {
       const state = await getCurrentDesiredState();
-      await applyState({
+      const mergedNodes = mergeSatelliteNodesForPersist(state.fleet?.nodes, nextSatellites);
+      const applyRes = await applyState({
         ...state,
         fleet: {
-          enabled: true,
+          ...(state.fleet ?? {}),
+          enabled: state.fleet?.enabled ?? true,
           listenPort: state.fleet?.listenPort ?? listenPort,
           defaultHeartbeatIntervalSec: state.fleet?.defaultHeartbeatIntervalSec ?? heartbeatIntervalSec,
           watchdogTimeoutSec: state.fleet?.watchdogTimeoutSec ?? watchdogTimeoutSec,
-          nodes: nextSatellites.map((s) => ({
-            id: s.id,
-            name: s.name,
-            role: s.role,
-            skuProfile: s.skuProfile,
-            fastpathOffload: s.fastpathOffload ?? true,
-            wanInterface: s.wanInterface,
-            lanInterface: s.lanInterface,
-            arch: s.arch,
-            os: s.os,
-            // D16: unknown stays unknown. A node with no reported IP
-            // used to be persisted as 127.0.0.1 and a node with no
-            // tunnel IP as an index-derived 10.99.0.x/24 that could
-            // collide with a real node's tunnel IP. The schema no longer
-            // supplies those invented defaults either.
-            ip: s.ip === '—' ? undefined : s.ip,
-            lastSeen: s.lastSeen === 'Never' ? undefined : s.lastSeen,
-            status: s.status,
-            wireguard: {
-              tunnelIp: s.tunnelIp === '—' ? undefined : s.tunnelIp,
-              connected: s.wgConnected,
-            },
-            wifi: s.wifiRadios,
-            metrics: {
-              cpuUsagePercent: s.cpuPercent,
-              memUsagePercent: s.memPercent,
-              uptimeSeconds: s.uptimeSeconds,
-              activeConns: s.activeConns,
-              offloadedConns: s.offloadedConns,
-              pid1Mode: s.pid1Mode,
-              rxBytesTotal: 0,
-              txBytesTotal: 0,
-            },
-            activePolicyVersion: s.activePolicyVersion,
-          })),
+          nodes: mergedNodes,
         },
       });
+      if (!applyRes.success) {
+        throw new Error(applyRes.message || 'Failed to save fleet changes.');
+      }
       setSatellites(nextSatellites);
       setSelectedSat((prev) => {
         if (prev) {
@@ -223,18 +288,36 @@ export default function FleetPage() {
         }
         return nextSatellites[0] ?? null;
       });
+      return true;
     } catch (err: any) {
       // D16: surface persist failures instead of silently dropping them —
       // the local list is left unchanged so the UI never shows a change
       // as applied when it was not.
       setSaveError(err?.message || 'Failed to save fleet changes.');
+      return false;
     } finally {
       setIsSaving(false);
     }
   };
 
   const handleSyncFleetToYaml = async () => {
-    await persistSatellites(satellites);
+    if (loadError) return;
+    setSyncNotice(null);
+    const saved = await persistSatellites(satellites);
+    if (!saved) return;
+    const syncRes = await triggerFleetSyncAction().catch(() => null);
+    const syncedCount =
+      (syncRes?.data as { syncedSatellites?: number; syncedCount?: number } | undefined)?.syncedSatellites ??
+      syncRes?.data?.syncedCount ??
+      satellites.length;
+    if (syncRes?.reachable && (!syncRes.status || syncRes.status < 400)) {
+      setSyncNotice(`Synced desired state to live controller (${syncedCount} nodes).`);
+    } else if (syncRes && !syncRes.reachable) {
+      setSyncNotice('Saved fleet.yaml locally (controller daemon offline — push skipped).');
+    } else if (syncRes?.error) {
+      setSyncNotice(`Saved locally; controller sync warning: ${syncRes.error}`);
+    }
+    await loadFleetState();
   };
 
   // D16: allocate the first tunnel octet not already in use by a live
@@ -257,6 +340,16 @@ export default function FleetPage() {
   const handleEnrollNode = async () => {
     const cleanId = newNodeId.trim() || `${newNodeRole === 'edge-ngfw' ? 'edge-ngfw' : 'sat-node'}-${satellites.length + 1}`;
     const cleanName = newNodeName.trim() || cleanId;
+    if (!isValidNodeId(cleanId)) {
+      alert('Invalid Node ID: use 1-64 characters from [a-zA-Z0-9._-] without spaces, quotes, or newlines.');
+      return;
+    }
+    const cleanWan = newNodeWan.trim() || 'eth0';
+    const cleanLan = newNodeLan.trim() || 'eth1';
+    if (!isValidInterfaceName(cleanWan) || !isValidInterfaceName(cleanLan)) {
+      alert('Invalid WAN/LAN interface name.');
+      return;
+    }
     if (satellites.some((s) => s.id === cleanId)) {
       alert(`Satellite node ID "${cleanId}" is already registered.`);
       return;
@@ -294,7 +387,8 @@ export default function FleetPage() {
       activePolicyVersion: 1,
     };
     const nextList = [...satellites, created];
-    await persistSatellites(nextList);
+    const saved = await persistSatellites(nextList);
+    if (!saved) return;
     setSelectedSat(created);
     setNewNodeId('');
     setNewNodeName('');
@@ -302,27 +396,55 @@ export default function FleetPage() {
   };
 
   const handleRemoveNode = async (id: string) => {
+    if (loadError) return;
     const nextList = satellites.filter((s) => s.id !== id);
     await persistSatellites(nextList);
   };
 
-  // D16: these only bump a version number / flip a status in the local
-  // fleet record and persist it. There is no controller call behind them:
-  // a "pushed" policy is never sent to the node and a "quarantined" node
-  // keeps its WireGuard tunnel up. The buttons are labelled as local
-  // record changes (see below) until a real push/disconnect exists.
   const handlePushPolicy = async (id: string) => {
+    if (loadError) return;
     const nextList = satellites.map((s) =>
       s.id === id ? { ...s, activePolicyVersion: s.activePolicyVersion + 1 } : s
     );
-    await persistSatellites(nextList);
+    const saved = await persistSatellites(nextList);
+    if (!saved) return;
+    const syncRes = await triggerFleetSyncAction(id).catch(() => null);
+    if (syncRes?.reachable && (!syncRes.status || syncRes.status < 400)) {
+      setSyncNotice(`Pushed policy update to ${id}.`);
+    } else if (syncRes?.error) {
+      setSyncNotice(`Updated policy version for ${id}; controller offline/warn: ${syncRes.error}`);
+    }
   };
 
   const handleQuarantine = async (id: string) => {
+    if (loadError) return;
     const nextList = satellites.map((s) =>
       s.id === id ? { ...s, status: 'degraded' as const, wgConnected: false } : s
     );
     await persistSatellites(nextList);
+  };
+
+  const handleFleetBlock = async (mode: 'block' | 'unblock') => {
+    const target = blockTarget.trim();
+    if (!target) return;
+    setBlockSubmitting(true);
+    setSyncNotice(null);
+    try {
+      const res =
+        mode === 'block'
+          ? await blockFleetTargetAction(target, blockTtl, blockReason)
+          : await unblockFleetTargetAction(target, blockReason);
+      if (res.reachable && (!res.status || res.status < 400)) {
+        setSyncNotice(
+          `${mode === 'block' ? 'Blocked' : 'Unblocked'} ${target} across active fleet satellites.`
+        );
+        setBlockTarget('');
+      } else {
+        setSyncNotice(res.error || `Fleet ${mode} failed (controller unreachable)`);
+      }
+    } finally {
+      setBlockSubmitting(false);
+    }
   };
 
   const filtered = satellites.filter((s) => {
@@ -345,16 +467,22 @@ export default function FleetPage() {
   const totalWifiClients = satellites.reduce((acc, s) => acc + s.wifiClients, 0);
   const wifiApCount = satellites.filter((s) => s.wifiRadios.some((r) => r.enabled)).length;
 
-  const bootstrapNodeId = newNodeId.trim() || (newNodeRole === 'edge-ngfw' ? 'edge-ngfw-01' : 'sat-node-$(cat /sys/class/net/eth0/address | tr -d \':\')');
-  const ukiCmdline = `console=ttyS0,115200 quiet loglevel=3 axonwall.hub=wss://${hubHostname}:${listenPort}/ws/satellite axonwall.id=${bootstrapNodeId} axonwall.token=${hubZtpToken} axonwall.sku=${newNodeSku} axonwall.slot=A axonwall.wan=${newNodeWan}:dhcp axonwall.lan=${newNodeLan}:192.168.1.1/24`;
-  const cloudInitSnippet = `#cloud-config\nhostname: ${bootstrapNodeId}\naxonwall:\n  hub: wss://${hubHostname}:${listenPort}/ws/satellite\n  id: ${bootstrapNodeId}\n  token: ${hubZtpToken}\n  sku: ${newNodeSku}\n  interfaces:\n    - name: wan\n      device: ${newNodeWan}\n      address: dhcp\n    - name: lan\n      device: ${newNodeLan}\n      address: 192.168.1.1/24`;
-  const bootstrapCommand =
-    newNodeRole === 'edge-ngfw'
-      ? `./packaging/edge-uki/build-edge-uki.sh \\\n  --sku ${newNodeSku} \\\n  --cmdline "${ukiCmdline}"`
-      : `./axonwall-satellite \\\n  -core wss://${hubHostname}:${listenPort}/ws/satellite \\\n  -id ${bootstrapNodeId} \\\n  -token ${hubZtpToken}`;
+  const ztpSnippets = buildFleetZtpSnippets({
+    hubHostname,
+    listenPort,
+    nodeId: newNodeId,
+    nodeRole: newNodeRole,
+    nodeSku: newNodeSku,
+    wanInterface: newNodeWan,
+    lanInterface: newNodeLan,
+    ztpToken: hubZtpToken,
+  });
 
   const handleCopyZtp = () => {
-    navigator.clipboard.writeText(newNodeRole === 'edge-ngfw' ? cloudInitSnippet : bootstrapCommand);
+    if (!ztpSnippets.ok) return;
+    navigator.clipboard.writeText(
+      newNodeRole === 'edge-ngfw' ? ztpSnippets.cloudInitSnippet : ztpSnippets.bootstrapCommand
+    );
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -372,6 +500,18 @@ export default function FleetPage() {
             <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
               OpenWrt & Linux Ready
             </span>
+            <span
+              className={`px-2 py-0.5 text-xs font-semibold rounded-full border ${
+                controllerStatus.reachable
+                  ? 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+                  : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+              }`}
+              title={controllerStatus.error || 'Axonwall Controller WebSocket & REST status'}
+            >
+              {controllerStatus.reachable
+                ? `Controller Live (${controllerStatus.liveCount} connected)`
+                : 'Controller Offline / Degraded'}
+            </span>
           </div>
           <p className="text-sm text-slate-400 mt-1">
             Centralized orchestration, zero-touch provisioning (ZTP), and distributed nftables microsegmentation across remote edge routers and access points.
@@ -384,20 +524,92 @@ export default function FleetPage() {
               setHubZtpToken('');
               setIsZtpModalOpen(true);
             }}
-            className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-500 text-slate-950 font-semibold text-sm hover:bg-emerald-400 transition shadow-lg shadow-emerald-500/20 cursor-pointer"
+            disabled={Boolean(loadError) || isLoading}
+            className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-500 text-slate-950 font-semibold text-sm hover:bg-emerald-400 transition shadow-lg shadow-emerald-500/20 cursor-pointer disabled:opacity-50"
           >
             <Plus className="w-4 h-4" />
             Enroll Satellite (ZTP)
           </button>
           <button
             onClick={handleSyncFleetToYaml}
-            disabled={isSaving}
+            disabled={isSaving || Boolean(loadError) || isLoading}
             className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 font-medium text-sm hover:bg-slate-700 transition cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${isSaving ? 'animate-spin' : ''}`} />
-            {isSaving ? 'Saving to ha.yaml...' : 'Sync All Nodes'}
+            {isSaving ? 'Syncing Fleet...' : 'Sync All Nodes'}
           </button>
         </div>
+      </div>
+
+      {loadError && (
+        <div className="p-4 rounded-xl border text-xs font-medium bg-rose-500/10 border-rose-500/30 text-rose-300 flex items-center justify-between gap-3">
+          <span>
+            Failed to load fleet configuration ({loadError}). Fleet modifications are disabled until state reloads cleanly.
+          </span>
+          <button
+            type="button"
+            onClick={() => void loadFleetState()}
+            className="px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 shrink-0 cursor-pointer"
+          >
+            Retry Load
+          </button>
+        </div>
+      )}
+
+      {syncNotice && (
+        <div className="p-3.5 rounded-xl border text-xs font-medium bg-sky-500/10 border-sky-500/30 text-sky-200 flex items-center justify-between">
+          <span>{syncNotice}</span>
+          <button onClick={() => setSyncNotice(null)} className="text-slate-400 hover:text-white">
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* Fleet-Wide Live Block / Unblock Action Bar */}
+      <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-wrap items-center gap-3">
+        <span className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+          <ShieldAlert className="w-4 h-4 text-amber-400" />
+          Fleet XDP/NFT Mitigation
+        </span>
+        <input
+          type="text"
+          value={blockTarget}
+          onChange={(e) => setBlockTarget(e.target.value)}
+          placeholder="Target IPv4/IPv6 or MAC (e.g. 203.0.113.50)"
+          className="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+        />
+        <input
+          type="number"
+          min={60}
+          max={86400}
+          value={blockTtl}
+          onChange={(e) => setBlockTtl(Number(e.target.value) || 300)}
+          title="Block TTL (seconds)"
+          className="w-24 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white"
+        />
+        <input
+          type="text"
+          value={blockReason}
+          onChange={(e) => setBlockReason(e.target.value)}
+          placeholder="Audit reason"
+          className="w-52 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+        />
+        <button
+          type="button"
+          disabled={!blockTarget.trim() || blockSubmitting}
+          onClick={() => void handleFleetBlock('block')}
+          className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
+        >
+          Block Fleet-Wide
+        </button>
+        <button
+          type="button"
+          disabled={!blockTarget.trim() || blockSubmitting}
+          onClick={() => void handleFleetBlock('unblock')}
+          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-xs font-semibold cursor-pointer"
+        >
+          Unblock
+        </button>
       </div>
 
       {/* D16: fleet save failures are surfaced here instead of swallowed. */}
@@ -665,22 +877,25 @@ export default function FleetPage() {
                           <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
                             <button
                               title="Bump policy version (local record only — nothing is pushed to the node)"
+                              disabled={Boolean(loadError) || isSaving}
                               onClick={() => handlePushPolicy(sat.id)}
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-400 hover:bg-slate-800 transition cursor-pointer"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-400 hover:bg-slate-800 transition cursor-pointer disabled:opacity-40"
                             >
                               <RefreshCw className="w-4 h-4" />
                             </button>
                             <button
                               title="Mark degraded (local record only — the WireGuard tunnel stays up)"
+                              disabled={Boolean(loadError) || isSaving}
                               onClick={() => handleQuarantine(sat.id)}
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-800 transition cursor-pointer"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-amber-400 hover:bg-slate-800 transition cursor-pointer disabled:opacity-40"
                             >
                               <ShieldAlert className="w-4 h-4" />
                             </button>
                             <button
                               title="Remove Satellite"
+                              disabled={Boolean(loadError) || isSaving}
                               onClick={() => handleRemoveNode(sat.id)}
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-red-400 hover:bg-slate-800 transition cursor-pointer"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-red-400 hover:bg-slate-800 transition cursor-pointer disabled:opacity-40"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -727,21 +942,24 @@ export default function FleetPage() {
             <div className="flex items-center gap-2">
               <button
                 title="Bump policy version in the local fleet record only — nothing is pushed to the node"
+                disabled={Boolean(loadError) || isSaving}
                 onClick={() => handlePushPolicy(selectedSat.id)}
-                className="px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 hover:bg-emerald-500/20 rounded-lg text-xs font-semibold transition cursor-pointer"
+                className="px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 hover:bg-emerald-500/20 rounded-lg text-xs font-semibold transition cursor-pointer disabled:opacity-40"
               >
                 Bump policy version
               </button>
               <button
                 title="Mark degraded in the local fleet record only — the WireGuard tunnel stays up"
+                disabled={Boolean(loadError) || isSaving}
                 onClick={() => handleQuarantine(selectedSat.id)}
-                className="px-3 py-1.5 bg-amber-500/10 border border-amber-500/20 text-amber-400 hover:bg-amber-500/20 rounded-lg text-xs font-semibold transition cursor-pointer"
+                className="px-3 py-1.5 bg-amber-500/10 border border-amber-500/20 text-amber-400 hover:bg-amber-500/20 rounded-lg text-xs font-semibold transition cursor-pointer disabled:opacity-40"
               >
                 Mark degraded
               </button>
               <button
+                disabled={Boolean(loadError) || isSaving}
                 onClick={() => handleRemoveNode(selectedSat.id)}
-                className="px-3 py-1.5 bg-red-500/10 border border-red-500/20 text-red-400 hover:bg-red-500/20 rounded-lg text-xs font-semibold transition cursor-pointer"
+                className="px-3 py-1.5 bg-red-500/10 border border-red-500/20 text-red-400 hover:bg-red-500/20 rounded-lg text-xs font-semibold transition cursor-pointer disabled:opacity-40"
               >
                 Remove
               </button>
@@ -1007,27 +1225,37 @@ export default function FleetPage() {
                     ? 'Autonomous Cloud-Init User-Data (#cloud-config for Proxmox / KVM / AWS / GCP)'
                     : 'Bootstrapping Command (Run on edge device)'}
                 </label>
-                <div className="relative">
-                  <pre className="p-3 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-all">
-                    {newNodeRole === 'edge-ngfw' ? cloudInitSnippet : bootstrapCommand}
-                  </pre>
-                  <button
-                    onClick={handleCopyZtp}
-                    className="absolute top-2 right-2 p-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 border border-slate-700 cursor-pointer"
-                  >
-                    {copied ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copied ? 'Copied' : 'Copy'}</span>
-                  </button>
-                </div>
-                {newNodeRole === 'edge-ngfw' && (
-                  <div className="mt-2">
-                    <label className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                      Or Custom Single-File EFI UKI Builder Command (6.4 MB BOOTX64.EFI)
-                    </label>
-                    <pre className="p-2.5 bg-slate-950/60 border border-slate-800/80 rounded-lg text-[11px] font-mono text-slate-400 overflow-x-auto whitespace-pre-wrap break-all">
-                      {bootstrapCommand}
-                    </pre>
+                {!ztpSnippets.ok ? (
+                  <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-lg text-xs text-rose-300">
+                    {ztpSnippets.error}
                   </div>
+                ) : (
+                  <>
+                    <div className="relative">
+                      <pre className="p-3 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-all">
+                        {newNodeRole === 'edge-ngfw'
+                          ? ztpSnippets.cloudInitSnippet
+                          : ztpSnippets.bootstrapCommand}
+                      </pre>
+                      <button
+                        onClick={handleCopyZtp}
+                        className="absolute top-2 right-2 p-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1 border border-slate-700 cursor-pointer"
+                      >
+                        {copied ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copied ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    {newNodeRole === 'edge-ngfw' && (
+                      <div className="mt-2">
+                        <label className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider block mb-1">
+                          Or Custom Single-File EFI UKI Builder Command (6.4 MB BOOTX64.EFI)
+                        </label>
+                        <pre className="p-2.5 bg-slate-950/60 border border-slate-800/80 rounded-lg text-[11px] font-mono text-slate-400 overflow-x-auto whitespace-pre-wrap break-all">
+                          {ztpSnippets.bootstrapCommand}
+                        </pre>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -1041,7 +1269,7 @@ export default function FleetPage() {
               </button>
               <button
                 onClick={handleEnrollNode}
-                disabled={isSaving}
+                disabled={isSaving || Boolean(loadError)}
                 className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-sm font-semibold rounded-lg cursor-pointer disabled:opacity-50"
               >
                 {isSaving ? 'Registering...' : 'Register Node in Fleet'}
@@ -1051,5 +1279,13 @@ export default function FleetPage() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function FleetPage() {
+  return (
+    <PluginDisabledGate pluginId="fleet-controller">
+      <FleetPageContent />
+    </PluginDisabledGate>
   );
 }

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { getVigilanteCtiDir, ensureVigilanteConfig } from './config.js';
+import { safeFetch, readResponseWithLimit } from './ssrf.js';
 import { logger } from '../utils/logger.js';
 
 // Sample fallback CTI indicators for offline testing / baseline detection
@@ -21,13 +22,24 @@ export const SAMPLE_MALICIOUS_DOMAINS = [
 ];
 
 /**
- * Fetch with timeout helper
+ * Fetch with timeout, SSRF pinning, redirect rejection, and byte-capped reading
  */
-async function fetchWithTimeout(url, timeoutMs = 3000) {
+async function fetchWithTimeout(url, timeoutMs = 3000, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await safeFetch(url, {
+      signal: controller.signal,
+      redirect: 'error'
+    }, {
+      label: 'CTI feed URL',
+      allowPrivate: options.allowPrivate ?? false,
+      allowLoopback: options.allowLoopback ?? false,
+      allowMetadata: false,
+      dnsLookup: options.dnsLookup,
+      failOnDnsError: options.failOnDnsError,
+      maxBytes: options.maxBytes
+    });
     clearTimeout(timer);
     return res;
   } catch (err) {
@@ -47,6 +59,7 @@ export async function syncFeodoTrackerC2(options = {}) {
   const cacheFile = path.join(ctiDir, 'feodo_ips.json');
 
   let ips = [...SAMPLE_C2_IPS];
+  let cacheFresh = false;
 
   if (!options.forceRefresh && fsSync.existsSync(cacheFile)) {
     try {
@@ -54,21 +67,29 @@ export async function syncFeodoTrackerC2(options = {}) {
       const ageHours = (Date.now() - stats.mtimeMs) / (1000 * 60 * 60);
       if (ageHours < 12) {
         const raw = await fs.readFile(cacheFile, 'utf8');
-        ips = JSON.parse(raw);
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          ips = parsed;
+          cacheFresh = true;
+        }
       }
     } catch {
-      // fallback
+      // fallback to refresh
     }
-  } else {
+  }
+  if (!cacheFresh) {
     try {
-      const resp = await fetchWithTimeout('https://feodotracker.abuse.ch/downloads/ipblocklist.json', 2500);
+      const resp = await fetchWithTimeout('https://feodotracker.abuse.ch/downloads/ipblocklist.json', 2500, options);
       if (resp.ok) {
-        const data = await resp.json();
+        const body = await readResponseWithLimit(resp, options.maxBytes);
+        const data = JSON.parse(body);
         const fetchedIps = (Array.isArray(data) ? data : []).map(item => item.ip_address).filter(Boolean);
         if (fetchedIps.length > 0) {
           ips = Array.from(new Set([...ips, ...fetchedIps]));
           logger.info('CTI', `Synchronized ${ips.length} C2 IPs from abuse.ch Feodo Tracker`);
         }
+      } else {
+        await resp.body?.cancel?.().catch(() => {});
       }
     } catch (err) {
       logger.warn('CTI', `Feodo Tracker remote sync offline, using local/cached dataset: ${err.message}`);
@@ -104,22 +125,35 @@ export async function syncUrlhausThreats(options = {}) {
     'http://c2.malicious.io/beacon',
     'http://update-system-secure.biz/payload.sh'
   ];
+  let cacheFresh = false;
 
   if (!options.forceRefresh && fsSync.existsSync(cacheFile)) {
     try {
-      const raw = await fs.readFile(cacheFile, 'utf8');
-      urls = JSON.parse(raw);
+      const stats = await fs.stat(cacheFile);
+      const ageHours = (Date.now() - stats.mtimeMs) / (1000 * 60 * 60);
+      if (ageHours < 12) {
+        const raw = await fs.readFile(cacheFile, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          urls = parsed;
+          cacheFresh = true;
+        }
+      }
     } catch {
       // fallback
     }
-  } else {
+  }
+  if (!cacheFresh) {
     try {
-      const resp = await fetchWithTimeout('https://urlhaus.abuse.ch/downloads/json_recent/', 2500);
+      const resp = await fetchWithTimeout('https://urlhaus.abuse.ch/downloads/json_recent/', 2500, options);
       if (resp.ok) {
-        const data = await resp.json();
+        const body = await readResponseWithLimit(resp, options.maxBytes);
+        const data = JSON.parse(body);
         const fetched = Object.values(data).flatMap(item => Array.isArray(item) ? item.map(u => u.url) : []);
         if (fetched.length > 0) urls = Array.from(new Set([...urls, ...fetched]));
         logger.info('CTI', `Synchronized ${urls.length} malicious URLs from abuse.ch URLhaus`);
+      } else {
+        await resp.body?.cancel?.().catch(() => {});
       }
     } catch (err) {
       logger.warn('CTI', `URLhaus remote sync offline, using local dataset: ${err.message}`);
@@ -153,6 +187,13 @@ export async function matchCtiIndicators(indicatorsInput = [], options = {}) {
   const feodoIps = new Set(feodoResult.ips || feodoResult.indicators.map(i => i.ip));
   const domainSet = new Set(SAMPLE_MALICIOUS_DOMAINS.map(d => d.toLowerCase()));
   const urlList = urlhausResult.urls || urlhausResult.indicators.map(i => i.url);
+  const urlExactMap = new Map();
+  for (const u of urlList) {
+    if (typeof u === 'string' && u.trim()) {
+      const norm = u.trim().replace(/\/+$/, '').toLowerCase();
+      urlExactMap.set(norm, u);
+    }
+  }
 
   let targetList = [];
   if (Array.isArray(indicatorsInput)) {
@@ -197,8 +238,24 @@ export async function matchCtiIndicators(indicatorsInput = [], options = {}) {
       continue;
     }
 
-    // Check URL match
-    const urlHit = urlList.find(u => u.includes(str) || str.includes(u));
+    // Check exact normalized URL or parsed host match (no arbitrary substring matching)
+    const normStr = str.replace(/\/+$/, '').toLowerCase();
+    let urlHit = urlExactMap.get(normStr) || null;
+    if (!urlHit) {
+      try {
+        const parsed = new URL(str);
+        const parsedNorm = parsed.toString().replace(/\/+$/, '').toLowerCase();
+        urlHit = urlExactMap.get(parsedNorm) || null;
+        if (!urlHit) {
+          const parsedHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+          if (feodoIps.has(parsedHost) || domainSet.has(parsedHost)) {
+            urlHit = str;
+          }
+        }
+      } catch {
+        // not a full URL; do not substring-match bare strings
+      }
+    }
     if (urlHit) {
       matches.push({
         indicator: str,
@@ -212,10 +269,11 @@ export async function matchCtiIndicators(indicatorsInput = [], options = {}) {
     }
   }
 
-  // Attach metadata properties so both array usage and object usage work seamlessly
+  // Attach metadata properties without creating a circular array self-reference
+  const matchItems = matches.slice();
   matches.hasMatches = matches.length > 0;
   matches.matchesCount = matches.length;
-  matches.matches = matches;
+  matches.matches = matchItems;
   matches.checkedAt = new Date().toISOString();
 
   return matches;
@@ -241,13 +299,15 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
 
   let ruleContent = defaultRules;
   try {
-    const resp = await fetchWithTimeout('https://rules.emergingthreats.net/open/suricata-7.0.0/emerging-all.rules', 2500);
+    const resp = await fetchWithTimeout('https://rules.emergingthreats.net/open/suricata-7.0.0/emerging-all.rules', 2500, options);
     if (resp.ok) {
-      const text = await resp.text();
+      const text = await readResponseWithLimit(resp, options.maxBytes);
       if (text.length > 1000) {
         ruleContent = text;
         logger.info('CTI', `Updated Suricata signatures (${(text.length / 1024).toFixed(1)} KB)`);
       }
+    } else {
+      await resp.body?.cancel?.().catch(() => {});
     }
   } catch (err) {
     logger.warn('CTI', `Remote ET Open rules download timed out, using baseline rule set: ${err.message}`);

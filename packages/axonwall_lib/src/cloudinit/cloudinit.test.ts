@@ -10,6 +10,9 @@ import {
   buildNoCloudIso,
   cloudInitStorageToInstallerChoices,
   formatInstallerChoicesEnv,
+  formatInstallerSecretFiles,
+  applyCloudInitStarterPacks,
+  inferCloudInitPackages,
   CloudInitStorageSchema,
   REDACTED_KEY32_PLACEHOLDER,
   REDACTED_SECRET_PLACEHOLDER,
@@ -386,10 +389,16 @@ axonwall:
 
     const envStr = formatInstallerChoicesEnv(choices);
     expect(envStr).toContain("INSTALL_EDITION='k3s-storage'");
+    expect(envStr).toContain("INSTALL_MODE='rolling'");
+    expect(envStr).toContain("PARTITION_MODE='rolling'");
+    expect(envStr).toContain('STANDBY_ENABLED=0');
     expect(envStr).toContain("K3S_ROLE='agent'");
     expect(envStr).toContain("K3S_SERVER_URL='https://10.10.20.5:6443'");
-    expect(envStr).toContain("K3S_JOIN_TOKEN='K10secret'\\''token::server:abcdef'");
+    expect(envStr).not.toContain('K3S_JOIN_TOKEN=');
+    expect(envStr).not.toContain('LUKS_PASSPHRASE=');
     expect(envStr).toContain('ZFS_ARC_MAX_MB=8192');
+    const secrets = formatInstallerSecretFiles(choices);
+    expect(secrets.k3sJoinToken).toBe("K10secret'token::server:abcdef");
   });
 
   it('rejects k3s_storage.join_token containing newlines or null bytes', () => {
@@ -412,5 +421,181 @@ axonwall:
       },
     };
     expect(() => parseCloudInitYaml(JSON.stringify(badNullYaml))).toThrow(/Token cannot contain newlines or null bytes/);
+  });
+
+  it('parses edition: minimal and formats INSTALL_EDITION=minimal', () => {
+    const yamlText = `#cloud-config
+hostname: minimal-gw-01
+axonwall:
+  edition: minimal
+  storage:
+    layout_mode: standard_ab
+    target_disks:
+      - /dev/sda
+`;
+    const parsed = parseCloudInitYaml(yamlText);
+    expect(parsed.axonwall?.edition).toBe('minimal');
+
+    const storage = parsed.axonwall!.storage ?? CloudInitStorageSchema.parse({});
+    const choices = cloudInitStorageToInstallerChoices(storage, parsed.axonwall);
+    expect(choices.INSTALL_EDITION).toBe('minimal');
+
+    const envStr = formatInstallerChoicesEnv(choices);
+    expect(envStr).toContain("INSTALL_EDITION='minimal'");
+    expect(envStr).toContain('STANDBY_ENABLED=1');
+    expect(envStr).toContain("INSTALL_MODE='ab'");
+
+    const exported = buildCloudInitFromSystem({
+      desiredState: DesiredStateSchema.parse({}),
+      edition: 'minimal',
+      osUsers: [{ name: 'ops', sshAuthorizedKeys: [] }],
+    });
+    expect(exported.axonwall?.edition).toBe('minimal');
+    expect(exported.users?.[0]?.shell).toBe('/bin/bash');
+
+    const leanExported = buildCloudInitFromSystem({
+      desiredState: DesiredStateSchema.parse({}),
+      edition: 'axonwall',
+      osUsers: [{ name: 'admin', sshAuthorizedKeys: [] }],
+    });
+    expect(leanExported.users?.[0]?.shell).toBe('/bin/bash');
+  });
+
+  it('parses starter_packs, formats INSTALL_STARTER_PACKS, and infers pack OS packages', () => {
+    const yamlText = `#cloud-config
+hostname: ngfw-ent-01
+axonwall:
+  edition: axonwall
+  starter_packs:
+    - enterprise-ngfw
+    - operator-diagnostics
+`;
+    const parsed = parseCloudInitYaml(yamlText);
+    expect(parsed.axonwall?.starter_packs).toEqual(['enterprise-ngfw', 'operator-diagnostics']);
+
+    const choices = cloudInitStorageToInstallerChoices(
+      CloudInitStorageSchema.parse({}),
+      parsed.axonwall
+    );
+    expect(choices.INSTALL_STARTER_PACKS).toBe('enterprise-ngfw,operator-diagnostics');
+    expect(formatInstallerChoicesEnv(choices)).toContain(
+      "INSTALL_STARTER_PACKS='enterprise-ngfw,operator-diagnostics'"
+    );
+
+    const leanPkgs = inferCloudInitPackages(DesiredStateSchema.parse({ version: 1 }));
+    expect(leanPkgs).not.toContain('suricata');
+    expect(leanPkgs).not.toContain('slapd');
+
+    const upgraded = applyCloudInitStarterPacks(
+      DesiredStateSchema.parse({ version: 1 }),
+      parsed.axonwall?.starter_packs
+    );
+    const entPkgs = inferCloudInitPackages(upgraded);
+    expect(entPkgs).toContain('suricata');
+    expect(entPkgs).toContain('frr');
+    expect(entPkgs).toContain('slapd');
+    expect(entPkgs).toContain('etckeeper');
+    expect(entPkgs).toContain('zsh');
+  });
+
+  it('redacts k3s.externalDatastoreEndpoint and credentials in *Url fields while enforcing top-level validators and 0o100600 ISO mode', () => {
+    const state = DesiredStateSchema.parse({
+      k3s: {
+        enabled: true,
+        externalDatastoreEndpoint: 'postgres://k3s_user:pg-super-secret@10.0.0.50:5432/k3s',
+        s3Endpoint: 'https://s3user:s3pass@minio.internal:9000/k3s?X-Amz-Security-Token=amz-tok',
+      },
+      ddns: {
+        enabled: true,
+        entries: [
+          {
+            provider: 'custom',
+            hostname: 'gw.example.com',
+            interface: 'wan',
+            customUpdateUrl: 'https://ddnsuser:ddnspass@dyn.example.com/update?token=ddns-secret-tok',
+          },
+        ],
+      },
+      netflow: {
+        enabled: true,
+        reporting: {
+          enabled: true,
+          webhookUrl: 'https://hooks.slack.com/services/T0001/B0002/slack-webhook-secret',
+        },
+      },
+      threatHarvester: {
+        enabled: true,
+        webhookUrl: 'https://whuser:whpass@hooks.example.com/alert?api_key=alert-secret',
+      },
+      ha: {
+        enabled: true,
+        sqliteSync: {
+          litestreamEndpoint: 'https://lsuser:lspass@s3.example.com/bucket?token=ls-tok',
+        },
+      },
+    });
+
+    const redactedYaml = exportCloudInitYaml({ desiredState: state }, { redactSecrets: true });
+    for (const secret of [
+      'pg-super-secret',
+      'k3s_user',
+      's3user',
+      's3pass',
+      'amz-tok',
+      'ddnsuser',
+      'ddnspass',
+      'ddns-secret-tok',
+      'slack-webhook-secret',
+      'whuser',
+      'whpass',
+      'alert-secret',
+      'lsuser',
+      'lspass',
+      'ls-tok',
+    ]) {
+      expect(redactedYaml).not.toContain(secret);
+    }
+    const parsedRedacted = parseCloudInitYaml(redactedYaml);
+    expect(parsedRedacted.axonwall?.desired_state?.k3s?.externalDatastoreEndpoint).toBe(
+      REDACTED_SECRET_PLACEHOLDER,
+    );
+
+    // Top-level FullCloudInitSchema enforces LINUX_USERNAME and OPENSSH_PUBKEY
+    expect(() => parseCloudInitYaml('#cloud-config\nuser: "bad user;rm"\n')).toThrow();
+    expect(() =>
+      parseCloudInitYaml('#cloud-config\nssh_authorized_keys:\n  - "not-a-valid-ssh-key"\n'),
+    ).toThrow();
+
+    // Rock Ridge PX mode on user-data is 0o100600 (0x8180) and meta-data is 0o100644 (0x81a4)
+    const isoBytes = buildNoCloudIso('#cloud-config\nhostname: mode-test\n', 'instance-id: i-1\n');
+    const findPxModeAfter = (name: string): number | null => {
+      const nameBytes = new TextEncoder().encode(name);
+      for (let i = 0; i < isoBytes.length - nameBytes.length; i++) {
+        let match = true;
+        for (let j = 0; j < nameBytes.length; j++) {
+          if (isoBytes[i + j] !== nameBytes[j]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          // Search backwards up to 64 bytes inside this directory record for 'PX'
+          for (let k = i - 4; k >= Math.max(0, i - 64); k--) {
+            if (isoBytes[k] === 0x50 && isoBytes[k + 1] === 0x58 && isoBytes[k + 2] === 36) {
+              return (
+                (isoBytes[k + 4]! |
+                  (isoBytes[k + 5]! << 8) |
+                  (isoBytes[k + 6]! << 16) |
+                  (isoBytes[k + 7]! << 24)) >>>
+                0
+              );
+            }
+          }
+        }
+      }
+      return null;
+    };
+    expect(findPxModeAfter('user-data')).toBe(0o100600);
+    expect(findPxModeAfter('meta-data')).toBe(0o100644);
   });
 });

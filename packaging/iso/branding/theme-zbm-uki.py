@@ -409,7 +409,7 @@ def normalize_zbm_cmdline(raw_cmd: str, font: str | None = None) -> str:
     if font and font not in ("auto", "default", "ter-132b"):
         tokens = [t for t in tokens if not t.startswith("rd.vconsole.font=")]
         tokens.append(f"rd.vconsole.font={font}")
-    elif font in ("auto", "default", "ter-132b", None):
+    elif font in ("auto", "default", "ter-132b"):
         tokens = [t for t in tokens if not t.startswith("rd.vconsole.font=")]
 
     required = [
@@ -423,7 +423,7 @@ def normalize_zbm_cmdline(raw_cmd: str, font: str | None = None) -> str:
             tokens.append(req)
 
     # Critical: console=tty1 MUST come AFTER console=ttyS0 so ZFSBootMenu sets control_term=/dev/tty1
-    tokens.append("console=ttyS0,115200")
+    tokens.append("console=ttyS0,9600")
     tokens.append("console=tty1")
     return " ".join(tokens)
 
@@ -448,6 +448,24 @@ def extract_clean_section(efi_path: str, sec_name: str, out_path: str) -> None:
     subprocess.run(["objcopy", "--dump-section", f"{sec_name}={out_path}", efi_path], check=True)
 
 
+def _atomic_copyfile(src: str, dst: str) -> None:
+    """Copy src onto dst atomically: write a temp file in dst's directory
+    (same filesystem, so the rename is atomic) and rename it into place.
+    An interrupted copy leaves the previous dst intact instead of a
+    partial file. E-L4 (round-3): the old shutil.copyfile overwrote the
+    BIOS kernel/initrd in place on the ESP."""
+    tmp = f"{dst}.tmp-{os.getpid()}"
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def theme_zbm_uki(
     in_efi: str,
     out_efi: str,
@@ -457,6 +475,7 @@ def theme_zbm_uki(
     extract_linux: str | None = None,
     extract_initrd: str | None = None,
     hooks_dir: str | None = None,
+    preserve_cmdline: bool = False,
 ) -> None:
     if not os.path.isfile(in_efi):
         raise FileNotFoundError(f"Input EFI file not found: {in_efi}")
@@ -504,9 +523,21 @@ def theme_zbm_uki(
                     raw_cmd = f.read().decode("ascii", "ignore").strip("\x00 \r\n")
             except Exception:
                 raw_cmd = "ro quiet loglevel=3 net.ifnames=0"
-            cmdline_str = normalize_zbm_cmdline(raw_cmd, font=font)
+            if preserve_cmdline:
+                cmdline_str = raw_cmd
+            else:
+                cmdline_str = normalize_zbm_cmdline(raw_cmd, font=font)
         else:
-            cmdline_str = normalize_zbm_cmdline(cmdline_str, font=font)
+            if preserve_cmdline:
+                cmdline_str = cmdline_str.strip()
+            else:
+                cmdline_str = normalize_zbm_cmdline(cmdline_str, font=font)
+
+        if preserve_cmdline and font is not None:
+            _toks = [t for t in cmdline_str.split() if not t.startswith("rd.vconsole.font=")]
+            if font not in ("auto", "default", "ter-132b"):
+                _toks.append(f"rd.vconsole.font={font}")
+            cmdline_str = " ".join(_toks)
 
         with open(cmdline_path, "wb") as f:
             f.write(cmdline_str.strip().encode("ascii") + b"\x00")
@@ -544,21 +575,36 @@ def theme_zbm_uki(
 
         out_abs = os.path.abspath(out_efi)
         os.makedirs(os.path.dirname(out_abs), exist_ok=True)
-        out_tmp = os.path.join(tmpdir, "out.efi")
+        # E-L4 (round-3): build the UKI in a temp file in the OUTPUT
+        # directory (same filesystem as the ESP) and rename it into
+        # place. The old code built it in the TemporaryDirectory
+        # (/tmp), so shutil.move degraded to a cross-filesystem copy
+        # and an interrupted apply left a partial VMLINUZ.EFI on the
+        # ESP with no intact fallback.
+        out_tmp = os.path.join(
+            os.path.dirname(out_abs), f".{os.path.basename(out_abs)}.tmp-{os.getpid()}"
+        )
         cmd.extend([stub_path, out_tmp])
-        subprocess.run(cmd, check=True)
+        try:
+            subprocess.run(cmd, check=True)
 
-        verify_and_fix_pe_headers(out_tmp, section_sizes)
-        shutil.move(out_tmp, out_abs)
+            verify_and_fix_pe_headers(out_tmp, section_sizes)
+            os.replace(out_tmp, out_abs)
+        except BaseException:
+            try:
+                os.unlink(out_tmp)
+            except OSError:
+                pass
+            raise
 
         # Also update companion Legacy BIOS Syslinux kernel/initramfs if requested or present in same dir
         out_dir = os.path.dirname(out_abs)
         bios_linux = extract_linux or os.path.join(out_dir, "vmlinuz-bootmenu")
         bios_initrd = extract_initrd or os.path.join(out_dir, "initramfs-bootmenu.img")
         if extract_linux or os.path.exists(bios_linux):
-            shutil.copyfile(linux_path, bios_linux)
+            _atomic_copyfile(linux_path, bios_linux)
         if extract_initrd or os.path.exists(bios_initrd):
-            shutil.copyfile(initrd_path, bios_initrd)
+            _atomic_copyfile(initrd_path, bios_initrd)
 
         print(f"[✓] Successfully themed ZBM UKI -> {out_efi} ({os.path.getsize(out_abs):,} bytes)")
 
@@ -569,7 +615,8 @@ def main() -> int:
     parser.add_argument("-o", "--output", required=True, help="Destination themed .EFI binary")
     parser.add_argument("-s", "--splash", help="Path to 24-bit uncompressed BMP splash image")
     parser.add_argument("-c", "--cmdline", help="Override kernel command line string")
-    parser.add_argument("-f", "--font", default="auto", help="Console font face (default: auto)")
+    parser.add_argument("--preserve-cmdline", action="store_true", help="Preserve exact .cmdline tokens without rewriting console/timeout/hookroot defaults")
+    parser.add_argument("-f", "--font", default=None, help="Console font face (default: preserve existing unless 'auto' or explicit font)")
     parser.add_argument("--extract-linux", help="Also write extracted .linux bzImage to this path")
     parser.add_argument("--extract-initrd", help="Also write themed .initrd image to this path")
     parser.add_argument("--hooks-dir", help="Optional path to ZFSBootMenu hooks directory")
@@ -585,6 +632,7 @@ def main() -> int:
         extract_linux=args.extract_linux,
         extract_initrd=args.extract_initrd,
         hooks_dir=args.hooks_dir,
+        preserve_cmdline=args.preserve_cmdline,
     )
     return 0
 

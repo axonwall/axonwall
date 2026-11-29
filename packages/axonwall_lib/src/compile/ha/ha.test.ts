@@ -60,10 +60,12 @@ describe('High Availability & Distributed SQLite Sync Compilers', () => {
     const conf = compileKeepalived(baseHaConfig, 'axon-node-1');
     expect(conf).toContain('router_id axon-node-1');
     expect(conf).toContain('vrrp_instance VI_LAN');
-    expect(conf).toContain('state MASTER');
-    expect(conf).toContain('notify_master "/usr/sbin/conntrackd -C /etc/conntrackd/conntrackd.conf -c; /usr/local/bin/axonwall-ha-notify MASTER"');
-    expect(conf).toContain('notify_backup "/usr/sbin/conntrackd -C /etc/conntrackd/conntrackd.conf -f; /usr/local/bin/axonwall-ha-notify BACKUP"');
-    expect(conf).toContain('notify_fault  "/usr/sbin/conntrackd -C /etc/conntrackd/conntrackd.conf -t; /usr/local/bin/axonwall-ha-notify FAULT"');
+    expect(conf).toContain('state BACKUP');
+    expect(conf).toContain('nopreempt');
+    expect(conf).not.toContain('state MASTER');
+    expect(conf).toContain('notify_master "/usr/local/bin/axonwall-ha-notify MASTER"');
+    expect(conf).toContain('notify_backup "/usr/local/bin/axonwall-ha-notify BACKUP"');
+    expect(conf).toContain('notify_fault  "/usr/local/bin/axonwall-ha-notify FAULT"');
   });
 
   it('compiles native Go SQLite sync daemon config', () => {
@@ -143,5 +145,27 @@ describe('High Availability & Distributed SQLite Sync Compilers', () => {
     };
     expect(() => compileLitestreamConfig(undefinedSyncConfig)).not.toThrow();
     expect(compileSqliteSyncConfig(undefinedSyncConfig).enabled).toBe(false);
+  });
+
+  it('strips braces from keepalived auth_pass and does not fall back SQLite sync authToken to VRRP authPassword', () => {
+    const braceHa: HighAvailabilityConfig = {
+      ...baseHaConfig,
+      vrrpInstances: [
+        {
+          ...baseHaConfig.vrrpInstances[0]!,
+          authPassword: 'a{b}c!1\n',
+        },
+      ],
+      sqliteSync: {
+        ...baseHaConfig.sqliteSync,
+        authToken: '',
+      },
+    };
+    const ka = compileKeepalived(braceHa, 'axon-node-1');
+    expect(ka).toContain('auth_pass abc!1');
+    expect(ka).not.toContain('a{b}c');
+
+    const syncCfg = compileSqliteSyncConfig(braceHa, '10.0.99.1');
+    expect(syncCfg.authToken).toBe('');
   });
 });

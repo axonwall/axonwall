@@ -3,7 +3,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as http from 'node:http';
 import * as crypto from 'node:crypto';
+import * as zlib from 'node:zlib';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { detectHostOSFamily, findWorkspaceRoot, readAgentToken, resolveControllerDirs } from './dev-paths.js';
 import {
   AXONWALL_YAML_DOMAINS,
   AXONWALL_YAML_FILENAMES,
@@ -16,16 +18,22 @@ import { synthesizeDefaultDhcpSubnet } from '@axonwall/lib/compile/kea';
 import { DesiredStateSchema, VigilanteConfigSchema, inferInterfaceRole, type DesiredState } from '@axonwall/lib/schemas';
 import {
   BUILTIN_PLUGINS,
+  PLUGIN_STARTER_PACKS,
+  findStarterPackById,
+  getStarterPackPluginIdsWithDeps,
   resolveCapabilities,
   isPluginEnabled,
   enablePluginWithDependencies,
   disablePluginWithDependents,
+  enableStarterPack,
 } from '@axonwall/lib/plugins';
-import { getMcpServerStatus, resolveMcpSettingsPath } from '@axonwall/lib/mcp';
+import { getMcpServerStatus, saveMcpSettings, validateVirtWorkloadSafety, type SaveMcpSettingsResult } from '@axonwall/lib/mcp';
 import { importFirewallConfig, mergeFirewallConfigs, type FirewallVendor } from '@axonwall/lib/import';
 import { isValidDevice } from '@axonwall/lib/util';
 import { acquireMcpLockFile, desiredStateLockPath } from './mcp/lockfile.js';
+import { writeCanonicalConfig, writeFileAtomicSync } from './atomic-config.js';
 import {
+  applyCloudInitStarterPacks,
   parseCloudInitYaml,
   parseCloudInitNetworkConfig,
   serializeYaml,
@@ -37,12 +45,22 @@ import {
   type FullCloudInit,
   type CloudInitExportOptions,
 } from '@axonwall/lib/cloudinit';
+import {
+  CustomKernelBuildSpecSchema,
+  auditKernelPostureAndConfig,
+  compileCustomKernelArtifacts,
+  resolveHardwareKconfigSymbols,
+  type DetectedHardwareProfile,
+  type KernelCapabilityPack,
+  type LiveAuditPosture,
+} from '@axonwall/lib/kernel';
 
-const ETC_DIR = process.env.AXONWALL_ETC_DIR || process.env.AXONWALL_CONFIG_DIR || '/etc/axonwall';
-const PERSIST_YAML_DIR = process.env.AXONWALL_PERSIST_YAML_DIR || '/var/lib/axonwall/etc-axonwall';
-const STATE_JSON_PATH = process.env.AXONWALL_STATE_FILE || '/var/lib/axonwall/state.json';
-const GITOPS_DIR = process.env.AXONWALL_GITOPS_DIR || '/var/lib/axonwall/gitops';
-const AGENT_API_SOCK = process.env.AXONWALL_AGENT_API_SOCK || '/run/axonwall/agent-api.sock';
+const CONTROLLER_DIRS = resolveControllerDirs();
+const ETC_DIR = CONTROLLER_DIRS.etcDir;
+const PERSIST_YAML_DIR = CONTROLLER_DIRS.persistYamlDir;
+const STATE_JSON_PATH = CONTROLLER_DIRS.stateFile;
+const GITOPS_DIR = CONTROLLER_DIRS.gitopsDir;
+const AGENT_API_SOCK = CONTROLLER_DIRS.agentSock;
 
 const cReset = '\x1b[0m';
 const cBold = '\x1b[1m';
@@ -244,10 +262,43 @@ function loadFallbackState(): DesiredState {
     .map((i) => i.name);
   if (antiLockoutIfaces.length === 0) antiLockoutIfaces.push('lan');
 
+  let isMinimal = fs.existsSync(path.join(ETC_DIR, '.minimal-edition'));
+  if (!isMinimal) {
+    try {
+      const edPath = path.join(ETC_DIR, 'edition');
+      if (fs.existsSync(edPath)) {
+        isMinimal = fs.readFileSync(edPath, 'utf-8').trim() === 'minimal';
+      }
+    } catch {}
+  }
+
   return DesiredStateSchema.parse({
     version: 1,
+    ...(isMinimal
+      ? {
+          capabilities: {
+            firewallEnabled: false,
+            nasEnabled: false,
+            k3sEnabled: false,
+            virtEnabled: false,
+            vigilanteEnabled: false,
+          },
+          plugins: [
+            { id: 'core-firewall', enabled: false },
+            { id: 'core-nas', enabled: false },
+            { id: 'core-k3s', enabled: false },
+            { id: 'core-virt', enabled: false },
+            { id: 'core-vigilante', enabled: false },
+            { id: 'cli-workstation', enabled: false },
+            { id: 'host-malware-rootkit', enabled: false },
+            { id: 'coroot-ebpf-apm', enabled: false },
+          ],
+          dhcp: { enabled: false, subnets: [] },
+          dns: { enabled: false, listenPort: 53, dnssec: true, dotEnabled: false, dotUpstreams: [], hostOverrides: [] },
+        }
+      : {}),
     system: {
-      hostname: 'axonwall',
+      hostname: isMinimal ? 'axonwall-minimal' : 'axonwall',
       domain: 'home.arpa',
       timezone: 'UTC',
       dnsServers: ['1.1.1.1', '9.9.9.9'],
@@ -304,16 +355,7 @@ function ensureInitializedYamlFiles(): void {
 // The daemon provisions it at /etc/axonwall/agent.token (0640
 // root:axonwall); AXONWALL_AGENT_TOKEN overrides for dev setups.
 function getAgentToken(): string | undefined {
-  if (process.env.AXONWALL_AGENT_TOKEN) return process.env.AXONWALL_AGENT_TOKEN;
-  try {
-    return (
-      fs
-        .readFileSync(process.env.AXONWALL_AGENT_TOKEN_FILE || '/etc/axonwall/agent.token', 'utf8')
-        .trim() || undefined
-    );
-  } catch {
-    return undefined;
-  }
+  return readAgentToken(CONTROLLER_DIRS);
 }
 
 function sendAgentSocketRequest<T>(
@@ -370,6 +412,55 @@ function sendAgentSocketRequest<T>(
       reject(new Error(`Daemon socket request timed out after ${Math.round(timeoutMs / 1000)}s`));
     });
     if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function sendAgentSocketBuffer(
+  reqPath: string,
+  method: 'GET' | 'POST' = 'GET',
+  timeoutMs = 30000,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    if (!fs.existsSync(AGENT_API_SOCK)) {
+      reject(new Error(`Socket not found at ${AGENT_API_SOCK}`));
+      return;
+    }
+    const req = http.request(
+      {
+        socketPath: AGENT_API_SOCK,
+        path: reqPath,
+        method,
+        timeout: timeoutMs,
+        headers: {
+          ...(getAgentToken() ? { 'X-Axonwall-Agent-Token': getAgentToken() } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            resolve(buf);
+          } else {
+            let errMsg = buf.toString('utf8') || `HTTP ${res.statusCode}`;
+            try {
+              const parsed = JSON.parse(errMsg);
+              if (parsed?.error || parsed?.message) {
+                errMsg = String(parsed.error || parsed.message);
+              }
+            } catch {}
+            reject(new Error(errMsg));
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error(`Daemon socket request timed out after ${Math.round(timeoutMs / 1000)}s`));
+    });
     req.end();
   });
 }
@@ -731,27 +822,51 @@ async function cmdApply(autoConfirm = true) {
     // Persist normalized YAML files + state.json
     serializedJson = JSON.stringify(state, null, 2);
 
+    // R4-B-M1: state.json has ONE canonical path (STATE_JSON_PATH,
+    // <varDir>/state.json). It is written first, atomically, and a
+    // failed canonical write fails the apply closed (exit 1, nothing
+    // applied) instead of silently continuing with a stale disk
+    // state. Mirrors (persistYamlDir, etcDir) are written best-effort
+    // after it; a failed mirror write is logged loudly.
+    // (process.exit skips the finally below, as with a failed
+    // validation — the lockfile is left behind with a dead pid and
+    // the next acquirer breaks it immediately.)
+    try {
+      writeCanonicalConfig({
+        canonicalPath: STATE_JSON_PATH,
+        mirrorPaths: [path.join(PERSIST_YAML_DIR, 'state.json'), path.join(ETC_DIR, 'state.json')],
+        serialized: serializedJson,
+        mode: 0o660,
+        label: 'state.json',
+      });
+    } catch (err: any) {
+      console.error(`${cRed}[✗] Could not persist DesiredState to ${STATE_JSON_PATH} (${err?.message || err}); nothing was applied — fix the state path and retry the apply.${cReset}`);
+      process.exit(1);
+    }
+
+    // Persist normalized YAML files (mirrors of the apply payload:
+    // the daemon apply below carries these files, so a failed disk
+    // write does not block the apply — but it must be visible, not
+    // a silent catch {}).
     for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
       try {
         fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true, mode: 0o775 });
         for (const [filename, content] of Object.entries(yamlFiles)) {
           const target = path.join(dir, filename);
-          fs.writeFileSync(target, content, { mode: 0o660 });
-          try { fs.chmodSync(target, 0o660); } catch {}
+          try {
+            fs.writeFileSync(target, content, { mode: 0o660 });
+            try { fs.chmodSync(target, 0o660); } catch {}
+          } catch (writeErr: any) {
+            console.warn(`${cYellow}[!] Warning: could not write ${target} (${writeErr?.message || writeErr}); the daemon apply still carries this file, but the on-disk copy is stale.${cReset}`);
+          }
         }
         const ciOverride = path.join(dir, 'conf.d', '99-cloudinit.yaml');
         if (fs.existsSync(ciOverride)) {
           fs.rmSync(ciOverride, { force: true });
         }
-      } catch {}
-    }
-
-    for (const jsonTarget of [STATE_JSON_PATH, path.join(PERSIST_YAML_DIR, 'state.json'), path.join(ETC_DIR, 'state.json')]) {
-      try {
-        fs.mkdirSync(path.dirname(jsonTarget), { recursive: true, mode: 0o775 });
-        fs.writeFileSync(jsonTarget, serializedJson, { mode: 0o660 });
-        try { fs.chmodSync(jsonTarget, 0o660); } catch {}
-      } catch {}
+      } catch (dirErr: any) {
+        console.warn(`${cYellow}[!] Warning: could not persist YAML files to ${dir} (${dirErr?.message || dirErr}); the daemon apply still carries them, but the on-disk copies are stale.${cReset}`);
+      }
     }
     fixSharedConfigOwnership();
   } finally {
@@ -768,7 +883,10 @@ async function cmdApply(autoConfirm = true) {
     reloadServices: [...reloadServices].sort(),
   });
   const bundleHash = crypto.createHash('sha256').update(hashInput).digest('hex');
-  const jobId = `cli-${Date.now()}`;
+  // B-L1: a bare Date.now() jobId collides when two applies land in
+  // the same millisecond against the daemon's single pending slot
+  // (the MCP side already carries a random suffix for this reason).
+  const jobId = `cli-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 
   const filesPayload = [
     ...files.map((f) => ({ ...f, file_mode: f.fileMode })),
@@ -792,14 +910,19 @@ async function cmdApply(autoConfirm = true) {
   // warning that exits non-zero, never an "offline" message.
   let confirmed = false;
   try {
-    const resp = await sendAgentSocketRequest<{ success: boolean; message: string }>('/v1/apply', 'POST', {
-      jobId,
-      bundleHash,
-      nftScript,
-      files: filesPayload,
-      reloadServices,
-      confirmTimeoutSeconds: 120,
-    });
+    const resp = await sendAgentSocketRequest<{ success: boolean; message: string }>(
+      '/v1/apply',
+      'POST',
+      {
+        jobId,
+        bundleHash,
+        nftScript,
+        files: filesPayload,
+        reloadServices,
+        confirmTimeoutSeconds: 120,
+      },
+      Number(process.env.AXONWALL_APPLY_TIMEOUT_MS) || 120_000,
+    );
 
     if (!resp.success) {
       // B2-M4 follow-up: the restore is a full-state disk write, so
@@ -827,16 +950,19 @@ async function cmdApply(autoConfirm = true) {
       console.log(
         `${cYellow}[!] Apply status unknown — the daemon did not answer in time (${msg}). The new config is on disk; the bundle may still be pending on the daemon. Check the daemon's pending job before retrying; not recorded in GitOps.${cReset}`
       );
+      return;
     } else if (/Socket not found/i.test(msg)) {
       console.log(
         `${cYellow}[!] Synchronized /etc/axonwall/*.yaml and state.json on disk only (daemon socket offline: ${msg}). Not recorded in GitOps: nothing was applied.${cReset}`
       );
+      return;
     } else {
+      const restored = restoreCliConfigSnapshotLocked(diskSnapshot);
       console.error(
-        `${cRed}[✗] Apply failed: ${msg}. The new config is on disk; nothing was recorded in GitOps.${cReset}`
+        `${cRed}[✗] Apply failed: ${msg}. ${restored ? 'Previous on-disk configuration restored.' : 'Failed to restore previous on-disk configuration (check DesiredState lock).'} Nothing was recorded in GitOps.${cReset}`
       );
+      process.exit(1);
     }
-    return;
   }
 
   if (autoConfirm) {
@@ -908,13 +1034,32 @@ async function cmdEdit(domainArg?: string, extraArgs: string[] = []) {
   await cmdApply(true);
 }
 
+function resolveExplicitNonRootDevPath(relPath: string): string | null {
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    return null;
+  }
+  const explicitDev =
+    process.env.AXONWALL_DEV === '1' ||
+    process.env.AXONWALL_DEV_MODE === '1' ||
+    Boolean(process.env.AXONWALL_DEV_DIR);
+  if (!explicitDev) {
+    return null;
+  }
+  const wsRoot = findWorkspaceRoot();
+  if (!wsRoot) {
+    return null;
+  }
+  return path.resolve(wsRoot, relPath);
+}
+
 async function cmdConfig(domainArg?: string) {
   ensureInitializedYamlFiles();
   const domain = (domainArg || 'firewall').replace(/\.ya?ml$/i, '').toLowerCase();
+  const devInitLua = resolveExplicitNonRootDevPath('packaging/iso/config/includes.chroot/etc/axonwall/nvim/init.lua');
   const initLocations = [
     process.env.AXONWALL_NVIM_INIT || '',
     '/etc/axonwall/nvim/init.lua',
-    path.resolve(process.cwd(), 'packaging/iso/config/includes.chroot/etc/axonwall/nvim/init.lua'),
+    devInitLua || '',
   ].filter(Boolean);
 
   const initLua = initLocations.find((p) => fs.existsSync(p));
@@ -1000,6 +1145,10 @@ function cmdSaveJson(fileArg?: string) {
       'snmp',
       'ups',
       'acme',
+      'netbox',
+      'librenms',
+      'topology',
+      'netflow',
     ];
     for (const k of objectKeys) {
       if (Array.isArray(parsedJson[k]) && parsedJson[k].length === 0) {
@@ -1018,28 +1167,44 @@ function cmdSaveJson(fileArg?: string) {
   const state = validation.data;
   const serialized = serializeDesiredStateToYamlFiles(state);
   const serializedJson = JSON.stringify(state, null, 2);
-  for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
-    try {
+  const explicitEtcOnly =
+    Boolean(process.env.AXONWALL_ETC_DIR || process.env.AXONWALL_CONFIG_DIR) &&
+    !process.env.AXONWALL_STATE_DIR &&
+    !process.env.AXONWALL_STATE_FILE &&
+    !process.env.AXONWALL_STATE_JSON_PATH;
+  const canonicalJsonTarget = explicitEtcOnly ? path.join(ETC_DIR, 'state.json') : STATE_JSON_PATH;
+  const mirrorJsonTargets = explicitEtcOnly
+    ? []
+    : [path.join(PERSIST_YAML_DIR, 'state.json'), path.join(ETC_DIR, 'state.json')];
+  const yamlDirs = explicitEtcOnly ? [ETC_DIR] : Array.from(new Set([ETC_DIR, PERSIST_YAML_DIR]));
+  let releaseLock: (() => void) | null = null;
+  try {
+    releaseLock = acquireMcpLockFile(desiredStateLockPath());
+    writeCanonicalConfig({
+      canonicalPath: canonicalJsonTarget,
+      mirrorPaths: mirrorJsonTargets,
+      serialized: serializedJson,
+      mode: 0o660,
+      label: 'state.json',
+    });
+    for (const dir of yamlDirs) {
       fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true, mode: 0o775 });
       for (const [fn, content] of Object.entries(serialized)) {
         const fp = path.join(dir, fn);
-        fs.writeFileSync(fp, content, { encoding: 'utf-8', mode: 0o660 });
-        try { fs.chmodSync(fp, 0o660); } catch {}
+        writeFileAtomicSync(fp, content, 0o660);
       }
       const ciOverride = path.join(dir, 'conf.d', '99-cloudinit.yaml');
       if (fs.existsSync(ciOverride)) {
         fs.rmSync(ciOverride, { force: true });
       }
-    } catch {}
+    }
+    fixSharedConfigOwnership();
+  } catch (err: any) {
+    process.stdout.write(JSON.stringify({ ok: false, error: err?.message || String(err) }) + '\n');
+    process.exit(1);
+  } finally {
+    try { releaseLock?.(); } catch {}
   }
-  for (const jsonTarget of [STATE_JSON_PATH, path.join(PERSIST_YAML_DIR, 'state.json'), path.join(ETC_DIR, 'state.json')]) {
-    try {
-      fs.mkdirSync(path.dirname(jsonTarget), { recursive: true, mode: 0o775 });
-      fs.writeFileSync(jsonTarget, serializedJson, { encoding: 'utf-8', mode: 0o660 });
-      try { fs.chmodSync(jsonTarget, 0o660); } catch {}
-    } catch {}
-  }
-  fixSharedConfigOwnership();
 
   process.stdout.write(
     JSON.stringify({
@@ -1202,9 +1367,9 @@ async function cmdCloudInitExport(userArgs: string[]) {
           ).trim();
           for (const line of zfsOut.split('\n')) {
             const [dsName, mp, comp] = line.split('\t').map((s) => s.trim());
-            if (dsName && dsName !== poolName) {
+            if (dsName && dsName !== poolName && dsName.startsWith(`${poolName}/`)) {
               datasets.push({
-                name: dsName.replace(new RegExp(`^${poolName}/`), ''),
+                name: dsName.slice(poolName.length + 1),
                 mountpoint: mp && mp !== 'none' && mp !== '-' ? mp : undefined,
                 compression: comp || 'lz4',
               });
@@ -1386,14 +1551,17 @@ async function cmdCloudInit(userArgs: string[]) {
   }
 
   // 1. Locate candidate cloud-init user-data file
-  const candidatePaths = [
-    explicitFile,
-    process.env.CLOUD_INIT_USER_DATA,
-    '/var/lib/cloud/instance/user-data.txt',
-    '/var/lib/cloud/seed/nocloud-net/user-data',
-    '/var/lib/cloud/seed/nocloud/user-data',
-    '/etc/axonwall/cloud-config.yaml',
-  ].filter(Boolean) as string[];
+  const candidatePaths = Array.from(
+    new Set([
+      explicitFile,
+      process.env.CLOUD_INIT_USER_DATA,
+      '/var/lib/cloud/instance/user-data.txt',
+      '/var/lib/cloud/seed/nocloud-net/user-data',
+      '/var/lib/cloud/seed/nocloud/user-data',
+      path.join(ETC_DIR, 'cloud-config.yaml'),
+      '/etc/axonwall/cloud-config.yaml',
+    ].filter(Boolean) as string[]),
+  );
 
   let resolvedPath = '';
   for (const p of candidatePaths) {
@@ -1527,13 +1695,13 @@ async function cmdCloudInit(userArgs: string[]) {
           fs.writeFileSync(path.join(ETC_DIR, '.password_changed'), `${nowIso}\n`, { mode: 0o644 });
         } catch {}
 
-        // Mirror to persistent /var/lib/axonwall/etc-axonwall/admin.env for A/B slot survival
+        // Mirror to persistent etc-axonwall/admin.env for A/B slot survival
         try {
-          const persistDir = '/var/lib/axonwall/etc-axonwall';
+          const persistDir = PERSIST_YAML_DIR;
           fs.mkdirSync(persistDir, { recursive: true, mode: 0o775 });
           fs.writeFileSync(path.join(persistDir, 'admin.env'), envContent, { mode: 0o660 });
           fs.chmodSync(path.join(persistDir, 'admin.env'), 0o660);
-          fs.writeFileSync('/var/lib/axonwall/.password_changed', `${nowIso}\n`, { mode: 0o644 });
+          fs.writeFileSync(path.join(CONTROLLER_DIRS.varDir, '.password_changed'), `${nowIso}\n`, { mode: 0o644 });
         } catch {}
         fixSharedConfigOwnership();
       } catch (err: any) {
@@ -1558,7 +1726,7 @@ async function cmdCloudInit(userArgs: string[]) {
         fs.writeFileSync(ctrlEnvPath, content, { mode: 0o640 });
         try { fs.chmodSync(ctrlEnvPath, 0o640); } catch {}
         try {
-          const persistDir = '/var/lib/axonwall/etc-axonwall';
+          const persistDir = PERSIST_YAML_DIR;
           fs.mkdirSync(persistDir, { recursive: true, mode: 0o775 });
           fs.writeFileSync(path.join(persistDir, 'controller.env'), content, { mode: 0o640 });
           fs.chmodSync(path.join(persistDir, 'controller.env'), 0o640);
@@ -1632,6 +1800,43 @@ async function cmdCloudInit(userArgs: string[]) {
     }
   }
 
+  // Reconcile axonwall.starter_packs declarations onto mergedDesiredState & starter-packs.seed
+  const requestedPacks = Array.isArray(cloudConfig.axonwall?.starter_packs)
+    ? cloudConfig.axonwall.starter_packs
+    : [];
+  const validStarterPacks: string[] = [];
+  for (const rawPack of requestedPacks) {
+    const trimmed = String(rawPack || '').trim();
+    if (!trimmed) continue;
+    if (findStarterPackById(trimmed)) {
+      if (!validStarterPacks.includes(trimmed)) validStarterPacks.push(trimmed);
+    } else {
+      console.warn(`[!] Ignoring unknown cloud-init starter pack '${trimmed}'.`);
+    }
+  }
+  if (validStarterPacks.length > 0) {
+    console.log(`[+] Staging cloud-init starter packs: ${validStarterPacks.join(', ')}`);
+    const baseState = DesiredStateSchema.parse(mergedDesiredState);
+    const withPacks = applyCloudInitStarterPacks(baseState, validStarterPacks);
+    for (const key of Object.keys(withPacks) as Array<keyof typeof withPacks>) {
+      if (JSON.stringify(withPacks[key]) !== JSON.stringify(baseState[key])) {
+        mergedDesiredState[key] = withPacks[key];
+      }
+    }
+    if (!isDryRun) {
+      const seedContent = validStarterPacks.join('\n') + '\n';
+      for (const baseDir of [ETC_DIR, PERSIST_YAML_DIR]) {
+        try {
+          fs.mkdirSync(baseDir, { recursive: true, mode: 0o775 });
+          const seedPath = path.join(baseDir, 'starter-packs.seed');
+          fs.writeFileSync(seedPath, seedContent, { mode: 0o660 });
+          try { fs.chmodSync(seedPath, 0o660); } catch {}
+        } catch {}
+      }
+      fixSharedConfigOwnership();
+    }
+  }
+
   if (Object.keys(mergedDesiredState).length > 0) {
     console.log(`[+] Staging declarative desired_state from cloud-config into /etc/axonwall/conf.d/99-cloudinit.yaml...`);
     if (!isDryRun) {
@@ -1671,21 +1876,20 @@ async function cmdCloudInit(userArgs: string[]) {
     try {
       const res = spawnSync('which', ['growpart'], { stdio: 'pipe' });
       if (res.status === 0) {
-        const findmnt = spawnSync('findmnt', ['-n', '-o', 'SOURCE', '/var/lib/axonwall'], { encoding: 'utf-8' });
-        const dev = findmnt.stdout?.trim();
-        if (dev && dev.startsWith('/dev/')) {
+        const findmnt = spawnSync('findmnt', ['-n', '-o', 'SOURCE,FSTYPE', '/var/lib/axonwall'], { encoding: 'utf-8' });
+        const [dev, mntFstype] = (findmnt.stdout?.trim() || '').split(/\s+/);
+        if (dev && dev.startsWith('/dev/') && mntFstype !== 'zfs') {
           const diskRes = spawnSync('lsblk', ['-no', 'PKNAME', dev], { encoding: 'utf-8' });
           const disk = diskRes.stdout?.trim();
-          const partMatch = dev.match(/\d+$/);
+          const partMatch = dev.match(/(?:p)?(\d+)$/);
           if (disk && partMatch) {
-            const partNum = partMatch[0];
+            const partNum = partMatch[1]!;
             console.log(`[+] Attempting dynamic partition resize of /dev/${disk} partition ${partNum}...`);
             spawnSync('growpart', [`/dev/${disk}`, partNum], { stdio: 'inherit' });
-            const fstypeRes = spawnSync('lsblk', ['-no', 'FSTYPE', dev], { encoding: 'utf-8' });
-            const fstype = fstypeRes.stdout?.trim();
+            const fstype = mntFstype || spawnSync('lsblk', ['-no', 'FSTYPE', dev], { encoding: 'utf-8' }).stdout?.trim() || '';
             if (fstype === 'xfs') {
               spawnSync('xfs_growfs', ['/var/lib/axonwall'], { stdio: 'inherit' });
-            } else {
+            } else if (fstype.startsWith('ext')) {
               spawnSync('resize2fs', [dev], { stdio: 'inherit' });
             }
           }
@@ -1706,108 +1910,132 @@ async function cmdCloudInit(userArgs: string[]) {
 const CORE_ROLE_PLUGIN_IDS = new Set(['core-firewall', 'core-nas', 'core-k3s', 'core-virt', 'core-vigilante']);
 
 async function setCoreRolePlugin(pluginId: string, enable: boolean) {
-  const state = cmdValidate(true);
-  const currentCaps = resolveCapabilities(state);
-  const nextCaps = {
-    firewallEnabled: pluginId === 'core-firewall' ? enable : currentCaps.firewallEnabled,
-    nasEnabled: pluginId === 'core-nas' ? enable : currentCaps.nasEnabled,
-    k3sEnabled: pluginId === 'core-k3s' ? enable : currentCaps.k3sEnabled,
-    virtEnabled: pluginId === 'core-virt' ? enable : currentCaps.virtEnabled,
-    vigilanteEnabled: pluginId === 'core-vigilante' ? enable : currentCaps.vigilanteEnabled,
-  };
-  state.capabilities = nextCaps;
+  let releaseLock: (() => void) | null = null;
+  let nextCaps: ReturnType<typeof resolveCapabilities>;
+  try {
+    releaseLock = acquireMcpLockFile(desiredStateLockPath());
+    const state = cmdValidate(true);
+    const currentCaps = resolveCapabilities(state);
+    nextCaps = {
+      firewallEnabled: pluginId === 'core-firewall' ? enable : currentCaps.firewallEnabled,
+      nasEnabled: pluginId === 'core-nas' ? enable : currentCaps.nasEnabled,
+      k3sEnabled: pluginId === 'core-k3s' ? enable : currentCaps.k3sEnabled,
+      virtEnabled: pluginId === 'core-virt' ? enable : currentCaps.virtEnabled,
+      vigilanteEnabled: pluginId === 'core-vigilante' ? enable : currentCaps.vigilanteEnabled,
+    };
+    state.capabilities = nextCaps;
 
-  if (pluginId === 'core-nas') {
-    state.nas = state.nas || {
-      enabled: enable,
-      workgroup: 'WORKGROUP',
-      serverString: 'Axonwall Enterprise ZFS NAS',
-      pools: [],
-      datasets: [],
-      snapshotPolicies: [],
-      smbShares: [],
-      nfsExports: [],
-      iscsiTargets: [],
-    };
-    state.nas.enabled = enable;
-  } else if (pluginId === 'core-k3s') {
-    state.k3s = state.k3s || {
-      enabled: enable,
-      clusterCidr: '10.42.0.0/16',
-      serviceCidr: '10.43.0.0/16',
-      nodeIpInterface: 'lan',
-      flannelBackend: 'wireguard-native',
-      disableTraefik: false,
-      autoJoinHaPeer: true,
-      enableUserNamespaces: false,
-      bpfTokenProfiles: [],
-      openEbs: {
-        enabled: true,
-        zfsLocalPvEnabled: true,
-        zfsLocalPvPool: 'tank',
-        replicatedStorageEnabled: true,
-        defaultReplicaCount: 2,
-        replicatedBackingPool: 'tank/openebs-replicated',
-      },
-      workloads: [],
-    };
-    state.k3s.enabled = enable;
-    if (!enable) {
-      const depRes = disablePluginWithDependents('core-k3s', state);
-      Object.assign(state, depRes.state);
-      if (depRes.autoDisabledDependents.length > 0) {
-        console.log(
-          `${cYellow}[!] Auto-disabled dependent plugins requiring core-k3s: ${depRes.autoDisabledDependents.join(', ')}${cReset}`
-        );
+    if (Array.isArray(state.plugins)) {
+      const idx = state.plugins.findIndex((p) => p.id === pluginId);
+      if (idx >= 0) {
+        state.plugins[idx] = { ...state.plugins[idx]!, enabled: enable };
       }
     }
-  } else if (pluginId === 'core-virt') {
-    state.virt = state.virt || {
-      enabled: enable,
-      defaultPool: 'tank',
-      isoPool: 'tank',
-      vms: [],
-      containers: [],
-      isos: [],
-      pciDevices: [],
-      backupJobs: [],
-      vxlanZones: [],
-    };
-    state.virt.enabled = enable;
-  } else if (pluginId === 'core-vigilante') {
-    if (enable) {
-      const depRes = enablePluginWithDependencies('core-vigilante', state);
-      Object.assign(state, depRes.state);
-      if (depRes.autoEnabledDependencies.length > 0) {
-        console.log(
-          `${cCyan}[+] Auto-enabled required dependency plugins for core-vigilante: ${depRes.autoEnabledDependencies.join(', ')}${cReset}`
-        );
-      }
-    } else {
-      const depRes = disablePluginWithDependents('core-vigilante', state);
-      Object.assign(state, depRes.state);
-    }
-  }
 
-  const yamlFiles = serializeDesiredStateToYamlFiles(state);
-  for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
-    try {
-      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true });
-      for (const [filename, content] of Object.entries(yamlFiles)) {
-        fs.writeFileSync(path.join(dir, filename), content, { mode: 0o660 });
+    if (pluginId === 'core-nas') {
+      state.nas = state.nas || {
+        enabled: enable,
+        workgroup: 'WORKGROUP',
+        serverString: 'Axonwall Enterprise ZFS NAS',
+        pools: [],
+        datasets: [],
+        snapshotPolicies: [],
+        smbShares: [],
+        nfsExports: [],
+        iscsiTargets: [],
+      };
+      state.nas.enabled = enable;
+    } else if (pluginId === 'core-k3s') {
+      state.k3s = state.k3s || {
+        enabled: enable,
+        clusterCidr: '10.42.0.0/16',
+        serviceCidr: '10.43.0.0/16',
+        nodeIpInterface: 'lan',
+        flannelBackend: 'wireguard-native',
+        disableTraefik: false,
+        autoJoinHaPeer: true,
+        enableUserNamespaces: false,
+        bpfTokenProfiles: [],
+        openEbs: {
+          enabled: true,
+          zfsLocalPvEnabled: true,
+          zfsLocalPvPool: 'tank',
+          replicatedStorageEnabled: true,
+          defaultReplicaCount: 2,
+          replicatedBackingPool: 'tank/openebs-replicated',
+        },
+        workloads: [],
+      };
+      state.k3s.enabled = enable;
+      if (!enable) {
+        const depRes = disablePluginWithDependents('core-k3s', state);
+        Object.assign(state, depRes.state);
+        if (depRes.autoDisabledDependents.length > 0) {
+          console.log(
+            `${cYellow}[!] Auto-disabled dependent plugins requiring core-k3s: ${depRes.autoDisabledDependents.join(', ')}${cReset}`
+          );
+        }
       }
-      // Remove stale conf.d/99-cloudinit.yaml override now that state is persisted to canonical domain files
-      const ciOverride = path.join(dir, 'conf.d', '99-cloudinit.yaml');
-      if (fs.existsSync(ciOverride)) {
-        fs.rmSync(ciOverride, { force: true });
+    } else if (pluginId === 'core-virt') {
+      state.virt = state.virt || {
+        enabled: enable,
+        defaultPool: 'tank',
+        isoPool: 'tank',
+        vms: [],
+        containers: [],
+        isos: [],
+        pciDevices: [],
+        backupJobs: [],
+        vxlanZones: [],
+      };
+      state.virt.enabled = enable;
+    } else if (pluginId === 'core-vigilante') {
+      if (enable) {
+        const depRes = enablePluginWithDependencies('core-vigilante', state);
+        Object.assign(state, depRes.state);
+        if (depRes.autoEnabledDependencies.length > 0) {
+          console.log(
+            `${cCyan}[+] Auto-enabled required dependency plugins for core-vigilante: ${depRes.autoEnabledDependencies.join(', ')}${cReset}`
+          );
+        }
+      } else {
+        const depRes = disablePluginWithDependents('core-vigilante', state);
+        Object.assign(state, depRes.state);
       }
-    } catch {}
+    }
+
+    persistDesiredStateAtomic(state);
+  } finally {
+    try { releaseLock?.(); } catch {}
   }
 
   console.log(
     `[+] ${enable ? 'Enabling' : 'Disabling'} core role '${pluginId}' (capabilities: firewall=${nextCaps.firewallEnabled}, nas=${nextCaps.nasEnabled}, k3s=${nextCaps.k3sEnabled}, virt=${nextCaps.virtEnabled}, vigilante=${nextCaps.vigilanteEnabled})...`
   );
   await cmdApply(true);
+}
+
+function persistDesiredStateAtomic(state: DesiredState): void {
+  const yamlFiles = serializeDesiredStateToYamlFiles(state);
+  for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
+    try {
+      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true, mode: 0o775 });
+      for (const [filename, content] of Object.entries(yamlFiles)) {
+        writeFileAtomicSync(path.join(dir, filename), content, 0o660);
+      }
+      const ciOverride = path.join(dir, 'conf.d', '99-cloudinit.yaml');
+      if (fs.existsSync(ciOverride)) {
+        fs.rmSync(ciOverride, { force: true });
+      }
+    } catch {}
+  }
+  writeCanonicalConfig({
+    canonicalPath: STATE_JSON_PATH,
+    mirrorPaths: [path.join(PERSIST_YAML_DIR, 'state.json'), path.join(ETC_DIR, 'state.json')],
+    serialized: JSON.stringify(state, null, 2),
+    mode: 0o660,
+    label: 'state.json',
+  });
 }
 
 async function setExtensionPlugin(pluginId: string, enable: boolean) {
@@ -1819,67 +2047,12 @@ async function setExtensionPlugin(pluginId: string, enable: boolean) {
     process.exit(1);
   }
 
-  const state = cmdValidate(true);
+  let releaseLock: (() => void) | null = null;
+  let state: DesiredState;
+  try {
+    releaseLock = acquireMcpLockFile(desiredStateLockPath());
+    state = cmdValidate(true);
 
-  const nextPlugins = (state.plugins || []).filter((p: any) => p.id !== pluginId);
-  nextPlugins.push({ id: pluginId, enabled: enable, config: {} });
-  state.plugins = nextPlugins;
-
-  if (pluginId === 'rosenpass') {
-    state.rosenpass = {
-      ...(state.rosenpass || {
-        listenPort: 9999,
-        listenAddresses: ['0.0.0.0:9999', '[::]:9999'],
-        wgDevice: 'wg0',
-        verbosity: 'Quiet',
-        rekeyIntervalSeconds: 120,
-        failClosedBootGuard: true,
-        memfdSecret: true,
-        publicKeyPath: '/etc/rosenpass/pq.pk',
-        secretKeyPath: '/etc/rosenpass/pq.sk',
-        peers: [],
-      }),
-      enabled: enable,
-    };
-  } else if (pluginId === 'haproxy') {
-    state.haproxy = {
-      ...(state.haproxy || { mode: 'http', frontends: [], backends: [] }),
-      enabled: enable,
-    };
-  } else if (pluginId === 'freeradius') {
-    state.freeradius = {
-      ...(state.freeradius || { authPort: 1812, acctPort: 1813, clients: [], ldapSync: true }),
-      enabled: enable,
-    };
-  } else if (pluginId === 'snmp') {
-    state.snmp = {
-      ...(state.snmp || {
-        community: 'public',
-        sysLocation: 'Server Room',
-        sysContact: 'admin@axonwall.local',
-        listenPort: 161,
-      }),
-      enabled: enable,
-    };
-  } else if (pluginId === 'nut-ups') {
-    state.ups = {
-      ...(state.ups || {
-        name: 'ups',
-        driver: 'usbhid-ups',
-        port: 'auto',
-        shutdownBatteryPct: 20,
-        lowBatteryRuntimeSec: 300,
-      }),
-      enabled: enable,
-    };
-  } else if (pluginId === 'headscale') {
-    state.headscale = {
-      ...(state.headscale || {
-        magicDnsDomain: 'mesh.axonwall.local',
-      }),
-      enabled: enable,
-    };
-  } else if (pluginId === 'vigilant-octo-waffle' || pluginId === 'host-malware-rootkit' || pluginId === 'eluvix') {
     if (enable) {
       const depRes = enablePluginWithDependencies(pluginId, state);
       Object.assign(state, depRes.state);
@@ -1891,17 +2064,16 @@ async function setExtensionPlugin(pluginId: string, enable: boolean) {
     } else {
       const depRes = disablePluginWithDependents(pluginId, state);
       Object.assign(state, depRes.state);
-    }
-  }
-
-  const yamlFiles = serializeDesiredStateToYamlFiles(state);
-  for (const dir of [ETC_DIR, PERSIST_YAML_DIR]) {
-    try {
-      fs.mkdirSync(path.join(dir, 'conf.d'), { recursive: true });
-      for (const [filename, content] of Object.entries(yamlFiles)) {
-        fs.writeFileSync(path.join(dir, filename), content, { mode: 0o660 });
+      if (depRes.autoDisabledDependents.length > 0) {
+        console.log(
+          `${cYellow}[!] Auto-disabled dependent plugin(s): ${depRes.autoDisabledDependents.join(', ')}${cReset}`
+        );
       }
-    } catch {}
+    }
+
+    persistDesiredStateAtomic(state);
+  } finally {
+    try { releaseLock?.(); } catch {}
   }
 
   console.log(`[+] ${enable ? 'Enabling' : 'Disabling'} extension plugin '${pluginId}' (${manifest.name})...`);
@@ -2017,6 +2189,24 @@ async function cmdPlugin(args: string[]) {
         process.exit(1);
       }
       if (CORE_ROLE_PLUGIN_IDS.has(pluginId)) {
+        console.log(`[+] Installing core role plugin '${pluginId}' via daemon...`);
+        try {
+          const res = await sendAgentSocketRequest<{ success: boolean; message: string; output?: string }>(
+            '/v1/system/plugins/action',
+            'POST',
+            { pluginId, action: 'install' },
+            300000
+          );
+          if (!res.success) {
+            console.error(`${cRed}[!] ${res.message}${cReset}`);
+            if (res.output) console.error(res.output);
+            process.exit(1);
+          }
+          console.log(`${cGreen}[✓] ${res.message}${cReset}`);
+        } catch (err: any) {
+          console.error(`${cRed}Failed to install core role plugin:${cReset}`, err?.message || err);
+          process.exit(1);
+        }
         await setCoreRolePlugin(pluginId, true);
         break;
       }
@@ -2062,6 +2252,29 @@ async function cmdPlugin(args: string[]) {
         );
         if (res.success) {
           console.log(`${cGreen}[✓] ${res.message}${cReset}`);
+          let syncApply = false;
+          let autoDisabledDependents: string[] = [];
+          let releaseLock: (() => void) | null = null;
+          try {
+            releaseLock = acquireMcpLockFile(desiredStateLockPath());
+            const state = cmdValidate(true);
+            if (isPluginEnabled(pluginId, state)) {
+              const depRes = disablePluginWithDependents(pluginId, state);
+              persistDesiredStateAtomic(depRes.state);
+              autoDisabledDependents = depRes.autoDisabledDependents;
+              syncApply = true;
+            }
+          } finally {
+            try { releaseLock?.(); } catch {}
+          }
+          if (syncApply) {
+            await cmdApply(true);
+            const depNote =
+              autoDisabledDependents.length > 0
+                ? ` (also disabled dependents: ${autoDisabledDependents.join(', ')})`
+                : '';
+            console.log(`${cGreen}[✓] Disabled '${pluginId}' in DesiredState${depNote}.${cReset}`);
+          }
         } else {
           console.error(`${cRed}[!] ${res.message}${cReset}`);
           if (res.output) console.error(res.output);
@@ -2100,9 +2313,217 @@ async function cmdPlugin(args: string[]) {
       }
       break;
     }
+    case 'pack':
+    case 'packs': {
+      const packAction = (args[1] || 'list').toLowerCase();
+      const packArgs = args.slice(2);
+      const offlineConfigOnly = packArgs.includes('--offline-config-only');
+      const packId = packArgs.find((a) => !a.startsWith('-'));
+      if (packAction === 'list' || packAction === 'ls') {
+        console.log(`\n${cCyan}${cBold}=== Axonwall Curated Starter Packs ===${cReset}\n`);
+        for (const pack of PLUGIN_STARTER_PACKS) {
+          console.log(`  ${cBold}${pack.id.padEnd(24)}${cReset} ${pack.name}`);
+          console.log(`    ${cCyan}${pack.tagline}${cReset}`);
+          console.log(`    Plugins: ${pack.pluginIds.join(', ')}\n`);
+        }
+        break;
+      }
+      if (packAction === 'install' || packAction === 'enable' || packAction === 'add') {
+        const pack = packId ? findStarterPackById(packId) : undefined;
+        if (!pack) {
+          console.error(
+            `${cRed}Usage: axonwallctl plugin pack install <pack-id> [--offline-config-only]${cReset}\nAvailable packs: ${PLUGIN_STARTER_PACKS.map((p) => p.id).join(', ')}`
+          );
+          process.exit(1);
+        }
+        const orderedPluginIds = getStarterPackPluginIdsWithDeps(pack.id);
+        console.log(`[+] Installing Starter Pack '${pack.id}' (${pack.name}: ${orderedPluginIds.join(', ')})...`);
+        for (const pid of orderedPluginIds) {
+          const manifest = BUILTIN_PLUGINS.find((p) => p.id === pid);
+          const hasPkgs = Boolean(
+            manifest?.packages &&
+              ((manifest.packages.debian && manifest.packages.debian.length > 0) ||
+                (manifest.packages.alpine && manifest.packages.alpine.length > 0) ||
+                (manifest.packages.arch && manifest.packages.arch.length > 0))
+          );
+          if (!hasPkgs && pid !== 'docs-portal' && pid !== 'headscale') continue;
+          try {
+            const res = await sendAgentSocketRequest<{ success: boolean; message: string; output?: string }>(
+              '/v1/system/plugins/action',
+              'POST',
+              { pluginId: pid, action: 'install' },
+              300000
+            );
+            if (!res.success) {
+              console.error(`${cRed}[!] Failed installing '${pid}': ${res.message}${cReset}`);
+              if (res.output) console.error(res.output);
+              process.exit(1);
+            }
+            console.log(`${cGreen}[✓] Installed '${pid}': ${res.message}${cReset}`);
+          } catch (err: any) {
+            if (offlineConfigOnly) {
+              console.log(
+                `${cYellow}[!] Daemon offline (--offline-config-only); skipping package install for '${pid}' (${err?.message || err})${cReset}`
+              );
+            } else {
+              console.error(
+                `${cRed}[!] Cannot install OS packages for '${pid}': axonwalld is unreachable (${err?.message || err}). Start axonwalld or pass --offline-config-only to stage config without installing packages.${cReset}`
+              );
+              process.exit(1);
+            }
+          }
+        }
+
+        let releaseLock: (() => void) | null = null;
+        try {
+          releaseLock = acquireMcpLockFile(desiredStateLockPath());
+          const state = cmdValidate(true);
+          const res = enableStarterPack(pack.id, state);
+          persistDesiredStateAtomic(res.state);
+        } finally {
+          try { releaseLock?.(); } catch {}
+        }
+        await cmdApply(true);
+        console.log(`${cGreen}[✓] Starter Pack '${pack.id}' enabled (${orderedPluginIds.join(', ')}).${cReset}`);
+        break;
+      }
+      console.error(`${cRed}Usage: axonwallctl plugin pack <list|install <pack-id> [--offline-config-only]>${cReset}`);
+      process.exit(1);
+    }
+    case 'cache-status':
+    case 'cache': {
+      const cacheRoot = (process.env.AXONWALL_PLUGIN_CACHE_DIR || '/var/lib/axonwall/plugin-cache').trim();
+      console.log(`\n${cCyan}${cBold}=== Axonwall Offline Plugin Cache (${cacheRoot}) ===${cReset}\n`);
+
+      let anyTampered = false;
+      for (const osFam of ['debian', 'alpine'] as const) {
+        const osDir = path.join(cacheRoot, osFam);
+        const ext = osFam === 'alpine' ? '.apk' : '.deb';
+        if (!fs.existsSync(osDir) || !fs.statSync(osDir).isDirectory()) {
+          console.log(`  ${osFam.padEnd(8)} : ${cDim}NOT PRESENT${cReset} (${osDir})`);
+          continue;
+        }
+
+        const entries = fs.readdirSync(osDir);
+        const archiveFiles = entries.filter((f) => f.endsWith(ext)).sort();
+        const manifestPath = path.join(osDir, 'manifest.json');
+        // R5-A-H1: a manifest-less cache is NOT pack-ready and NOT
+        // verified. The old code defaulted verifiedFiles to every
+        // archive on disk with badge "NO MANIFEST" and exit 0, while
+        // the daemon now refuses to install from such a cache at
+        // all — cache-status must say so (exit 1) instead of
+        // reporting the unverified archives as verified.
+        let manifestBadge = `${cRed}NOT VERIFIED${cReset} (no manifest.json — run packaging/generate-plugin-cache-manifest.sh)`;
+        let verifiedFiles: string[] = [];
+        if (!fs.existsSync(manifestPath)) {
+          anyTampered = true;
+        }
+
+        if (fs.existsSync(manifestPath)) {
+          try {
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+              version?: string;
+              generatedAt?: string;
+              files?: Array<{ filename: string; sha256: string }>;
+            };
+            if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+              anyTampered = true;
+              manifestBadge = `${cRed}TAMPERED${cReset} (empty manifest.files)`;
+              verifiedFiles = [];
+            } else {
+              let mismatches = 0;
+              const validList: string[] = [];
+              for (const entry of manifest.files) {
+                const name = entry?.filename || '';
+                const expectedSha = typeof entry?.sha256 === 'string' ? entry.sha256.trim().toLowerCase() : '';
+                if (!name || path.basename(name) !== name || name.includes('..') || !/^[0-9a-f]{64}$/.test(expectedSha)) {
+                  mismatches++;
+                  continue;
+                }
+                const target = path.join(osDir, name);
+                let st: fs.Stats | null = null;
+                try {
+                  st = fs.lstatSync(target);
+                } catch {
+                  st = null;
+                }
+                if (!st || !st.isFile()) {
+                  mismatches++;
+                  continue;
+                }
+                const got = crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex');
+                if (got !== expectedSha) {
+                  mismatches++;
+                  continue;
+                }
+                if (name.endsWith(ext)) validList.push(name);
+              }
+              if (mismatches === 0) {
+                manifestBadge = `${cGreen}VERIFIED${cReset} (v${manifest.version || 'unknown'}, ${manifest.files.length} manifest entries)`;
+                verifiedFiles = validList;
+              } else {
+                anyTampered = true;
+                manifestBadge = `${cRed}TAMPERED${cReset} (${mismatches} mismatch/missing entry)`;
+                verifiedFiles = [];
+              }
+            }
+          } catch (err: any) {
+            anyTampered = true;
+            manifestBadge = `${cRed}TAMPERED${cReset} (invalid manifest.json: ${err?.message || err})`;
+            verifiedFiles = [];
+          }
+        }
+
+        const matchesOfflineArchive = (pkg: string, fname: string): boolean => {
+          if (osFam === 'debian') {
+            return fname.startsWith(`${pkg}_`) && fname.endsWith('.deb');
+          }
+          const prefix = `${pkg}-`;
+          if (!fname.startsWith(prefix) || !fname.endsWith('.apk')) return false;
+          const rest = fname.slice(prefix.length);
+          return rest.length > 0 && rest[0]! >= '0' && rest[0]! <= '9';
+        };
+
+        const satisfiedPacks: string[] = [];
+        const partialPacks: string[] = [];
+        for (const pack of PLUGIN_STARTER_PACKS) {
+          const reqPkgs = new Set<string>();
+          for (const pid of getStarterPackPluginIdsWithDeps(pack.id)) {
+            const manifest = BUILTIN_PLUGINS.find((p) => p.id === pid);
+            for (const pkg of manifest?.packages?.[osFam] ?? []) {
+              reqPkgs.add(pkg);
+            }
+          }
+          if (reqPkgs.size === 0) {
+            satisfiedPacks.push(pack.id);
+            continue;
+          }
+          let missingCount = 0;
+          for (const pkg of reqPkgs) {
+            if (!verifiedFiles.some((f) => matchesOfflineArchive(pkg, f))) {
+              missingCount++;
+            }
+          }
+          if (missingCount === 0) satisfiedPacks.push(pack.id);
+          else if (missingCount < reqPkgs.size) partialPacks.push(`${pack.id} (-${missingCount})`);
+        }
+
+        console.log(`  ${osFam.padEnd(8)} : ${manifestBadge} | ${archiveFiles.length} ${ext} archives on disk`);
+        console.log(
+          `    Starter Packs ready : ${
+            satisfiedPacks.length > 0 ? `${cGreen}${satisfiedPacks.join(', ')}${cReset}` : `${cDim}none${cReset}`
+          }${partialPacks.length > 0 ? ` | Partial: ${cYellow}${partialPacks.join(', ')}${cReset}` : ''}`
+        );
+      }
+      console.log('');
+      if (anyTampered) {
+        process.exit(1);
+      }
+      break;
+    }
     default:
       console.error(`${cRed}Unknown plugin subcommand: ${subcmd}${cReset}`);
-      console.log(`Usage: axonwallctl plugin <list|enable|disable|install|remove|re-sync> [plugin-id]`);
+      console.log(`Usage: axonwallctl plugin <list|enable|disable|install|remove|re-sync|pack|cache-status> [plugin-id]`);
       process.exit(1);
   }
 }
@@ -2120,9 +2541,11 @@ async function cmdZbm(args: string[]) {
         const modeLabel =
           mode === 'zbm'
             ? 'ZFSBootMenu Root-on-ZFS'
-            : mode === 'rolling'
-              ? 'Rolling Standard Linux'
-              : 'Dual-Root A/B Partition';
+            : mode === 'btrfs'
+              ? 'Btrfs + Snapper Root'
+              : mode === 'rolling'
+                ? 'Rolling Standard Linux'
+                : 'Dual-Root A/B Partition';
         console.log(`\n${cCyan}${cBold}=== Axonwall Boot Environment & Partition Status (${modeLabel}) ===${cReset}\n`);
         console.log(
           `  ${cBold}Install Mode:${cReset}   ${mode.toUpperCase()}   ${cBold}Active Root:${cReset} ${res?.activeRootDevice || res?.activeDataset || res?.activeSlot || 'root'}`
@@ -2340,10 +2763,85 @@ async function cmdZbm(args: string[]) {
   }
 }
 
+// R4-B-M4: axonwallctl used to invoke the updater with no
+// --version whenever --version was not given (bare `update`,
+// `update --slot B`, `update --apt --slot B`, `update --image`),
+// leaving the updater's empty-version arm reachable — the exact
+// hole the round-3 D-L1 fix deliberately left open because this
+// caller passed no version. The CLI now ALWAYS passes a version,
+// mirroring the daemon's own convention in
+// watchdog.ApplyFirmwareUpdate (empty version defaults to the
+// installed version, then --version is always passed).
+//
+// Resolution order: explicit --version, then the daemon's
+// /v1/status version, then /etc/axonwall/version. When none of
+// those yields a version, the update fails closed with
+// "--version is required" instead of invoking the updater
+// version-less.
+//
+// Design choice (documented): pass the CURRENT installed version,
+// not the --resync-standby flag the round-3 SUMMARY floated. The
+// flag does not exist in the updater (adding it is updater-script
+// work, batch B5's area); passing an unimplemented flag would be
+// silently ignored or rejected, while the installed version makes
+// the updater's behavior deterministic and fail-closed in every
+// mode (ZBM refuses a same-version re-update loudly via its E11
+// guard; A/B re-stages the standby from the current release under
+// its E1 completeness gate; rolling re-runs its apt step and
+// re-stamps the version). A bare `update --apt` (no --slot, no
+// --version, no --image) still returns after the package upgrade
+// without touching the updater at all — apt-only means apt-only;
+// the report's "apt-only falls through to the version-less call"
+// holds only when combined with --slot/--image, which are now
+// covered by resolution below.
+function resolveUpdateTargetVersion(
+  explicitVersion?: string,
+  statusVersion?: string,
+  fileVersion?: string
+): string {
+  const clean = (v: string | undefined): string => {
+    if (!v) return '';
+    const stripped = v.trim().replace(/^v/, '');
+    if (!stripped) return '';
+    // Same charset the daemon enforces before invoking the updater.
+    if (!/^[0-9A-Za-z._-]+$/.test(stripped)) return '';
+    return stripped;
+  };
+  const resolved = clean(explicitVersion) || clean(statusVersion) || clean(fileVersion);
+  if (!resolved) {
+    throw new Error(
+      'No update version could be resolved: pass --version <ver>, or make the installed version discoverable (daemon /v1/status or /etc/axonwall/version). Refusing to invoke the updater with no version.'
+    );
+  }
+  return resolved;
+}
+
+function resolveInstalledVersionFromFile(): string {
+  for (const candidate of Array.from(new Set([path.join(ETC_DIR, 'version'), '/etc/axonwall/version']))) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const firstLine = fs.readFileSync(candidate, 'utf8').split('\n')[0]!.trim();
+      if (firstLine) return firstLine;
+    } catch {}
+  }
+  return '';
+}
+
+async function readDaemonVersion(): Promise<string> {
+  try {
+    const status = await sendAgentSocketRequest<any>('/v1/status', 'GET', undefined, 5000);
+    const v = typeof status?.version === 'string' ? status.version.trim() : '';
+    return v;
+  } catch {
+    return '';
+  }
+}
+
 async function cmdUpdate(args: string[]) {
   let targetVersion = '';
   let targetSlot: 'A' | 'B' | undefined;
-  let aptUpgrade = false;
+  let requestedPkgMgr: 'auto' | 'apt' | 'pacman' | 'apk' | null = null;
+  let wantsImage = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -2354,18 +2852,30 @@ async function cmdUpdate(args: string[]) {
     } else if ((arg === '--slot' || arg === '-s') && args[i + 1]) {
       const s = args[++i]!.toUpperCase();
       if (s === 'A' || s === 'B') targetSlot = s;
+    } else if (arg === '--image') {
+      wantsImage = true;
+    } else if (arg === '--pkg-upgrade') {
+      requestedPkgMgr = 'auto';
+    } else if (arg === '--pacman') {
+      requestedPkgMgr = 'pacman';
+    } else if (arg === '--apk') {
+      requestedPkgMgr = 'apk';
     } else if (arg === '--apt' || arg === '--apt-upgrade') {
-      aptUpgrade = true;
+      requestedPkgMgr = 'apt';
     }
   }
 
-  let installMode: 'zbm' | 'ab' | 'rolling' = 'ab';
-  for (const modePath of [path.join(ETC_DIR, 'install-mode'), '/var/lib/axonwall/install-mode']) {
+  let installMode: 'zbm' | 'btrfs' | 'ab' | 'rolling' = 'ab';
+  for (const modePath of [path.join(ETC_DIR, 'install-mode'), path.join(CONTROLLER_DIRS.varDir, 'install-mode')]) {
     try {
       if (fs.existsSync(modePath)) {
         const raw = fs.readFileSync(modePath, 'utf8').toLowerCase();
         if (raw.includes('zbm') || raw.includes('zfs')) {
           installMode = 'zbm';
+          break;
+        }
+        if (raw.includes('btrfs') || raw.includes('snapper')) {
+          installMode = 'btrfs';
           break;
         }
         if (raw.includes('rolling')) {
@@ -2377,52 +2887,99 @@ async function cmdUpdate(args: string[]) {
   }
   if (installMode === 'ab') {
     try {
-      if (fs.existsSync('/proc/mounts') && fs.readFileSync('/proc/mounts', 'utf8').includes(' / zfs ')) {
-        installMode = 'zbm';
+      if (fs.existsSync('/proc/mounts')) {
+        const mounts = fs.readFileSync('/proc/mounts', 'utf8');
+        if (mounts.includes(' / zfs ')) {
+          installMode = 'zbm';
+        } else if (mounts.includes(' / btrfs ')) {
+          installMode = 'btrfs';
+        }
       }
     } catch {}
   }
 
   if (installMode === 'zbm') {
     console.log(`${cCyan}${cBold}=== Axonwall ZFSBootMenu Root-on-ZFS System Updater ===${cReset}`);
+  } else if (installMode === 'btrfs') {
+    console.log(`${cCyan}${cBold}=== Axonwall Btrfs + Snapper System Updater ===${cReset}`);
   } else if (installMode === 'rolling') {
     console.log(`${cCyan}${cBold}=== Axonwall Rolling Standard Linux Updater ===${cReset}`);
   } else {
     console.log(`${cCyan}${cBold}=== Axonwall Dual-Root A/B Firmware Updater ===${cReset}`);
   }
 
-  if (aptUpgrade) {
-    console.log(`[+] Running Debian APT package upgrade (apt-get update && apt-get upgrade -y)...`);
-    const updateRes = spawnSync('apt-get', ['update', '-y'], {
-      stdio: 'inherit',
-      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
-    });
-    if (updateRes.status === 0) {
-      spawnSync(
+  if (requestedPkgMgr) {
+    const family = detectHostOSFamily();
+    const pkgMgr =
+      requestedPkgMgr === 'auto'
+        ? family === 'arch'
+          ? 'pacman'
+          : family === 'alpine'
+            ? 'apk'
+            : 'apt'
+        : requestedPkgMgr;
+    if (pkgMgr === 'pacman') {
+      console.log(`[+] Running Arch Linux package upgrade (pacman -Syu --noconfirm)...`);
+      const res = spawnSync('pacman', ['-Syu', '--noconfirm'], { stdio: 'inherit' });
+      if (res.status !== 0) process.exit(res.status || 1);
+    } else if (pkgMgr === 'apk') {
+      console.log(`[+] Running Alpine Linux package upgrade (apk upgrade)...`);
+      const res = spawnSync('apk', ['upgrade'], { stdio: 'inherit' });
+      if (res.status !== 0) process.exit(res.status || 1);
+    } else {
+      console.log(`[+] Running Debian APT package upgrade (apt-get update && apt-get dist-upgrade -y)...`);
+      const updateRes = spawnSync('apt-get', ['update', '-y'], {
+        stdio: 'inherit',
+        env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      });
+      if (updateRes.status !== 0) process.exit(updateRes.status || 1);
+      const upgradeRes = spawnSync(
         'apt-get',
-        ['-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', 'upgrade', '-y'],
+        ['-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', 'dist-upgrade', '-y'],
         {
           stdio: 'inherit',
           env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
         }
       );
+      if (upgradeRes.status !== 0) process.exit(upgradeRes.status || 1);
+    }
+    if (!wantsImage && !targetVersion && !targetSlot) {
+      return;
     }
   }
 
   const updaterPaths = ['/usr/local/bin/axonwall-update', '/usr/sbin/axonwall-update'];
+  // R4-B-M4: resolve the version BEFORE any updater invocation and
+  // fail closed when it cannot be resolved — the updater is never
+  // called without --version from this CLI again. The daemon and
+  // the version file are consulted only when no explicit --version
+  // was given, so an explicit version never stalls on a down daemon.
+  let resolvedVersion: string;
+  try {
+    resolvedVersion = targetVersion
+      ? resolveUpdateTargetVersion(targetVersion)
+      : resolveUpdateTargetVersion(
+          undefined,
+          (await readDaemonVersion()) || undefined,
+          resolveInstalledVersionFromFile() || undefined
+        );
+  } catch (err: any) {
+    console.error(`${cRed}[✗] ${err?.message || err}${cReset}`);
+    process.exit(1);
+  }
   for (const up of updaterPaths) {
     if (fs.existsSync(up)) {
       const cliArgs: string[] = [];
       if (installMode === 'zbm') {
         cliArgs.push('--zbm');
+      } else if (installMode === 'btrfs') {
+        cliArgs.push('--btrfs');
       } else if (installMode === 'rolling') {
         cliArgs.push('--rolling');
       } else if (targetSlot) {
         cliArgs.push('--slot', targetSlot);
       }
-      if (targetVersion) {
-        cliArgs.push('--version', targetVersion);
-      }
+      cliArgs.push('--version', resolvedVersion);
       const res = spawnSync(up, cliArgs, { stdio: 'inherit' });
       if (res.status !== 0) {
         process.exit(res.status || 1);
@@ -2438,7 +2995,7 @@ async function cmdUpdate(args: string[]) {
       'POST',
       {
         slot: targetSlot || 'B',
-        version: targetVersion || undefined,
+        version: resolvedVersion,
       },
       300000
     );
@@ -2454,7 +3011,15 @@ async function cmdUpdate(args: string[]) {
   }
 }
 
-function persistMcpSettings(enabled: boolean, reason?: string): void {
+/**
+ * R4-B-M1: persist the MCP master-switch settings through the
+ * canonical path (atomic write + re-read verification in the lib).
+ * Returns the lib result: ok:false when the canonical write failed
+ * or the change did not land on re-read — callers MUST check it and
+ * must not print success. Mirrors are best-effort after the
+ * canonical write; failures are logged loudly by the lib.
+ */
+function persistMcpSettings(enabled: boolean, reason?: string): SaveMcpSettingsResult {
   const settingsObj = {
     enabled,
     ...(enabled
@@ -2465,26 +3030,7 @@ function persistMcpSettings(enabled: boolean, reason?: string): void {
           disabledBy: 'axonwallctl',
         }),
   };
-  const serialized = JSON.stringify(settingsObj, null, 2);
-  const targets = process.env.AXONWALL_MCP_SETTINGS_PATH
-    ? [process.env.AXONWALL_MCP_SETTINGS_PATH]
-    : Array.from(
-        new Set([
-          resolveMcpSettingsPath(),
-          '/var/lib/axonwall/mcp-settings.json',
-          '/var/lib/axonwall/etc-axonwall/mcp-settings.json',
-          '/etc/axonwall/mcp-settings.json',
-        ])
-      );
-  for (const target of targets) {
-    try {
-      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o775 });
-      fs.writeFileSync(target, serialized, { mode: 0o660 });
-      try {
-        fs.chmodSync(target, 0o660);
-      } catch {}
-    } catch {}
-  }
+  return saveMcpSettings(settingsObj);
 }
 
 async function cmdMcp(args: string[]) {
@@ -2521,7 +3067,11 @@ async function cmdMcp(args: string[]) {
     }
     case 'enable': {
       console.log(`[+] Enabling Axonwall MCP Server...`);
-      persistMcpSettings(true);
+      const saved = persistMcpSettings(true);
+      if (!saved.ok) {
+        console.error(`${cRed}[✗] MCP Master Switch was NOT enabled: ${saved.error}${cReset}`);
+        process.exit(1);
+      }
       const status = getMcpServerStatus();
       console.log(
         `${cGreen}[✓] MCP Master Switch is now ${status.enabled ? 'ENABLED' : 'DISABLED'}.${cReset}`
@@ -2530,11 +3080,32 @@ async function cmdMcp(args: string[]) {
     }
     case 'disable': {
       console.log(`[+] Disabling Axonwall MCP Server and revoking active leases...`);
-      persistMcpSettings(false, 'Disabled via axonwallctl');
+      // R4-B-M1: the flush/XDP failures used to be swallowed (the
+      // XDP call had a bare .catch(() => {})), so the operator was
+      // told the disable landed while leases were still enforced.
+      // Surface them; the settings write below is the fail-closed
+      // gate — if it does not land, exit 1 instead of printing
+      // success.
       try {
-        await sendAgentSocketRequest<any>('/v1/mcp/flush', 'POST', {});
+        const flushRes = await sendAgentSocketRequest<any>('/v1/mcp/flush', 'POST', {});
+        if (flushRes?.success === false) {
+          console.warn(`${cYellow}[!] Warning: daemon flush reported failure (${flushRes?.message || flushRes?.error || 'unknown'}); tactical leases may still be active.${cReset}`);
+        }
       } catch (err: any) {
         console.warn(`${cYellow}[!] Warning: Could not flush active kernel MCP leases on daemon (${err?.message || 'offline'}).${cReset}`);
+      }
+      try {
+        const xdpRes = await sendAgentSocketRequest<any>('/v1/ebpf/xdp/block', 'DELETE', { clearAll: true });
+        if (xdpRes?.success === false) {
+          console.warn(`${cYellow}[!] Warning: XDP fast-drop clear-all reported failure (${xdpRes?.message || xdpRes?.error || 'unknown'}); XDP blocks may still be enforced.${cReset}`);
+        }
+      } catch (err: any) {
+        console.warn(`${cYellow}[!] Warning: Could not clear XDP fast-drop blocks on daemon (${err?.message || 'offline'}).${cReset}`);
+      }
+      const saved = persistMcpSettings(false, 'Disabled via axonwallctl');
+      if (!saved.ok) {
+        console.error(`${cRed}[✗] MCP Master Switch was NOT disabled: ${saved.error}${cReset}`);
+        process.exit(1);
       }
       const status = getMcpServerStatus();
       console.log(
@@ -2560,9 +3131,96 @@ async function cmdMcp(args: string[]) {
   }
 }
 
+function parseBoolFlag(val: string | boolean | undefined): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val !== 'string') return false;
+  const norm = val.trim().toLowerCase();
+  return norm !== '' && norm !== 'false' && norm !== '0' && norm !== 'no' && norm !== 'off';
+}
+
+function parseCliArgs(args: string[], valueFlags: string[] = []): { positionals: string[]; flags: Record<string, string | boolean> } {
+  const valueSet = new Set(valueFlags);
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a.startsWith('--')) {
+      const eqIdx = a.indexOf('=');
+      if (eqIdx !== -1) {
+        const key = a.slice(2, eqIdx);
+        const val = a.slice(eqIdx + 1);
+        if (!valueSet.has(key) && /^(true|false|0|1)$/i.test(val.trim())) {
+          flags[key] = parseBoolFlag(val);
+        } else {
+          flags[key] = val;
+        }
+      } else {
+        const key = a.slice(2);
+        if (valueSet.has(key) && i + 1 < args.length) {
+          flags[key] = args[++i]!;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (a.startsWith('-') && a.length === 2 && valueSet.has(a.slice(1)) && i + 1 < args.length) {
+      flags[a.slice(1)] = args[++i]!;
+    } else {
+      positionals.push(a);
+    }
+  }
+  return { positionals, flags };
+}
+
+async function cmdNetFlow(args: string[]) {
+  const { positionals, flags } = parseCliArgs(args, ['range', 'group', 'format', 'fql', 'scope', 'limit', 'minutes']);
+  const sub = (positionals[0] || 'status').toLowerCase();
+  const asJson = Boolean(flags.json);
+
+  switch (sub) {
+    case 'report': {
+      const rangeRaw = String(flags.range || '7d').replace(/d$/i, '');
+      const rangeDays = Math.max(1, Number(rangeRaw) || 7);
+      const groupBy = String(flags.group || 'interface');
+      const format = String(flags.format || (asJson ? 'json' : 'markdown'));
+      const rep = await sendAgentSocketRequest<any>(
+        `/v1/netflow/reports?rangeDays=${rangeDays}&groupBy=${encodeURIComponent(groupBy)}&format=${encodeURIComponent(format)}`,
+        'GET',
+      );
+      if (asJson || format === 'json') {
+        console.log(JSON.stringify(rep, null, 2));
+      } else {
+        console.log(rep?.rendered || JSON.stringify(rep, null, 2));
+      }
+      return;
+    }
+
+    case 'fleet-query':
+    case 'query': {
+      const fql = positionals.slice(1).join(' ') || String(flags.fql || '');
+      const scope = sub === 'fleet-query' ? 'fleet' : String(flags.scope || 'local');
+      const limit = Number(flags.limit) || 50;
+      const res = await sendAgentSocketRequest<any>('/v1/netflow/query', 'POST', {
+        rangeMinutes: Number(flags.minutes) || 60,
+        fql,
+        scope,
+        limit,
+        biflow: Boolean(flags.biflow),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    default: {
+      const st = await sendAgentSocketRequest<any>('/v1/netflow/status', 'GET');
+      console.log(JSON.stringify(st, null, 2));
+    }
+  }
+}
+
 async function cmdEbpf(args: string[]) {
-  const sub = (args[0] || 'overview').toLowerCase();
-  const asJson = args.includes('--json');
+  const { positionals, flags } = parseCliArgs(args);
+  const sub = (positionals[0] || 'overview').toLowerCase();
+  const asJson = Boolean(flags.json);
 
   switch (sub) {
     case 'overview':
@@ -2622,9 +3280,9 @@ async function cmdEbpf(args: string[]) {
     }
 
     case 'xdp-drop': {
-      const ip = args[1];
-      const ttl = args[2] ? Number(args[2]) : 900;
-      const reason = args.slice(3).join(' ') || 'CLI XDP fast-drop via axonwallctl';
+      const ip = positionals[1];
+      const ttl = positionals[2] ? Number(positionals[2]) : 900;
+      const reason = positionals.slice(3).join(' ') || 'CLI XDP fast-drop via axonwallctl';
       if (!ip) {
         console.error(`${cRed}Usage: axonwallctl ebpf xdp-drop <ip> [ttlSeconds] [reason]${cReset}`);
         process.exit(1);
@@ -2640,7 +3298,7 @@ async function cmdEbpf(args: string[]) {
     }
 
     case 'xdp-unblock': {
-      const ip = args[1];
+      const ip = positionals[1];
       if (!ip) {
         console.error(`${cRed}Usage: axonwallctl ebpf xdp-unblock <ip|cidr>${cReset}`);
         process.exit(1);
@@ -2651,7 +3309,7 @@ async function cmdEbpf(args: string[]) {
     }
 
     case 'syn-limit': {
-      const pps = args[1] !== undefined ? Number(args[1]) : NaN;
+      const pps = positionals[1] !== undefined ? Number(positionals[1]) : NaN;
       if (Number.isNaN(pps) || pps < 0) {
         const current = await sendAgentSocketRequest<any>('/v1/ebpf/xdp/syn-limit', 'GET');
         console.log(JSON.stringify(current, null, 2));
@@ -2663,9 +3321,9 @@ async function cmdEbpf(args: string[]) {
     }
 
     case 'render-k3s': {
-      const preset = args[1] || 'network-dataplane';
-      const workloadName = args[2] || 'ebpf-packet-inspector';
-      const kind = args.includes('--daemonset') ? 'DaemonSet' : 'Pod';
+      const preset = positionals[1] || 'network-dataplane';
+      const workloadName = positionals[2] || 'ebpf-packet-inspector';
+      const kind = flags.daemonset ? 'DaemonSet' : 'Pod';
       const res = await sendAgentSocketRequest<{ success: boolean; manifestYaml?: string; error?: string }>(
         '/v1/ebpf/tokens/render-k3s',
         'POST',
@@ -2701,8 +3359,149 @@ async function cmdEbpf(args: string[]) {
   }
 }
 
+async function cmdHarvester(args: string[]) {
+  const { positionals, flags } = parseCliArgs(args, ['limit', 'tier', 'review']);
+  const sub = (positionals[0] || 'status').toLowerCase();
+  const asJson = Boolean(flags.json);
+
+  switch (sub) {
+    case 'status': {
+      const snap = await sendAgentSocketRequest<any>('/v1/security/threat-harvester/status', 'GET');
+      if (asJson) {
+        console.log(JSON.stringify(snap, null, 2));
+        return;
+      }
+      const cfg = snap?.config || {};
+      const stats = snap?.stats || {};
+      console.log(`${cCyan}${cBold}Axonwall Blackbox: Extreme eBPF Threat-LLM Harvester${cReset}`);
+      console.log(
+        `  Opt-In State:       ${cfg.enabled ? `${cGreen}${cBold}ENABLED${cReset}` : `${cYellow}DISABLED${cReset}`} (mode=${cfg.captureMode || 'adaptive'})`,
+      );
+      console.log(
+        `  Ring-0 eBPF Hooks:  ${snap?.bpfAttached ? `${cGreen}ATTACHED${cReset}` : `${cYellow}DETACHED${cReset}`} (${(snap?.activeHooks || []).join(', ') || 'none'})`,
+      );
+      console.log(
+        `  Watched Ifaces:     ${(snap?.attachedInterfaces || []).join(', ') || '(none)'}`,
+      );
+      console.log(
+        `  Capture Counters:   pkts=${stats.packetsSeen ?? 0} | tier0=${stats.tier0Events ?? 0} | tier1=${stats.tier1PayloadEvents ?? 0} | darkPorts=${stats.darkPortHits ?? 0} | memfd=${stats.memfdAlerts ?? 0} | drops=${stats.ringbufDrops ?? 0}`,
+      );
+      console.log(
+        `  Episode Corpus:     total=${stats.totalEpisodes ?? 0} (gold=${stats.goldEpisodes ?? 0}, silver=${stats.silverEpisodes ?? 0}, benign=${stats.benignEpisodes ?? 0}, pinned=${stats.pinnedEpisodes ?? 0}, pending=${stats.pendingReview ?? 0})`,
+      );
+      console.log(
+        `  Redaction & Spool:  redactedSecrets=${stats.redactedSecrets ?? 0} | spool=${Math.round((stats.spoolUsedBytes ?? 0) / (1024 * 1024))} MiB / ${cfg.maxSpoolGb ?? 10} GiB (${stats.zfsBacked ? 'OpenZFS zstd dataset' : 'local spool'})${stats.backpressureTripped ? ` ${cRed}[BACKPRESSURE TRIPPED]${cReset}` : ''}`,
+      );
+      if (snap?.bpfLoadError) {
+        console.log(`  eBPF Load Notice:   ${cYellow}${snap.bpfLoadError}${cReset}`);
+      }
+      return;
+    }
+
+    case 'episodes': {
+      const qs = new URLSearchParams();
+      qs.set('limit', typeof flags.limit === 'string' ? flags.limit : '25');
+      if (typeof flags.tier === 'string') qs.set('tier', flags.tier);
+      if (typeof flags.review === 'string') qs.set('reviewStatus', flags.review);
+
+      const data = await sendAgentSocketRequest<any>(`/v1/security/threat-harvester/episodes?${qs.toString()}`, 'GET');
+      if (asJson) {
+        console.log(JSON.stringify(data, null, 2));
+        return;
+      }
+      const episodes: any[] = data?.episodes || [];
+      console.log(`${cCyan}${cBold}Captured Causal Threat Episodes (${episodes.length} / ${data?.total ?? episodes.length})${cReset}`);
+      if (episodes.length === 0) {
+        console.log('  (no episodes recorded yet; run `axonwallctl harvester simulate honeypot_rce_memfd` to seed one)');
+        return;
+      }
+      for (const ep of episodes) {
+        const tierColor =
+          ep.labelTier === 'gold_malicious'
+            ? cRed
+            : ep.labelTier === 'silver_malicious'
+              ? cYellow
+              : cGreen;
+        console.log(
+          `  ${cBold}${ep.id}${cReset} | ${tierColor}${ep.labelTier}${cReset} (${ep.reviewStatus}${ep.pinned ? ', PINNED' : ''}) | ${ep.srcIp}:${ep.srcPort} -> ${ep.dstIp}:${ep.dstPort} (${ep.protoName}) | score=${Number(ep.verdictScore ?? 0).toFixed(2)} | mitre=${(ep.mitreAttack || []).join(',') || '-'}${ep.memfdExec ? ' [MEMFD]' : ''}`,
+        );
+      }
+      return;
+    }
+
+    case 'simulate': {
+      const scenario = positionals[1] || 'honeypot_rce_memfd';
+      const validScenarios = [
+        'honeypot_rce_memfd',
+        'dns_c2_exfil',
+        'credential_stuffing_redacted',
+        'benign_k3s_egress',
+      ];
+      if (!validScenarios.includes(scenario)) {
+        console.error(`${cRed}Invalid scenario "${scenario}". Choose one of: ${validScenarios.join(', ')}${cReset}`);
+        process.exit(1);
+      }
+      const res = await sendAgentSocketRequest<any>('/v1/security/threat-harvester/simulate', 'POST', { scenario });
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      console.log(`${cGreen}✓ Synthesized threat episode ${res?.episode?.id || ''} (${scenario})${cReset}`);
+      if (res?.episode?.labelTier) {
+        console.log(`  Label Tier: ${res.episode.labelTier} | MITRE: ${(res.episode.mitreAttack || []).join(', ') || 'none'} | Redactions: ${res.episode.redactionCount ?? 0}`);
+      }
+      return;
+    }
+
+    case 'export': {
+      const raw = Boolean(flags.raw);
+      const outPath = positionals[1] || 'axonwall-threat-corpus.tar.zst';
+      try {
+        if (fs.lstatSync(outPath).isSymbolicLink()) {
+          console.error(`${cRed}Refusing to write harvester export to symbolic link: ${outPath}${cReset}`);
+          process.exit(1);
+        }
+      } catch {
+        // File does not exist yet
+      }
+      const bundle = await sendAgentSocketBuffer(
+        `/v1/security/threat-harvester/export?anonymize=${raw ? 'false' : 'true'}`,
+        'GET',
+        60000,
+      );
+      fs.writeFileSync(outPath, bundle, { mode: 0o600 });
+      try {
+        if (fs.lstatSync(outPath).isFile()) {
+          fs.chmodSync(outPath, 0o600);
+        }
+      } catch {}
+      console.log(
+        `${cGreen}✓ Exported ${bundle.byteLength} bytes (${raw ? 'raw un-anonymized' : 'Crypto-PAn + HMAC anonymized'}) to ${outPath}${cReset}`,
+      );
+      return;
+    }
+
+    case 'ship': {
+      const res = await sendAgentSocketRequest<any>('/v1/security/threat-harvester/ship', 'POST', {}, 60000);
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      console.log(`${cGreen}✓ Shipped threat corpus to S3/Vault key: ${res?.objectKey || '(uploaded)'}${cReset}`);
+      return;
+    }
+
+    default:
+      console.log(
+        `Usage: axonwallctl harvester <status|episodes [--limit=N] [--tier=T] [--review=S]|simulate [honeypot_rce_memfd|dns_c2_exfil|credential_stuffing_redacted|benign_k3s_egress]|export [out.tar.zst] [--raw]|ship> [--json]`,
+      );
+      process.exit(1);
+  }
+}
+
 async function cmdNas(args: string[]) {
-  const sub = (args[0] || 'pools').toLowerCase();
+  const { positionals, flags } = parseCliArgs(args);
+  const sub = (positionals[0] || 'pools').toLowerCase();
   switch (sub) {
     case 'pools':
       console.log(JSON.stringify(await sendAgentSocketRequest<any>('/v1/nas/pools', 'GET'), null, 2));
@@ -2714,8 +3513,8 @@ async function cmdNas(args: string[]) {
       console.log(JSON.stringify(await sendAgentSocketRequest<any>('/v1/nas/snapshots', 'GET'), null, 2));
       return;
     case 'snapshot': {
-      const dataset = args[1];
-      const label = args[2] || '';
+      const dataset = positionals[1];
+      const label = positionals[2] || '';
       if (!dataset) {
         console.error(`${cRed}Usage: axonwallctl nas snapshot <dataset> [label]${cReset}`);
         process.exit(1);
@@ -2724,7 +3523,7 @@ async function cmdNas(args: string[]) {
       return;
     }
     case 'rollback': {
-      const snapshot = args[1];
+      const snapshot = positionals[1];
       if (!snapshot) {
         console.error(`${cRed}Usage: axonwallctl nas rollback <dataset@label> [--destroy-newer]${cReset}`);
         process.exit(1);
@@ -2733,7 +3532,7 @@ async function cmdNas(args: string[]) {
         JSON.stringify(
           await sendAgentSocketRequest<any>('/v1/nas/snapshots/rollback', 'POST', {
             snapshot,
-            destroyNewer: args.includes('--destroy-newer'),
+            destroyNewer: Boolean(flags['destroy-newer']),
           }),
           null,
           2,
@@ -2743,7 +3542,7 @@ async function cmdNas(args: string[]) {
     }
     case 'scrub':
     case 'trim': {
-      const pool = args[1];
+      const pool = positionals[1];
       if (!pool) {
         console.error(`${cRed}Usage: axonwallctl nas ${sub} <pool>${cReset}`);
         process.exit(1);
@@ -2752,7 +3551,7 @@ async function cmdNas(args: string[]) {
       return;
     }
     case 'checkpoint': {
-      const pool = args[1];
+      const pool = positionals[1];
       if (!pool) {
         console.error(`${cRed}Usage: axonwallctl nas checkpoint <pool> [--discard]${cReset}`);
         process.exit(1);
@@ -2761,7 +3560,7 @@ async function cmdNas(args: string[]) {
         JSON.stringify(
           await sendAgentSocketRequest<any>('/v1/nas/checkpoint', 'POST', {
             pool,
-            discard: args.includes('--discard'),
+            discard: Boolean(flags.discard),
           }),
           null,
           2,
@@ -2771,8 +3570,8 @@ async function cmdNas(args: string[]) {
     }
     case 'unlock':
     case 'lock': {
-      const dataset = args[1];
-      const keyMaterial = args[2] || '';
+      const dataset = positionals[1];
+      const keyMaterial = positionals[2] || '';
       if (!dataset) {
         console.error(`${cRed}Usage: axonwallctl nas ${sub} <dataset> [passphrase]${cReset}`);
         process.exit(1);
@@ -2791,8 +3590,8 @@ async function cmdNas(args: string[]) {
       return;
     }
     case 'smart': {
-      const device = args[1];
-      const testType = args[2] || 'short';
+      const device = positionals[1];
+      const testType = positionals[2] || 'short';
       if (!device) {
         console.error(`${cRed}Usage: axonwallctl nas smart </dev/sdX|/dev/nvmeXnY> [short|long]${cReset}`);
         process.exit(1);
@@ -2801,12 +3600,12 @@ async function cmdNas(args: string[]) {
       return;
     }
     case 'cloudsync': {
-      const taskName = args[1];
+      const taskName = positionals[1];
       if (!taskName) {
         console.error(`${cRed}Usage: axonwallctl nas cloudsync <taskName>${cReset}`);
         process.exit(1);
       }
-      console.log(JSON.stringify(await sendAgentSocketRequest<any>('/v1/nas/cloudsync', 'POST', { taskName }), null, 2));
+      console.log(JSON.stringify(await sendAgentSocketRequest<any>('/v1/nas/cloudsync', 'POST', { taskName }, 120_000), null, 2));
       return;
     }
     default:
@@ -2817,8 +3616,63 @@ async function cmdNas(args: string[]) {
   }
 }
 
+async function enforceVirtAntiLockout(
+  targetId: number,
+  actionLabel: string,
+  safetyAction: 'stop' | 'pause' | 'reboot' | 'rollback' | 'restore' | 'live_migrate',
+  force: boolean,
+  workloadType: 'vm' | 'lxc' = 'vm',
+): Promise<void> {
+  let workloadName: string | undefined;
+  try {
+    if (workloadType === 'vm') {
+      const vmsRes = await sendAgentSocketRequest<any>('/v1/virt/vms', 'GET');
+      workloadName = Array.isArray(vmsRes?.vms)
+        ? vmsRes.vms.find((v: any) => Number(v.vmid) === targetId)?.name
+        : undefined;
+    } else {
+      const ctsRes = await sendAgentSocketRequest<any>('/v1/virt/containers', 'GET');
+      workloadName = Array.isArray(ctsRes?.containers)
+        ? ctsRes.containers.find((c: any) => Number(c.ctid) === targetId)?.hostname ||
+          ctsRes.containers.find((c: any) => Number(c.ctid) === targetId)?.name
+        : undefined;
+    }
+  } catch {
+    // Name unresolvable: validateVirtWorkloadSafety fails closed on unresolvable names.
+  }
+  let hostedEdgeEnabled: boolean | undefined;
+  try {
+    for (const candidate of [STATE_JSON_PATH, path.join(ETC_DIR, 'state.json')]) {
+      if (fs.existsSync(candidate)) {
+        const parsed = DesiredStateSchema.safeParse(JSON.parse(fs.readFileSync(candidate, 'utf8')));
+        if (parsed.success) {
+          hostedEdgeEnabled = parsed.data.hostedEdge?.enabled;
+          break;
+        }
+      }
+    }
+  } catch {
+    // Best effort: name-pattern guard still applies.
+  }
+  const safetyCheck = validateVirtWorkloadSafety(
+    workloadName,
+    safetyAction,
+    hostedEdgeEnabled,
+    workloadType === 'vm' ? targetId : undefined,
+  );
+  if (!safetyCheck.valid && !force) {
+    console.error(`${cRed}[✗] ${safetyCheck.reason || 'Virtualization action blocked by anti-lockout guard'}${cReset}`);
+    console.error(`${cYellow}Re-run with --force if you really mean to ${actionLabel} ${workloadType.toUpperCase()} #${targetId}.${cReset}`);
+    process.exit(1);
+  }
+  if (!safetyCheck.valid && force) {
+    console.error(`${cYellow}[!] Overriding anti-lockout guard with --force: ${safetyCheck.reason || ''}${cReset}`);
+  }
+}
+
 async function cmdVirt(args: string[]) {
-  const sub = (args[0] || 'list').toLowerCase();
+  const { positionals, flags } = parseCliArgs(args);
+  const sub = (positionals[0] || 'list').toLowerCase();
   switch (sub) {
     case 'list': {
       const [vms, cts] = await Promise.all([
@@ -2833,17 +3687,30 @@ async function cmdVirt(args: string[]) {
     case 'reset':
     case 'pause':
     case 'resume': {
-      const vmid = Number(args[1]);
+      const vmid = Number(positionals[1]);
       if (!vmid) {
         console.error(`${cRed}Usage: axonwallctl virt ${sub} <vmid> [--force]${cReset}`);
         process.exit(1);
+      }
+      const guardedVirtMap: Record<string, 'stop' | 'pause' | 'reboot' | 'rollback' | 'restore' | 'live_migrate'> = {
+        stop: 'stop',
+        pause: 'pause',
+        reset: 'reboot',
+        rollback: 'rollback',
+        restore: 'restore',
+        migrate: 'live_migrate',
+      };
+      const safetyAction = guardedVirtMap[sub];
+      const force = parseBoolFlag(flags.force);
+      if (safetyAction) {
+        await enforceVirtAntiLockout(vmid, sub, safetyAction, force, 'vm');
       }
       console.log(
         JSON.stringify(
           await sendAgentSocketRequest<any>('/v1/virt/vms', 'POST', {
             action: sub,
             vmid,
-            force: args.includes('--force'),
+            force,
           }),
           null,
           2,
@@ -2852,9 +3719,9 @@ async function cmdVirt(args: string[]) {
       return;
     }
     case 'clone': {
-      const sourceVmid = Number(args[1]);
-      const newVmid = Number(args[2]);
-      const newName = args[3] && !args[3].startsWith('-') ? args[3] : '';
+      const sourceVmid = Number(positionals[1]);
+      const newVmid = Number(positionals[2]);
+      const newName = positionals[3] || '';
       if (!sourceVmid || !newVmid) {
         console.error(`${cRed}Usage: axonwallctl virt clone <sourceVmid> <newVmid> [newName] [--full]${cReset}`);
         process.exit(1);
@@ -2865,8 +3732,8 @@ async function cmdVirt(args: string[]) {
             sourceVmid,
             newVmid,
             newName,
-            linked: !args.includes('--full'),
-          }),
+            linked: !Boolean(flags.full),
+          }, 120_000),
           null,
           2,
         ),
@@ -2875,12 +3742,21 @@ async function cmdVirt(args: string[]) {
     }
     case 'snapshot':
     case 'rollback': {
-      const targetType = args[1] === 'lxc' ? 'lxc' : 'vm';
-      const targetId = Number(args[2]);
-      const label = args[3] || '';
-      if (!targetId || (sub === 'rollback' && !label)) {
-        console.error(`${cRed}Usage: axonwallctl virt ${sub} <vm|lxc> <id> <label>${cReset}`);
+      const rawType = (positionals[1] || '').toLowerCase();
+      if (rawType !== 'vm' && rawType !== 'lxc') {
+        console.error(`${cRed}Usage: axonwallctl virt ${sub} <vm|lxc> <id> <label> [--force]${cReset}`);
         process.exit(1);
+      }
+      const targetType = rawType;
+      const targetId = Number(positionals[2]);
+      const label = positionals[3] || '';
+      if (!targetId || (sub === 'rollback' && !label)) {
+        console.error(`${cRed}Usage: axonwallctl virt ${sub} <vm|lxc> <id> <label> [--force]${cReset}`);
+        process.exit(1);
+      }
+      const force = parseBoolFlag(flags.force);
+      if (sub === 'rollback') {
+        await enforceVirtAntiLockout(targetId, 'rollback', 'rollback', force, targetType);
       }
       console.log(
         JSON.stringify(
@@ -2889,6 +3765,7 @@ async function cmdVirt(args: string[]) {
             targetType,
             targetId,
             label,
+            force,
           }),
           null,
           2,
@@ -2897,19 +3774,21 @@ async function cmdVirt(args: string[]) {
       return;
     }
     case 'migrate': {
-      const vmid = Number(args[1]);
-      const targetPeerIp = args[2] || '';
+      const vmid = Number(positionals[1]);
+      const targetPeerIp = positionals[2] || '';
       if (!vmid || !targetPeerIp) {
-        console.error(`${cRed}Usage: axonwallctl virt migrate <vmid> <targetPeerIp>${cReset}`);
+        console.error(`${cRed}Usage: axonwallctl virt migrate <vmid> <targetPeerIp> [--force]${cReset}`);
         process.exit(1);
       }
+      const force = parseBoolFlag(flags.force);
+      await enforceVirtAntiLockout(vmid, 'migrate', 'live_migrate', force, 'vm');
       console.log(
-        JSON.stringify(await sendAgentSocketRequest<any>('/v1/virt/migrate', 'POST', { vmid, targetPeerIp }), null, 2),
+        JSON.stringify(await sendAgentSocketRequest<any>('/v1/virt/migrate', 'POST', { vmid, targetPeerIp, force }, 120_000), null, 2),
       );
       return;
     }
     case 'qga': {
-      const vmid = Number(args[1]);
+      const vmid = Number(positionals[1]);
       if (!vmid) {
         console.error(`${cRed}Usage: axonwallctl virt qga <vmid>${cReset}`);
         process.exit(1);
@@ -2918,7 +3797,7 @@ async function cmdVirt(args: string[]) {
       return;
     }
     case 'libvirt-xml': {
-      const vmid = Number(args[1] || '0');
+      const vmid = Number(positionals[1] || '0');
       const url = vmid > 0 ? `/v1/virt/libvirt-xml?vmid=${vmid}` : '/v1/virt/libvirt-xml';
       const res = await sendAgentSocketRequest<any>(url, 'GET');
       if (typeof res?.libvirtXml === 'string') {
@@ -2932,13 +3811,16 @@ async function cmdVirt(args: string[]) {
       console.log(JSON.stringify(await sendAgentSocketRequest<any>('/v1/virt/backups', 'GET'), null, 2));
       return;
     case 'restore': {
-      const archiveName = args[1] || '';
-      const targetType = args[2] === 'lxc' ? 'lxc' : 'vm';
-      const targetId = Number(args[3]);
-      if (!archiveName || !targetId) {
-        console.error(`${cRed}Usage: axonwallctl virt restore <archive.vma.zst> <vm|lxc> <id>${cReset}`);
+      const archiveName = positionals[1] || '';
+      const rawType = (positionals[2] || '').toLowerCase();
+      const targetId = Number(positionals[3]);
+      if (!archiveName || (rawType !== 'vm' && rawType !== 'lxc') || !targetId) {
+        console.error(`${cRed}Usage: axonwallctl virt restore <archive.vma.zst> <vm|lxc> <id> [--force]${cReset}`);
         process.exit(1);
       }
+      const targetType = rawType;
+      const force = parseBoolFlag(flags.force);
+      await enforceVirtAntiLockout(targetId, 'restore', 'restore', force, targetType);
       console.log(
         JSON.stringify(
           await sendAgentSocketRequest<any>('/v1/virt/backups', 'POST', {
@@ -2946,7 +3828,8 @@ async function cmdVirt(args: string[]) {
             archiveName,
             targetType,
             targetId,
-          }),
+            force,
+          }, 120_000),
           null,
           2,
         ),
@@ -2973,7 +3856,7 @@ async function cmdK3s(args: string[]) {
     case 'etcd-save': {
       const name = args[1] || '';
       console.log(
-        JSON.stringify(await sendAgentSocketRequest<any>('/v1/k3s/etcd-snapshots', 'POST', { action: 'save', name }), null, 2),
+        JSON.stringify(await sendAgentSocketRequest<any>('/v1/k3s/etcd-snapshots', 'POST', { action: 'save', name }, 120_000), null, 2),
       );
       return;
     }
@@ -2984,7 +3867,7 @@ async function cmdK3s(args: string[]) {
         process.exit(1);
       }
       console.log(
-        JSON.stringify(await sendAgentSocketRequest<any>('/v1/k3s/etcd-snapshots', 'POST', { action: 'restore', name }), null, 2),
+        JSON.stringify(await sendAgentSocketRequest<any>('/v1/k3s/etcd-snapshots', 'POST', { action: 'restore', name }, 120_000), null, 2),
       );
       return;
     }
@@ -2995,17 +3878,17 @@ async function cmdK3s(args: string[]) {
 }
 
 async function cmdImport(args: string[]) {
-  const filePath = args.find((a) => !a.startsWith('-'));
+  const { positionals, flags } = parseCliArgs(args, ['vendor']);
+  const filePath = positionals[0];
   if (!filePath || !fs.existsSync(filePath)) {
     console.error(
       `${cRed}Usage: axonwallctl import <config-file> [--vendor <proxmox|truenas|opnsense|pfsense|vyos|mikrotik|cisco|iptables|firewalld>] [--stage] [--apply]${cReset}`,
     );
     process.exit(1);
   }
-  const vendorIdx = args.indexOf('--vendor');
-  const forcedVendor = vendorIdx >= 0 && args[vendorIdx + 1] ? (args[vendorIdx + 1] as FirewallVendor) : undefined;
-  const doStage = args.includes('--stage') || args.includes('--apply');
-  const doApply = args.includes('--apply');
+  const forcedVendor = typeof flags.vendor === 'string' ? (flags.vendor as FirewallVendor) : undefined;
+  const doApply = Boolean(flags.apply);
+  const doStage = Boolean(flags.stage) || doApply;
 
   const rawContent = fs.readFileSync(filePath, 'utf8');
   const report = importFirewallConfig(rawContent, forcedVendor);
@@ -3029,6 +3912,13 @@ async function cmdImport(args: string[]) {
 
   if (doStage) {
     let releaseLock: (() => void) | null = null;
+    // B-M4: the stage used to swallow every write error (`catch {}`)
+    // and print the staged-success line unconditionally, after which
+    // --apply compiled the PREVIOUS on-disk state as if it were the
+    // import. Track whether anything actually landed; a stage that
+    // lands nowhere fails (exit 1) and never applies.
+    let stagedOk = false;
+    const stageFailures: string[] = [];
     try {
       releaseLock = acquireMcpLockFile(desiredStateLockPath());
       const active = cmdValidate(true);
@@ -3042,15 +3932,31 @@ async function cmdImport(args: string[]) {
             fs.writeFileSync(path.join(dir, fn), content, { mode: 0o660 });
           }
           fs.writeFileSync(path.join(dir, 'state.json'), serializedJson, { mode: 0o660 });
-        } catch {}
+          stagedOk = true;
+        } catch {
+          stageFailures.push(dir);
+        }
       }
       try {
         fs.writeFileSync(STATE_JSON_PATH, serializedJson, { mode: 0o660 });
-      } catch {}
+        stagedOk = true;
+      } catch {
+        stageFailures.push(STATE_JSON_PATH);
+      }
       fixSharedConfigOwnership();
-      console.log(`${cGreen}[✓] Staged imported ${report.vendor} configuration into /etc/axonwall/*.yaml.${cReset}`);
+      if (!stagedOk) {
+        console.error(`${cRed}[✗] Failed to stage imported ${report.vendor} configuration to disk (${stageFailures.join(', ')}); nothing was staged and --apply will not run.${cReset}`);
+      } else {
+        if (stageFailures.length > 0) {
+          console.log(`${cYellow}[!] Staged imported configuration, but ${stageFailures.length} target(s) failed to write (${stageFailures.join(', ')}); the staged copy may be incomplete.${cReset}`);
+        }
+        console.log(`${cGreen}[✓] Staged imported ${report.vendor} configuration into /etc/axonwall/*.yaml.${cReset}`);
+      }
     } finally {
       releaseLock?.();
+    }
+    if (!stagedOk) {
+      process.exit(1);
     }
     if (doApply) {
       await cmdApply(true);
@@ -3061,12 +3967,12 @@ async function cmdImport(args: string[]) {
 }
 
 async function cmdKubeconfig(args: string[]) {
+  const devScriptPath = resolveExplicitNonRootDevPath('scripts/update-kubeconfig.sh');
   const scriptCandidates = [
     '/usr/local/bin/axonwall-kubeconfig',
     '/opt/axonwall/scripts/update-kubeconfig.sh',
-    path.join(process.cwd(), 'scripts/update-kubeconfig.sh'),
-    '/home/djehauti/git/axonwall/scripts/update-kubeconfig.sh',
-  ];
+    devScriptPath || '',
+  ].filter(Boolean);
   const scriptPath = scriptCandidates.find((p) => fs.existsSync(p));
   if (scriptPath) {
     const res = spawnSync(scriptPath, args, { stdio: 'inherit' });
@@ -3137,7 +4043,11 @@ _axonwallctl_completions() {
       return 0
       ;;
     plugin|plugins)
-      COMPREPLY=( $(compgen -W "list enable disable install remove re-sync" -- "\${cur}") )
+      COMPREPLY=( $(compgen -W "list enable disable install remove re-sync pack" -- "\${cur}") )
+      return 0
+      ;;
+    pack|packs)
+      COMPREPLY=( $(compgen -W "list install" -- "\${cur}") )
       return 0
       ;;
     enable|disable|install|remove|re-sync)
@@ -3157,6 +4067,241 @@ complete -F _axonwallctl_completions axonwallctl ctl`);
   }
 }
 
+function parseKernelConfigLines(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rawLine of raw.split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('# CONFIG_') && line.endsWith(' is not set')) {
+      const sym = line.slice(2, line.length - ' is not set'.length).trim();
+      out[sym] = 'n';
+    } else if (line.startsWith('CONFIG_')) {
+      const eq = line.indexOf('=');
+      if (eq > 0) {
+        out[line.slice(0, eq)] = line.slice(eq + 1).replace(/^"|"$/g, '');
+      }
+    }
+  }
+  return out;
+}
+
+function collectLocalKernelStudioFallback(): {
+  hardware: DetectedHardwareProfile;
+  runningConfig: Record<string, string>;
+  configSource: string;
+  posture?: LiveAuditPosture;
+} {
+  const release = os.release();
+  const rawArch = os.arch() === 'x64' ? 'amd64' : os.arch();
+  const cpuRaw = fs.existsSync('/proc/cpuinfo') ? fs.readFileSync('/proc/cpuinfo', 'utf-8') : '';
+  let cpuVendor = 'Unknown';
+  let cpuModel = os.cpus()[0]?.model || 'Unknown CPU';
+  let cpuFlags: string[] = [];
+  for (const line of cpuRaw.split('\n')) {
+    const idx = line.indexOf(':');
+    if (idx < 0) continue;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim();
+    if (k === 'vendor_id' && cpuVendor === 'Unknown') cpuVendor = v;
+    if ((k === 'model name' || k === 'Model') && v) cpuModel = v;
+    if ((k === 'flags' || k === 'Features') && cpuFlags.length === 0) cpuFlags = v.split(/\s+/).filter(Boolean);
+  }
+  const flagSet = new Set(cpuFlags);
+  const suggestedMarch: DetectedHardwareProfile['suggestedMarch'] =
+    rawArch === 'arm64'
+      ? 'armv8-a'
+      : flagSet.has('avx512f') && flagSet.has('avx512bw')
+        ? 'x86-64-v4'
+        : flagSet.has('avx2') && flagSet.has('bmi1') && flagSet.has('bmi2')
+          ? 'x86-64-v3'
+          : flagSet.has('sse4_2')
+            ? 'x86-64-v2'
+            : 'x86-64';
+
+  const loadedModules: DetectedHardwareProfile['loadedModules'] = [];
+  if (fs.existsSync('/proc/modules')) {
+    for (const line of fs.readFileSync('/proc/modules', 'utf-8').split('\n')) {
+      const fields = line.trim().split(/\s+/);
+      if (fields.length < 3 || !fields[0]) continue;
+      loadedModules.push({
+        name: fields[0],
+        sizeBytes: Number(fields[1]) || 0,
+        refCount: Number(fields[2]) || 0,
+        usedBy: fields[3] && fields[3] !== '-' ? fields[3].split(',').filter(Boolean) : [],
+      });
+    }
+  }
+
+  const pciDevices: DetectedHardwareProfile['pciDevices'] = [];
+  if (fs.existsSync('/sys/bus/pci/devices')) {
+    for (const bdf of fs.readdirSync('/sys/bus/pci/devices').sort()) {
+      const devDir = path.join('/sys/bus/pci/devices', bdf);
+      const readTrim = (f: string) => {
+        try {
+          return fs.readFileSync(path.join(devDir, f), 'utf-8').trim().replace(/^0x/, '');
+        } catch {
+          return '';
+        }
+      };
+      let driver = 'none';
+      try {
+        driver = path.basename(fs.readlinkSync(path.join(devDir, 'driver')));
+      } catch {}
+      pciDevices.push({
+        bdf,
+        vendorId: readTrim('vendor'),
+        deviceId: readTrim('device'),
+        deviceClass: readTrim('class'),
+        deviceName: `PCI [${readTrim('vendor')}:${readTrim('device')}]`,
+        driver,
+      });
+    }
+  }
+
+  let runningConfig: Record<string, string> = {};
+  let configSource = '';
+  const bootCfg = `/boot/config-${release}`;
+  if (fs.existsSync(bootCfg)) {
+    try {
+      runningConfig = parseKernelConfigLines(fs.readFileSync(bootCfg, 'utf-8'));
+      configSource = bootCfg;
+    } catch {}
+  } else if (fs.existsSync('/proc/config.gz')) {
+    try {
+      const gunzipped = zlib.gunzipSync(fs.readFileSync('/proc/config.gz')).toString('utf-8');
+      runningConfig = parseKernelConfigLines(gunzipped);
+      configSource = '/proc/config.gz';
+    } catch {}
+  }
+
+  const iommuGroups = fs.existsSync('/sys/kernel/iommu_groups') ? fs.readdirSync('/sys/kernel/iommu_groups').length : 0;
+  const tpmDevices = fs.existsSync('/sys/class/tpm') ? fs.readdirSync('/sys/class/tpm') : [];
+
+  return {
+    hardware: {
+      hostname: os.hostname(),
+      kernelRelease: release,
+      arch: rawArch,
+      cpuVendor,
+      cpuModel,
+      cpuCores: os.cpus().length,
+      cpuFlags,
+      suggestedMarch,
+      efiBooted: fs.existsSync('/sys/firmware/efi'),
+      secureBootEnabled: false,
+      iommuActive: iommuGroups > 0,
+      iommuGroupsCount: iommuGroups,
+      tpmDevices,
+      watchdogDrivers: [],
+      pciDevices,
+      storageControllers: [],
+      networkInterfaces: [],
+      loadedModules,
+      hostAvailableModules: 0,
+    },
+    runningConfig,
+    configSource,
+  };
+}
+
+async function fetchKernelStudioForCli() {
+  try {
+    return await sendAgentSocketRequest<{
+      hardware: DetectedHardwareProfile;
+      runningConfig: Record<string, string>;
+      configSource: string;
+      posture?: {
+        lockdownMode?: string;
+        activeLsms?: string[];
+        unprivilegedBpfDisabled?: string;
+        bpfJitHarden?: string;
+        userNsCloneAllowed?: boolean;
+      };
+    }>('/v1/system/kernel/studio', 'GET');
+  } catch {
+    return collectLocalKernelStudioFallback();
+  }
+}
+
+async function cmdKernel(subArgs: string[]) {
+  const { positionals, flags } = parseCliArgs(subArgs, ['mode', 'capabilities', 'lockdown', 'march', 'out']);
+  const sub = (positionals[0] || 'detect').toLowerCase();
+  const asJson = Boolean(flags.json);
+
+  const studio = await fetchKernelStudioForCli();
+  const resolved = resolveHardwareKconfigSymbols(studio.hardware);
+
+  if (sub === 'detect') {
+    if (asJson) {
+      console.log(JSON.stringify({ hardware: studio.hardware, resolvedSymbols: resolved }, null, 2));
+      return;
+    }
+    console.log(`${cCyan}${cBold}Axonwall Hardware & Kernel Module Detection${cReset}`);
+    console.log(`  Hostname       : ${studio.hardware.hostname}`);
+    console.log(`  Running Kernel : ${studio.hardware.kernelRelease} (${studio.hardware.arch})`);
+    console.log(`  CPU            : ${studio.hardware.cpuModel} (${studio.hardware.cpuCores} cores, suggested --march ${studio.hardware.suggestedMarch})`);
+    console.log(`  Firmware/TPM   : EFI=${studio.hardware.efiBooted ? 'yes' : 'no'} SecureBoot=${studio.hardware.secureBootEnabled ? 'yes' : 'no'} IOMMU=${studio.hardware.iommuActive ? `yes (${studio.hardware.iommuGroupsCount} groups)` : 'no'} TPM=${studio.hardware.tpmDevices.join(',') || 'none'}`);
+    console.log(`  Loaded Modules : ${studio.hardware.loadedModules.length} active (host /lib/modules count: ${studio.hardware.hostAvailableModules || 'unknown'})`);
+    console.log(`  Mapped Drivers : ${resolved.retainedDrivers.length} driver bundles -> ${Object.keys(resolved.symbols).length} CONFIG_* symbols`);
+    for (const d of resolved.retainedDrivers.slice(0, 20)) {
+      console.log(`    - [${d.category}] ${d.driver}: ${d.symbols.join(', ')}`);
+    }
+    return;
+  }
+
+  if (sub === 'audit') {
+    const report = auditKernelPostureAndConfig(studio.runningConfig || {}, studio.posture, studio.configSource);
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    const color = report.score >= 85 ? cGreen : report.score >= 60 ? cYellow : cRed;
+    console.log(`${cCyan}${cBold}Axonwall Running Kernel Hardening Audit${cReset}`);
+    console.log(`  Score  : ${color}${report.score}/100${cReset} (${report.passedCount} PASS, ${report.warnCount} WARN, ${report.failCount} FAIL)`);
+    console.log(`  Source : ${report.configSource || 'unavailable (/proc/config.gz and /boot/config-* unreadable)'}`);
+    for (const chk of report.checks) {
+      const badge = chk.status === 'PASS' ? `${cGreen}[PASS]${cReset}` : chk.status === 'WARN' ? `${cYellow}[WARN]${cReset}` : `${cRed}[FAIL]${cReset}`;
+      console.log(`  ${badge} ${chk.label} (${chk.symbol}): actual=${chk.actual} | expected=${chk.expected}`);
+    }
+    return;
+  }
+
+  if (sub === 'config') {
+    const getArg = (flag: string): string | undefined => {
+      const val = flags[flag.replace(/^--/, '')];
+      return typeof val === 'string' ? val : undefined;
+    };
+    const mode = (getArg('--mode') || 'stripped') as 'universal' | 'stripped';
+    const capsRaw = getArg('--capabilities');
+    const capabilities = (capsRaw ? capsRaw.split(',').map((s) => s.trim()).filter(Boolean) : ['k3s', 'zfs', 'nftables', 'ebpf', 'kvm', 'ipsec']) as KernelCapabilityPack[];
+    const lockdownTier = (getArg('--lockdown') || 'integrity') as 'integrity' | 'confidentiality';
+    const marchTarget = (getArg('--march') || studio.hardware.suggestedMarch) as DetectedHardwareProfile['suggestedMarch'];
+    const outFile = getArg('--out');
+
+    const spec = CustomKernelBuildSpecSchema.parse({
+      mode,
+      capabilities,
+      lockdownTier,
+      marchTarget,
+    });
+    const compiled = compileCustomKernelArtifacts(spec, studio.hardware);
+    if (outFile) {
+      fs.writeFileSync(outFile, compiled.kconfigFragment, 'utf-8');
+      console.log(`${cGreen}Wrote custom kernel Kconfig fragment to ${outFile}${cReset}`);
+      console.log(`Reproducible build command:\n  ${compiled.cliCommand}`);
+      return;
+    }
+    if (asJson) {
+      console.log(JSON.stringify(compiled, null, 2));
+      return;
+    }
+    console.log(compiled.kconfigFragment);
+    return;
+  }
+
+  console.error(`${cRed}Unknown kernel subcommand '${sub}'. Expected: detect | audit | config${cReset}`);
+  process.exit(1);
+}
+
 function showHelp() {
   console.log(`${cCyan}${cBold}axonwallctl — Axonwall Declarative YAML CLI (/etc/axonwall/*.yaml)${cReset}
 
@@ -3173,9 +4318,12 @@ ${cBold}COMMANDS:${cReset}
   reload              Alias for 'apply' — reload all services and Web GUI state from /etc/axonwall/*.yaml
   zbm <cmd> [args]    Manage ZFSBootMenu Boot Environments & Snapshots (list, snapshot, clone, activate, delete, delete-snapshot)
   update [options]    Update Axonwall packages in-place (ZBM / Rolling) or flash standby slot (A/B mode)
-                      Options: [--apt] [--version <ver>] [--slot <A|B>]
-  plugin <cmd> [id]   Manage core roles & extension plugins (list, enable, disable, install, remove, re-sync)
-  ebpf <cmd> [args]   Inspect Ring-0 XDP dataplane, LPM CIDR blocks, SYN-flood PPS & Linux 6.9+ BPF_TOKEN delegation
+                      Options: [--pkg-upgrade|--apt|--pacman|--apk] [--version <ver>] [--slot <A|B>]
+                      (--version defaults to the installed version; the updater is always invoked with an explicit --version)
+  kernel <cmd> [args] Detect hardware/modules, audit running kernel KSPP posture, or export stripped .config (detect, audit, config)
+  plugin <cmd> [id]   Manage core roles, plugins & packs (list, enable, disable, install, remove, re-sync, pack)
+  ebpf <cmd> [args]      Inspect Ring-0 XDP dataplane, LPM CIDR blocks, SYN-flood PPS & Linux 6.9+ BPF_TOKEN delegation
+  harvester <cmd> [args] Manage Blackbox eBPF Threat-LLM Harvester (status, episodes, simulate, export, ship)
   nas <cmd> [args]    Manage OpenZFS pools, Special VDEVs, snapshots, rollback, scrub, TRIM, checkpoints, AES-256-GCM keys & SMART
   virt <cmd> [args]   Manage KVM VMs, LXC containers, ZFS clones, snapshots, QGA IPs, live migration & Libvirt XML export
   k3s <cmd> [args]    Inspect K3s HA cluster status & manage embedded etcd disaster-recovery snapshots
@@ -3231,6 +4379,9 @@ async function main() {
     case 'upgrade':
       await cmdUpdate(args.slice(1));
       break;
+    case 'kernel':
+      await cmdKernel(args.slice(1));
+      break;
     case 'plugin':
     case 'plugins':
       await cmdPlugin(args.slice(1));
@@ -3238,6 +4389,14 @@ async function main() {
     case 'ebpf':
     case 'bpf':
       await cmdEbpf(args.slice(1));
+      break;
+    case 'harvester':
+    case 'threat-harvester':
+    case 'blackbox':
+      await cmdHarvester(args.slice(1));
+      break;
+    case 'netflow':
+      await cmdNetFlow(args.slice(1));
       break;
     case 'nas':
     case 'zfs':

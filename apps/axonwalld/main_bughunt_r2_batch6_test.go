@@ -13,6 +13,8 @@ import (
 
 	"github.com/axonwall/axonwall/apps/axonwalld/engine"
 	pb "github.com/axonwall/axonwall/apps/axonwalld/gen/agent/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Round-2 batch 6 (daemon mediums) regression tests.
@@ -138,9 +140,13 @@ func TestR2Batch6ConfirmFailsFastDuringApply(t *testing.T) {
 // then stopped the second's timer and overwrote the pending state, so
 // the second bundle could neither be confirmed nor auto-rolled-back.
 // With applyMu, the second apply does no work at all until the first
-// returns, and the pending state afterwards is the second job's.
+// returns. B-M1 (round 3): after the first returns, the second is now
+// REJECTED with FailedPrecondition instead of superseding the pending
+// job — the pending state afterwards stays the first job's, and only
+// the first job confirms.
 func TestR2Batch6ConcurrentAppliesSerialise(t *testing.T) {
 	dir := t.TempDir()
+	allowTestBundlePrefix(t, dir)
 	started := filepath.Join(dir, "systemctl-started")
 	release := filepath.Join(dir, "systemctl-release")
 	batch4FakePath(t, r2BlockingSystemctl(t, started, release))
@@ -195,47 +201,58 @@ func TestR2Batch6ConcurrentAppliesSerialise(t *testing.T) {
 	if err := os.WriteFile(release, []byte("go"), 0644); err != nil {
 		t.Fatalf("failed to release the fake systemctl: %v", err)
 	}
-	for name, ch := range map[string]struct {
-		done <-chan *pb.ApplyBundleResponse
-		err  <-chan error
-	}{
-		"A": {doneA, errA},
-		"B": {doneB, errB},
-	} {
-		done, errCh := ch.done, ch.err
-		select {
-		case err := <-errCh:
-			t.Fatalf("ApplyBundle %s failed: %v", name, err)
-		case resp := <-done:
-			if !resp.Success {
-				t.Fatalf("ApplyBundle %s reported failure: %s", name, resp.Message)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("ApplyBundle %s did not return after release", name)
+	// B-M1 (round 3): the second apply no longer silently supersedes
+	// the first. A returns successfully and stays pending; B waits
+	// on applyMu while A is in flight, then is rejected with
+	// FailedPrecondition once A has armed its pending-confirm
+	// window — the old expectation (pending becomes B's job) was the
+	// bug: B's apply overwrote A's pending job and A's confirm was
+	// refused with a job mismatch.
+	select {
+	case err := <-errA:
+		t.Fatalf("ApplyBundle A failed: %v", err)
+	case resp := <-doneA:
+		if !resp.Success {
+			t.Fatalf("ApplyBundle A reported failure: %s", resp.Message)
 		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("ApplyBundle A did not return after release")
+	}
+	select {
+	case err := <-errB:
+		st, ok := status.FromError(err)
+		if !ok || st.Code() != codes.FailedPrecondition {
+			t.Fatalf("ApplyBundle B error = %v, want FailedPrecondition", err)
+		}
+		if !strings.Contains(st.Message(), "r2-m1-job-a") {
+			t.Fatalf("ApplyBundle B error %q does not name the pending job A", st.Message())
+		}
+	case resp := <-doneB:
+		t.Fatalf("ApplyBundle B unexpectedly succeeded (%+v) while job A was pending confirmation", resp)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("ApplyBundle B did not return after release")
 	}
 
-	// Both applies ran sequentially, so the pending state is B's job
-	// and only B's job confirms.
+	// The pending state is still A's job, and only A's job confirms.
 	s.mu.Lock()
 	pendingJob := s.pendingJobID
 	s.mu.Unlock()
-	if pendingJob != "r2-m1-job-b" {
-		t.Fatalf("pending job is %q, want %q (the second, sequential apply)", pendingJob, "r2-m1-job-b")
+	if pendingJob != "r2-m1-job-a" {
+		t.Fatalf("pending job is %q, want %q (the first apply, still pending)", pendingJob, "r2-m1-job-a")
 	}
-	resp, err := s.Confirm(context.Background(), &pb.ConfirmRequest{JobId: "r2-m1-job-a"})
+	resp, err := s.Confirm(context.Background(), &pb.ConfirmRequest{JobId: "r2-m1-job-b"})
 	if err != nil {
 		t.Fatalf("Confirm failed: %v", err)
 	}
 	if resp.Success {
-		t.Fatal("stale job A confirmed after job B superseded it; expected a mismatch failure")
+		t.Fatal("stale job B confirmed while job A was pending; expected a mismatch failure")
 	}
-	resp, err = s.Confirm(context.Background(), &pb.ConfirmRequest{JobId: "r2-m1-job-b"})
+	resp, err = s.Confirm(context.Background(), &pb.ConfirmRequest{JobId: "r2-m1-job-a"})
 	if err != nil {
 		t.Fatalf("Confirm failed: %v", err)
 	}
 	if !resp.Success {
-		t.Fatalf("Confirm for the pending job B failed: %s", resp.Message)
+		t.Fatalf("Confirm for the pending job A failed: %s", resp.Message)
 	}
 }
 
@@ -507,25 +524,25 @@ func TestR2Batch6StartupDoesNotAdoptLiveRulesetWhenPending(t *testing.T) {
 	s.mu.Lock()
 	lastGood := s.lastGoodScript
 	s.mu.Unlock()
-	// The file-based fallbacks (/etc/nftables.conf) may still supply a
-	// rollback target — that is pre-existing behaviour. What must NOT
-	// happen is adopting the LIVE kernel ruleset (the fake nft's
-	// `list ruleset` output) as last-known-good.
+	// Distro /etc/nftables.conf containing `flush ruleset` or omitting
+	// `table inet axonwall` must not be adopted as last-known-good, and
+	// live kernel ruleset capture (`nft list table inet axonwall` / `nft list ruleset`)
+	// must NOT run while a confirm is pending.
 	if lastGood == "table inet axonwall { chain input { type filter hook input priority 0; } }" {
 		t.Fatal("startup adopted the live ruleset as last-known-good while a confirm was pending")
 	}
-	if etcData, err := os.ReadFile("/etc/nftables.conf"); err == nil && len(etcData) > 0 {
+	if etcData, err := os.ReadFile("/etc/nftables.conf"); err == nil && isSafeLkgNftScript("/etc/nftables.conf", etcData) {
 		if lastGood != string(etcData) {
-			t.Fatalf("startup loaded last-known-good from somewhere other than the file fallback while a confirm was pending")
+			t.Fatalf("startup did not load safe /etc/nftables.conf fallback while a confirm was pending")
 		}
 	} else if lastGood != "" {
-		t.Fatal("startup adopted a last-known-good script from somewhere other than the file fallback while a confirm was pending")
+		t.Fatalf("startup adopted unsafe or unexpected last-known-good script while a confirm was pending: %q", lastGood)
 	}
 	if _, err := os.Stat(filepath.Join(bundleDir, "last-known-good.nft")); !os.IsNotExist(err) {
 		t.Fatal("startup wrote the live ruleset to last-known-good.nft while a confirm was pending")
 	}
-	if argsLog, err := os.ReadFile(nftLog); err == nil && strings.Contains(string(argsLog), "list ruleset") {
-		t.Fatal("startup ran `nft list ruleset` to adopt the live ruleset while a confirm was pending")
+	if argsLog, err := os.ReadFile(nftLog); err == nil && (strings.Contains(string(argsLog), "list ruleset") || strings.Contains(string(argsLog), "list table inet axonwall")) {
+		t.Fatalf("startup ran live nft list to adopt the live ruleset while a confirm was pending: %s", string(argsLog))
 	}
 }
 
@@ -811,7 +828,9 @@ func r2Batch6K3sFootprint(t *testing.T) {
 
 func r2Batch6K3sApplyRequest(t *testing.T) *pb.ApplyBundleRequest {
 	t.Helper()
-	k3sPath := filepath.Join(t.TempDir(), "k3s_config.json")
+	dir := t.TempDir()
+	allowTestBundlePrefix(t, dir)
+	k3sPath := filepath.Join(dir, "k3s_config.json")
 	return &pb.ApplyBundleRequest{
 		JobId:                 "r2-m14-subsystem",
 		NftScript:             batch4NftScript,

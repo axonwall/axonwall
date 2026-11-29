@@ -1,7 +1,9 @@
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
+import { resolveControllerDirs } from '../dev-paths.js';
 import * as crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import {
   McpBlackholeRequestSchema,
   McpShapeRequestSchema,
@@ -24,12 +26,16 @@ import {
   validateVirtWorkloadSafety,
   validateZfsResourcePath,
   getMcpServerStatus,
+  IMMUTABLE_PROTECTED_CIDRS_V4,
+  IMMUTABLE_PROTECTED_CIDRS_V6,
+  RFC1918_AND_ULA_CIDRS,
+  cidrOverlaps,
   type McpApiKey,
   type McpGuardContext,
   type McpScope,
 } from '@axonwall/lib/mcp';
-import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
-import { importFirewallConfig, mergeFirewallConfigs } from '@axonwall/lib/import';
+import { DesiredStateSchema, inferInterfaceRole, type BpfTokenDelegationSpec, type DesiredState } from '@axonwall/lib/schemas';
+import { importFirewallConfig, mergeFirewallConfigs, type MergeOptions } from '@axonwall/lib/import';
 import { compileNftables } from '@axonwall/lib/compile/nft';
 import { compileLxcContainer } from '@axonwall/lib/compile/virt';
 import { serializeDesiredStateToYamlFiles } from '@axonwall/lib/yaml';
@@ -37,19 +43,15 @@ import { hasMcpScope } from './authz.js';
 import { acquireMcpLockFile, desiredStateLockPath } from './lockfile.js';
 export { desiredStateLockPath } from './lockfile.js';
 import { recordMcpAuditEntry, queryMcpAuditEntries } from './audit.js';
-
-const AGENT_SOCKET_PATH = process.env.AXONWALL_AGENT_API_SOCK || '/run/axonwall/agent-api.sock';
-const AGENT_TOKEN_PATHS = [
-  '/etc/axonwall/agent.token',
-  '/var/lib/axonwall/etc-axonwall/agent.token',
-  '/run/axonwall/agent.token',
-];
+import { readCanonicalConfig, writeCanonicalConfig, writeFileAtomicSync } from '../atomic-config.js';
+import { resolveControllerObservabilityTargets } from '../telemetry-bridge.js';
 
 function readAgentToken(): string {
   if (process.env.AXONWALL_AGENT_TOKEN) {
     return process.env.AXONWALL_AGENT_TOKEN.trim();
   }
-  for (const p of AGENT_TOKEN_PATHS) {
+  const tokenPaths = resolveControllerDirs().agentTokenPaths;
+  for (const p of tokenPaths) {
     try {
       if (fs.existsSync(p)) {
         const tok = fs.readFileSync(p, 'utf8').trim();
@@ -72,6 +74,33 @@ function readAgentToken(): string {
 // random suffix.
 export function newMcpApplyJobId(): string {
   return `mcp_apply_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+// B-L3: the initialize handshake used to report a hardcoded '0.11.64',
+// three releases behind the running code. Read the controller's own
+// package.json at runtime instead — `../package.json` from the bundled
+// dist/ output, `../../package.json` when run from src/mcp/. Returns
+// 'unknown' when neither resolves; it never invents a version.
+export function resolveMcpServerVersion(): string {
+  try {
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    for (const candidate of [
+      path.join(moduleDir, '..', 'package.json'),
+      path.join(moduleDir, '..', '..', 'package.json'),
+    ]) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as { version?: unknown };
+        if (typeof parsed.version === 'string' && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      } catch {
+        // Try the next candidate.
+      }
+    }
+  } catch {
+    // Fall through to 'unknown' below.
+  }
+  return 'unknown';
 }
 
 // B2-M4: insert a proposed rule into a DesiredState, preserving
@@ -99,11 +128,12 @@ export async function callAxonwalldApi<T = any>(
   body?: unknown,
   timeoutMs = 15000
 ): Promise<{ ok: boolean; status: number; data: T }> {
-  if (!fs.existsSync(AGENT_SOCKET_PATH)) {
+  const agentSocketPath = resolveControllerDirs().agentSock;
+  if (!fs.existsSync(agentSocketPath)) {
     return {
       ok: false,
       status: 503,
-      data: { error: `axonwalld socket not available at ${AGENT_SOCKET_PATH}` } as unknown as T,
+      data: { error: `axonwalld socket not available at ${agentSocketPath}` } as unknown as T,
     };
   }
 
@@ -113,7 +143,7 @@ export async function callAxonwalldApi<T = any>(
   return new Promise((resolve) => {
     const req = http.request(
       {
-        socketPath: AGENT_SOCKET_PATH,
+        socketPath: agentSocketPath,
         path: pathUrl,
         method,
         headers: {
@@ -169,60 +199,83 @@ export async function callAxonwalldApi<T = any>(
 }
 
 function loadLocalDesiredState(): DesiredState | null {
-  const customState = process.env.AXONWALL_STATE_JSON_PATH || process.env.AXONWALL_STATE_FILE;
-  const candidates = [
-    ...(customState ? [customState] : []),
-    '/etc/axonwall/state.json',
-    '/var/lib/axonwall/state.json',
-  ];
-  for (const p of candidates) {
-    try {
-      if (fs.existsSync(p)) {
-        const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
-        const parsed = DesiredStateSchema.safeParse(raw);
-        if (parsed.success) return parsed.data;
+  // R4-B-M1: same canonical-path rule as the HTTP controller's copy
+  // in index.ts — the canonical path is dirs.stateFile
+  // (<varDir>/state.json, env override wins); a stale etcDir mirror
+  // must never win a state load, and a corrupt canonical fails
+  // closed instead of falling back. (The write side,
+  // persistDesiredStateToDisk, is round-3 B-M4's function, fixed on
+  // the round-3 branch to report failure instead of silent success;
+  // once that lands, read and write agree on the canonical path.)
+  const dirs = resolveControllerDirs();
+  return readCanonicalConfig({
+    canonicalPath: dirs.stateFile,
+    mirrorPaths: [path.join(dirs.etcDir, 'state.json')],
+    parse: (raw) => {
+      try {
+        const parsed = DesiredStateSchema.safeParse(JSON.parse(raw));
+        return parsed.success ? parsed.data : null;
+      } catch {
+        return null;
       }
-    } catch {
-      // continue
-    }
-  }
-  return null;
+    },
+    label: 'state.json',
+  });
 }
 
-function persistDesiredStateToDisk(targetState: DesiredState): void {
+// B-M4: returns true only when the state actually landed on disk.
+// It used to swallow every write error (`catch {}`) and return void,
+// so callers reported staged/saved success while disk held the old
+// state — and an MCP propose could apply a rule to the kernel from the
+// in-memory state while disk never recorded it. Contract: success
+// requires at least one state.json copy to land (the loadable source
+// of truth — loadLocalDesiredState reads /etc first, then /var/lib,
+// so one surviving copy is enough for reload, which is also what
+// keeps this usable in dev where /etc/axonwall is not writable) AND
+// every YAML mirror write attempted (dirs that already exist) to
+// succeed. The custom-state path has a single target, so any failure
+// there is a failure. Callers must fail closed on false.
+function persistDesiredStateToDisk(targetState: DesiredState): boolean {
+  const dirs = resolveControllerDirs();
   const customState = process.env.AXONWALL_STATE_JSON_PATH || process.env.AXONWALL_STATE_FILE;
+  const serializedJson = JSON.stringify(targetState, null, 2);
   if (customState) {
     try {
-      fs.mkdirSync(path.dirname(customState), { recursive: true, mode: 0o770 });
-      fs.writeFileSync(customState, JSON.stringify(targetState, null, 2), { mode: 0o600 });
+      writeFileAtomicSync(customState, serializedJson, 0o660);
       const yamlFiles = serializeDesiredStateToYamlFiles(targetState);
       const customDir = path.dirname(customState);
       for (const [fn, content] of Object.entries(yamlFiles)) {
-        fs.writeFileSync(path.join(customDir, fn), content, { mode: 0o660 });
+        writeFileAtomicSync(path.join(customDir, fn), content, 0o660);
       }
+      return true;
     } catch {
-      // ignore custom override errors
+      return false;
     }
-    return;
   }
   try {
-    fs.writeFileSync('/etc/axonwall/state.json', JSON.stringify(targetState, null, 2), { mode: 0o600 });
+    writeCanonicalConfig({
+      canonicalPath: dirs.stateFile,
+      mirrorPaths: [path.join(dirs.persistYamlDir, 'state.json'), path.join(dirs.etcDir, 'state.json')],
+      serialized: serializedJson,
+      mode: 0o660,
+      label: 'state.json',
+    });
   } catch {
-    // Fallback if /etc/axonwall not writable in dev
+    return false;
   }
-  try {
-    fs.writeFileSync('/var/lib/axonwall/state.json', JSON.stringify(targetState, null, 2), { mode: 0o600 });
-  } catch {}
   try {
     const yamlFiles = serializeDesiredStateToYamlFiles(targetState);
-    for (const dir of ['/etc/axonwall', '/var/lib/axonwall/etc-axonwall']) {
+    for (const dir of Array.from(new Set([dirs.etcDir, dirs.persistYamlDir]))) {
       if (fs.existsSync(dir)) {
         for (const [fn, content] of Object.entries(yamlFiles)) {
-          fs.writeFileSync(`${dir}/${fn}`, content, { mode: 0o660 });
+          writeFileAtomicSync(path.join(dir, fn), content, 0o660);
         }
       }
     }
-  } catch {}
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 function resolveBpfTokenPresetMasks(preset: string): {
@@ -266,7 +319,7 @@ function renderOfflineK3sBpfTokenYaml(params: {
   kind: 'Pod' | 'DaemonSet';
 }): string {
   const masks = resolveBpfTokenPresetMasks(params.preset);
-  const hostPinPath = `/run/axonwall/bpf-tokens/${params.profileId}`;
+  const hostPinPath = `/run/axonwall/bpffs-tokens/${params.profileId}`;
   const podSpec = [
     `hostUsers: false`,
     `automountServiceAccountToken: false`,
@@ -275,7 +328,7 @@ function renderOfflineK3sBpfTokenYaml(params: {
     `    type: RuntimeDefault`,
     `containers:`,
     `  - name: ebpf-agent`,
-    `    image: ${params.image}`,
+    `    image: ${JSON.stringify(params.image)}`,
     `    env:`,
     `      - name: LIBBPF_BPF_TOKEN_PATH`,
     `        value: "/sys/fs/bpf"`,
@@ -290,7 +343,7 @@ function renderOfflineK3sBpfTokenYaml(params: {
     `volumes:`,
     `  - name: delegated-bpffs`,
     `    hostPath:`,
-    `      path: ${hostPinPath}`,
+    `      path: ${JSON.stringify(hostPinPath)}`,
     `      type: Directory`,
   ];
   const header = [
@@ -306,20 +359,20 @@ function renderOfflineK3sBpfTokenYaml(params: {
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: ${params.workloadName}
-  namespace: ${params.namespace}
+  name: ${JSON.stringify(params.workloadName)}
+  namespace: ${JSON.stringify(params.namespace)}
   labels:
-    app.kubernetes.io/name: ${params.workloadName}
-    axonwall.io/bpf-token-profile: ${params.profileId}
+    app.kubernetes.io/name: ${JSON.stringify(params.workloadName)}
+    axonwall.io/bpf-token-profile: ${JSON.stringify(params.profileId)}
 spec:
   selector:
     matchLabels:
-      app.kubernetes.io/name: ${params.workloadName}
+      app.kubernetes.io/name: ${JSON.stringify(params.workloadName)}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: ${params.workloadName}
-        axonwall.io/bpf-token-profile: ${params.profileId}
+        app.kubernetes.io/name: ${JSON.stringify(params.workloadName)}
+        axonwall.io/bpf-token-profile: ${JSON.stringify(params.profileId)}
     spec:
 ${indented}
 `;
@@ -329,14 +382,751 @@ ${indented}
 apiVersion: v1
 kind: Pod
 metadata:
-  name: ${params.workloadName}
-  namespace: ${params.namespace}
+  name: ${JSON.stringify(params.workloadName)}
+  namespace: ${JSON.stringify(params.namespace)}
   labels:
-    app.kubernetes.io/name: ${params.workloadName}
-    axonwall.io/bpf-token-profile: ${params.profileId}
+    app.kubernetes.io/name: ${JSON.stringify(params.workloadName)}
+    axonwall.io/bpf-token-profile: ${JSON.stringify(params.profileId)}
 spec:
 ${indented}
 `;
+}
+
+function readTailLines(filePath: string, maxBytes = 1024 * 1024): string[] {
+  if (!fs.existsSync(filePath)) return [];
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.size <= 0) return [];
+    const readSize = Math.min(stat.size, maxBytes);
+    const startOffset = stat.size - readSize;
+    const buf = Buffer.allocUnsafe(readSize);
+    const bytesRead = fs.readSync(fd, buf, 0, readSize, startOffset);
+    const lines = buf.subarray(0, bytesRead).toString('utf8').split('\n');
+    // If we started reading mid-file, drop the likely partial first line.
+    if (startOffset > 0 && lines.length > 0) {
+      lines.shift();
+    }
+    return lines;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function suricataEvePath(): string {
+  return process.env.AXONWALL_SURICATA_EVE_PATH?.trim() || '/var/log/suricata/eve.json';
+}
+
+const MANAGEMENT_AND_ANTILOCKOUT_PORTS = [22, 80, 443, 2966, 3000, 9876] as const;
+const PROTECTED_SYSTEM_ZFS_POOLS_BASE = ['rpool', 'bpool', 'zroot'] as const;
+
+function isWanOrFloatingOrAnyInterface(ifaceName: string | undefined, state: DesiredState): boolean {
+  const ruleIface = (ifaceName || 'any').trim().toLowerCase();
+  const matchedIface = (state.interfaces ?? []).find((i) => i.name.toLowerCase() === ruleIface);
+  const isWanIface = matchedIface ? inferInterfaceRole(matchedIface) === 'wan' : /^wan\d*$/i.test(ruleIface);
+  return ruleIface === 'wan' || ruleIface === 'any' || ruleIface === 'floating' || isWanIface;
+}
+
+function isCidrWhollyInternal(normalizedCidr: string, family: 4 | 6, prefixLen: number): boolean {
+  for (const rfc of RFC1918_AND_ULA_CIDRS) {
+    const parsedRfc = parseIpOrCidr(rfc);
+    if (!parsedRfc || parsedRfc.family !== family) continue;
+    if (prefixLen >= parsedRfc.prefixLen && cidrOverlaps(normalizedCidr, rfc)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface PortSpecAnalysis {
+  err?: string;
+  isWildcard: boolean;
+  overlapsMgmt: boolean;
+  coversPrivileged: boolean;
+  isBroadSpan: boolean;
+  totalPorts: number;
+}
+
+function analyzePortSpecForGuard(
+  rawInput: string | undefined,
+  state: DesiredState,
+  mgmtPorts: Set<number>,
+  options?: { allowZeroStartWildcard?: boolean }
+): PortSpecAnalysis {
+  const raw = (rawInput || '').trim();
+  const lower = raw.toLowerCase();
+  if (!lower || lower === 'any' || lower === '*') {
+    return {
+      isWildcard: true,
+      overlapsMgmt: true,
+      coversPrivileged: true,
+      isBroadSpan: true,
+      totalPorts: 65535,
+    };
+  }
+
+  let tokens: string[];
+  if (raw.startsWith('$')) {
+    const aliasName = raw.slice(1);
+    const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName && a.type === 'port');
+    if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
+      return {
+        err: `Referenced port alias '${raw}' in destinationPort does not exist or has no entries`,
+        isWildcard: false,
+        overlapsMgmt: false,
+        coversPrivileged: false,
+        isBroadSpan: false,
+        totalPorts: 0,
+      };
+    }
+    tokens = aliasObj.entries.map((e) => e.trim());
+  } else {
+    tokens = raw.split(',').map((s) => s.trim());
+    if (tokens.length === 0 || tokens.some((p) => p.length === 0)) {
+      return {
+        err: `Invalid empty destinationPort token in '${raw}'`,
+        isWildcard: false,
+        overlapsMgmt: false,
+        coversPrivileged: false,
+        isBroadSpan: false,
+        totalPorts: 0,
+      };
+    }
+  }
+
+  let isWildcard = false;
+  let overlapsMgmt = false;
+  let coversPrivileged = false;
+  let totalPorts = 0;
+
+  for (const token of tokens) {
+    const normalized = token.toLowerCase().replace(/\s*([-:])\s*/g, '-');
+    if (normalized === 'any' || normalized === '*') {
+      isWildcard = true;
+      overlapsMgmt = true;
+      coversPrivileged = true;
+      totalPorts += 65535;
+      continue;
+    }
+    if (/^\d+$/.test(normalized)) {
+      const portNum = Number(normalized);
+      if (portNum < 1 || portNum > 65535) {
+        return {
+          err: `Invalid destinationPort '${token}'`,
+          isWildcard: false,
+          overlapsMgmt: false,
+          coversPrivileged: false,
+          isBroadSpan: false,
+          totalPorts: 0,
+        };
+      }
+      if (mgmtPorts.has(portNum)) overlapsMgmt = true;
+      if (portNum <= 1023) coversPrivileged = true;
+      totalPorts += 1;
+      continue;
+    }
+    const rangeMatch = normalized.match(/^(\d+)-(\d+)$/);
+    if (rangeMatch) {
+      const a = Number(rangeMatch[1]);
+      const b = Number(rangeMatch[2]);
+      const start = Math.min(a, b);
+      const end = Math.max(a, b);
+      if (options?.allowZeroStartWildcard && start === 0 && end === 65535) {
+        isWildcard = true;
+        overlapsMgmt = true;
+        coversPrivileged = true;
+        totalPorts += 65535;
+        continue;
+      }
+      if (start < 1 || end > 65535) {
+        return {
+          err: `Invalid port range '${token}'`,
+          isWildcard: false,
+          overlapsMgmt: false,
+          coversPrivileged: false,
+          isBroadSpan: false,
+          totalPorts: 0,
+        };
+      }
+      if (start === 1 && end === 65535) {
+        isWildcard = true;
+      }
+      for (const mp of mgmtPorts) {
+        if (mp >= start && mp <= end) {
+          overlapsMgmt = true;
+          break;
+        }
+      }
+      if (start <= 1023) coversPrivileged = true;
+      totalPorts += end - start + 1;
+      continue;
+    }
+    return {
+      err: `Invalid or unresolvable destinationPort token '${token}'`,
+      isWildcard: false,
+      overlapsMgmt: false,
+      coversPrivileged: false,
+      isBroadSpan: false,
+      totalPorts: 0,
+    };
+  }
+
+  return {
+    isWildcard,
+    overlapsMgmt,
+    coversPrivileged,
+    isBroadSpan: totalPorts > 100,
+    totalPorts,
+  };
+}
+
+function validateFirewallRuleAgainstGuard(
+  rule: DesiredState['rules'][number],
+  state: DesiredState,
+  ctx: McpGuardContext
+): string | null {
+  const isBlockOrReject = rule.action === 'block' || rule.action === 'reject';
+
+  // Inverted endpoints (`ip saddr != X` / `ip daddr != X`) match virtually every host
+  // except X, so on block/reject rules they exclude LAN, gateway, HA, and caller IPs.
+  if (isBlockOrReject && (rule.invertSource || rule.invertDestination)) {
+    return `Inverted endpoints (invertSource/invertDestination) on ${rule.action} rule act as global exclusions and are prohibited by MCP anti-lockout guard`;
+  }
+
+  const checkEndpoint = (endpointVal: string | undefined, label: 'source' | 'destination', disallowWildcard: boolean): string | null => {
+    if (!endpointVal || endpointVal === 'any') {
+      if (disallowWildcard) {
+        return `Wildcard '${endpointVal || 'any'}' ${label} on ${rule.action} rule exceeds blast-radius policy and is prohibited via MCP`;
+      }
+      return null;
+    }
+    if (endpointVal === 'self' || endpointVal === 'wan_ip') {
+      if (isBlockOrReject) {
+        return `Targeting appliance endpoint '${endpointVal}' in ${label} on ${rule.action} rule is prohibited by anti-lockout guard`;
+      }
+      return null;
+    }
+    if (endpointVal === 'lan_net') {
+      if (isBlockOrReject) {
+        return `Targeting entire '${endpointVal}' in ${label} on ${rule.action} rule is prohibited by anti-lockout guard`;
+      }
+      return null;
+    }
+    if (endpointVal.startsWith('$')) {
+      const aliasName = endpointVal.slice(1);
+      const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName);
+      if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
+        return `Referenced alias '${endpointVal}' in ${label} does not exist or has no entries`;
+      }
+      for (const entry of aliasObj.entries) {
+        if (isBlockOrReject) {
+          const entryCheck = validateMcpTarget(entry, ctx);
+          if (!entryCheck.valid) {
+            return `Alias '${endpointVal}' entry '${entry}' in ${label} rejected by guard: ${entryCheck.reason}`;
+          }
+        }
+      }
+      return null;
+    }
+    if (isBlockOrReject) {
+      const directCheck = validateMcpTarget(endpointVal, ctx);
+      if (!directCheck.valid) {
+        return `Rule ${label} rejected by guard: ${directCheck.reason}`;
+      }
+    }
+    return null;
+  };
+
+  if (!isBlockOrReject) {
+    const srcErr = checkEndpoint(rule.source, 'source', false);
+    if (srcErr) return srcErr;
+    const dstErr = checkEndpoint(rule.destination, 'destination', false);
+    if (dstErr) return dstErr;
+
+    const ruleIface = (rule.interface || 'any').trim().toLowerCase();
+    const isWanOrFloatingOrAny = isWanOrFloatingOrAnyInterface(rule.interface, state);
+    if (!isWanOrFloatingOrAny) {
+      return null;
+    }
+
+    const mgmtPorts = new Set<number>([
+      ...MANAGEMENT_AND_ANTILOCKOUT_PORTS,
+      ...(ctx.antiLockoutPorts ?? []),
+    ]);
+    const proto = (rule.protocol || 'any').trim().toLowerCase();
+    const usesPorts = proto === 'any' || proto === 'tcp' || proto === 'udp' || proto === 'tcp_udp';
+    const rawPassDport = (rule.destinationPort || '').trim();
+
+    let portInfo: PortSpecAnalysis;
+    if (usesPorts || (rawPassDport !== '' && rawPassDport.toLowerCase() !== 'any')) {
+      portInfo = analyzePortSpecForGuard(rule.destinationPort, state, mgmtPorts, {
+        allowZeroStartWildcard: true,
+      });
+      if (portInfo.err) return portInfo.err;
+    } else {
+      portInfo = {
+        isWildcard: true,
+        overlapsMgmt: false,
+        coversPrivileged: false,
+        isBroadSpan: false,
+        totalPorts: 0,
+      };
+    }
+
+    const inspectPassEndpoint = (
+      endpointVal: string | undefined,
+      isInverted: boolean,
+      label: 'source' | 'destination'
+    ): { err?: string; isBroadPrefixOrWildcard: boolean; isPublicNonRfc1918: boolean; isApplianceOrLan: boolean } => {
+      if (isInverted) {
+        return { isBroadPrefixOrWildcard: true, isPublicNonRfc1918: true, isApplianceOrLan: true };
+      }
+      const trimmed = (endpointVal || '').trim();
+      const lower = trimmed.toLowerCase();
+      if (!lower || lower === 'any' || lower === '0.0.0.0/0' || lower === '::/0') {
+        return { isBroadPrefixOrWildcard: true, isPublicNonRfc1918: true, isApplianceOrLan: label === 'destination' };
+      }
+      if (lower === 'self' || lower === 'wan_ip' || lower === 'lan_net') {
+        return { isBroadPrefixOrWildcard: true, isPublicNonRfc1918: true, isApplianceOrLan: true };
+      }
+
+      const checkSingleEntry = (entry: string, aliasType?: string) => {
+        const eLower = entry.trim().toLowerCase();
+        if (!eLower || eLower === 'any' || eLower === '0.0.0.0/0' || eLower === '::/0') {
+          return { isBroadPrefixOrWildcard: true, isPublicNonRfc1918: true, isApplianceOrLan: label === 'destination' };
+        }
+        if (eLower === 'self' || eLower === 'wan_ip' || eLower === 'lan_net') {
+          return { isBroadPrefixOrWildcard: true, isPublicNonRfc1918: true, isApplianceOrLan: true };
+        }
+        const parsed = parseIpOrCidr(entry);
+        if (!parsed) {
+          if (aliasType === 'geoip' || aliasType === 'asn' || aliasType === 'urltable' || aliasType === 'fqdn') {
+            return { isBroadPrefixOrWildcard: true, isPublicNonRfc1918: true, isApplianceOrLan: false };
+          }
+          return {
+            err: `Invalid or unparseable ${label} endpoint '${entry}' on '${ruleIface}' pass rule`,
+            isBroadPrefixOrWildcard: true,
+            isPublicNonRfc1918: true,
+            isApplianceOrLan: false,
+          };
+        }
+        const minPrefix = parsed.family === 4 ? ctx.policyLimits.maxIpv4PrefixLen : ctx.policyLimits.maxIpv6PrefixLen;
+        const broadPrefix = parsed.prefixLen < minPrefix;
+        const internal = isCidrWhollyInternal(parsed.normalizedCidr, parsed.family, parsed.prefixLen);
+        let hitsAppliance = false;
+        for (const hostIp of [...ctx.applianceHostIps, ...ctx.gatewayAndHaIps]) {
+          const clean = hostIp.split('/')[0]?.trim();
+          if (clean && cidrOverlaps(parsed.normalizedCidr, clean)) {
+            hitsAppliance = true;
+            break;
+          }
+        }
+        return {
+          isBroadPrefixOrWildcard: broadPrefix,
+          isPublicNonRfc1918: !internal,
+          isApplianceOrLan: hitsAppliance,
+        };
+      };
+
+      if (trimmed.startsWith('$')) {
+        const aliasName = trimmed.slice(1);
+        const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName);
+        if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
+          return {
+            err: `Referenced alias '${trimmed}' in ${label} does not exist or has no entries`,
+            isBroadPrefixOrWildcard: true,
+            isPublicNonRfc1918: true,
+            isApplianceOrLan: false,
+          };
+        }
+        let isBroadPrefixOrWildcard = false;
+        let isPublicNonRfc1918 = false;
+        let isApplianceOrLan = false;
+        for (const entry of aliasObj.entries) {
+          const res = checkSingleEntry(entry, aliasObj.type);
+          if (res.err) return res;
+          if (res.isBroadPrefixOrWildcard) isBroadPrefixOrWildcard = true;
+          if (res.isPublicNonRfc1918) isPublicNonRfc1918 = true;
+          if (res.isApplianceOrLan) isApplianceOrLan = true;
+        }
+        return { isBroadPrefixOrWildcard, isPublicNonRfc1918, isApplianceOrLan };
+      }
+
+      return checkSingleEntry(trimmed);
+    };
+
+    const srcAnalysis = inspectPassEndpoint(rule.source, Boolean(rule.invertSource), 'source');
+    if (srcAnalysis.err) return srcAnalysis.err;
+    const dstAnalysis = inspectPassEndpoint(rule.destination, Boolean(rule.invertDestination), 'destination');
+    if (dstAnalysis.err) return dstAnalysis.err;
+
+    const sourceCoversBroadOrPublic = srcAnalysis.isBroadPrefixOrWildcard || srcAnalysis.isPublicNonRfc1918;
+    const destIsRestricted = dstAnalysis.isBroadPrefixOrWildcard || dstAnalysis.isApplianceOrLan;
+
+    if (!usesPorts) {
+      if (srcAnalysis.isBroadPrefixOrWildcard && destIsRestricted) {
+        return `Unscoped wildcard pass rule on '${ruleIface}' is prohibited via MCP`;
+      }
+      return null;
+    }
+
+    if (
+      (portInfo.isWildcard || portInfo.overlapsMgmt || portInfo.coversPrivileged || portInfo.isBroadSpan) &&
+      (sourceCoversBroadOrPublic || destIsRestricted)
+    ) {
+      return `Pass rule on '${ruleIface}' exposes management/privileged/broad ports (${rule.destinationPort || 'any'}) to broad/public source or appliance/any destination and is prohibited via MCP`;
+    }
+
+    if (srcAnalysis.isBroadPrefixOrWildcard && destIsRestricted) {
+      return `Unscoped broad pass rule on '${ruleIface}' (${rule.source || 'any'} -> ${rule.destination || 'any'}) is prohibited via MCP`;
+    }
+
+    return null;
+  }
+
+  const srcErr = checkEndpoint(rule.source, 'source', true);
+  if (srcErr) return srcErr;
+  if (rule.destination && rule.destination !== 'any') {
+    const dstErr = checkEndpoint(rule.destination, 'destination', false);
+    if (dstErr) return dstErr;
+  }
+
+  const protectedTcpPorts = ctx.antiLockoutPorts ?? [2966, 22, 9876];
+  const protectedUdpPorts = [53, 67, 68, 51820];
+  const rawDport = (rule.destinationPort || '').trim();
+  const proto = (rule.protocol || 'any').toLowerCase();
+  const affectsTcp = proto === 'any' || proto === 'tcp' || proto === 'tcp_udp';
+  const affectsUdp = proto === 'any' || proto === 'udp' || proto === 'tcp_udp';
+  const protectedPorts = Array.from(
+    new Set([
+      ...(affectsTcp ? protectedTcpPorts : []),
+      ...(affectsUdp ? protectedUdpPorts : []),
+    ])
+  );
+
+  if ((affectsTcp || affectsUdp) && (!rawDport || rawDport === 'any')) {
+    return `Wildcard/empty destinationPort on ${rule.action} rule covers protected ports (${protectedPorts.join(', ')})`;
+  }
+  const validatePortToken = (part: string): string | null => {
+    if (/^\d+$/.test(part)) {
+      const portNum = Number(part);
+      if (portNum < 1 || portNum > 65535) {
+        return `Invalid destinationPort '${part}'`;
+      }
+      if (protectedPorts.includes(portNum)) {
+        return `Blocking protected port ${portNum} is prohibited`;
+      }
+      return null;
+    }
+    const rangeMatch = part.match(/^(\d+)\s*[-:]\s*(\d+)$/);
+    if (rangeMatch) {
+      const start = Math.min(Number(rangeMatch[1]), Number(rangeMatch[2]));
+      const end = Math.max(Number(rangeMatch[1]), Number(rangeMatch[2]));
+      if (start < 1 || end > 65535) {
+        return `Invalid port range '${part}'`;
+      }
+      const hit = protectedPorts.find((p) => p >= start && p <= end);
+      if (hit !== undefined) {
+        return `Port range ${part} overlaps protected port ${hit}`;
+      }
+      return null;
+    }
+    return `Invalid or unresolvable destinationPort token '${part}'`;
+  };
+  if (rawDport && rawDport !== 'any') {
+    if (rawDport.startsWith('$')) {
+      const aliasName = rawDport.slice(1);
+      const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName && a.type === 'port');
+      if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
+        return `Referenced port alias '${rawDport}' in destinationPort does not exist or has no entries`;
+      }
+      for (const entry of aliasObj.entries) {
+        const portErr = validatePortToken(entry.trim());
+        if (portErr) return portErr;
+      }
+    } else {
+      const parts = rawDport.split(',').map((s) => s.trim());
+      if (parts.length === 0 || parts.some((p) => p.length === 0)) {
+        return `Invalid empty destinationPort token in '${rawDport}'`;
+      }
+      for (const part of parts) {
+        const portErr = validatePortToken(part);
+        if (portErr) return portErr;
+      }
+    }
+  }
+  return null;
+}
+
+function validateImportedNatRuleAgainstGuard(
+  natRule: DesiredState['nat'][number],
+  state: DesiredState,
+  ctx: McpGuardContext,
+  key: McpApiKey
+): string | null {
+  for (const [label, val] of [
+    ['source', natRule.source],
+    ['destination', natRule.destination],
+  ] as const) {
+    if (val && val.startsWith('$')) {
+      const aliasName = val.slice(1);
+      const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName);
+      if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
+        return `NAT ${label} alias '${val}' does not exist or has no entries`;
+      }
+    }
+  }
+
+  if (natRule.type === 'masquerade') {
+    const ifaceName = (natRule.interface || '').trim().toLowerCase();
+    const matchedIface = (state.interfaces ?? []).find((i) => i.name.toLowerCase() === ifaceName);
+    const isWanIface = matchedIface ? inferInterfaceRole(matchedIface) === 'wan' : /^wan\d*$/i.test(ifaceName);
+    if (!isWanIface) {
+      return `Imported masquerade NAT rule on non-WAN interface '${natRule.interface}' is prohibited via MCP`;
+    }
+    if (natRule.targetIp && natRule.targetIp !== 'wan_ip') {
+      const allowCheck = validateRedirectTargetAllowlist(
+        natRule.targetIp,
+        key.policyLimits.allowedRedirectTargets
+      );
+      if (!allowCheck.valid) {
+        return allowCheck.reason || `Imported NAT target '${natRule.targetIp}' not in allowedRedirectTargets`;
+      }
+      const safety = validateMcpTarget(natRule.targetIp, ctx);
+      if (!safety.valid) {
+        return safety.reason || `Imported NAT target '${natRule.targetIp}' rejected by guard`;
+      }
+    }
+    return null;
+  }
+
+  // dnat, binat, snat, nptv6
+  const rawTargetIp = (natRule.targetIp || '').trim();
+  if (!rawTargetIp) {
+    return `Imported ${natRule.type} NAT rule is missing required targetIp`;
+  }
+  if (natRule.type === 'snat' && rawTargetIp === 'wan_ip') {
+    // Outbound SNAT to wan_ip still requires WAN interface check
+    const ifaceName = (natRule.interface || '').trim().toLowerCase();
+    const matchedIface = (state.interfaces ?? []).find((i) => i.name.toLowerCase() === ifaceName);
+    const isWanIface = matchedIface ? inferInterfaceRole(matchedIface) === 'wan' : /^wan\d*$/i.test(ifaceName);
+    if (!isWanIface) {
+      return `Imported SNAT rule to wan_ip on non-WAN interface '${natRule.interface}' is prohibited via MCP`;
+    }
+    return null;
+  }
+
+  const parsedTarget = parseIpOrCidr(rawTargetIp);
+  if (!parsedTarget) {
+    return `Imported ${natRule.type} NAT rule has invalid targetIp '${rawTargetIp}'`;
+  }
+
+  let allowTarget = parsedTarget.isSingleHost ? parsedTarget.address : rawTargetIp;
+  const rawTargetPort = (natRule.targetPort || '').trim();
+  if (parsedTarget.isSingleHost && rawTargetPort && /^\d+$/.test(rawTargetPort)) {
+    allowTarget = parsedTarget.family === 6 ? `[${parsedTarget.address}]:${rawTargetPort}` : `${parsedTarget.address}:${rawTargetPort}`;
+  }
+  const allowCheck = validateRedirectTargetAllowlist(allowTarget, key.policyLimits.allowedRedirectTargets);
+  if (!allowCheck.valid) {
+    return allowCheck.reason || `Imported ${natRule.type} target '${allowTarget}' not in allowedRedirectTargets`;
+  }
+  const safety = validateMcpTarget(rawTargetIp, ctx);
+  if (!safety.valid) {
+    return safety.reason || `Imported ${natRule.type} target '${rawTargetIp}' rejected by guard`;
+  }
+
+  // Anti-lockout protection on inbound DNAT/BINAT rules: never hijack management/anti-lockout ports
+  if (natRule.type === 'dnat' || natRule.type === 'binat') {
+    const proto = (natRule.protocol || 'any').toLowerCase();
+    const affectsTcp = proto === 'any' || proto === 'tcp' || proto === 'tcp_udp';
+    const affectsUdp = proto === 'any' || proto === 'udp' || proto === 'tcp_udp';
+    const protectedPorts = new Set<number>([
+      ...(affectsTcp ? [...MANAGEMENT_AND_ANTILOCKOUT_PORTS, ...(ctx.antiLockoutPorts ?? [])] : []),
+      ...(affectsUdp ? [53, 67, 68, 51820] : []),
+    ]);
+    if (affectsTcp || affectsUdp) {
+      const portInfo = analyzePortSpecForGuard(natRule.destinationPort, state, protectedPorts, {
+        allowZeroStartWildcard: true,
+      });
+      if (portInfo.err) return portInfo.err;
+      if (portInfo.isWildcard || portInfo.overlapsMgmt) {
+        return `Imported ${natRule.type} NAT rule overlaps protected management/anti-lockout port (${natRule.destinationPort || 'any'})`;
+      }
+    }
+  }
+
+  return null;
+}
+
+function isSafeVirtName(val: string): boolean {
+  const trimmed = val.trim();
+  return Boolean(trimmed) && !trimmed.includes('..') && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(trimmed);
+}
+
+function isSafeBackupArchivePath(rawPath: string): { valid: boolean; archiveName?: string; reason?: string } {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.startsWith('-') || trimmed.includes('..') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    return { valid: false, reason: `Unsafe backupArchivePath '${rawPath}': leading '-' and '..' traversal are prohibited` };
+  }
+  const base = path.posix.basename(trimmed);
+  if (base.includes('..') || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.vma\.zst$/.test(base)) {
+    return {
+      valid: false,
+      reason: `Invalid backupArchivePath basename '${base}': must match /^[a-zA-Z0-9][a-zA-Z0-9_.-]*\\.vma\\.zst$/`,
+    };
+  }
+  return { valid: true, archiveName: base };
+}
+
+function collectConfiguredLiveMigrationPeers(state: DesiredState | null): Set<string> {
+  const peers = new Set<string>();
+  if (!state) return peers;
+
+  const applianceOwnIps = new Set<string>();
+  for (const iface of state.interfaces ?? []) {
+    for (const raw of [iface.ipv4Address, iface.ipv6Address]) {
+      const host = raw?.split('/')[0]?.trim();
+      const p = host ? parseIpOrCidr(host) : null;
+      if (p && p.isSingleHost) applianceOwnIps.add(p.address);
+    }
+  }
+
+  const addCandidate = (raw?: string | null) => {
+    if (!raw || typeof raw !== 'string') return;
+    const hostPart = raw.trim().split('/')[0]?.trim();
+    if (!hostPart) return;
+    const parsed = parseIpOrCidr(hostPart);
+    if (!parsed || !parsed.isSingleHost) return;
+    const immList = parsed.family === 4 ? IMMUTABLE_PROTECTED_CIDRS_V4 : IMMUTABLE_PROTECTED_CIDRS_V6;
+    if (immList.some((c) => cidrOverlaps(parsed.normalizedCidr, c))) return;
+    if (applianceOwnIps.has(parsed.address)) return;
+    peers.add(parsed.address);
+  };
+
+  addCandidate(state.ha?.peerAddress);
+  addCandidate(state.ha?.peerIp);
+  addCandidate(state.ha?.conntrackSync?.peerAddress);
+  addCandidate(state.ha?.sqliteSync?.peerAddress);
+  for (const vi of state.ha?.vrrpInstances ?? []) {
+    const anyVi = vi as unknown as { peerAddress?: string; peerIp?: string; unicastPeers?: string[] };
+    addCandidate(anyVi.peerAddress);
+    addCandidate(anyVi.peerIp);
+    if (Array.isArray(anyVi.unicastPeers)) {
+      for (const up of anyVi.unicastPeers) addCandidate(up);
+    }
+  }
+
+  for (const peer of state.topology?.peers ?? []) {
+    if (peer.enabled === false || !peer.apiUrl) continue;
+    try {
+      const u = new URL(peer.apiUrl.trim());
+      const host = u.hostname.replace(/^\[|\]$/g, '');
+      addCandidate(host);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  for (const node of state.fleet?.nodes ?? []) {
+    addCandidate(node.ip);
+    addCandidate(node.wireguard?.tunnelIp);
+  }
+
+  return peers;
+}
+
+function getProtectedSystemZfsPools(): Set<string> {
+  const pools = new Set<string>(PROTECTED_SYSTEM_ZFS_POOLS_BASE);
+  const systemMountpoints = new Set(['/', '/boot', '/var', '/var/lib', '/etc', '/usr', '/opt']);
+  try {
+    const mountsPath = process.env.AXONWALL_PROC_MOUNTS_PATH?.trim() || '/proc/mounts';
+    if (fs.existsSync(mountsPath)) {
+      const raw = fs.readFileSync(mountsPath, 'utf8');
+      for (const line of raw.split('\n')) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length >= 3 && parts[2] === 'zfs' && parts[1] && systemMountpoints.has(parts[1])) {
+          const pool = parts[0]?.split('/')[0]?.trim();
+          if (pool) pools.add(pool.toLowerCase());
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable mounts file
+  }
+  try {
+    const cmdlinePath = process.env.AXONWALL_PROC_CMDLINE_PATH?.trim() || '/proc/cmdline';
+    if (fs.existsSync(cmdlinePath)) {
+      const cmdline = fs.readFileSync(cmdlinePath, 'utf8');
+      for (const tok of cmdline.trim().split(/\s+/)) {
+        const m = tok.match(/^(?:root=ZFS=|zfs=)([a-zA-Z0-9_.:-]+)/i);
+        if (m && m[1]) {
+          const pool = m[1].split('/')[0]?.trim();
+          if (pool) pools.add(pool.toLowerCase());
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable cmdline file
+  }
+  return pools;
+}
+
+function extractZfsRootPool(datasetOrPool: string): string {
+  const trimmed = datasetOrPool.trim();
+  if (!trimmed || trimmed.startsWith('/') || trimmed.endsWith('/') || trimmed.includes('//')) {
+    return '';
+  }
+  return trimmed.split('/')[0]?.trim().toLowerCase() ?? '';
+}
+
+function escapeLogsQlString(raw: string): string {
+  return raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function splitLogsQlFirstPipe(query: string): { filterPart: string; pipeTail: string } {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < query.length; i++) {
+    const ch = query[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (ch === '|' && !inSingle && !inDouble) {
+      return {
+        filterPart: query.slice(0, i).trim(),
+        pipeTail: query.slice(i).trim(),
+      };
+    }
+  }
+  return { filterPart: query.trim(), pipeTail: '' };
+}
+
+function parseWindowToMinutes(raw: string): number {
+  const m = raw.trim().match(/^(\d+)\s*([smhdw]?)$/i);
+  if (!m) return 60;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return 60;
+  const unit = (m[2] || 'm').toLowerCase();
+  let minutes = n;
+  if (unit === 's') minutes = Math.ceil(n / 60);
+  else if (unit === 'h') minutes = n * 60;
+  else if (unit === 'd') minutes = n * 1440;
+  else if (unit === 'w') minutes = n * 10080;
+  return Math.min(525600, Math.max(1, Math.floor(minutes)));
 }
 
 async function buildGuardContext(key: McpApiKey, clientIp: string): Promise<{
@@ -505,6 +1295,20 @@ export const MCP_RESOURCES_CATALOG = [
     name: 'Libvirt XML Domain Definitions for KVM Virtual Machines',
     description:
       'Standard <domain type=\'kvm\'> Libvirt XML definitions exported for all registered KVM/QEMU virtual machines.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'axonwall://observability/offload-status',
+    name: 'Observability & Telemetry Offload Status',
+    description:
+      'Live Edge-to-Central-Analytics offload queue depths, drop counters, last push timestamps, and configured VictoriaMetrics/VictoriaLogs/ClickHouse endpoints. Requires scope: mcp:telemetry:read.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'axonwall://observability/nodes',
+    name: 'Multi-Node Analytics Node Directory',
+    description:
+      'All edge routers and satellites observed across ClickHouse netflow_flows and VictoriaMetrics (nodeId, nodeName, exporterIp, flow count, lastSeenMs). Requires scope: mcp:telemetry:read.',
     mimeType: 'application/json',
   },
 ];
@@ -1108,6 +1912,64 @@ export const MCP_TOOLS_CATALOG = [
       required: ['rawConfig'],
     },
   },
+  {
+    name: 'mcp_query_metrics',
+    description:
+      'Execute a PromQL instant or range query against the configured VictoriaMetrics time-series backend to inspect edge/satellite CPU, memory, interface throughput, conntrack, or SD-WAN RTT/loss metrics. Requires scope: mcp:telemetry:read.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'PromQL query expression (e.g. axonwall_up or avg_over_time(axonwall_cpu_usage_percent[5m]))' },
+        start: { type: 'number', description: 'Optional Unix timestamp (seconds) for range query start' },
+        end: { type: 'number', description: 'Optional Unix timestamp (seconds) for range query end' },
+        step: { type: 'number', default: 60, description: 'Optional range query step in seconds' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'mcp_query_logs',
+    description:
+      'Query VictoriaLogs using LogsQL across NFLOG firewall drops, journald, Suricata IDS, CrowdSec, Kea DHCP, and Unbound DNS logs. Requires scope: mcp:telemetry:read.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', default: '*', description: 'LogsQL filter string (default "*")' },
+        nodeId: { type: 'string', description: 'Optional node_id filter' },
+        source: { type: 'string', description: 'Optional source filter (nflog, journald, suricata, crowdsec, kea, unbound, satellite-firewall)' },
+        start: { type: 'string', description: 'Optional start timestamp or relative window (e.g. 1h, 24h, ISO8601)' },
+        limit: { type: 'number', default: 50, description: 'Max log entries to return (1-500)' },
+      },
+    },
+  },
+  {
+    name: 'mcp_query_historical_flows',
+    description:
+      'Query NetFlow/IPFIX flow records stored by axonwalld (in-memory ring buffer or ClickHouse netflow_flows lake) with FQL and multi-node filtering. Requires scope: mcp:telemetry:read.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fql: { type: 'string', description: 'Optional Flow Query Language expression' },
+        nodeId: { type: 'string', description: 'Optional node_id / hostname filter' },
+        window: { type: 'string', default: '1h', description: 'Time window (e.g. 15m, 1h, 24h)' },
+        limit: { type: 'number', default: 100, description: 'Max flows to return (1-1000)' },
+      },
+    },
+  },
+  {
+    name: 'mcp_trigger_edge_mitigation',
+    description:
+      'Dispatch a bounded XDP block (respecting protected management/WireGuard anti-lockout CIDRs and max TTL caps) to the local edge node or via webhook/hub policy. Requires scope: mcp:firewall:write or mcp:traffic:blackhole.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetIp: { type: 'string', description: 'IPv4/IPv6 offender address to block via XDP' },
+        ttlSec: { type: 'number', default: 300, description: 'Bounded TTL in seconds (clamped by edge policy)' },
+        reason: { type: 'string', description: 'Audit reason for mitigation' },
+      },
+      required: ['targetIp', 'reason'],
+    },
+  },
 ];
 
 // ============================================================================
@@ -1117,7 +1979,18 @@ export const MCP_TOOLS_CATALOG = [
 export interface McpExecutionEnvironment {
   key: McpApiKey;
   clientIp: string;
-  onFleetBroadcastBlock?: (ip: string, reason: string, durationMinutes: number) => number;
+  // B-H1 (round 3): the broadcast callback takes the lease TTL in
+  // SECONDS (not minutes — the old durationMinutes rounded a 10 s
+  // lease up to a 60 s satellite block). The satellite applies the
+  // same TTL as its own block expiry, so hub and fleet blocks end
+  // together instead of the satellite block living forever.
+  onFleetBroadcastBlock?: (ip: string, reason: string, ttlSeconds: number) => number;
+  // B-H1 (round 3): unblock path for the fleet. Called when a
+  // blackhole lease is reverted or all leases are flushed, so the
+  // hub-side revert/clear reaches the satellites that received the
+  // block. Absent over stdio (no satellite sockets in that
+  // process), in which case fleet unblocking is unavailable.
+  onFleetBroadcastUnblock?: (ip: string, reason: string) => number;
 }
 
 function getAllowedScopesForResourceUri(uri: string): McpScope[] {
@@ -1134,6 +2007,8 @@ function getAllowedScopesForResourceUri(uri: string): McpScope[] {
       return ['mcp:k3s:read', 'mcp:telemetry:read'];
     case 'axonwall://nas/storage-telemetry':
       return ['mcp:nas:read', 'mcp:telemetry:read'];
+    case 'axonwall://observability/offload-status':
+    case 'axonwall://observability/nodes':
     default:
       return ['mcp:telemetry:read'];
   }
@@ -1204,14 +2079,17 @@ export async function handleMcpReadResource(
     case 'axonwall://telemetry/alerts/suricata': {
       const alerts: unknown[] = [];
       try {
-        if (fs.existsSync('/var/log/suricata/eve.json')) {
-          const lines = fs.readFileSync('/var/log/suricata/eve.json', 'utf8').trim().split('\n');
-          for (const line of lines.slice(-50).reverse()) {
-            try {
-              alerts.push(JSON.parse(line));
-            } catch {
-              // ignore
+        const lines = readTailLines(suricataEvePath(), 1024 * 1024);
+        for (let i = lines.length - 1; i >= 0 && alerts.length < 50; i--) {
+          const line = lines[i]?.trim();
+          if (!line) continue;
+          try {
+            const ev = JSON.parse(line);
+            if (ev?.event_type === 'alert') {
+              alerts.push(ev);
             }
+          } catch {
+            // ignore
           }
         }
       } catch {
@@ -1325,6 +2203,17 @@ export async function handleMcpReadResource(
         callAxonwalldApi('GET', '/v1/virt/pci'),
         callAxonwalldApi('GET', '/v1/virt/telemetry'),
       ]);
+      // B-L6: daemonDown used to be set only when ALL THREE core
+      // sources failed, so a single failing source collapsed to an
+      // empty list presented as fact ("no VMs"). Report partial
+      // failures per source; daemonDown keeps its total-failure
+      // meaning for existing consumers.
+      const failedSources: string[] = [
+        ...(!vmsRes.ok ? ['vms'] : []),
+        ...(!ctsRes.ok ? ['containers'] : []),
+        ...(!pciRes.ok ? ['pciDevices'] : []),
+        ...(!telRes.ok ? ['telemetry'] : []),
+      ];
       const anyDown = !vmsRes.ok && !ctsRes.ok && !telRes.ok;
       payload = {
         vms: vmsRes.ok ? vmsRes.data?.vms ?? [] : [],
@@ -1333,6 +2222,9 @@ export async function handleMcpReadResource(
         ebpfTelemetry: telRes.ok ? telRes.data : null,
         ...(anyDown
           ? { daemonDown: true, error: vmsRes.data?.error || 'axonwalld unreachable' }
+          : {}),
+        ...(failedSources.length > 0 && !anyDown
+          ? { partialDaemonFailure: true, failedSources, error: 'One or more virt sources failed; the empty lists below are unknown, not empty' }
           : {}),
       };
       break;
@@ -1358,6 +2250,13 @@ export async function handleMcpReadResource(
         callAxonwalldApi('GET', '/v1/nas/disks'),
         callAxonwalldApi('GET', '/v1/nas/snapshots'),
       ]);
+      // R4-B-L1: same per-source failure shape as
+      // mcp_inspect_nas_storage above — a failing disks/snapshots
+      // source used to collapse to an empty list with no flag.
+      const failedSources: string[] = [
+        ...(!disksRes.ok ? ['disks'] : []),
+        ...(!snapsRes.ok ? ['snapshots'] : []),
+      ];
       payload = {
         telemetry: telRes.ok ? telRes.data : null,
         disks: disksRes.ok ? disksRes.data?.disks ?? [] : [],
@@ -1365,6 +2264,10 @@ export async function handleMcpReadResource(
         ...(!telRes.ok
           ? { daemonDown: true, error: telRes.data?.error || 'axonwalld unreachable' }
           : {}),
+        ...(failedSources.length > 0 && telRes.ok
+          ? { partialDaemonFailure: true, failedSources, error: 'One or more NAS sources failed; the empty lists above are unknown, not empty' }
+          : {}),
+        ...(failedSources.length > 0 && !telRes.ok ? { failedSources } : {}),
       };
       break;
     }
@@ -1405,6 +2308,34 @@ export async function handleMcpReadResource(
       break;
     }
 
+    case 'axonwall://observability/offload-status': {
+      const res = await callAxonwalldApi('GET', '/v1/observability/status');
+      const targets = resolveControllerObservabilityTargets();
+      payload = {
+        daemonDown: !res.ok,
+        status: res.ok ? res.data : null,
+        endpoints: {
+          victoriaMetrics: Boolean(targets.vmImportUrl),
+          victoriaLogs: Boolean(targets.vlInsertUrl),
+          collectorIngest: targets.collectorIngestUrl || 'unix-socket',
+        },
+        ...(res.ok ? {} : { error: res.data?.error || 'axonwalld unreachable' }),
+      };
+      break;
+    }
+
+    case 'axonwall://observability/nodes': {
+      const res = await callAxonwalldApi('GET', '/v1/netflow/nodes');
+      payload = res.ok
+        ? res.data
+        : {
+            nodes: [],
+            daemonDown: true,
+            error: res.data?.error || 'axonwalld unreachable',
+          };
+      break;
+    }
+
     default:
       throw new Error(`Unknown MCP resource URI: ${uri}`);
   }
@@ -1431,6 +2362,26 @@ export async function handleMcpReadResource(
   };
 }
 
+const SENSITIVE_AUDIT_KEY_RE = /^(keymaterial|password|passphrase|token|secret|privatekey|authkey|apikey|mtlskey|radiussecret|ztptoken|rawconfig)$/i;
+
+function redactSensitiveArgs(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitiveArgs(item, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_AUDIT_KEY_RE.test(k)) {
+      out[k] = '[REDACTED]';
+    } else {
+      out[k] = redactSensitiveArgs(v, depth + 1);
+    }
+  }
+  return out;
+}
+
 export async function handleMcpCallTool(
   toolName: string,
   rawArgs: Record<string, unknown> | undefined,
@@ -1448,7 +2399,7 @@ export async function handleMcpCallTool(
       requiredScope,
       decision: 'denied',
       denialReason: reason,
-      paramsSummary: args,
+      paramsSummary: redactSensitiveArgs(args) as Record<string, unknown>,
       auditMetadata: auditMeta,
     });
     return {
@@ -1501,7 +2452,7 @@ export async function handleMcpCallTool(
         toolName,
         requiredScope: 'mcp:telemetry:read',
         decision: 'allowed',
-        paramsSummary: args,
+        paramsSummary: redactSensitiveArgs(args) as Record<string, unknown>,
       });
 
       return {
@@ -1525,23 +2476,22 @@ export async function handleMcpCallTool(
 
       const matchingAlerts: any[] = [];
       try {
-        if (fs.existsSync('/var/log/suricata/eve.json')) {
-          const lines = fs.readFileSync('/var/log/suricata/eve.json', 'utf8').trim().split('\n');
-          for (let i = lines.length - 1; i >= 0 && matchingAlerts.length < limit; i--) {
-            const line = lines[i];
-            if (!line) continue;
-            try {
-              const ev = JSON.parse(line);
-              if (srcFilter && ev.src_ip !== srcFilter) continue;
-              if (dstFilter && ev.dest_ip !== dstFilter) continue;
-              if (sigFilter) {
-                const sig = String(ev.alert?.signature || '').toLowerCase();
-                if (!sig.includes(sigFilter)) continue;
-              }
-              matchingAlerts.push(ev);
-            } catch {
-              // skip
+        const lines = readTailLines(suricataEvePath(), 1024 * 1024);
+        for (let i = lines.length - 1; i >= 0 && matchingAlerts.length < limit; i--) {
+          const line = lines[i]?.trim();
+          if (!line) continue;
+          try {
+            const ev = JSON.parse(line);
+            if (ev?.event_type !== 'alert') continue;
+            if (srcFilter && ev.src_ip !== srcFilter) continue;
+            if (dstFilter && ev.dest_ip !== dstFilter) continue;
+            if (sigFilter) {
+              const sig = String(ev.alert?.signature || '').toLowerCase();
+              if (!sig.includes(sigFilter)) continue;
             }
+            matchingAlerts.push(ev);
+          } catch {
+            // skip
           }
         }
       } catch {
@@ -1557,7 +2507,7 @@ export async function handleMcpCallTool(
         toolName,
         requiredScope: 'mcp:telemetry:read',
         decision: 'allowed',
-        paramsSummary: args,
+        paramsSummary: redactSensitiveArgs(args) as Record<string, unknown>,
       });
 
       return {
@@ -1650,6 +2600,22 @@ export async function handleMcpCallTool(
       if (req.propagateToFleet) {
         const fleetErr = requireScope('mcp:fleet:broadcast', req.audit);
         if (fleetErr) return fleetErr;
+        // B-M3 (round 3): the stdio server runs in a different
+        // process from the satellite sockets, so it has no
+        // onFleetBroadcastBlock and propagation is impossible — but
+        // the old code created the hub lease and returned
+        // success:true with fleetPropagatedSatellites: 0, so a SOAR
+        // agent believed the fleet was blocked. Deny BEFORE the
+        // daemon call (no local lease is created) and say plainly
+        // that the caller must use the HTTP MCP endpoint for fleet
+        // propagation, or retry hub-only.
+        if (!env.onFleetBroadcastBlock) {
+          return deny(
+            'mcp:fleet:broadcast',
+            'Fleet propagation is unavailable over this transport: the stdio MCP server runs in a separate process from the satellite sockets and cannot broadcast blocks. No block was created. Reconnect over the HTTP MCP endpoint to propagate a block to the fleet, or retry with propagateToFleet: false for a hub-only block.',
+            req.audit,
+          );
+        }
       }
 
       const { ctx, activeLeasesCount } = await buildGuardContext(env.key, env.clientIp);
@@ -1687,10 +2653,13 @@ export async function handleMcpCallTool(
 
       let fleetPropagatedCount = 0;
       if (req.propagateToFleet && env.onFleetBroadcastBlock && targetCheck.normalizedTarget) {
+        // B-H1 (round 3): pass the bounded TTL in seconds, not
+        // minutes — the satellite expires its block on the same
+        // lease boundary as the hub instead of blocking forever.
         fleetPropagatedCount = env.onFleetBroadcastBlock(
           targetCheck.normalizedTarget,
           req.audit.reason,
-          Math.ceil(boundedTtl / 60)
+          boundedTtl
         );
       }
 
@@ -1997,13 +2966,13 @@ export async function handleMcpCallTool(
     }
 
     case 'mcp_revert_lease': {
-      const hasAnyWriteScope =
+      const hasAnyRevertScope =
         hasMcpScope(env.key, 'mcp:traffic:blackhole') ||
         hasMcpScope(env.key, 'mcp:traffic:shape') ||
         hasMcpScope(env.key, 'mcp:traffic:redirect') ||
-        hasMcpScope(env.key, 'mcp:firewall:write');
-      if (!hasAnyWriteScope) {
-        return deny('mcp:traffic:*', 'MCP key lacks any traffic control write scope to revert leases');
+        hasMcpScope(env.key, 'mcp:ebpf:manage');
+      if (!hasAnyRevertScope) {
+        return deny('mcp:traffic:*', 'MCP key lacks any tactical lease write scope to revert leases');
       }
 
       const leaseId = typeof args.leaseId === 'string' ? args.leaseId.trim() : '';
@@ -2012,27 +2981,58 @@ export async function handleMcpCallTool(
         return deny('mcp:traffic:*', 'leaseId is required');
       }
 
-      const leasesRes = await callAxonwalldApi<{ leases?: Array<{ id?: string; kind?: string }> }>('GET', '/v1/mcp/leases');
-      if (leasesRes.ok && Array.isArray(leasesRes.data?.leases)) {
-        const targetLease = leasesRes.data.leases.find((l) => l.id === leaseId);
-        if (targetLease?.kind && !hasMcpScope(env.key, 'mcp:firewall:write')) {
-          const requiredForKind =
-            targetLease.kind === 'blackhole'
-              ? 'mcp:traffic:blackhole'
-              : targetLease.kind === 'shape'
-                ? 'mcp:traffic:shape'
-                : targetLease.kind === 'redirect' || targetLease.kind === 'dns_sinkhole'
-                  ? 'mcp:traffic:redirect'
-                  : null;
-          if (requiredForKind && !hasMcpScope(env.key, requiredForKind)) {
-            return deny(requiredForKind, `MCP key lacks required scope '${requiredForKind}' to revert ${targetLease.kind} lease '${leaseId}'`);
-          }
-        }
+      const leasesRes = await callAxonwalldApi<{ leases?: Array<{ id?: string; kind?: string; normalizedTarget?: string }> }>('GET', '/v1/mcp/leases');
+      const targetLease = leasesRes.ok && Array.isArray(leasesRes.data?.leases)
+        ? leasesRes.data.leases.find((l) => l.id === leaseId)
+        : undefined;
+      if (!leasesRes.ok) {
+        return deny('mcp:traffic:*', 'Cannot verify authorization scope while daemon leases endpoint is unavailable');
+      }
+      if (!targetLease) {
+        return deny('mcp:traffic:*', 'Cannot verify authorization scope (requested lease not found)');
+      }
+
+      const requiredForKind: McpScope | null =
+        targetLease.kind === 'blackhole'
+          ? 'mcp:traffic:blackhole'
+          : targetLease.kind === 'shape'
+            ? 'mcp:traffic:shape'
+            : targetLease.kind === 'redirect' || targetLease.kind === 'dns_sinkhole'
+              ? 'mcp:traffic:redirect'
+              : targetLease.kind === 'xdp_drop'
+                ? 'mcp:ebpf:manage'
+                : null;
+      if (!requiredForKind) {
+        return deny(
+          'mcp:traffic:*',
+          `Cannot verify authorization scope: unrecognized or missing lease kind '${targetLease.kind || 'unknown'}' for lease '${leaseId}'`
+        );
+      }
+      if (!hasMcpScope(env.key, requiredForKind)) {
+        return deny(requiredForKind, `MCP key lacks required scope '${requiredForKind}' to revert ${targetLease.kind} lease '${leaseId}'`);
       }
 
       const daemonRes = await callAxonwalldApi('POST', '/v1/mcp/revert', { leaseId });
       if (!daemonRes.ok) {
-        return deny('mcp:traffic:*', daemonRes.data?.error || `Failed to revert lease '${leaseId}'`);
+        return deny(requiredForKind, daemonRes.data?.error || `Failed to revert lease '${leaseId}'`);
+      }
+
+      // B-H1 (round 3): a reverted blackhole lease must also be
+      // lifted from every satellite it was propagated to — the old
+      // code only called the hub daemon, so a reverted block lived
+      // on in the fleet forever. The lease's normalizedTarget is
+      // the bare target the satellites blocked (TargetSummary is a
+      // human sentence, not a target). When there is no fleet
+      // transport (stdio) the count stays 0 and the response says
+      // so; the hub lease is still reverted.
+      let fleetUnblockedSatellites = 0;
+      if (
+        targetLease.kind === 'blackhole' &&
+        targetLease.normalizedTarget &&
+        env.onFleetBroadcastUnblock &&
+        hasMcpScope(env.key, 'mcp:fleet:broadcast')
+      ) {
+        fleetUnblockedSatellites = env.onFleetBroadcastUnblock(targetLease.normalizedTarget, reason);
       }
 
       recordMcpAuditEntry({
@@ -2041,9 +3041,9 @@ export async function handleMcpCallTool(
         agentType: env.key.agentType,
         clientIp: env.clientIp,
         toolName,
-        requiredScope: 'mcp:traffic:*',
+        requiredScope: requiredForKind,
         decision: 'allowed',
-        paramsSummary: { leaseId, reason },
+        paramsSummary: { leaseId, reason, fleetUnblockedSatellites },
         leaseId,
       });
 
@@ -2052,7 +3052,10 @@ export async function handleMcpCallTool(
           {
             type: 'text',
             text: JSON.stringify(
-              daemonRes.data,
+              {
+                ...(daemonRes.data && typeof daemonRes.data === 'object' ? daemonRes.data : {}),
+                fleetUnblockedSatellites,
+              },
               null,
               2
             ),
@@ -2067,6 +3070,15 @@ export async function handleMcpCallTool(
       }
 
       const reason = typeof args.reason === 'string' ? args.reason.trim() : 'Emergency flush via MCP';
+      // B-H1 (round 3): snapshot the blackhole targets BEFORE the
+      // flush — after it the daemon no longer lists them, and the
+      // fleet unblock below needs the targets. A failed snapshot
+      // does not block the flush itself, but it is logged: without
+      // it the fleet blocks cannot be lifted from here.
+      const leasesBeforeFlush = await callAxonwalldApi<{ leases?: Array<{ id?: string; kind?: string; normalizedTarget?: string }> }>('GET', '/v1/mcp/leases');
+      if (!leasesBeforeFlush.ok) {
+        console.error('[MCP] Could not list leases before emergency clear-all; fleet blackhole blocks may survive the flush');
+      }
       const daemonRes = await callAxonwalldApi('POST', '/v1/mcp/flush', {});
       // B-H5: a daemon failure here must deny, not report success with
       // clearedCount 0 while every tactical lease is still active.
@@ -2075,6 +3087,37 @@ export async function handleMcpCallTool(
           'mcp:firewall:apply',
           daemonRes.data?.error || 'Daemon unavailable: emergency clear-all was not applied; tactical leases are still active'
         );
+      }
+      // R4-B-M2: the XDP fast-drop clear-all is the second half of
+      // this panic switch, and its result used to be discarded — a
+      // failed clear returned success: true with the flush's
+      // clearedCount while every XDP fast-drop block was still
+      // enforced in the kernel. Check it like the flush; on failure
+      // deny so the caller knows the clear did NOT complete.
+      // (Merged with main's A-H3 XDP clear + round-3 B-H1 fleet
+      // unblock below: the XDP call is now the checked one, and the
+      // fleet unblock runs only after the XDP clear is confirmed,
+      // so a failed clear denies before any fleet change.)
+      const xdpRes = await callAxonwalldApi('DELETE', '/v1/ebpf/xdp/block', { clearAll: true });
+      if (!xdpRes.ok) {
+        return deny(
+          'mcp:firewall:apply',
+          `Emergency clear-all partially applied: tactical leases were flushed (${daemonRes.data?.clearedCount ?? 0} cleared) but the XDP fast-drop clear-all failed (${xdpRes.data?.error || `daemon HTTP ${xdpRes.status}`}); XDP blocks placed via mcp_xdp_fast_drop may still be enforced in the kernel`
+        );
+      }
+      // B-H1 (round 3): the flush cleared the hub leases; lift the
+      // matching blocks from the fleet too, or every propagated
+      // blackhole outlives the emergency clear. Only blackhole
+      // leases propagate to the fleet, so only their targets are
+      // unblocked. The count is reported, not assumed.
+      let fleetUnblockedSatellites = 0;
+      if (env.onFleetBroadcastUnblock && leasesBeforeFlush.ok && Array.isArray(leasesBeforeFlush.data?.leases)) {
+        const seenTargets = new Set<string>();
+        for (const lease of leasesBeforeFlush.data.leases) {
+          if (lease.kind !== 'blackhole' || !lease.normalizedTarget || seenTargets.has(lease.normalizedTarget)) continue;
+          seenTargets.add(lease.normalizedTarget);
+          fleetUnblockedSatellites += env.onFleetBroadcastUnblock(lease.normalizedTarget, reason);
+        }
       }
       recordMcpAuditEntry({
         keyId: env.key.id,
@@ -2095,6 +3138,8 @@ export async function handleMcpCallTool(
               {
                 success: true,
                 clearedCount: daemonRes.data?.clearedCount ?? 0,
+                xdpCleared: true,
+                fleetUnblockedSatellites,
                 reason,
               },
               null,
@@ -2126,172 +3171,10 @@ export async function handleMcpCallTool(
       }
 
       const { ctx } = await buildGuardContext(env.key, env.clientIp);
-      const checkEndpoint = (endpointVal: string | undefined, label: 'source' | 'destination', disallowWildcard: boolean): string | null => {
-        if (!endpointVal || endpointVal === 'any') {
-          if (disallowWildcard) {
-            return `Wildcard '${endpointVal || 'any'}' ${label} on ${req.rule.action} rule exceeds blast-radius policy and is prohibited via MCP`;
-          }
-          return null;
-        }
-        if (endpointVal === 'self' || endpointVal === 'wan_ip') {
-          if (req.rule.action === 'block' || req.rule.action === 'reject') {
-            return `Targeting appliance endpoint '${endpointVal}' in ${label} on ${req.rule.action} rule is prohibited by anti-lockout guard`;
-          }
-          return null;
-        }
-        if (endpointVal === 'lan_net') {
-          if (req.rule.action === 'block' || req.rule.action === 'reject') {
-            return `Targeting entire '${endpointVal}' in ${label} on ${req.rule.action} rule is prohibited by anti-lockout guard`;
-          }
-          return null;
-        }
-        if (endpointVal.startsWith('$')) {
-          const aliasName = endpointVal.slice(1);
-          const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName);
-          if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
-            return `Referenced alias '${endpointVal}' in ${label} does not exist or has no entries`;
-          }
-          for (const entry of aliasObj.entries) {
-            if (req.rule.action === 'block' || req.rule.action === 'reject') {
-              const entryCheck = validateMcpTarget(entry, ctx);
-              if (!entryCheck.valid) {
-                return `Alias '${endpointVal}' entry '${entry}' in ${label} rejected by guard: ${entryCheck.reason}`;
-              }
-            }
-          }
-          return null;
-        }
-        if (req.rule.action === 'block' || req.rule.action === 'reject') {
-          const directCheck = validateMcpTarget(endpointVal, ctx);
-          if (!directCheck.valid) {
-            return `Rule ${label} rejected by guard: ${directCheck.reason}`;
-          }
-        }
-        return null;
-      };
-
-      const isBlockOrReject = req.rule.action === 'block' || req.rule.action === 'reject';
-      if (!isBlockOrReject) {
-        const srcErr = checkEndpoint(req.rule.source, 'source', false);
-        if (srcErr) return deny('mcp:firewall:write', srcErr, req.audit);
-        const dstErr = checkEndpoint(req.rule.destination, 'destination', false);
-        if (dstErr) return deny('mcp:firewall:write', dstErr, req.audit);
-        const ruleIface = (req.rule.interface || 'any').toLowerCase();
-        const isWanOrAny = ruleIface === 'wan' || ruleIface === 'any';
-        const rawPassDport = (req.rule.destinationPort || '').trim();
-        if (
-          isWanOrAny &&
-          (!req.rule.source || req.rule.source === 'any') &&
-          (!req.rule.destination || req.rule.destination === 'any' || req.rule.destination === 'self' || req.rule.destination === 'wan_ip') &&
-          (!rawPassDport || rawPassDport === 'any')
-        ) {
-          return deny(
-            'mcp:firewall:write',
-            `Unscoped wildcard pass rule on '${ruleIface}' is prohibited via MCP`,
-            req.audit,
-          );
-        }
+      const ruleGuardErr = validateFirewallRuleAgainstGuard(req.rule, state, ctx);
+      if (ruleGuardErr) {
+        return deny('mcp:firewall:write', ruleGuardErr, req.audit);
       }
-
-      if (isBlockOrReject) {
-        const srcErr = checkEndpoint(req.rule.source, 'source', true);
-        if (srcErr) return deny('mcp:firewall:write', srcErr, req.audit);
-        if (req.rule.destination && req.rule.destination !== 'any') {
-          const dstErr = checkEndpoint(req.rule.destination, 'destination', false);
-          if (dstErr) return deny('mcp:firewall:write', dstErr, req.audit);
-        }
-
-        const protectedTcpPorts = ctx.antiLockoutPorts ?? [2966, 22, 9876];
-        const protectedUdpPorts = [53, 67, 68, 51820];
-        const rawDport = (req.rule.destinationPort || '').trim();
-        const affectsTcp =
-          req.rule.protocol === 'any' || req.rule.protocol === 'tcp' || req.rule.protocol === 'tcp_udp';
-        const affectsUdp =
-          req.rule.protocol === 'any' || req.rule.protocol === 'udp' || req.rule.protocol === 'tcp_udp';
-        const protectedPorts = Array.from(
-          new Set([
-            ...(affectsTcp ? protectedTcpPorts : []),
-            ...(affectsUdp ? protectedUdpPorts : []),
-          ])
-        );
-
-        if ((affectsTcp || affectsUdp) && (!rawDport || rawDport === 'any')) {
-          return deny(
-            'mcp:firewall:write',
-            `Wildcard/empty destinationPort on ${req.rule.action} rule covers protected ports (${protectedPorts.join(', ')})`,
-            req.audit,
-          );
-        }
-        const validatePortToken = (part: string): string | null => {
-          if (/^\d+$/.test(part)) {
-            const portNum = Number(part);
-            if (portNum < 1 || portNum > 65535) {
-              return `Invalid destinationPort '${part}'`;
-            }
-            if (protectedPorts.includes(portNum)) {
-              return `Blocking protected port ${portNum} is prohibited`;
-            }
-            return null;
-          }
-          const rangeMatch = part.match(/^(\d+)\s*[-:]\s*(\d+)$/);
-          if (rangeMatch) {
-            const start = Math.min(Number(rangeMatch[1]), Number(rangeMatch[2]));
-            const end = Math.max(Number(rangeMatch[1]), Number(rangeMatch[2]));
-            if (start < 1 || end > 65535) {
-              return `Invalid port range '${part}'`;
-            }
-            const hit = protectedPorts.find((p) => p >= start && p <= end);
-            if (hit !== undefined) {
-              return `Port range ${part} overlaps protected port ${hit}`;
-            }
-            return null;
-          }
-          return `Invalid or unresolvable destinationPort token '${part}'`;
-        };
-        if (rawDport && rawDport !== 'any') {
-          if (rawDport.startsWith('$')) {
-            const aliasName = rawDport.slice(1);
-            const aliasObj = (state.aliases ?? []).find((a) => a.name === aliasName && a.type === 'port');
-            if (!aliasObj || !aliasObj.entries || aliasObj.entries.length === 0) {
-              return deny(
-                'mcp:firewall:write',
-                `Referenced port alias '${rawDport}' in destinationPort does not exist or has no entries`,
-                req.audit,
-              );
-            }
-            for (const entry of aliasObj.entries) {
-              const portErr = validatePortToken(entry.trim());
-              if (portErr) return deny('mcp:firewall:write', portErr, req.audit);
-            }
-          } else {
-            for (const part of rawDport.split(',').map((s) => s.trim()).filter(Boolean)) {
-              const portErr = validatePortToken(part);
-              if (portErr) return deny('mcp:firewall:write', portErr, req.audit);
-            }
-          }
-        }
-      }
-
-      const persistDesiredState = (targetState: DesiredState) => {
-        try {
-          fs.writeFileSync('/etc/axonwall/state.json', JSON.stringify(targetState, null, 2), { mode: 0o600 });
-        } catch {
-          // Fallback if /etc/axonwall not writable in dev
-        }
-        try {
-          fs.writeFileSync('/var/lib/axonwall/state.json', JSON.stringify(targetState, null, 2), { mode: 0o600 });
-        } catch {}
-        try {
-          const yamlFiles = serializeDesiredStateToYamlFiles(targetState);
-          for (const dir of ['/etc/axonwall', '/var/lib/axonwall/etc-axonwall']) {
-            if (fs.existsSync(dir)) {
-              for (const [fn, content] of Object.entries(yamlFiles)) {
-                fs.writeFileSync(`${dir}/${fn}`, content, { mode: 0o660 });
-              }
-            }
-          }
-        } catch {}
-      };
 
       // B2-M4: serialize the load -> mutate -> persist window with
       // the MCP lockfile. Two concurrent proposes (or a propose
@@ -2320,7 +3203,14 @@ export async function handleMcpCallTool(
           return deny('mcp:firewall:write', 'DesiredState file (/etc/axonwall/state.json) not found on appliance', req.audit);
         }
         insertMcpRuleIntoState(fresh, req.rule);
-        persistDesiredState(fresh);
+        // B-M4: fail closed when the rule cannot be persisted — applying
+        // it to the kernel below while disk never recorded it would
+        // leave kernel and disk diverged with a success report.
+        // (Shared persistDesiredStateToDisk now returns boolean per
+        // the B-M4 contract; main deleted the local closure.)
+        if (!persistDesiredStateToDisk(fresh)) {
+          return deny('mcp:firewall:write', 'Could not persist the proposed rule to disk (DesiredState write failed); nothing was staged or applied', req.audit);
+        }
         liveState = fresh;
       } finally {
         releaseStateLock?.();
@@ -2350,8 +3240,15 @@ export async function handleMcpCallTool(
           nftablesRuleset: compiled.nftScript,
           reloadServices: compiled.reloadServices,
           commitConfirmTimeoutSec: req.confirmTimeoutSeconds,
-        });
-        if (!applyRes.ok) {
+        }, Number(process.env.AXONWALL_APPLY_TIMEOUT_MS) || 120_000);
+        if (!applyRes.ok || applyRes.data?.success === false) {
+          if (applyRes.status === 504) {
+            return deny(
+              'mcp:firewall:apply',
+              `Daemon apply timed out waiting for response (pending jobId=${applyJobId}); did NOT roll back staged rule on disk—inspect pending job before retrying`,
+              req.audit,
+            );
+          }
           // B2-M4: roll the staged rule back out under the same
           // lock, reloaded fresh — restoring a stale snapshot here
           // would clobber a concurrent writer's rule exactly like
@@ -2376,7 +3273,7 @@ export async function handleMcpCallTool(
                 const idx = fresh.rules.findIndex((r) => JSON.stringify(r) === stagedRuleJson);
                 if (idx !== -1) {
                   fresh.rules.splice(idx, 1);
-                  persistDesiredState(fresh);
+                  persistDesiredStateToDisk(fresh);
                 }
               }
             }
@@ -2385,7 +3282,7 @@ export async function handleMcpCallTool(
           }
           return deny(
             'mcp:firewall:apply',
-            applyRes.data?.error || 'Daemon rejected ruleset apply; rolled back staged rule',
+            applyRes.data?.message || applyRes.data?.error || 'Daemon rejected ruleset apply; rolled back staged rule',
             req.audit,
           );
         }
@@ -2588,7 +3485,14 @@ export async function handleMcpCallTool(
       const targetValue = parsedIp.isSingleHost ? parsedIp.address : parsedIp.normalizedCidr;
 
       if (req.action === 'block') {
-        const { ctx } = await buildGuardContext(env.key, env.clientIp);
+        const { ctx, activeLeasesCount } = await buildGuardContext(env.key, env.clientIp);
+        if (activeLeasesCount >= env.key.policyLimits.maxActiveLeases) {
+          return deny(
+            'mcp:ebpf:manage',
+            `Maximum active tactical leases (${env.key.policyLimits.maxActiveLeases}) reached for key '${env.key.name}'`,
+            req.audit,
+          );
+        }
         const targetCheck = validateMcpTarget(targetValue, ctx);
         if (!targetCheck.valid) {
           return deny('mcp:ebpf:manage', targetCheck.reason || 'Target rejected by anti-lockout / blast-radius guard', req.audit);
@@ -2803,7 +3707,18 @@ export async function handleMcpCallTool(
         paramsSummary: { includeBackups, includePci },
       });
 
+      // B-L6: as in the axonwall://virt/workloads resource above, a
+      // single failing source used to collapse to an empty list with
+      // no flag. Report partial failures per source; daemonDown keeps
+      // its total-failure meaning.
       const daemonDown = !vmsRes.ok && !ctsRes.ok && !telRes.ok;
+      const failedSources: string[] = [
+        ...(!vmsRes.ok ? ['vms'] : []),
+        ...(!ctsRes.ok ? ['containers'] : []),
+        ...(!telRes.ok ? ['telemetry'] : []),
+        ...(includePci && !pciRes.ok ? ['pciDevices'] : []),
+        ...(includeBackups && !backupsRes.ok ? ['backups'] : []),
+      ];
       return {
         content: [
           {
@@ -2816,6 +3731,9 @@ export async function handleMcpCallTool(
                 ...(includePci ? { pciDevices: pciRes.ok ? pciRes.data?.devices ?? [] : [] } : {}),
                 ...(includeBackups ? { backups: backupsRes.ok ? backupsRes.data?.backups ?? [] : [] } : {}),
                 ...(daemonDown ? { daemonDown: true, error: vmsRes.data?.error || 'axonwalld unreachable' } : {}),
+                ...(failedSources.length > 0 && !daemonDown
+                  ? { partialDaemonFailure: true, failedSources, error: 'One or more virt sources failed; the empty lists above are unknown, not empty' }
+                  : {}),
               },
               null,
               2,
@@ -2834,6 +3752,13 @@ export async function handleMcpCallTool(
 
       const scopeErr = requireScope('mcp:virt:manage', req.audit);
       if (scopeErr) return scopeErr;
+
+      if (req.snapshotName !== undefined && !isSafeVirtName(req.snapshotName)) {
+        return deny('mcp:virt:manage', `Invalid snapshotName '${req.snapshotName}': leading '-' and '..' are prohibited`, req.audit);
+      }
+      if (req.newName !== undefined && !isSafeVirtName(req.newName)) {
+        return deny('mcp:virt:manage', `Invalid newName '${req.newName}': leading '-' and '..' are prohibited`, req.audit);
+      }
 
       const localState = loadLocalDesiredState();
       let workloadName: string | undefined;
@@ -2855,7 +3780,14 @@ export async function handleMcpCallTool(
         }
       }
 
-      const safetyCheck = validateVirtWorkloadSafety(workloadName, req.action, localState?.hostedEdge?.enabled);
+      // B-M5: pass the workload id ONLY for VMs — LXC containers share
+      // the numeric namespace starting at 100 and are never the Hosted Edge VM.
+      const safetyCheck = validateVirtWorkloadSafety(
+        workloadName,
+        req.action,
+        localState?.hostedEdge?.enabled,
+        req.workloadType === 'vm' ? req.id : undefined,
+      );
       if (!safetyCheck.valid) {
         return deny('mcp:virt:manage', safetyCheck.reason || 'Virtualization action blocked by anti-lockout guard', req.audit);
       }
@@ -2873,10 +3805,14 @@ export async function handleMcpCallTool(
           targetId: req.id,
           pool: poolCheck.normalizedTarget,
           destType: 'local',
-        });
+        }, 120_000);
       } else if (req.action === 'restore') {
         if (!req.backupArchivePath) {
           return deny('mcp:virt:manage', 'backupArchivePath (.vma.zst filename) is required for restore action', req.audit);
+        }
+        const archiveCheck = isSafeBackupArchivePath(req.backupArchivePath);
+        if (!archiveCheck.valid || !archiveCheck.archiveName) {
+          return deny('mcp:virt:manage', archiveCheck.reason || 'Invalid backupArchivePath', req.audit);
         }
         const poolName = req.storagePool || 'tank';
         const poolCheck = validateZfsResourcePath(poolName, false);
@@ -2885,15 +3821,15 @@ export async function handleMcpCallTool(
         }
         daemonRes = await callAxonwalldApi('POST', '/v1/virt/backups', {
           action: 'restore',
-          archiveName: path.basename(req.backupArchivePath),
+          archiveName: archiveCheck.archiveName,
           targetType: req.workloadType,
           targetId: req.id,
           pool: poolCheck.normalizedTarget,
-        });
+        }, 120_000);
       } else if (req.action === 'snapshot' || req.action === 'rollback') {
-        const label = req.snapshotName || (req.action === 'snapshot' ? `mcp-${Date.now()}` : '');
-        if (!label) {
-          return deny('mcp:virt:manage', 'snapshotName is required for rollback action', req.audit);
+        const label = req.snapshotName ? req.snapshotName.trim() : (req.action === 'snapshot' ? `mcp-${Date.now()}` : '');
+        if (!label || !isSafeVirtName(label)) {
+          return deny('mcp:virt:manage', 'snapshotName is required and must be a valid safe identifier for snapshot/rollback action', req.audit);
         }
         daemonRes = await callAxonwalldApi('POST', '/v1/virt/snapshots', {
           action: req.action === 'snapshot' ? 'create' : 'rollback',
@@ -2908,17 +3844,29 @@ export async function handleMcpCallTool(
         daemonRes = await callAxonwalldApi('POST', '/v1/virt/clone', {
           sourceVmid: req.id,
           newVmid: req.newId,
-          newName: req.newName || '',
+          newName: req.newName ? req.newName.trim() : '',
           linked: req.linkedClone !== false,
-        });
+        }, 120_000);
       } else if (req.action === 'live_migrate') {
         if (req.workloadType !== 'vm' || !req.targetHostIp) {
           return deny('mcp:virt:manage', 'live_migrate requires workloadType="vm" and targetHostIp', req.audit);
         }
+        const parsedTarget = parseIpOrCidr(req.targetHostIp);
+        if (!parsedTarget || !parsedTarget.isSingleHost) {
+          return deny('mcp:virt:manage', `Invalid targetHostIp '${req.targetHostIp}': must be a single valid host IP`, req.audit);
+        }
+        const configuredPeers = collectConfiguredLiveMigrationPeers(localState);
+        if (configuredPeers.size === 0 || !configuredPeers.has(parsedTarget.address)) {
+          return deny(
+            'mcp:virt:manage',
+            `Live migration target '${parsedTarget.address}' is not a configured HA peer, topology peer, or fleet node IP in DesiredState`,
+            req.audit,
+          );
+        }
         daemonRes = await callAxonwalldApi('POST', '/v1/virt/migrate', {
           vmid: req.id,
-          targetPeerIp: req.targetHostIp,
-        });
+          targetPeerIp: parsedTarget.address,
+        }, 120_000);
       } else if (req.action === 'qga_interfaces') {
         daemonRes = await callAxonwalldApi('GET', `/v1/virt/qga?vmid=${encodeURIComponent(String(req.id))}`);
       } else if (req.action === 'export_libvirt_xml') {
@@ -3018,6 +3966,13 @@ export async function handleMcpCallTool(
       }
 
       let compiledConfig = '';
+      // B-H5 (round 3, both sides): hoisted so the daemon-failure
+      // branch below can restore the previous delegation. Main's
+      // hadPrevBpfToken flag + the branch's typed declaration:
+      // the flag distinguishes "no previous delegation" (delete the
+      // key on rollback) from "previous delegation present".
+      let hadPrevBpfToken = false;
+      let prevBpfToken: BpfTokenDelegationSpec | undefined;
       let releaseLock: (() => void) | null = null;
       try {
         try {
@@ -3042,6 +3997,19 @@ export async function handleMcpCallTool(
           );
         }
 
+        // B-H5 (round 3): remember the previous delegation so a
+        // failed daemon sync below can roll the DesiredState change
+        // back out. The old code persisted first and reported
+        // success either way, so DesiredState claimed a delegation
+        // the kernel never got (enable) — or claimed it revoked
+        // while the profile was still live (disable). Deep-cloned
+        // (main) so later mutation of ct cannot corrupt the saved
+        // copy; hadPrevBpfToken records whether one existed at all.
+        if (ct.bpfToken !== undefined) {
+          hadPrevBpfToken = true;
+          prevBpfToken = structuredClone(ct.bpfToken);
+        }
+
         ct.bpfToken = req.enabled
           ? {
               enabled: true,
@@ -3060,7 +4028,12 @@ export async function handleMcpCallTool(
 
         const compiled = compileLxcContainer(ct);
         compiledConfig = compiled.lxcConfig;
-        persistDesiredStateToDisk(fresh);
+        // B-M4: fail closed when the delegation cannot be persisted —
+        // the daemon sync below must not run for a delegation disk
+        // never recorded, and success must not be reported for it.
+        if (!persistDesiredStateToDisk(fresh)) {
+          return deny('mcp:virt:manage', 'Could not persist the BPF_TOKEN delegation to disk (DesiredState write failed); nothing was staged or synced', req.audit);
+        }
       } finally {
         releaseLock?.();
       }
@@ -3081,6 +4054,53 @@ export async function handleMcpCallTool(
             description: `Unprivileged LXC CT ${req.ctid} BPF_TOKEN delegation`,
           })
         : await callAxonwalldApi('DELETE', `/v1/ebpf/tokens?id=${encodeURIComponent(profileId)}`);
+
+      // B-H5 (round 3): the daemon sync is the point of this tool —
+      // DesiredState alone grants nothing. When the daemon rejects
+      // the profile (or is down), roll the DesiredState change back
+      // out under the lock and deny, mirroring the sibling
+      // mcp_manage_bpf_token_profile. The old code returned
+      // success:true with daemonProfileSync 'staged_offline' and an
+      // audit decision of 'allowed' either way.
+      // Trigger is the branch's `!daemonRes.ok` (any failure),
+      // NOT main's 4xx-only check: a daemon-down failure must also
+      // roll back and deny, or the 'staged_offline' success report
+      // survives for exactly the case the guard exists for. Restore
+      // uses main's hadPrevBpfToken distinction (delete the key when
+      // there was no previous delegation).
+      if (!daemonRes.ok) {
+        let releaseRollbackLock: (() => void) | null = null;
+        try {
+          try {
+            releaseRollbackLock = acquireMcpLockFile(desiredStateLockPath());
+          } catch {
+            console.error('[MCP] Could not lock DesiredState to roll back a BPF_TOKEN delegation whose daemon sync failed; DesiredState still claims the change');
+            releaseRollbackLock = null;
+          }
+          if (releaseRollbackLock) {
+            const rollbackState = loadLocalDesiredState();
+            if (rollbackState) {
+              const rollbackCt = rollbackState.virt?.containers?.find((c) => c.ctid === req.ctid);
+              if (rollbackCt) {
+                if (hadPrevBpfToken) {
+                  rollbackCt.bpfToken = prevBpfToken;
+                } else {
+                  delete rollbackCt.bpfToken;
+                }
+                persistDesiredStateToDisk(rollbackState);
+              }
+            }
+          }
+        } finally {
+          releaseRollbackLock?.();
+        }
+        return deny(
+          'mcp:ebpf:manage',
+          daemonRes.data?.error ||
+            `Daemon ${req.enabled ? 'rejected' : 'failed to delete'} the BPF_TOKEN profile for CT ${req.ctid}; DesiredState change rolled back`,
+          req.audit,
+        );
+      }
 
       const auditEntry = recordMcpAuditEntry({
         keyId: env.key.id,
@@ -3109,7 +4129,10 @@ export async function handleMcpCallTool(
                 enabled: req.enabled,
                 preset: req.preset,
                 stagedInDesiredState: true,
-                daemonProfileSync: daemonRes.ok ? 'synced' : 'staged_offline',
+                // B-H5 (round 3): 'staged_offline' is gone — a failed
+                // daemon sync denies above, so reaching here means
+                // the profile is synced.
+                daemonProfileSync: 'synced',
                 compiledBpfDirectives: bpfLines,
                 auditEntryHash: auditEntry.recorded ? auditEntry.entryHash : null,
               },
@@ -3197,7 +4220,7 @@ export async function handleMcpCallTool(
         toolName,
         requiredScope: matched!,
         decision: 'allowed',
-        paramsSummary: req,
+        paramsSummary: redactSensitiveArgs(req) as Record<string, unknown>,
       });
 
       return {
@@ -3244,6 +4267,17 @@ export async function handleMcpCallTool(
         paramsSummary: { includeDisks, includeSnapshots },
       });
 
+      // R4-B-L1: a failing disks/snapshots source used to collapse
+      // to an empty list with no flag (daemonDown only reflects the
+      // telemetry call), so a caller read "no disks" instead of
+      // "disks unknown". Report per-source failures like the
+      // round-3 B-L6 fix for virt/workloads; daemonDown keeps its
+      // total-failure meaning for existing consumers.
+      const failedSources: string[] = [
+        ...(includeDisks && !disksRes.ok ? ['disks'] : []),
+        ...(includeSnapshots && !snapsRes.ok ? ['snapshots'] : []),
+      ];
+
       return {
         content: [
           {
@@ -3254,6 +4288,10 @@ export async function handleMcpCallTool(
                 ...(includeDisks ? { disks: disksRes.ok ? disksRes.data?.disks ?? [] : [] } : {}),
                 ...(includeSnapshots ? { snapshots: snapsRes.ok ? snapsRes.data?.snapshots ?? [] : [] } : {}),
                 ...(!telRes.ok ? { daemonDown: true, error: telRes.data?.error || 'axonwalld unreachable' } : {}),
+                ...(failedSources.length > 0 && telRes.ok
+                  ? { partialDaemonFailure: true, failedSources, error: 'One or more NAS sources failed; the empty lists above are unknown, not empty' }
+                  : {}),
+                ...(failedSources.length > 0 && !telRes.ok ? { failedSources } : {}),
               },
               null,
               2,
@@ -3276,11 +4314,15 @@ export async function handleMcpCallTool(
 
       let daemonRes: { ok: boolean; status: number; data: any };
       const summaryParams: Record<string, unknown> = { action: req.action, target: req.target };
+      const protectedSystemPools = getProtectedSystemZfsPools();
 
       switch (req.action) {
         case 'snapshot': {
           const targetCheck = validateZfsResourcePath(req.target, true);
-          if (!targetCheck.valid) return deny('mcp:nas:manage', targetCheck.reason || 'Invalid ZFS dataset path', req.audit);
+          const dsRootPool = targetCheck.valid && targetCheck.normalizedTarget ? extractZfsRootPool(targetCheck.normalizedTarget) : '';
+          if (!targetCheck.valid || !dsRootPool) {
+            return deny('mcp:nas:manage', targetCheck.reason || 'Invalid ZFS dataset path', req.audit);
+          }
           const label = req.snapshotLabel ? req.snapshotLabel.trim() : `mcp-${Date.now()}`;
           const labelCheck = validateZfsResourcePath(label, false);
           if (!labelCheck.valid) return deny('mcp:nas:manage', labelCheck.reason || 'Invalid ZFS snapshot label', req.audit);
@@ -3300,8 +4342,16 @@ export async function handleMcpCallTool(
           }
           const dsCheck = validateZfsResourcePath(snapParts[0]!, true);
           const lblCheck = validateZfsResourcePath(snapParts[1]!, false);
-          if (!dsCheck.valid || !lblCheck.valid) {
+          const rootPool = dsCheck.valid && dsCheck.normalizedTarget ? extractZfsRootPool(dsCheck.normalizedTarget) : '';
+          if (!dsCheck.valid || !lblCheck.valid || !rootPool) {
             return deny('mcp:nas:manage', dsCheck.reason || lblCheck.reason || 'Invalid ZFS snapshot identifier', req.audit);
+          }
+          if (protectedSystemPools.has(rootPool)) {
+            return deny(
+              'mcp:nas:manage',
+              `Protected system ZFS pool '${rootPool}': '${req.action}' on '${dsCheck.normalizedTarget}' is prohibited via MCP`,
+              req.audit,
+            );
           }
           const fullSnap = `${dsCheck.normalizedTarget}@${lblCheck.normalizedTarget}`;
           daemonRes =
@@ -3315,8 +4365,17 @@ export async function handleMcpCallTool(
         case 'checkpoint':
         case 'discard_checkpoint': {
           const poolCheck = validateZfsResourcePath(req.target, false);
-          if (!poolCheck.valid) return deny('mcp:nas:manage', poolCheck.reason || 'Invalid ZFS pool name', req.audit);
+          if (!poolCheck.valid || !poolCheck.normalizedTarget) {
+            return deny('mcp:nas:manage', poolCheck.reason || 'Invalid ZFS pool name', req.audit);
+          }
           const pool = poolCheck.normalizedTarget;
+          if (req.action === 'discard_checkpoint' && protectedSystemPools.has(pool.toLowerCase())) {
+            return deny(
+              'mcp:nas:manage',
+              `Protected system ZFS pool '${pool}': 'discard_checkpoint' is prohibited via MCP`,
+              req.audit,
+            );
+          }
           if (req.action === 'scrub') {
             daemonRes = await callAxonwalldApi('POST', '/v1/nas/scrub', { pool });
           } else if (req.action === 'trim') {
@@ -3332,7 +4391,17 @@ export async function handleMcpCallTool(
         case 'unlock_dataset':
         case 'lock_dataset': {
           const dsCheck = validateZfsResourcePath(req.target, true);
-          if (!dsCheck.valid) return deny('mcp:nas:manage', dsCheck.reason || 'Invalid ZFS dataset name', req.audit);
+          const rootPool = dsCheck.valid && dsCheck.normalizedTarget ? extractZfsRootPool(dsCheck.normalizedTarget) : '';
+          if (!dsCheck.valid || !rootPool) {
+            return deny('mcp:nas:manage', dsCheck.reason || 'Invalid ZFS dataset name', req.audit);
+          }
+          if (req.action === 'lock_dataset' && protectedSystemPools.has(rootPool)) {
+            return deny(
+              'mcp:nas:manage',
+              `Protected system ZFS pool '${rootPool}': 'lock_dataset' on '${dsCheck.normalizedTarget}' is prohibited via MCP`,
+              req.audit,
+            );
+          }
           daemonRes = await callAxonwalldApi('POST', '/v1/nas/encryption', {
             dataset: dsCheck.normalizedTarget,
             action: req.action === 'unlock_dataset' ? 'load-key' : 'unload-key',
@@ -3351,12 +4420,13 @@ export async function handleMcpCallTool(
           break;
         }
         case 'cloud_sync': {
-          if (!/^[a-zA-Z0-9_.-]+$/.test(req.target.trim())) {
+          const cloudTarget = req.target.trim();
+          if (cloudTarget.includes('..') || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(cloudTarget)) {
             return deny('mcp:nas:manage', `Invalid cloud sync task name '${req.target}'`, req.audit);
           }
           daemonRes = await callAxonwalldApi('POST', '/v1/nas/cloudsync', {
-            taskName: req.target.trim(),
-          });
+            taskName: cloudTarget,
+          }, 120_000);
           break;
         }
       }
@@ -3439,7 +4509,7 @@ export async function handleMcpCallTool(
       const daemonRes = await callAxonwalldApi('POST', '/v1/k3s/etcd-snapshots', {
         action: req.action === 'etcd_snapshot_save' ? 'save' : 'restore',
         name: req.snapshotName || '',
-      });
+      }, 120_000);
       if (!daemonRes.ok) {
         return deny('mcp:k3s:manage', daemonRes.data?.error || 'Daemon rejected K3s etcd snapshot operation', req.audit);
       }
@@ -3508,12 +4578,29 @@ export async function handleMcpCallTool(
       let staged = false;
       if (req.stageToDesiredState) {
         const hasVirtObjects =
-          (report.state.virt?.vms?.length || 0) > 0 || (report.state.virt?.containers?.length || 0) > 0;
+          (report.state.virt?.vms?.length || 0) > 0 ||
+          (report.state.virt?.containers?.length || 0) > 0 ||
+          (report.state.bridges?.length || 0) > 0 ||
+          (report.state.virt?.securityGroups?.length || 0) > 0 ||
+          (report.state.virt?.vxlanZones?.length || 0) > 0 ||
+          (report.state.virt?.backupJobs?.length || 0) > 0 ||
+          (report.state.virt?.isos?.length || 0) > 0 ||
+          (report.state.virt?.pciDevices?.length || 0) > 0;
         const hasNasObjects =
           (report.state.nas?.pools?.length || 0) > 0 ||
           (report.state.nas?.datasets?.length || 0) > 0 ||
           (report.state.nas?.smbShares?.length || 0) > 0 ||
-          (report.state.nas?.nfsExports?.length || 0) > 0;
+          (report.state.nas?.nfsExports?.length || 0) > 0 ||
+          (report.state.nas?.iscsiTargets?.length || 0) > 0 ||
+          (report.state.nas?.snapshotPolicies?.length || 0) > 0 ||
+          (report.state.nas?.cloudSyncTasks?.length || 0) > 0 ||
+          Boolean(report.state.nas?.s3?.enabled);
+        const hasNatObjects = (report.state.nat?.length || 0) > 0;
+        const hasNetworkInfraObjects =
+          (report.state.vlans?.length || 0) > 0 ||
+          (report.state.routes?.length || 0) > 0 ||
+          (report.state.dns?.hostOverrides?.length || 0) > 0 ||
+          (report.state.dhcp?.subnets?.length || 0) > 0;
 
         if (hasVirtObjects) {
           const vErr = requireScope('mcp:virt:manage', req.audit);
@@ -3523,6 +4610,29 @@ export async function handleMcpCallTool(
           const nErr = requireScope('mcp:nas:manage', req.audit);
           if (nErr) return nErr;
         }
+        if (hasNatObjects) {
+          const natErr = requireScope('mcp:traffic:redirect', req.audit);
+          if (natErr) return natErr;
+        }
+        if (hasNetworkInfraObjects) {
+          const netErr = requireScope('mcp:firewall:apply', req.audit);
+          if (netErr) return netErr;
+        }
+
+        const mergeOpts: MergeOptions = {
+          includeInterfaces: false,
+          includeAliases: true,
+          includeRules: true,
+          includeNat: hasMcpScope(env.key, 'mcp:traffic:redirect'),
+          includeVirt: hasMcpScope(env.key, 'mcp:virt:manage'),
+          includeNas: hasMcpScope(env.key, 'mcp:nas:manage'),
+          includeDnsOverrides: hasMcpScope(env.key, 'mcp:firewall:apply'),
+          includeDhcpStaticLeases: hasMcpScope(env.key, 'mcp:firewall:apply'),
+          includeRoutes: hasMcpScope(env.key, 'mcp:firewall:apply'),
+          includeVlans: hasMcpScope(env.key, 'mcp:firewall:apply'),
+        };
+
+        const { ctx } = await buildGuardContext(env.key, env.clientIp);
 
         let releaseLock: (() => void) | null = null;
         try {
@@ -3532,8 +4642,60 @@ export async function handleMcpCallTool(
             return deny('mcp:firewall:write', `Could not lock DesiredState (${lockErr?.message || lockErr})`, req.audit);
           }
           const active = loadLocalDesiredState();
-          const nextState = active ? mergeFirewallConfigs(active, report.state) : report.state;
-          persistDesiredStateToDisk(nextState);
+          const activeNatCount = active?.nat?.length ?? 0;
+          const baseState = active ?? DesiredStateSchema.parse({});
+          const nextState = mergeFirewallConfigs(baseState, report.state, mergeOpts);
+
+          for (const postMergeRule of nextState.rules ?? []) {
+            const ruleErr = validateFirewallRuleAgainstGuard(postMergeRule, nextState, ctx);
+            if (ruleErr) {
+              return deny('mcp:firewall:write', `Imported rule rejected by MCP safety guard: ${ruleErr}`, req.audit);
+            }
+          }
+
+          const importedNatRules = (nextState.nat ?? []).slice(activeNatCount);
+          for (const importedNat of importedNatRules) {
+            const natGuardErr = validateImportedNatRuleAgainstGuard(importedNat, nextState, ctx, env.key);
+            if (natGuardErr) {
+              return deny('mcp:traffic:redirect', `Imported NAT rule rejected by MCP safety guard: ${natGuardErr}`, req.audit);
+            }
+          }
+
+          // Preserve existing antiLockout protections so imported settings cannot disable or strip them.
+          if (active?.system?.antiLockout && active.system.antiLockout.enabled !== false) {
+            const prevAl = active.system.antiLockout;
+            const nextAl = nextState.system?.antiLockout;
+            const mergedIfaces = Array.from(
+              new Set([...(prevAl.interfaces ?? [prevAl.interface || 'lan']), ...(nextAl?.interfaces ?? [])])
+            ).filter(Boolean);
+            const mergedPorts = Array.from(
+              new Set([...(prevAl.ports ?? [22, 80, 443, 2966, 3000]), ...(nextAl?.ports ?? [])])
+            );
+            nextState.system = {
+              ...nextState.system,
+              antiLockout: {
+                enabled: true,
+                interface: prevAl.interface || mergedIfaces[0] || 'lan',
+                interfaces: mergedIfaces,
+                ports: mergedPorts,
+              },
+            };
+          }
+
+          const validatedState = DesiredStateSchema.safeParse(nextState);
+          if (!validatedState.success) {
+            return deny(
+              'mcp:firewall:write',
+              `Merged DesiredState failed schema validation: ${validatedState.error.message}`,
+              req.audit,
+            );
+          }
+
+          // B-M4: fail closed when the import cannot be persisted —
+          // staging must not be reported for a merge disk never recorded.
+          if (!persistDesiredStateToDisk(validatedState.data)) {
+            return deny('mcp:firewall:write', 'Could not persist the imported configuration to disk (DesiredState write failed); nothing was staged', req.audit);
+          }
           staged = true;
         } finally {
           releaseLock?.();
@@ -3577,6 +4739,217 @@ export async function handleMcpCallTool(
             ),
           },
         ],
+      };
+    }
+
+    case 'mcp_query_metrics': {
+      const scopeErr = requireScope('mcp:telemetry:read');
+      if (scopeErr) return scopeErr;
+
+      const promql = typeof args.query === 'string' ? args.query.trim() : '';
+      if (!promql) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ success: false, error: 'Missing required parameter: query' }) }],
+        };
+      }
+      const targets = resolveControllerObservabilityTargets();
+      if (!targets.vmImportUrl) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ configured: false, error: 'VictoriaMetrics endpoint not configured' }) }],
+        };
+      }
+      const vmBase = targets.vmImportUrl.replace(/\/api\/v1\/import\/prometheus\/?$/, '');
+      const hasRange = typeof args.start === 'number' && typeof args.end === 'number';
+      const qs = new URLSearchParams({ query: promql });
+      if (hasRange) {
+        qs.set('start', String(Math.floor(args.start as number)));
+        qs.set('end', String(Math.floor(args.end as number)));
+        qs.set('step', String(typeof args.step === 'number' ? Math.max(5, Math.floor(args.step)) : 60));
+      }
+      const endpoint = `${vmBase}/api/v1/${hasRange ? 'query_range' : 'query'}?${qs.toString()}`;
+      const vmToken = targets.vmBearerToken || targets.bearerToken;
+      let resultPayload: unknown;
+      try {
+        const res = await fetch(endpoint, {
+          headers: vmToken ? { Authorization: `Bearer ${vmToken}` } : undefined,
+          signal: AbortSignal.timeout(5000),
+        });
+        resultPayload = res.ok ? await res.json() : { status: 'error', httpStatus: res.status };
+      } catch (err: any) {
+        resultPayload = { status: 'error', error: err?.message || 'VictoriaMetrics unreachable' };
+      }
+      recordMcpAuditEntry({
+        keyId: env.key.id,
+        keyName: env.key.name,
+        agentType: env.key.agentType,
+        clientIp: env.clientIp,
+        toolName,
+        requiredScope: 'mcp:telemetry:read',
+        decision: 'allowed',
+        paramsSummary: { query: promql, hasRange },
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(resultPayload, null, 2) }] };
+    }
+
+    case 'mcp_query_logs': {
+      const scopeErr = requireScope('mcp:telemetry:read');
+      if (scopeErr) return scopeErr;
+
+      const targets = resolveControllerObservabilityTargets();
+      if (!targets.vlInsertUrl) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ configured: false, entries: [], error: 'VictoriaLogs endpoint not configured' }) }],
+        };
+      }
+      const vlBase = targets.vlInsertUrl.replace(/\/insert\/jsonline\/?$/, '');
+      const prefixClauses: string[] = [];
+      if (typeof args.nodeId === 'string' && args.nodeId.trim()) {
+        prefixClauses.push(`node_id:"${escapeLogsQlString(args.nodeId.trim())}"`);
+      }
+      if (typeof args.source === 'string' && args.source.trim()) {
+        prefixClauses.push(`source:"${escapeLogsQlString(args.source.trim())}"`);
+      }
+      const rawQuery = typeof args.query === 'string' ? args.query.trim() : '';
+      let logsql: string;
+      if (prefixClauses.length > 0) {
+        const { filterPart, pipeTail } = splitLogsQlFirstPipe(rawQuery);
+        const prefix = prefixClauses.join(' ');
+        const combinedFilter =
+          filterPart && filterPart !== '*' ? `${prefix} (${filterPart})` : prefix;
+        logsql = pipeTail ? `${combinedFilter} ${pipeTail}` : combinedFilter;
+      } else {
+        logsql = rawQuery || '*';
+      }
+      const limit = typeof args.limit === 'number' ? Math.min(500, Math.max(1, Math.floor(args.limit))) : 50;
+      const form = new URLSearchParams({ query: logsql, limit: String(limit) });
+      if (typeof args.start === 'string' && args.start.trim()) form.set('start', args.start.trim());
+
+      const vlToken = targets.vlBearerToken || targets.bearerToken;
+      let outPayload: unknown;
+      try {
+        const res = await fetch(`${vlBase}/select/logsql/query`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            ...(vlToken ? { Authorization: `Bearer ${vlToken}` } : {}),
+          },
+          body: form.toString(),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) {
+          outPayload = { status: 'error', httpStatus: res.status, entries: [] };
+        } else {
+          const rawText = await res.text();
+          const entries = rawText
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .map((l) => {
+              try { return JSON.parse(l); } catch { return { _msg: l }; }
+            });
+          outPayload = { status: 'ok', query: logsql, count: entries.length, entries };
+        }
+      } catch (err: any) {
+        outPayload = { status: 'error', entries: [], error: err?.message || 'VictoriaLogs unreachable' };
+      }
+      recordMcpAuditEntry({
+        keyId: env.key.id,
+        keyName: env.key.name,
+        agentType: env.key.agentType,
+        clientIp: env.clientIp,
+        toolName,
+        requiredScope: 'mcp:telemetry:read',
+        decision: 'allowed',
+        paramsSummary: { query: logsql, limit },
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(outPayload, null, 2) }] };
+    }
+
+    case 'mcp_query_historical_flows': {
+      const scopeErr = requireScope('mcp:telemetry:read');
+      if (scopeErr) return scopeErr;
+
+      let fql = typeof args.fql === 'string' ? args.fql.trim() : '';
+      if (typeof args.nodeId === 'string' && args.nodeId.trim()) {
+        const cleanNodeId = args.nodeId.trim();
+        if (/["'\r\n\0]/.test(cleanNodeId)) {
+          return deny('mcp:telemetry:read', `Invalid nodeId '${cleanNodeId}': quotes and control characters are prohibited`);
+        }
+        const nodeTerm = `node="${cleanNodeId}"`;
+        fql = fql ? `(${fql}) && (${nodeTerm})` : nodeTerm;
+      }
+      const limit = typeof args.limit === 'number' ? Math.min(1000, Math.max(1, Math.floor(args.limit))) : 100;
+      const windowStr = typeof args.window === 'string' && args.window.trim() ? args.window.trim() : '1h';
+      const rangeMinutes = parseWindowToMinutes(windowStr);
+      const res = await callAxonwalldApi('POST', '/v1/netflow/query', { fql, rangeMinutes, limit });
+      recordMcpAuditEntry({
+        keyId: env.key.id,
+        keyName: env.key.name,
+        agentType: env.key.agentType,
+        clientIp: env.clientIp,
+        toolName,
+        requiredScope: 'mcp:telemetry:read',
+        decision: 'allowed',
+        paramsSummary: { fql, window: windowStr, rangeMinutes, limit },
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(res.ok ? res.data : { flows: [], note: res.data?.error }, null, 2),
+          },
+        ],
+      };
+    }
+
+    case 'mcp_trigger_edge_mitigation': {
+      const { matched, err: scopeErr } = requireAnyScope(['mcp:ebpf:manage', 'mcp:traffic:blackhole']);
+      if (scopeErr) return scopeErr;
+
+      const targetIp = typeof args.targetIp === 'string' ? args.targetIp.trim() : '';
+      const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'MCP remote edge mitigation';
+      const parsed = parseIpOrCidr(targetIp);
+      if (!parsed || !parsed.isSingleHost) {
+        return deny(matched!, `Invalid host targetIp: '${targetIp}'`);
+      }
+
+      const { ctx, activeLeasesCount } = await buildGuardContext(env.key, env.clientIp);
+      if (activeLeasesCount >= env.key.policyLimits.maxActiveLeases) {
+        return deny(
+          matched!,
+          `Maximum active tactical leases (${env.key.policyLimits.maxActiveLeases}) reached for key '${env.key.name}'`
+        );
+      }
+
+      const targetCheck = validateMcpTarget(parsed.address, ctx);
+      if (!targetCheck.valid) {
+        return deny(matched!, targetCheck.reason || 'Target rejected by anti-lockout / blast-radius guard');
+      }
+
+      const policyMaxTtl = Math.max(1, Math.min(3600, env.key.policyLimits.maxTtlSeconds));
+      const requestedTtl = typeof args.ttlSec === 'number' && Number.isFinite(args.ttlSec) ? Math.floor(args.ttlSec) : 300;
+      const ttlSec = Math.min(policyMaxTtl, Math.max(Math.min(60, policyMaxTtl), requestedTtl));
+
+      const res = await callAxonwalldApi('POST', '/v1/observability/mitigate', {
+        targetIp: targetCheck.normalizedTarget || parsed.address,
+        ttlSec,
+        reason,
+      });
+      recordMcpAuditEntry({
+        keyId: env.key.id,
+        keyName: env.key.name,
+        agentType: env.key.agentType,
+        clientIp: env.clientIp,
+        toolName,
+        requiredScope: matched!,
+        decision: res.ok ? 'allowed' : 'denied',
+        denialReason: res.ok ? undefined : res.data?.error || 'mitigation rejected',
+        paramsSummary: { targetIp: targetCheck.normalizedTarget || parsed.address, ttlSec, reason },
+      });
+      return {
+        isError: !res.ok,
+        content: [{ type: 'text', text: JSON.stringify(res.data, null, 2) }],
       };
     }
 
@@ -3647,7 +5020,7 @@ export async function processMcpJsonRpcMessage(
             protocolVersion: '2024-11-05',
             serverInfo: {
               name: 'axonwall-firewall-mcp',
-              version: '0.11.64',
+              version: resolveMcpServerVersion(),
             },
             capabilities: {
               resources: { listChanged: false },

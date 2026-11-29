@@ -107,26 +107,31 @@ export default function ForensicsVaultPage() {
     setCreating(true);
     setStatusBanner(null);
 
-    const cfg = await getVigilanteConfigAction();
-    const res = await createIncidentSnapshotAction(
-      cfg.evidenceVault?.zfsPool ?? 'tank',
-      cfg.evidenceVault?.datasetName ?? 'vigilante-evidence',
-      incidentId.trim()
-    );
-    setCreating(false);
+    try {
+      const cfg = await getVigilanteConfigAction();
+      const res = await createIncidentSnapshotAction(
+        cfg.evidenceVault?.zfsPool ?? 'tank',
+        cfg.evidenceVault?.datasetName ?? 'vigilante-evidence',
+        incidentId.trim()
+      );
 
-    if (res.success && res.snapshot) {
-      setStatusBanner({
-        type: 'success',
-        message: `Forensic snapshot created: ${res.snapshot}`,
-      });
-      setIncidentId('');
-      // C-D14: reload the list from the daemon instead of appending a
-      // local-only row — the new snapshot must come back from `zfs list`
-      // with its real size and creation time.
-      await loadSnapshots();
-    } else {
-      setStatusBanner({ type: 'error', message: res.error || 'Failed to create snapshot' });
+      if (res.success && res.snapshot) {
+        setStatusBanner({
+          type: 'success',
+          message: `Forensic snapshot created: ${res.snapshot}`,
+        });
+        setIncidentId('');
+        // C-D14: reload the list from the daemon instead of appending a
+        // local-only row — the new snapshot must come back from `zfs list`
+        // with its real size and creation time.
+        await loadSnapshots();
+      } else {
+        setStatusBanner({ type: 'error', message: res.error || 'Failed to create snapshot' });
+      }
+    } catch (err: any) {
+      setStatusBanner({ type: 'error', message: err?.message || 'Failed to create snapshot' });
+    } finally {
+      setCreating(false);
     }
   };
 

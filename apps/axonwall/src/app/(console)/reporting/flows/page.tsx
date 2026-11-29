@@ -14,6 +14,8 @@ import {
   Search,
   Maximize2,
 } from 'lucide-react';
+import { FlowsLiveVisualStrip, type FlowsRatePoint } from '@/components/ebpf/FlowsLiveVisualStrip';
+import { buildPacketTraceCsv } from '@/lib/csv-safe';
 
 interface StreamPacket {
   index: number;
@@ -35,18 +37,29 @@ export default function FlowsDashboardPage() {
   const [packets, setPackets] = useState<StreamPacket[]>([]);
   const [selectedPacket, setSelectedPacket] = useState<StreamPacket | null>(null);
   const [packetsPerSec, setPacketsPerSec] = useState(0);
+  const [rateSeries, setRateSeries] = useState<FlowsRatePoint[]>([]);
   const [feedError, setFeedError] = useState<string | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const ppsCounterRef = useRef(0);
+  const bytesCounterRef = useRef(0);
 
   useEffect(() => {
     const timer = setInterval(() => {
-      setPacketsPerSec(ppsCounterRef.current);
+      const curPps = ppsCounterRef.current;
+      const curKbps = Math.round((bytesCounterRef.current / 1024) * 10) / 10;
+      setPacketsPerSec(curPps);
       ppsCounterRef.current = 0;
+      bytesCounterRef.current = 0;
+      if (isStreaming || curPps > 0) {
+        setRateSeries((prev) => [
+          ...prev.slice(-29),
+          { time: new Date().toLocaleTimeString(), pps: curPps, kbps: curKbps },
+        ]);
+      }
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [isStreaming]);
 
   useEffect(() => {
     if (!isStreaming) {
@@ -69,6 +82,7 @@ export default function FlowsDashboardPage() {
       try {
         const pkt = JSON.parse(event.data) as StreamPacket;
         ppsCounterRef.current++;
+        bytesCounterRef.current += Number(pkt.length) || 0;
         setPackets((prev) => [pkt, ...prev.slice(0, 199)]);
       } catch {}
     });
@@ -126,14 +140,8 @@ export default function FlowsDashboardPage() {
 
   const handleExportCsv = () => {
     if (packets.length === 0) return;
-    const header = 'Index,Timestamp,Protocol,SourceIP,SourcePort,DestinationIP,DestinationPort,Length,Info\n';
-    const rows = packets
-      .map(
-        (p) =>
-          `"${p.index}","${p.timestamp}","${p.protocol}","${p.srcIp}","${p.srcPort}","${p.dstIp}","${p.dstPort}","${p.length}","${p.info.replace(/"/g, '""')}"`
-      )
-      .join('\n');
-    const blob = new Blob([header + rows], { type: 'text/csv' });
+    const csv = buildPacketTraceCsv(packets);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -305,6 +313,14 @@ export default function FlowsDashboardPage() {
           />
         </div>
       </div>
+
+      {/* Live eBPF SSE Rate & Protocol/Talker Visualizations */}
+      <FlowsLiveVisualStrip
+        packets={packets}
+        rateSeries={rateSeries}
+        isStreaming={isStreaming}
+        feedError={feedError}
+      />
 
       {/* Packet Stream Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

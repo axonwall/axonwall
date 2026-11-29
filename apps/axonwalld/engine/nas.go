@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +17,21 @@ import (
 	"syscall"
 	"time"
 )
+
+var validS3BucketRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$`)
+
+var (
+	nasRtslibDir       = "/etc/rtslib-fb-target"
+	nasMinioEnvPath    = "/etc/default/minio"
+	nasMinioArchEnvDir = "/etc/minio"
+)
+
+func nasSmbServiceName() string {
+	if DetectOSFamily() == "arch" {
+		return "smb"
+	}
+	return "smbd"
+}
 
 type InstallZfsBootstrapSpec struct {
 	PoolName        string   `json:"poolName"`
@@ -144,6 +161,7 @@ type ZfsSnapshotInfo struct {
 
 type NasManager struct {
 	mu          sync.Mutex
+	applyMu     sync.Mutex
 	cfg         NasRuntimeBundle
 	installSpec *InstallZfsBootstrapSpec
 }
@@ -614,7 +632,10 @@ func (m *NasManager) ListPools() []ZfsPoolStatus {
 		frag, _ := strconv.Atoi(strings.TrimSuffix(fields[4], "%"))
 		capPct, _ := strconv.Atoi(strings.TrimSuffix(fields[5], "%"))
 
-		topo := "mirror"
+		// A-L5: an unknown pool used to be displayed as "mirror"
+		// regardless of its real topology. Report it as unknown
+		// instead of inventing a value.
+		topo := "unknown"
 		var disks []string
 		for _, cp := range cfgPools {
 			if cp.Name == fields[0] {
@@ -803,14 +824,29 @@ func (m *NasManager) DatasetKeyAction(dataset, action, keyMaterial string) error
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("zfs load-key failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
-		_ = exec.Command("zfs", "mount", cleanDs).Run()
+		// A-M7: the follow-up mount used to be discarded (`_ =`), so
+		// an unlock reported success while the dataset stayed
+		// unmounted and its shares pointed at an empty mountpoint.
+		// A mount that reports "already mounted" is not a failure:
+		// the dataset is accessible, which is what unlock promises.
+		if out, err := exec.Command("zfs", "mount", cleanDs).CombinedOutput(); err != nil {
+			if !strings.Contains(string(out), "already mounted") {
+				return fmt.Errorf("zfs load-key succeeded but zfs mount %s failed: %s (%w)", cleanDs, strings.TrimSpace(string(out)), err)
+			}
+		}
 		return nil
 	case "change-key":
 		if len(strings.TrimSpace(keyMaterial)) < 8 {
 			return fmt.Errorf("keyMaterial must be at least 8 characters for change-key")
 		}
 		cmd := exec.Command("zfs", "change-key", "-o", "keylocation=prompt", "-o", "keyformat=passphrase", cleanDs)
-		cmd.Stdin = strings.NewReader(strings.TrimSpace(keyMaterial) + "\n")
+		// A-M10: `zfs change-key -o keylocation=prompt -o
+		// keyformat=passphrase` prompts for the new passphrase TWICE
+		// ("Enter new passphrase" / "Re-enter new passphrase"; the
+		// existing key must already be loaded, so there is no
+		// current-passphrase prompt). Supplying one line starved the
+		// second prompt at EOF and the action could never succeed.
+		cmd.Stdin = strings.NewReader(strings.TrimSpace(keyMaterial) + "\n" + strings.TrimSpace(keyMaterial) + "\n")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("zfs change-key failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
@@ -867,6 +903,16 @@ func (m *NasManager) RunCloudSyncTask(taskName string) (string, error) {
 	if !validZfsPath(found.Dataset, true) {
 		return "", fmt.Errorf("invalid dataset path in cloud sync task %q", cleanName)
 	}
+	// A-M8: Direction used to be unvalidated — only the exact string
+	// "pull" selected pull and *anything else* ("", "Push",
+	// "download", a typo) fell into the push branch and ran
+	// `rclone sync <local> <remote>`, which deletes remote files
+	// that are not local. Validate up front, before rclone runs:
+	// only the two documented directions are accepted.
+	direction := strings.ToLower(strings.TrimSpace(found.Direction))
+	if direction != "push" && direction != "pull" {
+		return "", fmt.Errorf("cloud sync task %q has invalid direction %q (expected \"push\" or \"pull\")", cleanName, found.Direction)
+	}
 	localPath := filepath.Clean("/mnt/" + found.Dataset)
 	if !underMnt(localPath) {
 		return "", fmt.Errorf("cloud sync local path %q is outside /mnt", localPath)
@@ -876,19 +922,32 @@ func (m *NasManager) RunCloudSyncTask(taskName string) (string, error) {
 		return "", fmt.Errorf("rclone is not installed on this system")
 	}
 	bucket := strings.Trim(strings.TrimSpace(found.RemoteBucket), "/")
+	if !validS3BucketRe.MatchString(bucket) || strings.HasPrefix(bucket, "-") || strings.Contains(bucket, "..") {
+		return "", fmt.Errorf("invalid S3 bucket name %q", found.RemoteBucket)
+	}
 	prefix := strings.Trim(strings.TrimSpace(found.RemotePrefix), "/")
+	if strings.HasPrefix(prefix, "-") || strings.ContainsAny(prefix, "\x00\r\n") {
+		return "", fmt.Errorf("invalid S3 remote prefix")
+	}
 	remoteTarget := fmt.Sprintf(":s3:%s", bucket)
 	if prefix != "" {
 		remoteTarget = fmt.Sprintf(":s3:%s/%s", bucket, prefix)
 	}
 	args := []string{"sync"}
-	if found.Direction == "pull" {
+	if direction == "pull" {
 		args = append(args, remoteTarget, localPath)
 	} else {
 		args = append(args, localPath, remoteTarget)
 	}
-	if strings.TrimSpace(found.RemoteEndpoint) != "" {
-		args = append(args, "--s3-provider=Other", "--s3-env-auth=true", fmt.Sprintf("--s3-endpoint=%s", strings.TrimSpace(found.RemoteEndpoint)))
+	if endpoint := strings.TrimSpace(found.RemoteEndpoint); endpoint != "" {
+		if strings.HasPrefix(endpoint, "-") || strings.ContainsAny(endpoint, "\x00\r\n") {
+			return "", fmt.Errorf("invalid S3 remote endpoint")
+		}
+		u, parseErr := url.Parse(endpoint)
+		if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", fmt.Errorf("invalid S3 remote endpoint URL %q: must be http or https", endpoint)
+		}
+		args = append(args, "--s3-provider=Other", "--s3-env-auth=true", fmt.Sprintf("--s3-endpoint=%s", endpoint))
 	}
 	if found.BandwidthLimitKbps > 0 {
 		args = append(args, fmt.Sprintf("--bwlimit=%dK", found.BandwidthLimitKbps))
@@ -899,7 +958,7 @@ func (m *NasManager) RunCloudSyncTask(taskName string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("rclone cloud sync %s failed: %s (%w)", cleanName, strings.TrimSpace(string(out)), err)
 	}
-	return fmt.Sprintf("Cloud sync task %s (%s) completed", cleanName, found.Direction), nil
+	return fmt.Sprintf("Cloud sync task %s (%s) completed", cleanName, direction), nil
 }
 
 func (m *NasManager) ScrubPool(poolName string) error {
@@ -918,6 +977,9 @@ func (m *NasManager) ScrubPool(poolName string) error {
 }
 
 func (m *NasManager) ApplyConfig(rawJSON []byte) error {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+
 	var bundle NasRuntimeBundle
 	if err := json.Unmarshal(rawJSON, &bundle); err != nil {
 		return fmt.Errorf("invalid NAS config json: %w", err)
@@ -935,13 +997,35 @@ func (m *NasManager) ApplyConfig(rawJSON []byte) error {
 			return fmt.Errorf("nas bundle rejected: %w", err)
 		}
 	}
+	if bundle.LioSaveconfigJson != "" {
+		if err := validateLioSaveconfigJSON(bundle.LioSaveconfigJson); err != nil {
+			return fmt.Errorf("nas bundle rejected: %w", err)
+		}
+	}
+	if bundle.S3EnvConf != "" {
+		if err := validateMinioEnvConf(bundle.S3EnvConf); err != nil {
+			return fmt.Errorf("nas bundle rejected: %w", err)
+		}
+	}
 
 	// A-M16: validate pool/dataset specs before storing the bundle, so
 	// an invalid bundle is neither stored as the live config nor
 	// reported as applied.
 	for _, pool := range bundle.Pools {
-		if err := ValidateZfsPoolSpec(pool); err != nil {
-			return fmt.Errorf("invalid ZFS pool spec %q: %w", pool.Name, err)
+		poolExists := false
+		if pool.Name != "" && validZfsPoolName(pool.Name) {
+			if err := exec.Command("zpool", "list", "-H", "-o", "name", pool.Name).Run(); err == nil {
+				poolExists = true
+			}
+		}
+		if poolExists {
+			if err := ValidateInstallZfsPoolSpec(pool); err != nil {
+				return fmt.Errorf("invalid existing ZFS pool spec %q: %w", pool.Name, err)
+			}
+		} else {
+			if err := ValidateZfsPoolSpec(pool); err != nil {
+				return fmt.Errorf("invalid ZFS pool spec %q: %w", pool.Name, err)
+			}
 		}
 	}
 	for _, ds := range bundle.Datasets {
@@ -958,7 +1042,7 @@ func (m *NasManager) ApplyConfig(rawJSON []byte) error {
 		m.cfg = bundle
 		m.mu.Unlock()
 		slog.Info("NAS plugin is disabled; stopping SMB and NFS share daemons")
-		_ = exec.Command("systemctl", "stop", "smbd", "nfs-server").Run()
+		_, _ = engineRunServiceAction("stop", nasSmbServiceName(), "nfs-server")
 		return nil
 	}
 
@@ -1022,8 +1106,8 @@ func (m *NasManager) ApplyConfig(rawJSON []byte) error {
 		if err := f.Close(); err != nil {
 			return fmt.Errorf("failed to close /etc/samba/smb.conf: %w", err)
 		}
-		if out, err := exec.Command("systemctl", "reload-or-restart", "smbd").CombinedOutput(); err != nil {
-			return fmt.Errorf("failed to reload smbd: %s (%w)", strings.TrimSpace(string(out)), err)
+		if out, err := engineRunServiceAction("reload-or-restart", nasSmbServiceName()); err != nil {
+			return fmt.Errorf("failed to reload %s: %s (%w)", nasSmbServiceName(), strings.TrimSpace(string(out)), err)
 		}
 	}
 
@@ -1046,21 +1130,59 @@ func (m *NasManager) ApplyConfig(rawJSON []byte) error {
 	}
 
 	// 4. Write & reconcile LIO kernel iSCSI target configuration if configured and targetctl is installed
+	// A-M5: the saveconfig write, the targetctl restore, and the MinIO
+	// reload below used to be swallowed (`_ =` / `if err == nil`) while
+	// the bundle was stored as live config and the apply reported
+	// success. Every failure now fails the apply, matching the A-M16
+	// treatment of the pool/dataset/SMB/NFS steps.
 	if bundle.LioSaveconfigJson != "" {
-		_ = os.MkdirAll("/etc/rtslib-fb-target", 0750)
-		if err := os.WriteFile("/etc/rtslib-fb-target/saveconfig.json", []byte(bundle.LioSaveconfigJson), 0600); err == nil {
-			if targetctl, lookErr := exec.LookPath("targetctl"); lookErr == nil {
-				_ = exec.Command(targetctl, "restore", "/etc/rtslib-fb-target/saveconfig.json").Run()
-			}
+		if err := os.MkdirAll(nasRtslibDir, 0750); err != nil {
+			return fmt.Errorf("failed to create %s: %w", nasRtslibDir, err)
+		}
+		saveconfigPath := filepath.Join(nasRtslibDir, "saveconfig.json")
+		if err := os.WriteFile(saveconfigPath, []byte(bundle.LioSaveconfigJson), 0600); err != nil {
+			return fmt.Errorf("failed to write %s: %w", saveconfigPath, err)
+		}
+		targetctl, lookErr := exec.LookPath("targetctl")
+		if lookErr != nil {
+			return fmt.Errorf("cannot restore LIO iSCSI target configuration: targetctl is not installed on this system")
+		}
+		if out, err := exec.Command(targetctl, "restore", saveconfigPath).CombinedOutput(); err != nil {
+			return fmt.Errorf("targetctl restore failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
 	}
 
 	// 5. Write & reload S3 MinIO gateway environment if configured and minio unit is installed
 	if bundle.S3EnvConf != "" {
-		_ = os.MkdirAll("/etc/default", 0755)
-		if err := os.WriteFile("/etc/default/minio", []byte(bundle.S3EnvConf), 0600); err == nil {
-			if isSystemdServiceActive("minio") {
-				_ = exec.Command("systemctl", "reload-or-restart", "minio").Run()
+		// A-M5 (round 3): every failure in this step fails the
+		// apply — the bundle is stored as live config below, so a
+		// swallowed write/reload would report success while disk
+		// state diverges. Main's Arch path (a648c351) is kept:
+		// /etc/minio/minio.conf is written when /etc/minio exists
+		// or the OS family is Arch. Its failures fail the apply
+		// too (judgment call — main made it best-effort, but a
+		// silently skipped Arch config is the A-M5 failure mode
+		// on Arch). Main's --no-ask-password flag is kept on the
+		// reload.
+		envDir := filepath.Dir(nasMinioEnvPath)
+		if err := os.MkdirAll(envDir, 0755); err != nil {
+			return fmt.Errorf("failed to create %s: %w", envDir, err)
+		}
+		if err := os.WriteFile(nasMinioEnvPath, []byte(bundle.S3EnvConf), 0600); err != nil {
+			return fmt.Errorf("failed to write %s: %w", nasMinioEnvPath, err)
+		}
+		if info, err := os.Stat(nasMinioArchEnvDir); (err == nil && info.IsDir()) || DetectOSFamily() == "arch" {
+			if err := os.MkdirAll(nasMinioArchEnvDir, 0755); err != nil {
+				return fmt.Errorf("failed to create %s: %w", nasMinioArchEnvDir, err)
+			}
+			archConfPath := filepath.Join(nasMinioArchEnvDir, "minio.conf")
+			if err := os.WriteFile(archConfPath, []byte(bundle.S3EnvConf), 0600); err != nil {
+				return fmt.Errorf("failed to write %s: %w", archConfPath, err)
+			}
+		}
+		if isSystemdServiceActive("minio") {
+			if out, err := engineRunServiceAction("reload-or-restart", "minio"); err != nil {
+				return fmt.Errorf("failed to reload-or-restart minio: %s (%w)", strings.TrimSpace(string(out)), err)
 			}
 		}
 	}
@@ -1135,7 +1257,7 @@ func (m *NasManager) PromoteFailoverMaster() {
 		_ = exec.Command("zfs", "mount", "-a").Run()
 	}
 	_ = exec.Command("exportfs", "-ra").Run()
-	_ = exec.Command("systemctl", "reload-or-restart", "smbd", "nfs-server").Run()
+	_, _ = engineRunServiceAction("reload-or-restart", nasSmbServiceName(), "nfs-server")
 }
 
 // DemoteFailoverBackup is triggered by HAEngine when this node transitions to BACKUP or FAULT.
@@ -1178,4 +1300,289 @@ func PruneSnapshotList(snapshots []string, keepCount int) []string {
 func EnsureManagedDir(path string) error {
 	clean := filepath.Clean(path)
 	return os.MkdirAll(clean, 0755)
+}
+
+var validMinioEnvKeyRe = regexp.MustCompile(`^MINIO_[A-Z0-9_]+$`)
+
+func validateLioSaveconfigJSON(raw string) error {
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return fmt.Errorf("invalid LIO saveconfig JSON: %w", err)
+	}
+	if sos, ok := doc["storage_objects"]; ok && sos != nil {
+		list, ok := sos.([]any)
+		if !ok {
+			return fmt.Errorf("LIO saveconfig storage_objects must be an array")
+		}
+		for idx, item := range list {
+			obj, ok := item.(map[string]any)
+			if !ok {
+				return fmt.Errorf("LIO storage_objects[%d] must be an object", idx)
+			}
+			if devRaw, hasDev := obj["dev"]; hasDev && devRaw != nil {
+				dev, ok := devRaw.(string)
+				if !ok {
+					return fmt.Errorf("LIO storage_objects[%d].dev must be a string", idx)
+				}
+				if strings.Contains(dev, "..") {
+					return fmt.Errorf("LIO storage_objects[%d].dev %q contains '..'", idx, dev)
+				}
+				clean := filepath.Clean(strings.TrimSpace(dev))
+				if !strings.HasPrefix(clean, "/dev/zvol/") && !strings.HasPrefix(clean, "/mnt/") {
+					return fmt.Errorf("LIO storage_objects[%d].dev %q is outside permitted paths (/dev/zvol/, /mnt/)", idx, dev)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+var minioAllowedEnvKeys = map[string]bool{
+	"MINIO_ROOT_USER":     true,
+	"MINIO_ROOT_PASSWORD": true,
+	"MINIO_VOLUMES":       true,
+	"MINIO_OPTS":          true,
+	"MINIO_BROWSER":       true,
+	"MINIO_DOMAIN":        true,
+	"MINIO_REGION_NAME":   true,
+	"MINIO_SITE_NAME":     true,
+	"MINIO_SITE_REGION":   true,
+}
+
+var minioSafeTokenRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+var minioHostRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$`)
+var minioSafeUserRe = regexp.MustCompile(`^[a-zA-Z0-9._@-]+$`)
+
+func unquoteMinioEnvVal(val string) (string, bool, error) {
+	if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+		inner := val[1 : len(val)-1]
+		var b strings.Builder
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' {
+				if i+1 >= len(inner) {
+					return "", true, fmt.Errorf("dangling backslash escape")
+				}
+				next := inner[i+1]
+				if next == '\\' || next == '"' || next == '$' || next == '`' {
+					b.WriteByte(next)
+					i++
+					continue
+				}
+				return "", true, fmt.Errorf("unsupported escape sequence \\%c", next)
+			}
+			if inner[i] == '"' {
+				return "", true, fmt.Errorf("unescaped double quote in value")
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String(), true, nil
+	}
+	if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
+		inner := val[1 : len(val)-1]
+		if strings.ContainsRune(inner, '\'') {
+			return "", true, fmt.Errorf("unescaped single quote in value")
+		}
+		return inner, true, nil
+	}
+	if strings.ContainsAny(val, `"'`) {
+		return "", false, fmt.Errorf("mismatched or unclosed quotes")
+	}
+	return val, false, nil
+}
+
+func validateMinioHostPort(addr string) error {
+	if addr == "" {
+		return fmt.Errorf("empty host:port")
+	}
+	if strings.ContainsAny(addr, " \t\r\n\x00/?#@\\;&|$()`'\"<>") {
+		return fmt.Errorf("address %q contains disallowed characters", addr)
+	}
+	colon := strings.LastIndexByte(addr, ':')
+	if colon < 0 {
+		return fmt.Errorf("address %q must be host:port or :port", addr)
+	}
+	hostPart := addr[:colon]
+	portPart := addr[colon+1:]
+	if portPart == "" {
+		return fmt.Errorf("address %q missing port", addr)
+	}
+	for i := 0; i < len(portPart); i++ {
+		if portPart[i] < '0' || portPart[i] > '9' {
+			return fmt.Errorf("address %q has non-numeric port", addr)
+		}
+	}
+	port, err := strconv.Atoi(portPart)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("address %q port out of range (1-65535)", addr)
+	}
+	if hostPart != "" {
+		if strings.HasPrefix(hostPart, "[") && strings.HasSuffix(hostPart, "]") {
+			inner := hostPart[1 : len(hostPart)-1]
+			if inner == "" || !strings.Contains(inner, ":") {
+				return fmt.Errorf("invalid bracketed IPv6 host in %q", addr)
+			}
+			for i := 0; i < len(inner); i++ {
+				c := inner[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.') {
+					return fmt.Errorf("invalid IPv6 host character in %q", addr)
+				}
+			}
+		} else {
+			if strings.ContainsAny(hostPart, ":[]") || strings.Contains(hostPart, "..") || !minioHostRe.MatchString(hostPart) {
+				return fmt.Errorf("invalid host %q in address %q", hostPart, addr)
+			}
+		}
+	}
+	parsed, err := url.Parse("http://" + addr)
+	if err != nil || parsed.Port() != portPart || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
+		return fmt.Errorf("malformed host:port %q", addr)
+	}
+	return nil
+}
+
+func validateMinioOpts(opts string) error {
+	if strings.ContainsAny(opts, "\r\n\x00;&|`$()<>\\'\"") {
+		return fmt.Errorf("MINIO_OPTS %q contains disallowed shell metacharacters or control characters", opts)
+	}
+	tokens := strings.Fields(opts)
+	seenFlags := make(map[string]bool)
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		var flagName, flagVal string
+		if eq := strings.IndexByte(tok, '='); eq >= 0 {
+			flagName = tok[:eq]
+			flagVal = tok[eq+1:]
+		} else {
+			flagName = tok
+			if i+1 >= len(tokens) {
+				return fmt.Errorf("MINIO_OPTS flag %q is missing its value", flagName)
+			}
+			i++
+			flagVal = tokens[i]
+		}
+		if flagName != "--address" && flagName != "--console-address" {
+			return fmt.Errorf("MINIO_OPTS flag %q is not permitted (only --address and --console-address are allowed)", flagName)
+		}
+		if seenFlags[flagName] {
+			return fmt.Errorf("MINIO_OPTS duplicate flag %q", flagName)
+		}
+		seenFlags[flagName] = true
+		if err := validateMinioHostPort(flagVal); err != nil {
+			return fmt.Errorf("MINIO_OPTS %s: %w", flagName, err)
+		}
+	}
+	return nil
+}
+
+func validateMinioEnvConf(raw string) error {
+	if strings.ContainsRune(raw, '\x00') {
+		return fmt.Errorf("minio env config contains NUL byte")
+	}
+	for lineNo, rawLine := range strings.Split(raw, "\n") {
+		if strings.ContainsRune(rawLine, '\r') {
+			return fmt.Errorf("minio env line %d: carriage return is not permitted", lineNo+1)
+		}
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasSuffix(strings.TrimRight(rawLine, " \t"), `\`) {
+			return fmt.Errorf("minio env line %d: backslash line continuations are not permitted", lineNo+1)
+		}
+		eq := strings.IndexByte(trimmed, '=')
+		if eq < 1 {
+			return fmt.Errorf("minio env line %d: expected MINIO_*=VALUE", lineNo+1)
+		}
+		key := strings.TrimSpace(trimmed[:eq])
+		rawVal := strings.TrimSpace(trimmed[eq+1:])
+		if !validMinioEnvKeyRe.MatchString(key) {
+			return fmt.Errorf("minio env line %d: variable %q is not permitted (MINIO_* only)", lineNo+1, key)
+		}
+		if !minioAllowedEnvKeys[key] {
+			return fmt.Errorf("minio env line %d: variable %q is not on the permitted MinIO allowlist", lineNo+1, key)
+		}
+		val, quoted, err := unquoteMinioEnvVal(rawVal)
+		if err != nil {
+			return fmt.Errorf("minio env line %d (%s): %w", lineNo+1, key, err)
+		}
+		for _, r := range val {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("minio env line %d (%s): control characters are not permitted", lineNo+1, key)
+			}
+		}
+		switch key {
+		case "MINIO_VOLUMES":
+			if strings.ContainsAny(val, ";&|`$()<>\\'\"") {
+				return fmt.Errorf("minio env line %d: MINIO_VOLUMES %q contains disallowed characters", lineNo+1, val)
+			}
+			if strings.Contains(val, "..") {
+				return fmt.Errorf("minio env line %d: MINIO_VOLUMES %q contains '..'", lineNo+1, val)
+			}
+			tokens := strings.Fields(val)
+			if len(tokens) == 0 {
+				return fmt.Errorf("minio env line %d: MINIO_VOLUMES cannot be empty", lineNo+1)
+			}
+			for _, tok := range tokens {
+				if !strings.HasPrefix(tok, "/") {
+					return fmt.Errorf("minio env line %d: MINIO_VOLUMES path %q must be absolute", lineNo+1, tok)
+				}
+				clean := filepath.Clean(tok)
+				if !strings.HasPrefix(clean, "/mnt/") || len(clean) <= len("/mnt/") {
+					return fmt.Errorf("minio env line %d: MINIO_VOLUMES path %q is outside /mnt/", lineNo+1, tok)
+				}
+			}
+		case "MINIO_OPTS":
+			if err := validateMinioOpts(val); err != nil {
+				return fmt.Errorf("minio env line %d: %w", lineNo+1, err)
+			}
+		case "MINIO_ROOT_USER":
+			if val == "" || !minioSafeUserRe.MatchString(val) {
+				return fmt.Errorf("minio env line %d: MINIO_ROOT_USER contains invalid characters", lineNo+1)
+			}
+		case "MINIO_ROOT_PASSWORD":
+			if val == "" {
+				return fmt.Errorf("minio env line %d: MINIO_ROOT_PASSWORD cannot be empty", lineNo+1)
+			}
+			if !quoted {
+				if strings.ContainsAny(val, ";&|`$()<>\\") {
+					return fmt.Errorf("minio env line %d: unquoted MINIO_ROOT_PASSWORD contains disallowed characters", lineNo+1)
+				}
+			} else if rawVal[0] == '\'' {
+				if strings.ContainsAny(val, "$`") {
+					return fmt.Errorf("minio env line %d: MINIO_ROOT_PASSWORD contains disallowed shell expansion characters", lineNo+1)
+				}
+			} else {
+				inner := rawVal[1 : len(rawVal)-1]
+				for i := 0; i < len(inner); i++ {
+					if inner[i] == '\\' {
+						i++
+						continue
+					}
+					if inner[i] == '$' || inner[i] == '`' {
+						return fmt.Errorf("minio env line %d: MINIO_ROOT_PASSWORD contains unescaped shell expansion character %q", lineNo+1, inner[i])
+					}
+				}
+			}
+		case "MINIO_BROWSER":
+			lower := strings.ToLower(val)
+			if lower != "on" && lower != "off" && lower != "true" && lower != "false" {
+				return fmt.Errorf("minio env line %d: MINIO_BROWSER %q must be on/off/true/false", lineNo+1, val)
+			}
+		case "MINIO_DOMAIN":
+			if val == "" {
+				return fmt.Errorf("minio env line %d: MINIO_DOMAIN cannot be empty", lineNo+1)
+			}
+			for _, host := range strings.Split(val, ",") {
+				host = strings.TrimSpace(host)
+				if host == "" || !minioHostRe.MatchString(host) || strings.Contains(host, "..") {
+					return fmt.Errorf("minio env line %d: MINIO_DOMAIN entry %q is invalid", lineNo+1, host)
+				}
+			}
+		case "MINIO_REGION_NAME", "MINIO_SITE_NAME", "MINIO_SITE_REGION":
+			if !minioSafeTokenRe.MatchString(val) {
+				return fmt.Errorf("minio env line %d: %s value %q contains invalid characters", lineNo+1, key, val)
+			}
+		}
+	}
+	return nil
 }

@@ -3,15 +3,22 @@
 import { Shield, Clock, RotateCcw, CheckCircle2, LogOut, UserCheck, Loader2 } from 'lucide-react';
 import { logoutAction } from '../server/auth';
 import { confirmActiveRuleset, rollbackActiveRuleset, getAgentStatus } from '../server/agent';
-import type { UserSession } from '@axonwall/lib/rbac';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { ThemeSwitcher } from './ThemeSwitcher';
 
+export interface ConsoleHeaderSessionSummary {
+  displayName: string;
+  primaryRole: string;
+}
+
 interface ConsoleHeaderProps {
-  session: UserSession | null;
+  session: ConsoleHeaderSessionSummary | null;
   pendingConfirm?: boolean;
   confirmDeadlineUnix?: number;
+  // R4-C-H1: true when axonwalld did not answer — the header shows a
+  // daemon-unavailable chip instead of implying a healthy daemon.
+  daemonDown?: boolean;
   onConfirm?: () => Promise<void>;
   onRollback?: () => Promise<void>;
 }
@@ -20,47 +27,61 @@ export function ConsoleHeader({
   session,
   pendingConfirm: initialPending = false,
   confirmDeadlineUnix: initialDeadline = 0,
+  daemonDown: initialDaemonDown = false,
   onConfirm,
   onRollback,
 }: ConsoleHeaderProps) {
   const router = useRouter();
   const [isPending, setIsPending] = useState<boolean>(initialPending);
   const [deadline, setDeadline] = useState<number>(initialDeadline);
-  const [timeLeft, setTimeLeft] = useState<number>(() => {
-    if (!initialDeadline) return 0;
-    return Math.max(0, initialDeadline - Math.floor(Date.now() / 1000));
-  });
+  const [daemonDown, setDaemonDown] = useState<boolean>(initialDaemonDown);
+  const [timeLeft, setTimeLeft] = useState<number | null>(null);
   const [isOperating, setIsOperating] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   // C23: once the deadline passes, the expiry re-check fires once and
   // the 1s loop stops; this flag renders the expired-pending state
   // until the next poll cycle (3s when pending) refreshes the status.
   const [expiryChecked, setExpiryChecked] = useState<boolean>(false);
+  const wasPendingRef = useRef<boolean>(initialPending);
 
-  // Sync with prop updates from Server Component
+  // Sync with prop updates from Server Component and compute remaining seconds
+  // strictly on the client so SSR and initial hydration never diverge across a
+  // second boundary.
   useEffect(() => {
     setIsPending(initialPending);
+    wasPendingRef.current = initialPending;
     setDeadline(initialDeadline);
+    setDaemonDown(initialDaemonDown);
     setExpiryChecked(false);
     if (initialDeadline) {
       setTimeLeft(Math.max(0, initialDeadline - Math.floor(Date.now() / 1000)));
+    } else {
+      setTimeLeft(0);
     }
-  }, [initialPending, initialDeadline]);
+  }, [initialPending, initialDeadline, initialDaemonDown]);
 
   // Status check function
   const checkStatus = useCallback(async () => {
     try {
       const status = await getAgentStatus();
-      setIsPending(Boolean(status.pendingConfirm));
+      const wasPending = wasPendingRef.current;
+      const nextPending = Boolean(status.pendingConfirm);
+      wasPendingRef.current = nextPending;
+      setIsPending(nextPending);
+      setDaemonDown(Boolean(status.daemonDown));
       const newDeadline = Number(status.confirmDeadlineUnix || 0);
       setDeadline(newDeadline);
-      if (status.pendingConfirm && newDeadline) {
+      if (nextPending && newDeadline) {
         setTimeLeft(Math.max(0, newDeadline - Math.floor(Date.now() / 1000)));
       } else {
         setTimeLeft(0);
       }
+      if (wasPending && !nextPending) {
+        window.dispatchEvent(new Event('axonwall:config-changed'));
+        router.refresh();
+      }
     } catch {}
-  }, []);
+  }, [router]);
 
   // Countdown timer
   useEffect(() => {
@@ -118,9 +139,11 @@ export function ConsoleHeader({
         }
       }
       setIsPending(false);
+      wasPendingRef.current = false;
       setTimeLeft(0);
       setFeedback('Configuration confirmed and promoted to Last-Known-Good.');
       setTimeout(() => setFeedback(null), 4000);
+      window.dispatchEvent(new Event('axonwall:config-changed'));
       router.refresh();
     } catch (err: any) {
       if (err?.message?.includes('Failed to find Server Action')) {
@@ -149,9 +172,11 @@ export function ConsoleHeader({
         }
       }
       setIsPending(false);
+      wasPendingRef.current = false;
       setTimeLeft(0);
       setFeedback('Rolled back to Last-Known-Good configuration.');
       setTimeout(() => setFeedback(null), 4000);
+      window.dispatchEvent(new Event('axonwall:config-changed'));
       router.refresh();
     } catch (err: any) {
       if (err?.message?.includes('Failed to find Server Action')) {
@@ -169,11 +194,21 @@ export function ConsoleHeader({
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
+            <span
+              className={`w-2.5 h-2.5 rounded-full ${daemonDown ? 'bg-rose-500' : 'bg-emerald-500 animate-pulse'}`}
+            />
             <span className="font-semibold text-sm text-slate-200">axonwall-appliance</span>
             <span className="text-xs bg-slate-800 text-slate-400 px-2 py-0.5 rounded border border-slate-700">
-              v0.11.67
+              v0.16.4
             </span>
+            {daemonDown && (
+              <span
+                className="text-xs bg-rose-500/15 text-rose-300 px-2 py-0.5 rounded border border-rose-500/30"
+                title="axonwalld is not responding — daemon-sourced status on this page is unknown"
+              >
+                Daemon unavailable
+              </span>
+            )}
           </div>
 
           {feedback && (
@@ -190,6 +225,10 @@ export function ConsoleHeader({
                 {expiryChecked && timeLeft === 0 ? (
                   <>
                     <strong>Commit-Confirm Active:</strong> Deadline passed — status pending re-check.
+                  </>
+                ) : timeLeft === null ? (
+                  <>
+                    <strong>Commit-Confirm Active:</strong> Syncing rollback timer…
                   </>
                 ) : (
                   <>
@@ -235,9 +274,9 @@ export function ConsoleHeader({
           {session && (
             <div className="flex items-center gap-2 text-xs text-slate-300">
               <UserCheck className="w-4 h-4 text-emerald-400" />
-              <span>{session.displayName || session.username}</span>
+              <span>{session.displayName}</span>
               <span className="bg-slate-800 px-1.5 py-0.5 rounded text-slate-400 border border-slate-700">
-                {session.roles[0] || 'admin'}
+                {session.primaryRole}
               </span>
             </div>
           )}
