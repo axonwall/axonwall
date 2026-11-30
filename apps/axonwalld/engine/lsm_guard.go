@@ -244,9 +244,7 @@ var (
 )
 
 func NewLsmGuardManager() *LsmGuardManager {
-	mgr := &LsmGuardManager{
-		doneChan: make(chan struct{}),
-	}
+	mgr := &LsmGuardManager{}
 	defaultLsmGuardMu.Lock()
 	defaultLsmGuardMgr = mgr
 	defaultLsmGuardMu.Unlock()
@@ -615,7 +613,9 @@ func (m *LsmGuardManager) Start(cfg LsmGuardPolicyConfig) error {
 		m.mu.Unlock()
 		return rbErr
 	}
+	doneCh := make(chan struct{})
 	m.rbReader = rb
+	m.doneChan = doneCh
 	m.objsMu.Unlock()
 
 	m.mu.Lock()
@@ -636,7 +636,7 @@ func (m *LsmGuardManager) Start(cfg LsmGuardPolicyConfig) error {
 	log.Printf("[BPF-LSM] Attached %d in-kernel LSM guards (%v) with %d allowlisted (dev,ino) executables",
 		len(attachedHooks), attachedHooks, len(allowEntries))
 
-	go m.pollEvents()
+	go m.pollEvents(rb, doneCh)
 	return nil
 }
 
@@ -654,10 +654,13 @@ func (m *LsmGuardManager) SetBpfTokenPolicy(allowDelegated bool, auditDelegated 
 	_ = m.objs.PolicyConfig.Put(PolicyIdxAuditBpfTokens, boolToUint32(auditDelegated))
 }
 
-func (m *LsmGuardManager) pollEvents() {
-	defer close(m.doneChan)
+func (m *LsmGuardManager) pollEvents(rb *ringbuf.Reader, doneCh chan struct{}) {
+	defer close(doneCh)
+	if rb == nil {
+		return
+	}
 	for {
-		rec, err := m.rbReader.Read()
+		rec, err := rb.Read()
 		if err != nil {
 			if errors.Is(err, ringbuf.ErrClosed) {
 				return
@@ -706,10 +709,15 @@ func (m *LsmGuardManager) Stop() {
 	}
 	m.stopOnce.Do(func() {
 		m.objsMu.Lock()
-		if m.rbReader != nil {
-			_ = m.rbReader.Close()
-			<-m.doneChan
-			m.rbReader = nil
+		rb := m.rbReader
+		doneCh := m.doneChan
+		m.rbReader = nil
+		m.doneChan = nil
+		if rb != nil {
+			_ = rb.Close()
+			if doneCh != nil {
+				<-doneCh
+			}
 		}
 		for _, l := range m.links {
 			_ = l.Close()

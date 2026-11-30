@@ -44,6 +44,7 @@ type ThreatHarvesterHarvesterFlowKey struct {
 type ThreatHarvesterHarvesterFlowVal struct {
 	_                   structs.HostLayout
 	SocketCookie        uint64
+	CgroupId            uint64
 	FirstSeenNs         uint64
 	LastSeenNs          uint64
 	ByteCount           uint64
@@ -108,6 +109,12 @@ type ThreatHarvesterHarvesterRuntimeCfg struct {
 	Pad1                  uint32
 }
 
+type ThreatHarvesterHarvesterSockMeta struct {
+	_            structs.HostLayout
+	CgroupId     uint64
+	SocketCookie uint64
+}
+
 type ThreatHarvesterHarvesterWatchEntry struct {
 	_          structs.HostLayout
 	ExpiresNs  uint64
@@ -124,6 +131,7 @@ const (
 	ThreatHarvesterMapHarvesterDarkPorts       = "harvester_dark_ports"
 	ThreatHarvesterMapHarvesterEvents          = "harvester_events"
 	ThreatHarvesterMapHarvesterFlowState       = "harvester_flow_state"
+	ThreatHarvesterMapHarvesterSockCgroup      = "harvester_sock_cgroup"
 	ThreatHarvesterMapHarvesterSuspiciousPids  = "harvester_suspicious_pids"
 	ThreatHarvesterMapHarvesterUprobeAllowlist = "harvester_uprobe_allowlist"
 	ThreatHarvesterMapHarvesterWatchlistV4     = "harvester_watchlist_v4"
@@ -193,6 +201,7 @@ type ThreatHarvesterMapSpecs struct {
 	HarvesterDarkPorts       *ebpf.MapSpec `ebpf:"harvester_dark_ports"`
 	HarvesterEvents          *ebpf.MapSpec `ebpf:"harvester_events"`
 	HarvesterFlowState       *ebpf.MapSpec `ebpf:"harvester_flow_state"`
+	HarvesterSockCgroup      *ebpf.MapSpec `ebpf:"harvester_sock_cgroup"`
 	HarvesterSuspiciousPids  *ebpf.MapSpec `ebpf:"harvester_suspicious_pids"`
 	HarvesterUprobeAllowlist *ebpf.MapSpec `ebpf:"harvester_uprobe_allowlist"`
 	HarvesterWatchlistV4     *ebpf.MapSpec `ebpf:"harvester_watchlist_v4"`
@@ -230,6 +239,7 @@ type ThreatHarvesterMaps struct {
 	HarvesterDarkPorts       *ebpf.Map `ebpf:"harvester_dark_ports"`
 	HarvesterEvents          *ebpf.Map `ebpf:"harvester_events"`
 	HarvesterFlowState       *ebpf.Map `ebpf:"harvester_flow_state"`
+	HarvesterSockCgroup      *ebpf.Map `ebpf:"harvester_sock_cgroup"`
 	HarvesterSuspiciousPids  *ebpf.Map `ebpf:"harvester_suspicious_pids"`
 	HarvesterUprobeAllowlist *ebpf.Map `ebpf:"harvester_uprobe_allowlist"`
 	HarvesterWatchlistV4     *ebpf.Map `ebpf:"harvester_watchlist_v4"`
@@ -242,6 +252,7 @@ func (m *ThreatHarvesterMaps) Close() error {
 		m.HarvesterDarkPorts,
 		m.HarvesterEvents,
 		m.HarvesterFlowState,
+		m.HarvesterSockCgroup,
 		m.HarvesterSuspiciousPids,
 		m.HarvesterUprobeAllowlist,
 		m.HarvesterWatchlistV4,

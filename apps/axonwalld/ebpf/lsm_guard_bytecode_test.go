@@ -55,3 +55,43 @@ func TestLsmGuardBytecodeHasNoBpfNeg(t *testing.T) {
 	}
 	assertNoBpfNegInCollectionSpec(t, "embedded LoadLsmGuard()", embeddedSpec)
 }
+
+func assertLsmReturnContractInSpec(t *testing.T, source string, spec *ebpf.CollectionSpec) {
+	t.Helper()
+
+	for progName, progSpec := range spec.Programs {
+		if progSpec == nil || len(progSpec.Instructions) == 0 {
+			t.Fatalf("%s: program %q invalid or empty", source, progName)
+		}
+		hasSignedClampJslt := false
+		for idx, ins := range progSpec.Instructions {
+			cls := ins.OpCode.Class()
+			// Disallow any 32-bit ALU write into R0 (w0 = ...) which zero-extends upper 32 bits of LSM retval
+			if cls == asm.ALUClass && ins.Dst == asm.R0 && ins.OpCode.ALUOp() != asm.Swap {
+				t.Errorf("%s: program %q insn %d performs 32-bit ALU write into w0 (%v), risking upper-32 zero-ext exit rejection",
+					source, progName, idx, ins)
+			}
+			// Require native -mcpu=v3 ALU64 signed less-than clamp against -4095 (-MAX_ERRNO)
+			if cls == asm.JumpClass && ins.OpCode.JumpOp() == asm.JSLT && ins.Constant == -4095 {
+				hasSignedClampJslt = true
+			}
+		}
+		if !hasSignedClampJslt {
+			t.Errorf("%s: program %q missing ALU64 JSLT -4095 clamp instruction (check -mcpu=v3 and clamp_lsm_ret)", source, progName)
+		}
+	}
+}
+
+func TestLsmGuardBytecodeReturnContract(t *testing.T) {
+	fileSpec, err := ebpf.LoadCollectionSpec("lsmguard_bpfel.o")
+	if err != nil {
+		t.Fatalf("ebpf.LoadCollectionSpec(lsmguard_bpfel.o) failed: %v", err)
+	}
+	assertLsmReturnContractInSpec(t, "lsmguard_bpfel.o", fileSpec)
+
+	embeddedSpec, err := LoadLsmGuard()
+	if err != nil {
+		t.Fatalf("LoadLsmGuard() failed: %v", err)
+	}
+	assertLsmReturnContractInSpec(t, "embedded LoadLsmGuard()", embeddedSpec)
+}

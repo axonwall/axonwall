@@ -446,9 +446,11 @@ type ThreatHarvesterManager struct {
 	vigilanteMgr *VigilanteManager
 	mcpMgr       *McpTrafficManager
 
+	objsMu      sync.RWMutex
 	objs        axebpf.ThreatHarvesterObjects
 	links       []link.Link
 	ringReader  *ringbuf.Reader
+	ringDone    chan struct{}
 	bpfLoaded   bool
 	bpfLoadErr  string
 	attachedIfs []string
@@ -533,8 +535,9 @@ func (m *ThreatHarvesterManager) Stop() {
 		close(m.stopCh)
 	})
 	m.mu.Lock()
-	m.detachBpfLocked()
+	handles := m.takeBpfHandlesLocked()
 	m.mu.Unlock()
+	finalizeHarvesterBpfDetach(handles)
 }
 
 func resolveEvalSymlinksWithTail(target string) (string, error) {
@@ -743,6 +746,13 @@ func (m *ThreatHarvesterManager) ApplyConfig(rawJSON []byte) error {
 	}
 	nextCfg.SpoolDir = validatedSpool
 
+	var pendingDetach *harvesterBpfHandles
+	defer func() {
+		if pendingDetach != nil {
+			finalizeHarvesterBpfDetach(*pendingDetach)
+		}
+	}()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -767,7 +777,8 @@ func (m *ThreatHarvesterManager) ApplyConfig(rawJSON []byte) error {
 	m.ensureSpoolStorageLocked()
 
 	if !nextCfg.Enabled {
-		m.detachBpfLocked()
+		h := m.takeBpfHandlesLocked()
+		pendingDetach = &h
 		return nil
 	}
 
@@ -795,18 +806,27 @@ func (m *ThreatHarvesterManager) ApplyConfig(rawJSON []byte) error {
 // error instead of reporting success while nothing runs. On failure the
 // enabled flag is rolled back so the manager state matches reality.
 func (m *ThreatHarvesterManager) SetEnabled(enabled bool) error {
+	var pendingDetach *harvesterBpfHandles
+	defer func() {
+		if pendingDetach != nil {
+			finalizeHarvesterBpfDetach(*pendingDetach)
+		}
+	}()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.cfg.Enabled = enabled
 	if !enabled {
-		m.detachBpfLocked()
+		h := m.takeBpfHandlesLocked()
+		pendingDetach = &h
 		m.bpfLoadErr = ""
 		return nil
 	}
 	m.ensureSpoolStorageLocked()
 	if err := m.syncOrAttachBpfLocked(); err != nil {
-		m.detachBpfLocked()
+		h := m.takeBpfHandlesLocked()
+		pendingDetach = &h
 		m.cfg.Enabled = false
 		m.bpfLoadErr = err.Error()
 		return err
@@ -823,16 +843,25 @@ func (m *ThreatHarvesterManager) UpdateConfig(next ThreatHarvesterConfig) error 
 	return m.ApplyConfig(b)
 }
 
-func (m *ThreatHarvesterManager) detachBpfLocked() {
-	if m.ringReader != nil {
-		_ = m.ringReader.Close()
-		m.ringReader = nil
+type harvesterBpfHandles struct {
+	rd       *ringbuf.Reader
+	ringDone chan struct{}
+	links    []link.Link
+	objs     axebpf.ThreatHarvesterObjects
+	hasObjs  bool
+}
+
+func (m *ThreatHarvesterManager) takeBpfHandlesLocked() harvesterBpfHandles {
+	m.objsMu.Lock()
+	h := harvesterBpfHandles{
+		rd:       m.ringReader,
+		ringDone: m.ringDone,
+		links:    m.links,
+		objs:     m.objs,
+		hasObjs:  m.bpfLoaded,
 	}
-	for _, lk := range m.links {
-		if lk != nil {
-			_ = lk.Close()
-		}
-	}
+	m.ringReader = nil
+	m.ringDone = nil
 	m.links = nil
 	m.activeHooks = nil
 	m.attachedIfs = nil
@@ -840,9 +869,26 @@ func (m *ThreatHarvesterManager) detachBpfLocked() {
 	m.uprobeLinks = make(map[string]link.Link)
 	m.uprobeExeIDs = make(map[string]axebpf.ThreatHarvesterHarvesterExeId)
 	m.uprobeHookNames = make(map[string]string)
-	if m.bpfLoaded {
-		_ = m.objs.Close()
-		m.bpfLoaded = false
+	m.objs = axebpf.ThreatHarvesterObjects{}
+	m.bpfLoaded = false
+	m.objsMu.Unlock()
+	return h
+}
+
+func finalizeHarvesterBpfDetach(h harvesterBpfHandles) {
+	if h.rd != nil {
+		_ = h.rd.Close()
+		if h.ringDone != nil {
+			<-h.ringDone
+		}
+	}
+	for _, lk := range h.links {
+		if lk != nil {
+			_ = lk.Close()
+		}
+	}
+	if h.hasObjs {
+		_ = h.objs.Close()
 	}
 }
 
@@ -896,9 +942,13 @@ func (m *ThreatHarvesterManager) attachTcxLocked(ifName string) error {
 	}
 	var attached []link.Link
 	var errs []error
+	m.objsMu.RLock()
+	tcInProg := m.objs.TcHarvesterIngress
+	tcEgProg := m.objs.TcHarvesterEgress
+	m.objsMu.RUnlock()
 	inLk, errIn := link.AttachTCX(link.TCXOptions{
 		Interface: nif.Index,
-		Program:   m.objs.TcHarvesterIngress,
+		Program:   tcInProg,
 		Attach:    ebpf.AttachTCXIngress,
 	})
 	if errIn == nil {
@@ -910,7 +960,7 @@ func (m *ThreatHarvesterManager) attachTcxLocked(ifName string) error {
 	}
 	egLk, errEg := link.AttachTCX(link.TCXOptions{
 		Interface: nif.Index,
-		Program:   m.objs.TcHarvesterEgress,
+		Program:   tcEgProg,
 		Attach:    ebpf.AttachTCXEgress,
 	})
 	if errEg == nil {
@@ -969,18 +1019,22 @@ func (m *ThreatHarvesterManager) detachTcxLocked(ifName string) error {
 }
 
 func (m *ThreatHarvesterManager) removeUnusedUprobeExeIDLocked(id axebpf.ThreatHarvesterHarvesterExeId) {
-	if m.objs.HarvesterUprobeAllowlist == nil {
-		return
-	}
 	for _, existing := range m.uprobeExeIDs {
 		if existing == id {
 			return
 		}
 	}
+	m.objsMu.RLock()
+	defer m.objsMu.RUnlock()
+	if m.objs.HarvesterUprobeAllowlist == nil {
+		return
+	}
 	_ = m.objs.HarvesterUprobeAllowlist.Delete(&id)
 }
 
 func (m *ThreatHarvesterManager) syncUprobeAllowlistMapLocked() error {
+	m.objsMu.RLock()
+	defer m.objsMu.RUnlock()
 	if m.objs.HarvesterUprobeAllowlist == nil {
 		return fmt.Errorf("harvester uprobe allowlist map is not loaded")
 	}
@@ -1032,21 +1086,26 @@ func (m *ThreatHarvesterManager) attachTlsUprobeLocked(candidate string) error {
 	if err != nil {
 		return fmt.Errorf("resolve executable ID %s for TLS uprobe: %w", resolved, err)
 	}
+	harvExeID := axebpf.ThreatHarvesterHarvesterExeId{Dev: exeID.Dev, Ino: exeID.Ino}
+	m.objsMu.RLock()
 	if m.objs.HarvesterUprobeAllowlist == nil {
+		m.objsMu.RUnlock()
 		return fmt.Errorf("harvester uprobe allowlist map is not loaded")
 	}
-	harvExeID := axebpf.ThreatHarvesterHarvesterExeId{Dev: exeID.Dev, Ino: exeID.Ino}
 	allowVal := uint8(1)
 	if err := m.objs.HarvesterUprobeAllowlist.Put(&harvExeID, &allowVal); err != nil {
+		m.objsMu.RUnlock()
 		return fmt.Errorf("populate harvester uprobe allowlist for %s: %w", resolved, err)
 	}
+	uprobeProg := m.objs.UprobeHarvesterSslWrite
+	m.objsMu.RUnlock()
 
 	ex, err := link.OpenExecutable(resolved)
 	if err != nil {
 		m.removeUnusedUprobeExeIDLocked(harvExeID)
 		return fmt.Errorf("open executable %s for TLS uprobe: %w", resolved, err)
 	}
-	up, err := ex.Uprobe("SSL_write", m.objs.UprobeHarvesterSslWrite, nil)
+	up, err := ex.Uprobe("SSL_write", uprobeProg, nil)
 	if err != nil {
 		m.removeUnusedUprobeExeIDLocked(harvExeID)
 		return fmt.Errorf("attach SSL_write uprobe on %s: %w", resolved, err)
@@ -1200,12 +1259,19 @@ func (m *ThreatHarvesterManager) buildRuntimeCfgLocked() axebpf.ThreatHarvesterH
 
 func (m *ThreatHarvesterManager) syncRuntimeCfgMap() {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if !m.bpfLoaded || !m.cfg.Enabled || m.objs.HarvesterCfgMap == nil {
+	if !m.bpfLoaded || !m.cfg.Enabled {
+		m.mu.RUnlock()
+		return
+	}
+	rtCfg := m.buildRuntimeCfgLocked()
+	m.mu.RUnlock()
+
+	m.objsMu.RLock()
+	defer m.objsMu.RUnlock()
+	if m.objs.HarvesterCfgMap == nil {
 		return
 	}
 	zero := uint32(0)
-	rtCfg := m.buildRuntimeCfgLocked()
 	_ = m.objs.HarvesterCfgMap.Put(&zero, &rtCfg)
 }
 
@@ -1220,8 +1286,10 @@ func (m *ThreatHarvesterManager) syncOrAttachBpfLocked() error {
 		if err := axebpf.LoadThreatHarvesterObjects(&objs, nil); err != nil {
 			return fmt.Errorf("LoadThreatHarvesterObjects: %w", err)
 		}
+		m.objsMu.Lock()
 		m.objs = objs
 		m.bpfLoaded = true
+		m.objsMu.Unlock()
 		// R5-C-L1: a fresh initial attach recomputes the tolerated
 		// failure record. The tolerance itself is unchanged (a single
 		// bad interface / tracepoint must not fail the whole
@@ -1230,14 +1298,18 @@ func (m *ThreatHarvesterManager) syncOrAttachBpfLocked() error {
 		m.attachErrors = nil
 
 		// Attach sched_process_exec & sys_enter_memfd_create tracepoints
-		if tpExec, err := link.Tracepoint("sched", "sched_process_exec", m.objs.TpHarvesterExec, nil); err == nil {
+		m.objsMu.RLock()
+		tpExecProg := m.objs.TpHarvesterExec
+		tpMemfdProg := m.objs.TpHarvesterMemfd
+		m.objsMu.RUnlock()
+		if tpExec, err := link.Tracepoint("sched", "sched_process_exec", tpExecProg, nil); err == nil {
 			m.links = append(m.links, tpExec)
 			m.activeHooks = append(m.activeHooks, "tracepoint/sched/sched_process_exec")
 		} else {
 			log.Printf("[threat-harvester] initial attach: tracepoint sched/sched_process_exec failed (exec context unavailable): %v", err)
 			m.recordAttachErrorLocked(fmt.Errorf("tracepoint sched/sched_process_exec: %w", err))
 		}
-		if tpMemfd, err := link.Tracepoint("syscalls", "sys_enter_memfd_create", m.objs.TpHarvesterMemfd, nil); err == nil {
+		if tpMemfd, err := link.Tracepoint("syscalls", "sys_enter_memfd_create", tpMemfdProg, nil); err == nil {
 			m.links = append(m.links, tpMemfd)
 			m.activeHooks = append(m.activeHooks, "tracepoint/syscalls/sys_enter_memfd_create")
 		} else {
@@ -1264,14 +1336,6 @@ func (m *ThreatHarvesterManager) syncOrAttachBpfLocked() error {
 				_ = m.attachTlsUprobeLocked(candidate)
 			}
 		}
-
-		rd, err := ringbuf.NewReader(m.objs.HarvesterEvents)
-		if err != nil {
-			m.detachBpfLocked()
-			return fmt.Errorf("ringbuf.NewReader: %w", err)
-		}
-		m.ringReader = rd
-		go m.consumeRingbufLoop(rd)
 	} else {
 		// R4-A-M3: the attach block used to run only on first
 		// attach, so a later ApplyConfig/UpdateConfig that changed
@@ -1287,71 +1351,104 @@ func (m *ThreatHarvesterManager) syncOrAttachBpfLocked() error {
 	// Update runtime config map
 	zero := uint32(0)
 	rtCfg := m.buildRuntimeCfgLocked()
-	if err := m.objs.HarvesterCfgMap.Put(&zero, &rtCfg); err != nil {
+	var cfgErr error
+	m.objsMu.RLock()
+	if m.objs.HarvesterCfgMap == nil {
+		cfgErr = fmt.Errorf("harvester runtime cfg map is not loaded")
+	} else {
+		cfgErr = m.objs.HarvesterCfgMap.Put(&zero, &rtCfg)
+	}
+	m.objsMu.RUnlock()
+	if cfgErr != nil {
 		if initialAttach {
-			m.detachBpfLocked()
+			finalizeHarvesterBpfDetach(m.takeBpfHandlesLocked())
 		}
-		return err
+		return cfgErr
 	}
 
 	// Sync dark ports map. R4-A-M3: the insert error used to be
 	// discarded (`_ = ...Put(...)`), so a failed canary-port insert
 	// was invisible; it is now returned, and ports removed from the
 	// config are deleted from the map instead of lingering.
-	if m.objs.HarvesterDarkPorts == nil {
-		if initialAttach {
-			m.detachBpfLocked()
-		}
-		return fmt.Errorf("harvester dark-port map is not loaded")
-	}
-	desiredPorts := make(map[uint16]bool, len(m.cfg.CanaryPorts))
-	for _, port := range m.cfg.CanaryPorts {
-		if port > 0 && port <= 65535 {
-			p := uint16(port)
-			desiredPorts[p] = true
-			v := uint8(1)
-			if err := m.objs.HarvesterDarkPorts.Put(&p, &v); err != nil {
-				if initialAttach {
-					m.detachBpfLocked()
+	var darkErr error
+	m.objsMu.RLock()
+	darkMap := m.objs.HarvesterDarkPorts
+	if darkMap == nil {
+		darkErr = fmt.Errorf("harvester dark-port map is not loaded")
+	} else {
+		desiredPorts := make(map[uint16]bool, len(m.cfg.CanaryPorts))
+		for _, port := range m.cfg.CanaryPorts {
+			if port > 0 && port <= 65535 {
+				p := uint16(port)
+				desiredPorts[p] = true
+				v := uint8(1)
+				if err := darkMap.Put(&p, &v); err != nil {
+					darkErr = fmt.Errorf("harvester dark-port map insert for port %d: %w", port, err)
+					break
 				}
-				return fmt.Errorf("harvester dark-port map insert for port %d: %w", port, err)
+			}
+		}
+		if darkErr == nil {
+			var stalePorts []uint16
+			it := darkMap.Iterate()
+			var iterKey uint16
+			var iterVal uint8
+			for it.Next(&iterKey, &iterVal) {
+				if !desiredPorts[iterKey] {
+					stalePorts = append(stalePorts, iterKey)
+				}
+			}
+			if err := it.Err(); err != nil {
+				darkErr = fmt.Errorf("harvester dark-port map iterate: %w", err)
+			} else {
+				for _, p := range stalePorts {
+					if err := darkMap.Delete(&p); err != nil {
+						darkErr = fmt.Errorf("harvester dark-port map delete for port %d: %w", p, err)
+						break
+					}
+				}
 			}
 		}
 	}
-	var stalePorts []uint16
-	it := m.objs.HarvesterDarkPorts.Iterate()
-	var iterKey uint16
-	var iterVal uint8
-	for it.Next(&iterKey, &iterVal) {
-		if !desiredPorts[iterKey] {
-			stalePorts = append(stalePorts, iterKey)
-		}
-	}
-	if err := it.Err(); err != nil {
+	m.objsMu.RUnlock()
+	if darkErr != nil {
 		if initialAttach {
-			m.detachBpfLocked()
+			finalizeHarvesterBpfDetach(m.takeBpfHandlesLocked())
 		}
-		return fmt.Errorf("harvester dark-port map iterate: %w", err)
-	}
-	for _, p := range stalePorts {
-		if err := m.objs.HarvesterDarkPorts.Delete(&p); err != nil {
-			if initialAttach {
-				m.detachBpfLocked()
-			}
-			return fmt.Errorf("harvester dark-port map delete for port %d: %w", p, err)
-		}
+		return darkErr
 	}
 
 	if err := m.syncUprobeAllowlistMapLocked(); err != nil {
 		if initialAttach {
-			m.detachBpfLocked()
+			finalizeHarvesterBpfDetach(m.takeBpfHandlesLocked())
 		}
 		return err
+	}
+
+	if initialAttach {
+		m.objsMu.RLock()
+		eventsMap := m.objs.HarvesterEvents
+		m.objsMu.RUnlock()
+		rd, err := ringbuf.NewReader(eventsMap)
+		if err != nil {
+			finalizeHarvesterBpfDetach(m.takeBpfHandlesLocked())
+			return fmt.Errorf("ringbuf.NewReader: %w", err)
+		}
+		ringDone := make(chan struct{})
+		m.objsMu.Lock()
+		m.ringReader = rd
+		m.ringDone = ringDone
+		m.objsMu.Unlock()
+		go m.consumeRingbufLoop(rd, ringDone)
 	}
 	return nil
 }
 
-func (m *ThreatHarvesterManager) consumeRingbufLoop(rd *ringbuf.Reader) {
+func (m *ThreatHarvesterManager) consumeRingbufLoop(rd *ringbuf.Reader, done chan struct{}) {
+	defer close(done)
+	if rd == nil {
+		return
+	}
 	evSize := binary.Size(axebpf.ThreatHarvesterHarvesterRingEvent{})
 	for {
 		rec, err := rd.Read()
@@ -1455,13 +1552,15 @@ func (m *ThreatHarvesterManager) ingestRingEvent(ev *axebpf.ThreatHarvesterHarve
 	if comm != "" && rec.procComm == "" {
 		rec.procComm = comm
 	}
-	if ctxMeta, exists := m.recentProcCgs[rec.cgroupID]; exists {
-		if rec.procComm == "" {
-			rec.procComm = ctxMeta.comm
-			rec.procPid = ctxMeta.pid
-		}
-		if ctxMeta.memfd {
-			rec.memfdExec = true
+	if rec.cgroupID != 0 {
+		if ctxMeta, exists := m.recentProcCgs[rec.cgroupID]; exists {
+			if rec.procComm == "" {
+				rec.procComm = ctxMeta.comm
+				rec.procPid = ctxMeta.pid
+			}
+			if ctxMeta.memfd {
+				rec.memfdExec = true
+			}
 		}
 	}
 	if ev.PktCount > rec.pktCount {
@@ -2924,6 +3023,7 @@ func (m *ThreatHarvesterManager) SnapshotStatus() ThreatHarvesterStatusSnapshot 
 	defer m.mu.RUnlock()
 
 	var stats ThreatHarvesterStats
+	m.objsMu.RLock()
 	if m.bpfLoaded && m.objs.HarvesterCounters != nil {
 		var perCpu []axebpf.ThreatHarvesterHarvesterCountersVal
 		zero := uint32(0)
@@ -2939,6 +3039,7 @@ func (m *ThreatHarvesterManager) SnapshotStatus() ThreatHarvesterStatusSnapshot 
 			}
 		}
 	}
+	m.objsMu.RUnlock()
 
 	stats.TotalEpisodes = len(m.episodes)
 	for _, ep := range m.episodes {

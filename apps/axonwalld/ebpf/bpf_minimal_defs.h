@@ -13,6 +13,10 @@
 #define __always_inline inline __attribute__((always_inline))
 #endif
 
+#ifndef barrier_var
+#define barrier_var(var) asm volatile("" : "+r"(var))
+#endif
+
 #ifndef __uint
 #define __uint(name, val) int (*name)[val]
 #endif
