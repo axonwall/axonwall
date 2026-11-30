@@ -2485,7 +2485,12 @@ func ShipInstallerDiagnosticsBundle(endpoint string, cfg InstallerConfig, eval H
 	}
 	bundle := FormatInstallerDiagnosticsBundle(cfg, eval, rawLines)
 
-	if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
+	// Audit C10: diagnostics may only be shipped over https://. http://
+	// used to be accepted, sending the bundle in plaintext.
+	if strings.HasPrefix(endpoint, "http://") {
+		return "", fmt.Errorf("refusing to ship diagnostics over plaintext http://; use https://")
+	}
+	if strings.HasPrefix(endpoint, "https://") {
 		client := &http.Client{Timeout: 10 * time.Second}
 		req, err := http.NewRequest("POST", endpoint, bytes.NewBufferString(bundle))
 		if err != nil {
@@ -2534,7 +2539,16 @@ func ShipInstallerDiagnosticsBundle(endpoint string, cfg InstallerConfig, eval H
 	if err != nil || len(saved) == 0 {
 		return "", fmt.Errorf("failed to stage local bundle for SCP: %v", err)
 	}
-	scpCmd := exec.Command("scp", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=8", "--", saved[0], endpoint)
+	// Audit C10: no more TOFU. The host key must already be trusted
+	// (StrictHostKeyChecking=yes against the system known_hosts, or a
+	// pinned known_hosts file via AXONWALL_DIAG_KNOWN_HOSTS); an unknown
+	// host is refused rather than silently trusted on first use.
+	scpArgs := []string{"-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8"}
+	if pinnedHosts := strings.TrimSpace(os.Getenv("AXONWALL_DIAG_KNOWN_HOSTS")); pinnedHosts != "" {
+		scpArgs = append(scpArgs, "-o", "UserKnownHostsFile="+pinnedHosts)
+	}
+	scpArgs = append(scpArgs, "--", saved[0], endpoint)
+	scpCmd := exec.Command("scp", scpArgs...)
 	if out, err := scpCmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("scp failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
