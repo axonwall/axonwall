@@ -1,4 +1,5 @@
 version: 2
+
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -38,5 +39,17 @@ updates:
       interval: "weekly"
   - package-ecosystem: "docker"
     directory: "/packaging/iso"
+    schedule:
+      interval: "weekly"
+  # Audit D18: Dependabot coverage for the Alpine builder image. NOTE:
+  # the Alpine base image is pinned in packaging/alpine/build-alpine-iso.sh
+  # (a shell script), which Dependabot's docker ecosystem does NOT parse —
+  # that pin aged out to EOL 3.21 with no automated PR, which is how D3
+  # happened. This entry covers Dockerfiles under /packaging/alpine if any
+  # are added, but it does not fix the .sh pin. The durable fix is to move
+  # the builder image into a Dockerfile (or add a CI EOL check on the
+  # Alpine branch); see the Slice D PR plan.
+  - package-ecosystem: "docker"
+    directory: "/packaging/alpine"
     schedule:
       interval: "weekly"
