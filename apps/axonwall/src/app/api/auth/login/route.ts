@@ -37,7 +37,18 @@ export async function POST(req: Request) {
       );
     }
 
-    const authRes = await performAuthentication(username, password, totpCode);
+    // Audit A4: pass the client IP so failed logins count toward the
+    // per-IP lockout as well as the per-username one. Last
+    // X-Forwarded-For hop, mirroring agent.ts's enforceRateLimit; a
+    // spoofed header can only throttle the spoofed address, never
+    // another user's account, because the per-username lockout is
+    // independent.
+    const rawXff = req.headers.get('x-forwarded-for');
+    const clientIp = rawXff
+      ? rawXff.split(',').map((p) => p.trim()).filter(Boolean).pop()
+      : req.headers.get('x-real-ip') || undefined;
+
+    const authRes = await performAuthentication(username, password, totpCode, clientIp);
     if (!authRes.success || !authRes.session) {
       return NextResponse.json(
         { success: false, error: authRes.error || 'Authentication failed' },
