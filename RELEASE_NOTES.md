@@ -6,6 +6,31 @@ Official build artifacts, SHA-256 checksums, and detached RSA-4096 SHA-256 signa
 
 ---
 
+## `v0.16.5` (2026-11-30) — Ring-0 eBPF Verifier Engineering, LLVM Barriers, Vault Edition & Route53 DDNS
+
+### Highlights
+- **Ring-0 eBPF Verifier Engineering & Multi-Architecture Hardening (`apps/axonwalld/ebpf`)**:
+  - Integrated LLVM compiler barriers with shared `barrier_var()` (`asm volatile("" : "+r"(var))`) and `-mcpu=v3` across FlowTracker and ThreatHarvester eBPF programs.
+  - Eliminated 32-bit register splitting and clamp BPF-LSM returns to `[-4095, 0]` returning 64-bit `long` to satisfy kernel verifier bounds.
+  - Added double-masking before variable-length packet loads and enforced IPv4 pre-reassembly fragment gating (`(iph.frag_off & 0x1FFF) == 0`) to prevent port-spoofing and false dark-port hits.
+  - Solved TC ingress `skb->sk == NULL` asymmetry via a 32,768-entry 4-tuple `harvester_sock_cgroup` LRU correlation map.
+  - Hardened Go userspace managers (`LsmGuardManager`, `ThreatHarvesterManager`) with `objsMu sync.RWMutex` and clean ring-buffer drain before object closure.
+  - Added pure-Go packet fixtures, `BPF_PROG_TEST_RUN` test runners, bytecode regression audits, and concurrent `-race` lifecycle stress tests.
+- **Vault Edition Hardening & Operator Guide (`packaging/`, `docs/`)**:
+  - Delivered standalone SeaweedFS S3 Object-Lock immutable backup appliance support across Debian 13 and Alpine 3.21.9 minimal ISOs with OpenRC services.
+  - Bound admin listeners strictly to loopback (`127.0.0.1`) and hardened external firewall to drop all input except SSH (22) and S3 (8333).
+  - Added fail-closed checks on unhashable admin passwords, loopback-only bindings, separate `backup-writer` (put-only) credentials, and comprehensive operator documentation in `docs/vault-operator-guide.md`.
+- **NetFlow & Ingest Defense-in-Depth (`apps/axonwalld/engine`)**:
+  - Bounded UDP ingest queues with per-exporter fairness to prevent template floods from starving legitimate telemetry flows (R5-C-S1).
+  - Added exporter allowlisting, template cache caps, and overflow metrics.
+- **Route53 Dynamic DNS (`apps/axonwalld/engine`)**:
+  - Implemented a native AWS Route53 DDNS client with hand-rolled AWS Signature Version 4 (SigV4) request signing (zero heavy external AWS SDK dependencies), list-compare-UPSERT semantics, and fail-closed credential validation.
+- **Enterprise Reliability & CI Enhancements**:
+  - Hardened atomic btrfs rollback, Headscale WAN invite revocation, minimal purge tests, and daemon-down handling in virtualization and desired-state persistence locks.
+  - Added `test-axonwall-k3s-verify.sh` and integrated `test-axonwall-update.sh` into `dm9-sim` CI with 61 sandboxed test cases, `go test -race`, and `GOARCH=arm64` cross-compile verification.
+
+---
+
 ## `v0.16.4` (2026-11-27) — Comprehensive Defensive Security Hardening, Ring-0 BPF Bounds Verification & Supply-Chain Hardening
 
 ### Highlights
