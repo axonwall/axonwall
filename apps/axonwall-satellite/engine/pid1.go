@@ -22,6 +22,10 @@ type EdgeInterfaceSpec struct {
 	IPv6Address string `json:"ipv6Address,omitempty"` // IPv6 CIDR e.g. "fd00::1/64"
 	MTU         int    `json:"mtu,omitempty"`         // e.g. 1500 or 9000
 	Enabled     bool   `json:"enabled"`
+	// ExpectedDHCPServer, when set, pins the DHCP server for this
+	// interface (Audit C7). Offers/acks from any other server are
+	// rejected. Empty means "accept any server" (previous behaviour).
+	ExpectedDHCPServer string `json:"expectedDhcpServer,omitempty"`
 }
 
 // EdgeRouteSpec represents a static route pushed to the super-slim edge NGFW.
@@ -236,16 +240,13 @@ func ApplyHardenedSysctls(procSysRoot string) int {
 }
 
 // ShouldProbeIMDS returns true only when plaintext link-local IMDS (169.254.169.254)
-// should be probed during PID 1 boot: either explicitly enabled via axonwall.imds=1,
-// or when both HubURL and ZtpToken are empty (and IMDS was not explicitly disabled).
+// probing was explicitly enabled via axonwall.imds=1.
+// Audit C1: IMDS used to be probed by default whenever HubURL and ZtpToken were
+// empty, so a LAN attacker answering 169.254.169.254 could plant the hub URL, ZTP
+// token and CA/client certs on a fresh boot. IMDS is unauthenticated plaintext and
+// must never be the default; operators who need it must opt in explicitly.
 func ShouldProbeIMDS(cfg EdgeBootConfig) bool {
-	if cfg.IMDSEnabled {
-		return true
-	}
-	if cfg.IMDSDisabled {
-		return false
-	}
-	return cfg.HubURL == "" && cfg.ZtpToken == ""
+	return cfg.IMDSEnabled && !cfg.IMDSDisabled
 }
 
 // BuildEmergencyLockdownNft generates a fail-closed baseline nftables ruleset loaded at PID 1 boot
