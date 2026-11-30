@@ -19,10 +19,16 @@ import * as path from 'node:path';
 //     logged loudly, never swallowed.
 //   - Reads never prefer a mirror over the canonical file. The one
 //     exception is migration: when the canonical file does not exist
-//     at all, the newest parseable mirror is adopted INTO the
+//     at all, the newest parseable mirror MAY be adopted INTO the
 //     canonical path (atomic write, loud warning) so pre-existing
 //     installs whose only copy lives on a mirror do not lose their
-//     keys/state on upgrade. A canonical file that exists but is
+//     keys/state on upgrade — but only after the mirror passes the
+//     same lstat checks as the canonical file (regular file, no
+//     symlink, controller-owned; audit B12) AND an operator confirms
+//     the adoption via opts.onMirrorAdoption. With no confirmation
+//     hook the adoption is REFUSED and the load returns null; the
+//     operator copies the mirror into place by hand instead.
+//     A canonical file that exists but is
 //     unreadable or corrupt is NEVER fallen back past: the load fails
 //     closed (null) with a loud error, because a corrupt canonical
 //     plus a valid-but-older mirror is exactly the revocation
@@ -59,6 +65,33 @@ export interface CanonicalConfigRead<T> {
   label: string;
   /** File permissions used when adopting a mirror into canonicalPath (defaults to 0o600). */
   mode?: number;
+  /**
+   * Audit B12: optional operator-confirmation hook for mirror
+   * adoption. When the canonical file is missing and a usable mirror
+   * exists, the hook is called with the candidate mirror; adoption
+   * proceeds only when it returns true. When no hook is supplied
+   * there is no confirmation, so adoption is REFUSED (fail closed)
+   * and the load returns null — the operator must copy the mirror
+   * into the canonical path by hand (or supply a hook).
+   */
+  onMirrorAdoption?: (info: { canonicalPath: string; mirrorPath: string; label: string }) => boolean;
+}
+
+// Audit B12: a config file is only trusted when it is a regular
+// file (never a symlink) owned by the controller UID. Returns the
+// lstat result for the caller (e.g. its mtime). Throws otherwise.
+function assertConfigFileSafe(filePath: string, label: string): fs.Stats {
+  const st = fs.lstatSync(filePath);
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked ${label} file: ${filePath}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Refusing non-regular ${label} file: ${filePath}`);
+  }
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+    throw new Error(`Refusing ${label} file ${filePath}: not owned by the controller UID`);
+  }
+  return st;
 }
 
 /**
@@ -71,6 +104,10 @@ export function readCanonicalConfig<T>(opts: CanonicalConfigRead<T>): T | null {
   const { canonicalPath, mirrorPaths, parse, label } = opts;
   if (fs.existsSync(canonicalPath)) {
     try {
+      // Audit B12: the canonical file must be a regular file owned
+      // by the controller UID — never a symlink (or a device, FIFO,
+      // or someone else's file) planted in its place.
+      assertConfigFileSafe(canonicalPath, label);
       const parsed = parse(fs.readFileSync(canonicalPath, 'utf8'));
       if (parsed !== null) return parsed;
       console.error(
@@ -84,7 +121,10 @@ export function readCanonicalConfig<T>(opts: CanonicalConfigRead<T>): T | null {
       return null;
     }
   }
-  // Canonical is missing: adopt the newest parseable mirror, if any.
+  // Canonical is missing: a mirror may be adopted ONLY if it passes
+  // the same lstat checks as the canonical file and the operator
+  // confirms the adoption (see opts.onMirrorAdoption). A mirror
+  // whose lstat fails those checks is never adopted.
   // The raw mirror bytes are copied verbatim (not re-serialized from
   // the parsed value) so adoption never normalizes away content.
   let newest: { value: T; raw: string; mtimeMs: number; source: string } | null = null;
@@ -92,16 +132,46 @@ export function readCanonicalConfig<T>(opts: CanonicalConfigRead<T>): T | null {
     if (mirror === canonicalPath) continue;
     try {
       if (!fs.existsSync(mirror)) continue;
+      // Audit B12: symlink / non-regular / non-controller-owned
+      // mirrors are skipped, loudly — never adopted.
+      const mirrorStat = assertConfigFileSafe(mirror, label);
       const raw = fs.readFileSync(mirror, 'utf8');
       const value = parse(raw);
       if (value === null) continue;
-      const mtimeMs = fs.statSync(mirror).mtimeMs;
+      const mtimeMs = mirrorStat.mtimeMs;
       if (!newest || mtimeMs > newest.mtimeMs) newest = { value, raw, mtimeMs, source: mirror };
-    } catch {
-      // Unreadable mirror: skip it.
+    } catch (err: any) {
+      // Unreadable mirror: skip it — loudly when it failed the
+      // safety checks, so a planted mirror is not silently ignored.
+      if (err && typeof err.message === 'string' && err.message.startsWith('Refusing')) {
+        console.error(`[Config] ${label}: refusing mirror ${mirror} (${err.message}); skipping it.`);
+      }
     }
   }
   if (!newest) return null;
+  // Audit B12: no confirmation hook exists in this codebase, so
+  // adoption is refused by default. Log loudly and return null —
+  // the operator must copy the mirror into the canonical path
+  // (preserving its contents) or supply onMirrorAdoption.
+  let confirmed = false;
+  if (typeof opts.onMirrorAdoption === 'function') {
+    try {
+      confirmed = opts.onMirrorAdoption({ canonicalPath, mirrorPath: newest.source, label });
+    } catch (err: any) {
+      console.error(
+        `[Config] ${label}: mirror-adoption confirmation hook threw (${err?.message || err}); refusing to adopt mirror ${newest.source}.`
+      );
+      confirmed = false;
+    }
+  }
+  if (!confirmed) {
+    console.error(
+      `[Config] ${label}: canonical file ${canonicalPath} is missing and the newest mirror copy (${newest.source}) was NOT adopted: ` +
+        `mirror adoption requires operator confirmation and no confirmation was given. ` +
+        `Copy the mirror into the canonical path by hand if it is trusted, then retry.`
+    );
+    return null;
+  }
   console.warn(
     `[Config] ${label}: canonical file ${canonicalPath} is missing; adopting the newest mirror copy (${newest.source}) as the canonical file. ` +
       `Mirror copies are migration-only from here on: all reads and writes go through the canonical path.`
