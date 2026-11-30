@@ -1248,10 +1248,19 @@ find "${OVL}" -type d \
   ! -path "${OVL}/var/lib/axonwall/secrets" ! -path "${OVL}/var/lib/axonwall/secrets/*" \
   -exec chmod a+rx {} +
 chmod 0700 "${OVL}/root"
-chmod 0750 \
+# Re-assert the restrictive modes on the secrets tree — but only where
+# it exists. The vault flavor deliberately drops the whole tree above
+# (no LDAP/HA state on the vault), so an unconditional chmod here
+# failed the vault Alpine build; the firewall firstboot re-creates and
+# re-asserts these dirs at runtime on flavors that have them.
+for _secrets_dir in \
   "${OVL}/var/lib/axonwall/secrets" \
   "${OVL}/var/lib/axonwall/secrets/ldap" \
-  "${OVL}/var/lib/axonwall/secrets/ha-pki"
+  "${OVL}/var/lib/axonwall/secrets/ha-pki"; do
+  if [[ -d "${_secrets_dir}" ]]; then
+    chmod 0750 "${_secrets_dir}"
+  fi
+done
 
 # Stage branded splash artwork into overlay before packing apkovl
 if [[ -f "${REPO_ROOT}/packaging/iso/branding/splash.png" ]]; then
