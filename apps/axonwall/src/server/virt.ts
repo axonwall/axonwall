@@ -328,7 +328,21 @@ export async function saveVmAction(
     },
   };
 
-  await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  // C-B2 (round-2 follow-up): a daemon-down apply throws 'axonwalld is
+  // unreachable' — return it as a structured failure instead of
+  // propagating the throw, so the page's res.success check reports it
+  // instead of surfacing an unhandled rejection. Anything else rethrows.
+  try {
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  } catch (err: any) {
+    if (
+      err?.message?.includes('axonwalld is unreachable') ||
+      err?.message?.includes('Configuration changed since it was loaded')
+    ) {
+      return { success: false, message: err.message };
+    }
+    throw err;
+  }
 
   // Register with daemon engine
   const compiled = compileVmProcess(vm);
@@ -418,7 +432,21 @@ export async function deleteVmAction(
     },
   };
 
-  await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  // C-B2 (round-2 follow-up): a daemon-down apply throws 'axonwalld is
+  // unreachable' — return it as a structured failure instead of
+  // propagating the throw, so the page's res.success check reports it
+  // instead of surfacing an unhandled rejection. Anything else rethrows.
+  try {
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  } catch (err: any) {
+    if (
+      err?.message?.includes('axonwalld is unreachable') ||
+      err?.message?.includes('Configuration changed since it was loaded')
+    ) {
+      return { success: false, message: err.message };
+    }
+    throw err;
+  }
   return {
     success: true,
     message: `VM ${vmid} removed from configuration and unregistered from the daemon. NOTE: the ZVOL disk was NOT deleted and storage was not freed — re-creating VM ${vmid} will reuse the old disk.`,
@@ -665,7 +693,21 @@ export async function saveContainerAction(
     },
   };
 
-  await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  // C-B2 (round-2 follow-up): a daemon-down apply throws 'axonwalld is
+  // unreachable' — return it as a structured failure instead of
+  // propagating the throw, so the page's res.success check reports it
+  // instead of surfacing an unhandled rejection. Anything else rethrows.
+  try {
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  } catch (err: any) {
+    if (
+      err?.message?.includes('axonwalld is unreachable') ||
+      err?.message?.includes('Configuration changed since it was loaded')
+    ) {
+      return { success: false, message: err.message };
+    }
+    throw err;
+  }
 
   // Register with daemon engine
   const compiled = compileLxcContainer(container);
@@ -729,7 +771,21 @@ export async function deleteContainerAction(
     },
   };
 
-  await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  // C-B2 (round-2 follow-up): a daemon-down apply throws 'axonwalld is
+  // unreachable' — return it as a structured failure instead of
+  // propagating the throw, so the page's res.success check reports it
+  // instead of surfacing an unhandled rejection. Anything else rethrows.
+  try {
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  } catch (err: any) {
+    if (
+      err?.message?.includes('axonwalld is unreachable') ||
+      err?.message?.includes('Configuration changed since it was loaded')
+    ) {
+      return { success: false, message: err.message };
+    }
+    throw err;
+  }
   return {
     success: true,
     message: `Container ${ctid} removed from configuration. NOTE: the daemon registration and rootfs were NOT removed (no container unregister action exists) and storage was not freed — re-creating CTID ${ctid} will reuse the old rootfs.`,

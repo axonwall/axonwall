@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Camera,
   Database,
@@ -15,6 +15,10 @@ import {
 import {
   createIncidentSnapshotAction,
   getVigilanteConfigAction,
+  listIncidentSnapshotsAction,
+  verifyIncidentSnapshotAction,
+  type IncidentSnapshotInfo,
+  type IncidentSnapshotVerification,
 } from '@/server/vigilante';
 
 interface SnapshotRecord {
@@ -23,6 +27,19 @@ interface SnapshotRecord {
   timestamp: string;
   size: string;
   verified: boolean;
+  hash?: string;
+  guid?: string;
+}
+
+// Human-readable size from the daemon-reported referenced bytes. The
+// value comes from `zfs list` via the daemon — never invented here.
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return 'Unknown';
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / Math.pow(1024, i);
+  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[i]}`;
 }
 
 export default function ForensicsVaultPage() {
@@ -30,12 +47,58 @@ export default function ForensicsVaultPage() {
   const [creating, setCreating] = useState(false);
   const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  // D14: start from an empty list. The two hardcoded seed rows used to
-  // present incidents that were never snapshotted on this box as preserved,
-  // verified, immutable evidence, and no list action exists to fetch real
-  // snapshots — so nothing is shown until a snapshot is actually created
-  // here, and even then it is unverified (see handleCreate).
+  // C-D14: the list is loaded from the daemon (`zfs list` via
+  // listIncidentSnapshotsAction), not kept as browser-local state — a
+  // snapshot created anywhere (another session, the CLI) shows up here,
+  // and a snapshot created here only appears once the daemon lists it,
+  // with its real size and creation time.
   const [snapshots, setSnapshots] = useState<SnapshotRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+  const [verifying, setVerifying] = useState<string | null>(null);
+  // Verification results keyed by snapshot name, so a list reload (e.g.
+  // after creating a snapshot) keeps a snapshot verified as long as its
+  // guid is unchanged — a destroyed-and-recreated snapshot with the same
+  // name gets a new guid, so the old verification does not carry over.
+  const verificationsRef = useRef<Record<string, IncidentSnapshotVerification>>({});
+
+  const toRecord = useCallback((s: IncidentSnapshotInfo): SnapshotRecord => {
+    const v = verificationsRef.current[s.name];
+    const verified = !!v && v.verified && v.guid === s.guid;
+    return {
+      name: s.name,
+      incidentId: s.incidentId,
+      timestamp: s.creation,
+      size: formatBytes(s.referencedBytes),
+      verified,
+      hash: verified ? v.hash : undefined,
+      guid: s.guid,
+    };
+  }, []);
+
+  const loadSnapshots = useCallback(async () => {
+    setLoading(true);
+    setListError(null);
+    try {
+      const cfg = await getVigilanteConfigAction();
+      const list = await listIncidentSnapshotsAction(
+        cfg.evidenceVault?.zfsPool ?? 'tank',
+        cfg.evidenceVault?.datasetName ?? 'vigilante-evidence'
+      );
+      setSnapshots(list.map(toRecord));
+    } catch (err: any) {
+      // A failed load is unknown state, not "no snapshots": keep any
+      // previously loaded list and banner the failure instead of
+      // rendering an empty table as if nothing were preserved.
+      setListError(err?.message || 'Could not load incident snapshots from the daemon');
+    } finally {
+      setLoading(false);
+    }
+  }, [toRecord]);
+
+  useEffect(() => {
+    void loadSnapshots();
+  }, [loadSnapshots]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,21 +120,11 @@ export default function ForensicsVaultPage() {
           type: 'success',
           message: `Forensic snapshot created: ${res.snapshot}`,
         });
-        setSnapshots((prev) => [
-          {
-            name: res.snapshot!,
-            incidentId: incidentId.trim(),
-            timestamp: new Date().toISOString(),
-            // D14: the create call returns no size and performs no
-            // verification, so neither is claimed. Size stays unknown and
-            // the snapshot is unverified until a real hash/immutability
-            // check runs against it.
-            size: 'Unknown',
-            verified: false,
-          },
-          ...prev,
-        ]);
         setIncidentId('');
+        // C-D14: reload the list from the daemon instead of appending a
+        // local-only row — the new snapshot must come back from `zfs list`
+        // with its real size and creation time.
+        await loadSnapshots();
       } else {
         setStatusBanner({ type: 'error', message: res.error || 'Failed to create snapshot' });
       }
@@ -79,6 +132,38 @@ export default function ForensicsVaultPage() {
       setStatusBanner({ type: 'error', message: err?.message || 'Failed to create snapshot' });
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleVerify = async (snap: SnapshotRecord) => {
+    setVerifying(snap.name);
+    setStatusBanner(null);
+    try {
+      const v = await verifyIncidentSnapshotAction(snap.name);
+      if (v.verified) {
+        verificationsRef.current = { ...verificationsRef.current, [snap.name]: v };
+        setSnapshots((prev) =>
+          prev.map((s) =>
+            s.name === snap.name ? { ...s, verified: true, hash: v.hash, guid: v.guid } : s
+          )
+        );
+        setStatusBanner({
+          type: 'success',
+          message: `Snapshot verified immutable: ${snap.name} (sha256 ${v.hash.slice(0, 16)}…)`,
+        });
+      } else {
+        setStatusBanner({
+          type: 'error',
+          message: `Verification failed for ${snap.name}: ${v.reason || 'snapshot is not read-only'}`,
+        });
+      }
+    } catch (err: any) {
+      setStatusBanner({
+        type: 'error',
+        message: err?.message || `Could not verify ${snap.name}`,
+      });
+    } finally {
+      setVerifying(null);
     }
   };
 
@@ -157,14 +242,40 @@ export default function ForensicsVaultPage() {
       <div className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-4">
         <div className="flex items-center justify-between text-xs text-slate-400 border-b border-slate-800 pb-3">
           <span className="font-semibold text-white">Immutable Incident Snapshots</span>
-          <span>OpenZFS atomic freeze</span>
+          <span className="flex items-center gap-2">
+            <span>OpenZFS atomic freeze</span>
+            <button
+              onClick={() => void loadSnapshots()}
+              disabled={loading}
+              className="flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 disabled:opacity-50"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Refresh
+            </button>
+          </span>
         </div>
 
+        {listError && (
+          <div className="p-4 rounded-xl border text-xs font-medium flex items-center justify-between bg-rose-500/10 border-rose-500/30 text-rose-300">
+            <span>Snapshot list unavailable: {listError}</span>
+            <button
+              onClick={() => void loadSnapshots()}
+              className="px-2 py-1 rounded-lg border border-rose-500/40 hover:bg-rose-500/20"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         <div className="space-y-3">
-          {snapshots.length === 0 && (
+          {loading && snapshots.length === 0 && !listError && (
+            <p className="text-xs text-slate-500">Loading incident snapshots from the daemon…</p>
+          )}
+          {!loading && !listError && snapshots.length === 0 && (
             <p className="text-xs text-slate-500">
-              No incident snapshots recorded on this appliance. Snapshots created here appear below; none are
-              shown as verified until a real hash/immutability check has run against them.
+              No incident snapshots exist in the evidence vault. Snapshots created here (or on the
+              appliance) appear below once the daemon lists them; none are shown as verified until
+              a real hash/immutability check has run against them.
             </p>
           )}
           {snapshots.map((snap) => (
@@ -183,11 +294,19 @@ export default function ForensicsVaultPage() {
                   <span>Preserved: {snap.timestamp}</span>
                   <span>Size: {snap.size}</span>
                 </div>
+                {snap.verified && snap.hash && snap.guid && (
+                  <div className="flex items-center gap-4 text-[11px] text-slate-400 font-mono">
+                    <span title={snap.hash}>SHA-256: {snap.hash.slice(0, 16)}…</span>
+                    <span>GUID: {snap.guid}</span>
+                  </div>
+                )}
               </div>
 
-              {/* D14: "Verified Immutable" is shown only after a real
-                  verification step — which does not exist yet — so a
-                  freshly created snapshot renders as Unverified. */}
+              {/* C-D14: "Verified Immutable" is shown only after a real
+                  verification step (readonly check + SHA-256 over the
+                  snapshot identity) has run against this snapshot and
+                  passed; otherwise the snapshot renders as Unverified
+                  with a Verify button. */}
               <div className="flex items-center gap-2">
                 {snap.verified ? (
                   <span className="flex items-center gap-1 text-[11px] text-emerald-400 font-semibold bg-emerald-950/50 border border-emerald-800/60 px-2.5 py-1 rounded-lg">
@@ -203,6 +322,13 @@ export default function ForensicsVaultPage() {
                     Unverified
                   </span>
                 )}
+                <button
+                  onClick={() => void handleVerify(snap)}
+                  disabled={verifying !== null}
+                  className="px-2.5 py-1 rounded-lg border border-slate-700 text-[11px] font-semibold text-slate-300 hover:text-white hover:border-slate-500 disabled:opacity-50"
+                >
+                  {verifying === snap.name ? 'Verifying…' : snap.verified ? 'Re-verify' : 'Verify'}
+                </button>
               </div>
             </div>
           ))}

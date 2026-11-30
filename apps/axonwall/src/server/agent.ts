@@ -781,6 +781,23 @@ export async function getDesiredStateFingerprint(): Promise<{ fingerprint: strin
   return { fingerprint: readAllYamlConfigFiles().fingerprint };
 }
 
+// C2: state-version precondition, shared by applyDesiredState and the
+// server actions that persist desired state without going through it
+// (save/deleteInterfaceAssignment). When the caller passes the
+// Refuse to persist over newer on-disk state instead of silently
+// overwriting another operator's (or tab's) change. Internal-only:
+// NOT exported — a non-async export in this 'use server' file breaks
+// `next build` ("Server Actions must be async functions"; C-C2 follow-up).
+function assertDesiredStateFingerprint(expectedFingerprint?: string): void {
+  if (!expectedFingerprint) return;
+  const { fingerprint: currentFingerprint } = readAllYamlConfigFiles();
+  if (currentFingerprint !== expectedFingerprint) {
+    throw new Error(
+      'Configuration changed since it was loaded; reload the latest configuration and retry instead of overwriting it.'
+    );
+  }
+}
+
 export async function getYamlConfigFilesSnapshot(): Promise<{
   directory: string;
   files: Record<string, string>;
@@ -2765,7 +2782,11 @@ export async function saveInterfaceAssignment(data: {
   dhcpServer?: boolean;
   dhcpPoolStart?: string;
   dhcpPoolEnd?: string;
-}): Promise<{ success: boolean; message: string; pendingConfirm?: boolean; jobId?: string }> {
+},
+  // C2: fingerprint captured by the calling page at load time; the save
+  // is refused instead of silently overwriting newer on-disk state.
+  options?: { expectedFingerprint?: string }
+): Promise<{ success: boolean; message: string; pendingConfirm?: boolean; jobId?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
@@ -2794,6 +2815,9 @@ export async function saveInterfaceAssignment(data: {
       : false;
 
   const state = await getCurrentDesiredState();
+  // C2: refuse a stale save before any mutation or persist, so a page
+  // loaded before another operator's change cannot overwrite it.
+  assertDesiredStateFingerprint(options?.expectedFingerprint);
   const lookupName = (data.originalName || cleanName).trim().toLowerCase();
   // C18: a create (no originalName) must not silently overwrite an
   // existing interface. The Interfaces page sends no originalName for
@@ -3137,7 +3161,10 @@ export async function saveInterfaceAssignment(data: {
 }
 
 export async function deleteInterfaceAssignment(
-  name: string
+  name: string,
+  // C2: fingerprint captured by the calling page at load time; the delete
+  // is refused instead of silently overwriting newer on-disk state.
+  options?: { expectedFingerprint?: string }
 ): Promise<{ success: boolean; message: string; pendingConfirm?: boolean; jobId?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
@@ -3148,6 +3175,8 @@ export async function deleteInterfaceAssignment(
   }
 
   const state = await getCurrentDesiredState();
+  // C2: refuse a stale delete before any mutation or persist.
+  assertDesiredStateFingerprint(options?.expectedFingerprint);
   state.interfaces = state.interfaces.filter((i) => i.name !== cleanName);
   if (state.dhcp?.subnets) {
     state.dhcp.subnets = state.dhcp.subnets.filter((s) => s.interface !== cleanName);

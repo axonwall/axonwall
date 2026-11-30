@@ -287,6 +287,126 @@ export async function createIncidentSnapshotAction(
   return res ?? { success: false, error: 'Failed to create snapshot' };
 }
 
+// C-D14: one @incident-<id> snapshot as listed from the daemon. Creation
+// arrives as a unix epoch from the daemon and is converted to ISO here, so
+// the page only ever sees timestamps.
+export interface IncidentSnapshotInfo {
+  name: string;
+  dataset: string;
+  incidentId: string;
+  guid: string;
+  creation: string;
+  usedBytes: number;
+  referencedBytes: number;
+}
+
+export interface IncidentSnapshotVerification {
+  verified: boolean;
+  name: string;
+  guid: string;
+  creation: string;
+  usedBytes: number;
+  referencedBytes: number;
+  readonly: boolean;
+  hash: string;
+  reason?: string;
+}
+
+interface DaemonIncidentSnapshot {
+  name: string;
+  dataset: string;
+  incidentId: string;
+  guid: string;
+  creation: number;
+  usedBytes: number;
+  referencedBytes: number;
+}
+
+interface DaemonIncidentVerification {
+  verified: boolean;
+  name: string;
+  guid: string;
+  creation: number;
+  usedBytes: number;
+  referencedBytes: number;
+  readonly: boolean;
+  hash: string;
+  reason?: string;
+}
+
+export async function listIncidentSnapshotsAction(
+  pool: string,
+  dataset: string
+): Promise<IncidentSnapshotInfo[]> {
+  const session = await getSession();
+  assertActionPermitted(session);
+
+  if (
+    !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(pool) ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(dataset)
+  ) {
+    throw new Error('Invalid pool or dataset name');
+  }
+
+  const res = await callAgentApi<{
+    snapshots?: DaemonIncidentSnapshot[];
+    error?: string;
+    message?: string;
+  }>(
+    `/v1/vigilante/vault/snapshots?pool=${encodeURIComponent(pool)}&dataset=${encodeURIComponent(dataset)}`,
+    'GET'
+  );
+
+  // C-D14: a daemon outage or daemon error must surface as an error, never
+  // as an empty list — an empty list means "no incident snapshots exist".
+  // (Same shape as getSoarBlockedIPsAction above: a null/empty daemon
+  // answer is unknown state, not zero snapshots.)
+  if (!res?.snapshots) {
+    throw new Error(
+      res?.error || res?.message || 'Daemon unavailable: could not load incident snapshots from axonwalld'
+    );
+  }
+  return res.snapshots.map((s) => ({
+    ...s,
+    creation: new Date(s.creation * 1000).toISOString(),
+  }));
+}
+
+export async function verifyIncidentSnapshotAction(
+  snapshot: string
+): Promise<IncidentSnapshotVerification> {
+  const session = await getSession();
+  assertActionPermitted(session);
+
+  const trimmed = (snapshot || '').trim();
+  const parts = trimmed.split('@');
+  if (
+    parts.length !== 2 ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*(\/[a-zA-Z0-9][a-zA-Z0-9_.-]*)*$/.test(parts[0] || '') ||
+    !/^incident-[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(parts[1] || '')
+  ) {
+    throw new Error('Invalid incident snapshot name');
+  }
+
+  const res = await callAgentApi<{
+    success?: boolean;
+    verification?: DaemonIncidentVerification;
+    error?: string;
+    message?: string;
+  }>('/v1/vigilante/vault/snapshots/verify', 'POST', { snapshot: trimmed });
+
+  if (!res?.verification) {
+    throw new Error(
+      res?.error || res?.message || 'Daemon unavailable: could not verify snapshot'
+    );
+  }
+  const v = res.verification;
+  return {
+    ...v,
+    creation: new Date(v.creation * 1000).toISOString(),
+  };
+}
+
 export async function listSecurityModulesAction(): Promise<SecurityModuleStatus[]> {
   const session = await getSession();
   assertActionPermitted(session);

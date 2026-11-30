@@ -31,6 +31,12 @@ jobs:
         with:
           submodules: recursive
 
+      # D-H1: the GRUB A/B slot script ships in two places (live image
+      # and installer) and they must stay byte-identical. Fail fast,
+      # before the ~25-minute ISO build, if they have diverged.
+      - name: Check 40_axonwall_ab copies are in sync
+        run: bash scripts/check-40-axonwall-ab-sync.sh
+
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

@@ -2,6 +2,8 @@ package engine
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -456,6 +459,194 @@ func (vm *VigilanteManager) CreateIncidentSnapshot(pool, dataset, incidentID str
 
 	log.Printf("[VigilanteManager] Created immutable incident snapshot: %s", fullSpec)
 	return fullSpec, nil
+}
+
+// IncidentSnapshotInfo describes one @incident-<id> ZFS snapshot of the
+// evidence vault, as listed from the daemon (C-D14). Creation is a unix
+// epoch (zfs list -p reports creation that way); callers convert it.
+type IncidentSnapshotInfo struct {
+	Name            string `json:"name"`
+	Dataset         string `json:"dataset"`
+	IncidentID      string `json:"incidentId"`
+	Guid            string `json:"guid"`
+	Creation        int64  `json:"creation"`
+	UsedBytes       uint64 `json:"usedBytes"`
+	ReferencedBytes uint64 `json:"referencedBytes"`
+}
+
+// IncidentSnapshotVerification is the result of a real hash/immutability
+// check against one snapshot (C-D14). The hash is SHA-256 over the stable
+// identity "name|guid|creation|used|referenced": a destroyed-and-recreated
+// snapshot with the same name gets a new guid, so the hash will not match.
+// Verified is true only when the snapshot exists and is read-only — ZFS
+// snapshots are read-only by construction, so a readonly value other than
+// "on" means the snapshot is not the immutable object it claims to be.
+type IncidentSnapshotVerification struct {
+	Verified        bool   `json:"verified"`
+	Name            string `json:"name"`
+	Guid            string `json:"guid"`
+	Creation        int64  `json:"creation"`
+	UsedBytes       uint64 `json:"usedBytes"`
+	ReferencedBytes uint64 `json:"referencedBytes"`
+	Readonly        bool   `json:"readonly"`
+	Hash            string `json:"hash"`
+	Reason          string `json:"reason,omitempty"`
+}
+
+// parseIncidentSnapshotLine parses one tab-separated `zfs list -p -t
+// snapshot -o name,guid,creation,used,referenced` line. It returns
+// isIncident=false (with a nil error) for snapshots that are not
+// @incident-<id> snapshots of dataset — those are real snapshots, just
+// not forensic evidence, so they are skipped rather than reported.
+func parseIncidentSnapshotLine(line, dataset string) (IncidentSnapshotInfo, bool, error) {
+	var info IncidentSnapshotInfo
+	fields := strings.Split(line, "\t")
+	if len(fields) < 5 {
+		return info, false, fmt.Errorf("malformed zfs snapshot line: %q", line)
+	}
+	name := fields[0]
+	prefix := dataset + "@incident-"
+	if !strings.HasPrefix(name, prefix) {
+		return info, false, nil
+	}
+	incidentID := strings.TrimPrefix(name, prefix)
+	if incidentID == "" || !validIncidentIDRegex.MatchString(incidentID) {
+		return info, false, fmt.Errorf("malformed incident snapshot name: %q", name)
+	}
+	guid := fields[1]
+	creation, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil {
+		return info, false, fmt.Errorf("malformed creation epoch in zfs snapshot line %q: %w", line, err)
+	}
+	used, err := strconv.ParseUint(fields[3], 10, 64)
+	if err != nil {
+		return info, false, fmt.Errorf("malformed used bytes in zfs snapshot line %q: %w", line, err)
+	}
+	referenced, err := strconv.ParseUint(fields[4], 10, 64)
+	if err != nil {
+		return info, false, fmt.Errorf("malformed referenced bytes in zfs snapshot line %q: %w", line, err)
+	}
+	return IncidentSnapshotInfo{
+		Name:            name,
+		Dataset:         dataset,
+		IncidentID:      incidentID,
+		Guid:            guid,
+		Creation:        creation,
+		UsedBytes:       used,
+		ReferencedBytes: referenced,
+	}, true, nil
+}
+
+// parseIncidentSnapshotList parses the full output of `zfs list -p -t
+// snapshot` for one dataset, keeping only @incident-<id> snapshots.
+func parseIncidentSnapshotList(output, dataset string) ([]IncidentSnapshotInfo, error) {
+	var snaps []IncidentSnapshotInfo
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		if line == "" {
+			continue
+		}
+		info, isIncident, err := parseIncidentSnapshotLine(line, dataset)
+		if err != nil {
+			return nil, err
+		}
+		if isIncident {
+			snaps = append(snaps, info)
+		}
+	}
+	return snaps, nil
+}
+
+// ListIncidentSnapshots lists the @incident-<id> snapshots of the evidence
+// vault dataset from ZFS (C-D14). A zfs failure — dataset missing, zfs
+// binary absent — is an error, never a silent empty list: an empty result
+// must mean "no incident snapshots exist", not "the list could not be
+// loaded".
+func (vm *VigilanteManager) ListIncidentSnapshots(pool, dataset string) ([]IncidentSnapshotInfo, error) {
+	if pool == "" {
+		pool = "tank"
+	}
+	if dataset == "" {
+		dataset = "vigilante-evidence"
+	}
+	targetDataset := fmt.Sprintf("%s/%s", pool, dataset)
+	if !validPoolDatasetRegex.MatchString(targetDataset) {
+		return nil, fmt.Errorf("invalid pool or dataset name: %q", targetDataset)
+	}
+	out, err := exec.Command("zfs", "list", "-H", "-p", "-t", "snapshot", "-r", "-o", "name,guid,creation,used,referenced", targetDataset).Output()
+	if err != nil {
+		return nil, fmt.Errorf("zfs list snapshots failed for %s: %w", targetDataset, err)
+	}
+	snaps, err := parseIncidentSnapshotList(string(out), targetDataset)
+	if err != nil {
+		return nil, err
+	}
+	if snaps == nil {
+		snaps = []IncidentSnapshotInfo{}
+	}
+	return snaps, nil
+}
+
+// incidentSnapshotHash computes the integrity hash for a snapshot from
+// its stable identity fields.
+func incidentSnapshotHash(info IncidentSnapshotInfo) string {
+	identity := fmt.Sprintf("%s|%s|%d|%d|%d", info.Name, info.Guid, info.Creation, info.UsedBytes, info.ReferencedBytes)
+	sum := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(sum[:])
+}
+
+// VerifyIncidentSnapshot runs a real hash/immutability check against one
+// @incident-<id> snapshot (C-D14): the snapshot must exist, and its
+// readonly property must be "on". A missing snapshot is an error; a
+// present-but-writable snapshot verifies false with a reason.
+func (vm *VigilanteManager) VerifyIncidentSnapshot(snapshot string) (IncidentSnapshotVerification, error) {
+	var ver IncidentSnapshotVerification
+	parts := strings.Split(snapshot, "@")
+	if len(parts) != 2 {
+		return ver, fmt.Errorf("invalid snapshot name: %q", snapshot)
+	}
+	if !validPoolDatasetRegex.MatchString(parts[0]) {
+		return ver, fmt.Errorf("invalid pool or dataset in snapshot name: %q", snapshot)
+	}
+	if !strings.HasPrefix(parts[1], "incident-") {
+		return ver, fmt.Errorf("not an incident snapshot: %q", snapshot)
+	}
+	if id := strings.TrimPrefix(parts[1], "incident-"); id == "" || !validIncidentIDRegex.MatchString(id) {
+		return ver, fmt.Errorf("invalid incident id in snapshot name: %q", snapshot)
+	}
+
+	out, err := exec.Command("zfs", "list", "-H", "-p", "-t", "snapshot", "-o", "name,guid,creation,used,referenced", snapshot).Output()
+	if err != nil {
+		return ver, fmt.Errorf("snapshot not found: %s: %w", snapshot, err)
+	}
+	snaps, err := parseIncidentSnapshotList(string(out), parts[0])
+	if err != nil {
+		return ver, err
+	}
+	if len(snaps) == 0 {
+		return ver, fmt.Errorf("snapshot not found: %s", snapshot)
+	}
+	info := snaps[0]
+
+	readonlyOut, err := exec.Command("zfs", "get", "-H", "-o", "value", "readonly", snapshot).Output()
+	if err != nil {
+		return ver, fmt.Errorf("could not read readonly property of %s: %w", snapshot, err)
+	}
+	readonly := strings.TrimSpace(string(readonlyOut)) == "on"
+
+	ver = IncidentSnapshotVerification{
+		Verified:        readonly,
+		Name:            info.Name,
+		Guid:            info.Guid,
+		Creation:        info.Creation,
+		UsedBytes:       info.UsedBytes,
+		ReferencedBytes: info.ReferencedBytes,
+		Readonly:        readonly,
+		Hash:            incidentSnapshotHash(info),
+	}
+	if !readonly {
+		ver.Reason = fmt.Sprintf("snapshot %s is not read-only (readonly=%q)", snapshot, strings.TrimSpace(string(readonlyOut)))
+	}
+	return ver, nil
 }
 
 // ApplyConfig reconciles the Vigilante runtime config.yaml, OpenLDAP SSO environment,
