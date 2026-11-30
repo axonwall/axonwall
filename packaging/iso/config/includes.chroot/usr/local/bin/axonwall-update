@@ -8,7 +8,7 @@ usage() {
   cat << 'USAGE_EOF'
 Usage: axonwall-update [--slot A|B] [--version <ver>] [--rolling] [--zbm|--zfsbootmenu] [--btrfs|--snapper] [--apt|--apt-upgrade] [--allow-unsigned] [--allow-downgrade]
   --slot A|B          Target dual-root slot (default B)
-  --version <ver>     Release version to stage (required for ZBM updates)
+  --version <ver>     Release version to stage (required)
   --rolling           In-place rolling update (single-root)
   --zbm               ZFSBootMenu Boot Environment update
   --btrfs             Btrfs + Snapper pre/post snapshot update
@@ -942,6 +942,22 @@ main() {
   fi
   if [ -n "$CLEAN_VER" ] && ! validate_semver "$CLEAN_VER"; then
     echo "[-] ERROR: invalid --version '${TARGET_VERSION}' (must match ^[0-9]+\\.[0-9]+\\.[0-9]+([.-][0-9A-Za-z.-]+)?$ without '..' or path separators)." >&2
+    exit 1
+  fi
+  # D-L1 (remainder): --version is required on every path, not just ZBM.
+  # A no-version run used to stage the running tree and arm the slot
+  # while skipping every version write (all guarded by [ -n "$CLEAN_VER" ]),
+  # so slot_versions.json kept the target slot's OLD version for a slot
+  # that now holds the running tree — the stale-slot hazard R4-B-M4
+  # closed at the CLI. Every in-repo caller already passes --version
+  # (axonwallctl resolves it from the flag, the daemon, or
+  # /etc/axonwall/version and refuses otherwise; the watchdog defaults
+  # an empty target to the installed version; the UI fallback always
+  # passes it), so refusing here only blocks direct invocation. To
+  # re-sync the standby slot with the running tree, pass
+  # --version <the running version> explicitly (see /etc/axonwall/version).
+  if [ -z "$CLEAN_VER" ]; then
+    echo "[-] ERROR: --version is required; refusing to stage/arm a version-less update. To re-sync the standby slot with the running tree, pass --version <running version> explicitly." >&2
     exit 1
   fi
 

@@ -462,6 +462,36 @@ type K3sClusterPulse struct {
 	IngressesSummary     []K3sIngressSummary     `json:"ingressesSummary"`
 	PvcsSummary          []K3sPvcSummary         `json:"pvcsSummary"`
 	Topology             K3sTopologyGraph        `json:"topology"`
+	// GitOpsEngines is the dedicated VOW probe (R4-C-M1 residual): the
+	// live availability of each GitOps engine's core deployments,
+	// computed from the same kubectl deployments list as the pulse.
+	// Available=true above proves only that the K8s API answers; it
+	// says nothing about ArgoCD or FluxCD, which is what the VOW
+	// "ACTIVE PLATFORM" badge advertises. The page gates the badge on
+	// the engines it actually enabled. Always present (possibly
+	// empty) so the UI can distinguish "no engines probed" from "old
+	// daemon that never reported them" — the UI treats a missing
+	// field as unknown, never live.
+	GitOpsEngines []K3sGitOpsEnginePulse `json:"gitOpsEngines"`
+}
+
+// K3sGitOpsEnginePulse is one GitOps engine's live probe result.
+type K3sGitOpsEnginePulse struct {
+	Engine      string                     `json:"engine"` // "argocd" | "flux"
+	Namespace   string                     `json:"namespace"`
+	Status      string                     `json:"status"` // "ready" | "degraded" | "notInstalled"
+	Deployments []K3sGitOpsDeploymentPulse `json:"deployments"`
+}
+
+// K3sGitOpsDeploymentPulse is one core deployment's availability.
+// A core deployment that does not exist at all is listed with
+// Desired 0, Available 0, Ready false, so the UI can tell "missing"
+// from "present but down".
+type K3sGitOpsDeploymentPulse struct {
+	Name      string `json:"name"`
+	Desired   int    `json:"desired"`
+	Available int    `json:"available"`
+	Ready     bool   `json:"ready"`
 }
 
 type K3sAPIResource struct {
@@ -1083,6 +1113,73 @@ func extractOwnerRefSummary(meta map[string]any) string {
 	return ""
 }
 
+// gitOpsEngineDefinitions names the core deployments whose
+// availability proves a GitOps engine is actually running — not just
+// installed. ArgoCD's server + application controller + repo server
+// are the control plane a GitOps sync needs; Flux's source +
+// kustomize + helm controllers are the equivalent core. (Redis, dex,
+// notifications, image-automation and friends are deliberately not
+// core: the engine syncs without them, and gating the platform badge
+// on them would cry wolf.)
+var gitOpsEngineDefinitions = []struct {
+	engine      string
+	namespace   string
+	deployments []string
+}{
+	{"argocd", "argocd", []string{"argocd-server", "argocd-application-controller", "argocd-repo-server"}},
+	{"flux", "flux-system", []string{"source-controller", "kustomize-controller", "helm-controller"}},
+}
+
+// gitOpsEnginesFromDeployments builds the dedicated VOW probe from a
+// `kubectl get deployments -A -o json` item list (the same list the
+// pulse already fetches). A deployment is ready when its available
+// replicas cover its desired replicas (desired 0 follows the pulse's
+// own convention and counts as ready). Engine status: "ready" only
+// when every core deployment is present and ready; "degraded" when at
+// least one core deployment exists but the set is incomplete or not
+// all ready; "notInstalled" when none of the core deployments exist.
+func gitOpsEnginesFromDeployments(deployItems []map[string]any) []K3sGitOpsEnginePulse {
+	byKey := make(map[string]map[string]any, len(deployItems))
+	for _, d := range deployItems {
+		meta := asMap(d["metadata"])
+		byKey[asStr(meta["namespace"])+"/"+asStr(meta["name"])] = d
+	}
+	out := make([]K3sGitOpsEnginePulse, 0, len(gitOpsEngineDefinitions))
+	for _, def := range gitOpsEngineDefinitions {
+		eng := K3sGitOpsEnginePulse{
+			Engine:      def.engine,
+			Namespace:   def.namespace,
+			Deployments: make([]K3sGitOpsDeploymentPulse, 0, len(def.deployments)),
+		}
+		present, ready := 0, 0
+		for _, name := range def.deployments {
+			dep := K3sGitOpsDeploymentPulse{Name: name}
+			if d, ok := byKey[def.namespace+"/"+name]; ok {
+				present++
+				spec := asMap(d["spec"])
+				status := asMap(d["status"])
+				dep.Desired = asInt(spec["replicas"])
+				dep.Available = asInt(status["availableReplicas"])
+				dep.Ready = dep.Desired == 0 || dep.Available >= dep.Desired
+				if dep.Ready {
+					ready++
+				}
+			}
+			eng.Deployments = append(eng.Deployments, dep)
+		}
+		switch {
+		case present == 0:
+			eng.Status = "notInstalled"
+		case present == len(def.deployments) && ready == len(def.deployments):
+			eng.Status = "ready"
+		default:
+			eng.Status = "degraded"
+		}
+		out = append(out, eng)
+	}
+	return out
+}
+
 // --- GetClusterPulse ---
 
 func (m *K3sManager) GetClusterPulse(ctx context.Context) (*K3sClusterPulse, error) {
@@ -1114,6 +1211,7 @@ func (m *K3sManager) GetClusterPulse(ctx context.Context) (*K3sClusterPulse, err
 			Nodes: []K3sTopologyNode{},
 			Edges: []K3sTopologyEdge{},
 		},
+		GitOpsEngines: []K3sGitOpsEnginePulse{},
 	}
 
 	fetchJSONItems := func(args ...string) ([]map[string]any, error) {
@@ -1538,6 +1636,9 @@ func (m *K3sManager) GetClusterPulse(ctx context.Context) (*K3sClusterPulse, err
 			CreationTimestamp: asStr(meta["creationTimestamp"]),
 		})
 	}
+	// R4-C-M1 residual: the dedicated VOW GitOps probe, from the same
+	// deployments list — no extra kubectl call.
+	pulse.GitOpsEngines = gitOpsEnginesFromDeployments(deployItems)
 	for _, s := range stsItems {
 		meta := asMap(s["metadata"])
 		spec := asMap(s["spec"])

@@ -7634,6 +7634,7 @@ function emptyK3sClusterPulse(error: string): K3sClusterPulse {
     ingressesSummary: [],
     pvcsSummary: [],
     topology: { nodes: [], edges: [] },
+    gitOpsEngines: [],
   };
 }
 

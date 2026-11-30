@@ -43,7 +43,7 @@ permissions:
 
 jobs:
   dm9-sim:
-    name: D-M9 updater sims (59) + .deb build test (71)
+    name: D-M9 updater sims (61) + .deb build test (71)
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -165,14 +165,14 @@ jobs:
       # running (e.g. the NGFW leg dropping to its ui-gate outcome).
       # Bump the numbers here when a check is intentionally added or
       # removed, and say so in the PR.
-      - name: Run D-M9 updater sims (59 checks)
+      - name: Run D-M9 updater sims (61 checks)
         env:
           DM9_SIM_OUTDIR: ${{ runner.temp }}/dm9-sim/run-sim
         run: |
           set -euo pipefail
           mkdir -p "$DM9_SIM_OUTDIR"
           ./scripts/dm9-sim/run-sim.sh | tee "$DM9_SIM_OUTDIR/run-sim-console.log"
-          grep -q '^PASS: 59  FAIL: 0$' "$DM9_SIM_OUTDIR/run-sim-console.log"
+          grep -q '^PASS: 61  FAIL: 0$' "$DM9_SIM_OUTDIR/run-sim-console.log"
 
       - name: Run D-M9 .deb build test (71 checks)
         env:
