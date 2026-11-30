@@ -1,18 +1,25 @@
 name: D-M9 updater sims
 
 # Fast, self-contained checks for the D-M9 edition-aware updater and the
-# flavor .deb builds (scripts/dm9-sim/). Runs on pull requests touching
+# flavor .deb builds (scripts/dm9-sim/), plus the hardened-verification
+# test suite for axonwall-update itself
+# (scripts/test-axonwall-update.sh, job update-script-test below).
+# Runs on pull requests touching
 # the updater, the .deb builder, the daemon, the Next.js app, or the
 # harness itself, so a regression is caught before merge -- the release
 # pipeline in build-iso.yml only runs on main/tags and takes ~25 minutes.
-# No network is touched by the sims: both scripts serve every download
-# from a stub curl backed by local fixtures, and the updater runs in an
-# unprivileged mount namespace (unshare -rm) with a fake /etc/axonwall.
+# No network is touched by the sims or the update-script tests: both
+# scripts serve every download from a stub curl backed by local fixtures,
+# and the updater runs in an unprivileged mount namespace (unshare -rm)
+# with a fake /etc/axonwall. The update-script suite needs no namespace
+# at all: it sandboxes main() by rewriting root-anchored paths into a
+# temp dir, so it runs as an ordinary user with no mounts and no sudo.
 on:
   push:
     branches: [ main ]
     paths:
       - 'scripts/dm9-sim/**'
+      - 'scripts/test-axonwall-update.sh'
       - 'packaging/iso/config/includes.chroot/usr/local/bin/axonwall-update'
       - 'packaging/debian/**'
       - 'apps/axonwalld/**'
@@ -22,6 +29,7 @@ on:
   pull_request:
     paths:
       - 'scripts/dm9-sim/**'
+      - 'scripts/test-axonwall-update.sh'
       - 'packaging/iso/config/includes.chroot/usr/local/bin/axonwall-update'
       - 'packaging/debian/**'
       - 'apps/axonwalld/**'
@@ -181,4 +189,63 @@ jobs:
         with:
           name: dm9-sim-outputs
           path: ${{ runner.temp }}/dm9-sim/
+          retention-days: 7
+
+  # Hardened-verification tests for axonwall-update itself
+  # (scripts/test-axonwall-update.sh): semver/downgrade gating, the
+  # strict .sha256 manifest parser (wrong edition/version, CRLF, NUL,
+  # multiline, star mode), key-rotation cleanup, atomic self-install,
+  # the fallback extract_deb() tar-member rejection (FIFO/block/char)
+  # and --no-same-permissions, and end-to-end sandboxed main() runs
+  # (signed .deb upgrade/downgrade, curl TLS flags, self-overwrite).
+  # Complements the dm9-sim job: the sims cover edition detection,
+  # flavor-URL routing, marker/cmdline precedence and fail-closed
+  # downloads; this suite covers the verification path itself.
+  #
+  # Separate job, not a step of dm9-sim: this suite needs none of that
+  # job's toolchain (no Node/pnpm/Go, no build) and none of its
+  # namespace treatment -- it never calls unshare or mounts anything.
+  # It sandboxes main() by sed-rewriting the updater's root-anchored
+  # paths (/etc/axonwall, /var/lib/axonwall, /usr/local/bin, /run, ...)
+  # into a temp dir, so it runs as the ordinary runner user with no
+  # sudo and no /etc/axonwall mount point. Its only host needs are
+  # POSIX shell tools plus openssl and binutils (ar), all present on
+  # ubuntu-24.04 runners. No network is touched (mock curl serves
+  # locally built .debs from a temp repo).
+  update-script-test:
+    name: axonwall-update hardening tests (59)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The exact-count grep is deliberate: the script exits non-zero on
+      # any FAIL, but only the count proves no check silently stopped
+      # running (e.g. set -e aborting mid-suite). Bump the number here
+      # when a check is intentionally added or removed, and say so in
+      # the PR.
+      - name: Run axonwall-update hardening tests (59 checks)
+        env:
+          # The suite builds its workdir as ${TMPDIR}/test-axonwall-update.XXXXXX,
+          # so point TMPDIR at the artifact dir: the per-test outputs then land
+          # under it and the failure upload collects them, not just the console log.
+          TMPDIR: ${{ runner.temp }}/update-test
+        run: |
+          set -euo pipefail
+          mkdir -p "$TMPDIR"
+          sh scripts/test-axonwall-update.sh | tee "$TMPDIR/test-axonwall-update-console.log"
+          grep -q '^=== Results: 59 passed, 0 failed ===$' "$TMPDIR/test-axonwall-update-console.log"
+
+      - name: Upload test output on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-test-outputs
+          path: ${{ runner.temp }}/update-test/
           retention-days: 7

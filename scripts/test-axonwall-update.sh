@@ -302,7 +302,11 @@ for ftype_char in b c p; do
   SPY_BIN="${TEST_TMP}/spy_${ftype_char}"
   OUT_SPY="${TEST_TMP}/out_${ftype_char}"
   mkdir -p "$SPY_BIN" "$OUT_SPY"
-  cp -a "${EXTR_DIR}/bin/." "$SPY_BIN/"
+  cp -r "${EXTR_DIR}/bin/." "$SPY_BIN/"
+  # NOTE: plain cp -r, not cp -a: bin/ holds symlinks to root-owned system
+  # tools, and cp -a tries to lchown them to root, which fails for a
+  # non-root runner user (and on filesystems that restrict chown) and --
+  # under set -e -- aborts the whole suite. Ownership is irrelevant here.
   rm -f "${SPY_BIN}/tar"
   cat > "${SPY_BIN}/tar" << EOF
 #!/bin/sh
@@ -324,7 +328,10 @@ done
 SPY_PERM="${TEST_TMP}/spy_perm"
 OUT_PERM="${TEST_TMP}/out_perm"
 mkdir -p "$SPY_PERM" "$OUT_PERM"
-cp -a "${EXTR_DIR}/bin/." "$SPY_PERM/"
+cp -r "${EXTR_DIR}/bin/." "$SPY_PERM/"
+# NOTE: plain cp -r, not cp -a -- see the spy-loop comment above: cp -a
+# tries to preserve root ownership of the tool symlinks and aborts the
+# suite under set -e for a non-root user.
 rm -f "${SPY_PERM}/tar"
 cat > "${SPY_PERM}/tar" << EOF
 #!/bin/sh
