@@ -1,70 +1,141 @@
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
+
 # dependencies
+
 node_modules/
+
 .pnp/
+
 .pnp.js
 
+
 # testing
+
 coverage/
+
 .vite/
 
+
 # next.js & turbo
+
 .next/
+
 out/
+
 .turbo/
 
+
 # build & binaries
+
 build/
+
 dist/
+
 /bin/
+
 apps/*/bin/
+
 !packaging/iso/config/includes.chroot/**/bin/
+
 !packaging/alpine/overlay/**/bin/
+
 *.tsbuildinfo
+
 next-env.d.ts
 
+
 # misc
+
 .DS_Store
+
 *.pem
+
 *.log*
+
 .env*.local
+
 .env
+
 .vercel
+
 .axonwall-dev/
 
 
 # Locally generated mTLS certs
+
 certs/
 
+
 # Go daemon built binaries
+
 apps/axonwalld/axonwalld
+
 apps/axonwall-satellite/axonwall-satellite
+
 apps/axonwall-console/axonwall-console
+
 apps/terraform-provider-axonwall/terraform-provider-axonwall
+
 test-tf/terraform
+
 test-tf/*.zip
+
 test-tf/*.tfstate*
+
 test-tf/.terraform/
+
 package.json.tmp
 
+
 # ISO & Edge UKI build artifacts
+
 packaging/iso/output/
+
 packaging/iso/build/
+
 packaging/alpine/output/
+
 packaging/alpine/build/
+
 packaging/edge-uki/output/
+
 packaging/edge-uki/.cache/
+
 *.iso
+
 *.iso.sha256
 
+
 # Debian package & custom kernel build artifacts
+
 packaging/debian/output/
+
 packaging/debian/build/
+
 packaging/docs/output/
+
 packaging/kernel/output/
+
 packaging/kernel/build/
+
 *.deb
+
 *.deb.sha256
 
 .hosts
+
+# Secrets, credentials and backups (Audit D13) — never commit live
+# credentials or backups. A stray `git add` in a dev/runtime tree must
+# not be able to sweep these in. Note: .env.example is intentionally NOT
+# ignored (it holds placeholders only).
+*.key
+*.axb
+admin.env
+axonwall.env
+controller.env
+mfa.env
+service-tokens.json
+ddns_config.json
+state.json
+*.tar.gz
