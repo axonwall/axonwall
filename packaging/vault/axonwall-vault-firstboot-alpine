@@ -67,6 +67,13 @@ if [ ! -f "$CERT_DIR/hub.crt" ] || [ ! -f "$CERT_DIR/hub.key" ]; then
     fi
 fi
 if [ ! -f "$CERT_DIR/hub.crt" ] || [ ! -f "$CERT_DIR/hub.key" ]; then
+    # Never mint a self-signed leaf when a CA exists: it would not chain
+    # to the CA and breaks S3 provisioning (same rule as the Debian
+    # firstboot, D-H3). Only fall back when no CA exists at all.
+    if [ -f "$CERT_DIR/ca.crt" ]; then
+        log "ERROR: hub leaf missing/unusable but $CERT_DIR/ca.crt exists; refusing to mint a non-chaining self-signed leaf"
+        exit 1
+    fi
     log "generating self-signed S3 TLS certificate (fallback)"
     openssl req -x509 -newkey rsa:2048 -nodes \
         -keyout "$CERT_DIR/hub.key" -out "$CERT_DIR/hub.crt" \

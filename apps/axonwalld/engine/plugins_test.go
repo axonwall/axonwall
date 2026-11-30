@@ -100,6 +100,15 @@ func TestPluginManager_ListPlugins(t *testing.T) {
 }
 
 func TestPluginManager_ReconfigureWorkstation(t *testing.T) {
+	// Reconfiguring the workstation provisions system files under
+	// /etc (/etc/axonwall, /etc/zsh, /etc/skel, /etc/vim, /etc/tmux)
+	// and R5-A-L8 fails closed when they are missing after
+	// provisioning, so the test can only pass as root. Skip on a
+	// non-root runner instead of failing on unwritable /etc (same
+	// pattern as sqlite_sync_ownership_test.go).
+	if os.Geteuid() != 0 {
+		t.Skip("workstation reconfigure provisions /etc files and requires root")
+	}
 	tmpDir, err := os.MkdirTemp("", "axonwall-plugins-test-*")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
@@ -315,6 +324,14 @@ func TestLibreNmsPluginDefinitionAndLifecycle(t *testing.T) {
 	manifestPath := filepath.Join(manifestTmp, "axonwall-librenms.yaml")
 	_ = os.WriteFile(manifestPath, []byte("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: librenms\n"), 0600)
 
+	// No cluster exists in this test: if a kubectl binary resolves
+	// (as on the GitHub runner), DisablePlugin shells out to it and
+	// the delete fails with connection refused to localhost:8080.
+	// Run the disable with an empty PATH so kubectl (and k3s) do not
+	// resolve and the "no kubectl, no cluster" path is taken, as in
+	// environments without one. Scoped to this call only; t.Setenv
+	// restores PATH when the test ends.
+	t.Setenv("PATH", t.TempDir())
 	dis := pm.DisablePlugin("librenms")
 	if !dis.Success {
 		t.Fatalf("DisablePlugin(librenms) failed: %+v", dis)
