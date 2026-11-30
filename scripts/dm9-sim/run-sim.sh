@@ -47,7 +47,7 @@ PASS=0; FAIL=0
 # mount point must exist on the host. On a clean machine it does not (a
 # GitHub-hosted runner has no /etc/axonwall; the sandbox only has one as a
 # leftover) — the CI workflow creates it with `sudo mkdir -p /etc/axonwall`
-# before running the sims. Fail fast here instead of letting all 59 checks
+# before running the sims. Fail fast here instead of letting all 61 checks
 # run against the real (absent) /etc/axonwall and fail with misleading
 # messages (the first CI run on PR #159 went 32/27 for exactly this reason).
 if [ ! -d /etc/axonwall ]; then
