@@ -49,6 +49,18 @@ import * as https from 'node:https';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
+import { resolveControllerDirs, readAgentToken } from './dev-paths.js';
+import { readCanonicalConfig, writeCanonicalConfig } from './atomic-config.js';
+import { verifyToken } from '@axonwall/lib/ldap';
+import { isPluginEnabled } from '@axonwall/lib/plugins';
+import {
+  bridgeSatelliteFlowsAndLogs,
+  bridgeSatelliteMetricsToVM,
+  isValidSatelliteId,
+  readCachedDesiredStateBestEffort,
+  sanitizeSatelliteFirewallLog,
+  sanitizeSatelliteFlowRecord,
+} from './telemetry-bridge.js';
 import * as os from 'node:os';
 import * as child_process from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -57,7 +69,10 @@ import { authenticateMcpToken, createMcpApiKeyRecord, listMcpApiKeys, revokeMcpA
 import { processMcpJsonRpcMessage, MCP_RESOURCES_CATALOG, MCP_TOOLS_CATALOG, newMcpApplyJobId, insertMcpRuleIntoState, desiredStateLockPath, type JsonRpcRequest } from './mcp/server.js';
 import { acquireMcpLockFile } from './mcp/lockfile.js';
 import { recordMcpAuditEntry, verifyMcpAuditChain, queryMcpAuditEntries } from './mcp/audit.js';
-import { isMcpServerEnabled, getMcpServerStatus } from '@axonwall/lib/mcp';
+import { isMcpServerEnabled, getMcpServerStatus, saveMcpSettings } from '@axonwall/lib/mcp';
+// R4-B-M1: canonical-config helpers, exported for tests (the
+// DesiredState / keys / settings loads all go through them).
+export { readCanonicalConfig, writeCanonicalConfig, writeFileAtomicSync } from './atomic-config.js';
 
 export interface ControllerTlsConfig {
   cert: Buffer | string;
@@ -99,33 +114,68 @@ function assertNotOperatorCaWithoutKey(caPath: string, caKeyPath: string): void 
 
 const HUB_CERT_SAN = 'DNS:localhost,DNS:axonwall.local,IP:127.0.0.1';
 
+// B-M8: true when the cert at certPath is signed for the key at keyPath,
+// false when they are a mismatched pair, null when either file cannot be
+// parsed. Compared via the SPKI form of the public key (no openssl
+// subprocess). Callers treat anything but `true` as unusable: a pair the
+// server cannot parse would crash https.createServer just as surely as a
+// mismatched one, so both fall through to re-provisioning.
+export function certKeyPairBuffersMatch(certBuf: Buffer | string, keyBuf: Buffer | string): boolean | null {
+  try {
+    const cert = new crypto.X509Certificate(certBuf);
+    const key = crypto.createPrivateKey(keyBuf);
+    const certPub = cert.publicKey.export({ type: 'spki', format: 'der' });
+    const keyPub = crypto.createPublicKey(key).export({ type: 'spki', format: 'der' });
+    return Buffer.compare(certPub as Buffer, keyPub as Buffer) === 0;
+  } catch {
+    return null;
+  }
+}
+
+export function certKeyPairMatches(certPath: string, keyPath: string): boolean | null {
+  try {
+    return certKeyPairBuffersMatch(fs.readFileSync(certPath), fs.readFileSync(keyPath));
+  } catch {
+    return null;
+  }
+}
+
 // B2-M9: mint a pure self-signed hub certificate. Split out of
 // generateSignedOrSelfSignedCert so the emergency fallback can
 // reach it directly when the CA-signed path throws (unusable
 // ca.key) instead of letting the throw kill the whole fallback
 // and the controller start in plaintext HTTP.
+// B-M8: the key is written to a temp path and renamed into place only
+// after the cert is written — a mint interrupted between the key and
+// the cert used to leave the new key next to the old cert.
 function generateSelfSignedCert(targetKeyPath: string, targetCertPath: string, days: string): void {
-  child_process.execFileSync(
-    'openssl',
-    [
-      'req',
-      '-x509',
-      '-newkey',
-      'rsa:2048',
-      '-nodes',
-      '-keyout',
-      targetKeyPath,
-      '-out',
-      targetCertPath,
-      '-days',
-      days,
-      '-subj',
-      '/O=Axonwall/OU=Appliance/CN=axonwall',
-      '-addext',
-      `subjectAltName=${HUB_CERT_SAN}`,
-    ],
-    { timeout: 15000, stdio: 'ignore' }
-  );
+  const tmpKeyPath = `${targetKeyPath}.tmp-${process.pid}`;
+  try {
+    child_process.execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-keyout',
+        tmpKeyPath,
+        '-out',
+        targetCertPath,
+        '-days',
+        days,
+        '-subj',
+        '/O=Axonwall/OU=Appliance/CN=axonwall',
+        '-addext',
+        `subjectAltName=${HUB_CERT_SAN}`,
+      ],
+      { timeout: 15000, stdio: 'ignore' }
+    );
+    fs.renameSync(tmpKeyPath, targetKeyPath);
+  } finally {
+    try { fs.unlinkSync(tmpKeyPath); } catch {}
+  }
 }
 
 // Mint a hub certificate signed by the on-box CA when a CA key
@@ -143,6 +193,14 @@ function generateSignedOrSelfSignedCert(
   if (fs.existsSync(caPath) && fs.existsSync(caKeyPath)) {
     const csrPath = `${targetCertPath}.csr`;
     const extPath = `${targetCertPath}.ext`;
+    // B-M8: the new key goes to a temp path and is renamed into place
+    // only after the cert is signed. The old code wrote the new key
+    // straight to targetKeyPath first, so an interruption between the
+    // two openssl calls (timeout, disk-full extfile write) left the
+    // new key next to the OLD cert — a poisoned pair that crash-loops
+    // the controller on the next restart. On any failure the temp key
+    // is removed and the previous key stays intact.
+    const tmpKeyPath = `${targetKeyPath}.tmp-${process.pid}`;
     try {
       child_process.execFileSync(
         'openssl',
@@ -152,7 +210,7 @@ function generateSignedOrSelfSignedCert(
           'rsa:2048',
           '-nodes',
           '-keyout',
-          targetKeyPath,
+          tmpKeyPath,
           '-out',
           csrPath,
           '-subj',
@@ -187,9 +245,11 @@ function generateSignedOrSelfSignedCert(
         ],
         { timeout: 15000, stdio: 'ignore' }
       );
+      fs.renameSync(tmpKeyPath, targetKeyPath);
     } finally {
       try { fs.unlinkSync(csrPath); } catch {}
       try { fs.unlinkSync(extPath); } catch {}
+      try { fs.unlinkSync(tmpKeyPath); } catch {}
     }
   } else {
     generateSelfSignedCert(targetKeyPath, targetCertPath, days);
@@ -255,9 +315,9 @@ function mintEmergencyTlsCert(caPath: string, caKeyPath: string): { cert: Buffer
 }
 
 export function ensureControllerTls(
-  certPath: string = '/etc/axonwall/certs/hub.crt',
-  keyPath: string = '/etc/axonwall/certs/hub.key',
-  caPath: string = '/etc/axonwall/certs/ca.crt',
+  certPath: string = resolveControllerDirs().certPath,
+  keyPath: string = resolveControllerDirs().keyPath,
+  caPath: string = resolveControllerDirs().caPath,
   caKeyPath: string = path.join(path.dirname(caPath), 'ca.key')
 ): ControllerTlsConfig | null {
   // If explicit insecure HTTP is requested for testing/mocking
@@ -280,6 +340,13 @@ export function ensureControllerTls(
           // unusable for CA-pinned satellites; do not serve it. Fall
           // through to re-provisioning (or the operator-CA refusal).
           console.warn('[Axonwall Controller] Existing hub certificate does not chain to the on-disk CA; ignoring it so it can be re-provisioned instead of served.');
+        } else if (certKeyPairMatches(certPath, keyPath) !== true) {
+          // B-M8: a cert whose key does not match (the poisoned pair
+          // an interrupted mint leaves behind) makes
+          // https.createServer throw synchronously in main() — a
+          // crash loop until someone deletes the certs by hand.
+          // Ignore the pair so it is re-provisioned instead of served.
+          console.warn('[Axonwall Controller] Existing hub certificate and key do not match (or could not be parsed); ignoring the pair so it can be re-provisioned instead of served.');
         } else {
           return { cert, key, ca };
         }
@@ -303,6 +370,10 @@ export function ensureControllerTls(
           const ca = fs.existsSync(caPath) ? fs.readFileSync(caPath) : undefined;
           if (ca && leafChainsToCa(certPath, caPath) === false) {
             console.warn('[Axonwall Controller] Rotated hub certificate does not chain to the on-disk CA; ignoring it so it can be re-provisioned instead of served.');
+          } else if (certKeyPairMatches(certPath, keyPath) !== true) {
+            // B-M8: same poisoned-pair guard as step 1, for a pair
+            // the rotate tool just wrote.
+            console.warn('[Axonwall Controller] Rotated hub certificate and key do not match; ignoring the pair so it can be re-provisioned instead of served.');
           } else {
             return { cert, key, ca };
           }
@@ -340,8 +411,14 @@ export function ensureControllerTls(
         fs.chmodSync(keyPath, 0o600);
         fs.chmodSync(certPath, 0o644);
       } catch {}
-      if (cert.length > 0 && key.length > 0) {
+      // B-M8: never serve a freshly minted pair whose key does not
+      // match its cert — a mint that somehow produced a mismatch is
+      // a provisioning bug, and serving it would crash the server.
+      // Leaving `minted` null falls through to the emergency fallback.
+      if (cert.length > 0 && key.length > 0 && certKeyPairMatches(certPath, keyPath) === true) {
         minted = { cert, key };
+      } else if (cert.length > 0 && key.length > 0) {
+        console.warn('[Axonwall Controller] Freshly minted hub certificate and key do not match; ignoring the pair so the emergency fallback is used instead of serving it.');
       }
     }
   } catch (err) {
@@ -393,6 +470,7 @@ export {
   queryMcpAuditEntries,
   isMcpServerEnabled,
   getMcpServerStatus,
+  saveMcpSettings,
 };
 
 // ========================================================================
@@ -549,6 +627,69 @@ export function validateHaTransition(payload: HaTransitionRequest, fleetLanVip?:
   };
 }
 
+export type FleetBlockTargetValidation =
+  | { ok: true; target: string; isMac: boolean }
+  | { ok: false; status: 400; error: string };
+
+// B-H1 (round 3): strict validation of a fleet block/unblock
+// target, shared by /fleet/block and /fleet/unblock so the two
+// cannot drift apart. Extracted verbatim from the old inline
+// /fleet/block validation: a MAC must match the MAC regex, an IP
+// must be a valid IP/CIDR, so no nft syntax can be injected.
+export function validateFleetBlockTarget(payload: any): FleetBlockTargetValidation {
+  const rawTarget = typeof payload?.target === 'string' ? payload.target.trim() : '';
+  const isMac = Boolean(payload?.isMac);
+
+  if (!rawTarget) {
+    return { ok: false, status: 400, error: 'Missing target' };
+  }
+
+  let target = rawTarget;
+  if (isMac) {
+    const macRegex = /^([0-9a-fA-F]{2}[:-]){5}([0-9a-fA-F]{2})$/;
+    if (!macRegex.test(rawTarget)) {
+      return { ok: false, status: 400, error: 'Invalid MAC address target' };
+    }
+    target = rawTarget.toLowerCase().replace(/-/g, ':');
+  } else {
+    const slashParts = rawTarget.split('/');
+    if (slashParts.length > 2) {
+      return { ok: false, status: 400, error: 'Invalid IP address or CIDR target' };
+    }
+    const ipPart = slashParts[0] || '';
+    const prefixStr = slashParts[1];
+    const ipFamily = net.isIP(ipPart);
+    if (ipFamily !== 4 && ipFamily !== 6) {
+      return { ok: false, status: 400, error: 'Invalid IP address or CIDR target' };
+    }
+    if (prefixStr !== undefined) {
+      if (!/^\d{1,3}$/.test(prefixStr)) {
+        return { ok: false, status: 400, error: 'Invalid CIDR prefix length' };
+      }
+      const prefixNum = Number(prefixStr);
+      const maxPrefix = ipFamily === 4 ? 32 : 128;
+      if (prefixNum < 0 || prefixNum > maxPrefix) {
+        return { ok: false, status: 400, error: 'Invalid CIDR prefix length' };
+      }
+    }
+  }
+  return { ok: true, target, isMac };
+}
+
+// B-H1 (round 3): TTL for a fleet block, in seconds. Absent or 0
+// means no expiry (the historical permanent block — callers that
+// want one must ask for it explicitly); otherwise clamped to the
+// same 10–604800 s bounds the MCP blackhole schema enforces, so a
+// fleet block can never outlive the longest hub lease by more than
+// the caller's own choice.
+export function parseFleetBlockTtl(payload: any): number {
+  const raw = payload?.ttlSeconds;
+  if (raw === undefined || raw === null || raw === '') return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(Math.floor(n), 604800);
+}
+
 // B-H2b residual: the last-promoted HA edge, persisted. The id
 // used to live only in controller RAM, and the close handler
 // cleared it whenever the active edge disconnected, so after a
@@ -567,10 +708,10 @@ export interface PersistedHaState {
   lanVip?: string;
 }
 
-const HA_STATE_PATHS = ['/var/lib/axonwall/active-ha-edge.json', '/etc/axonwall/active-ha-edge.json'];
-
 export function loadPersistedHaState(): PersistedHaState | null {
-  const paths = process.env.AXONWALL_HA_STATE_PATH ? [process.env.AXONWALL_HA_STATE_PATH] : HA_STATE_PATHS;
+  const paths = process.env.AXONWALL_HA_STATE_PATH
+    ? [process.env.AXONWALL_HA_STATE_PATH]
+    : resolveControllerDirs().haStatePaths;
   for (const p of paths) {
     try {
       if (fs.existsSync(p)) {
@@ -591,7 +732,9 @@ export function loadPersistedHaState(): PersistedHaState | null {
 }
 
 export function persistHaState(state: PersistedHaState): void {
-  const paths = process.env.AXONWALL_HA_STATE_PATH ? [process.env.AXONWALL_HA_STATE_PATH] : HA_STATE_PATHS;
+  const paths = process.env.AXONWALL_HA_STATE_PATH
+    ? [process.env.AXONWALL_HA_STATE_PATH]
+    : resolveControllerDirs().haStatePaths;
   const payload = JSON.stringify(state, null, 2);
   for (const p of paths) {
     try {
@@ -672,51 +815,77 @@ export function computeRoutesToDelete(previous: SyncedRoute[], current: SyncedRo
 // deletions; the file is bounded by fleet size in practice.
 export type PersistedSyncedRoutes = Record<string, SyncedRoute[]>;
 
-const SYNCED_ROUTES_STATE_PATHS = ['/var/lib/axonwall/synced-routes.json', '/etc/axonwall/synced-routes.json'];
-
 export function loadPersistedSyncedRoutes(): PersistedSyncedRoutes | null {
-  const paths = process.env.AXONWALL_SYNCED_ROUTES_PATH ? [process.env.AXONWALL_SYNCED_ROUTES_PATH] : SYNCED_ROUTES_STATE_PATHS;
-  for (const p of paths) {
-    try {
-      if (fs.existsSync(p)) {
-        const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
-        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-          const out: PersistedSyncedRoutes = {};
-          for (const [satId, routes] of Object.entries(raw)) {
-            if (!Array.isArray(routes)) continue;
-            out[satId] = (routes as unknown[])
-              .filter(
-                (r): r is SyncedRoute =>
-                  !!r &&
-                  typeof r === 'object' &&
-                  typeof (r as SyncedRoute).destination === 'string' &&
-                  typeof (r as SyncedRoute).gateway === 'string' &&
-                  ((r as SyncedRoute).device === undefined || typeof (r as SyncedRoute).device === 'string'),
-              )
-              .map((r) => ({ destination: r.destination, gateway: r.gateway, ...(r.device ? { device: r.device } : {}) }));
-          }
-          return out;
+  // R4-B-M1 / R4-B-L4: the synced-routes record used to load
+  // first-existing-wins across the mirror paths, so a stale mirror
+  // could resurrect routes that were already deleted. It now loads
+  // from the canonical path only (first path: env override, else
+  // <varDir>/synced-routes.json), adopting the newest mirror only
+  // when the canonical file is missing entirely.
+  const paths = process.env.AXONWALL_SYNCED_ROUTES_PATH
+    ? [process.env.AXONWALL_SYNCED_ROUTES_PATH]
+    : resolveControllerDirs().syncedRoutesStatePaths;
+  const canonicalPath = paths[0]!;
+  return readCanonicalConfig({
+    canonicalPath,
+    mirrorPaths: paths.slice(1),
+    parse: (raw) => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        const out: PersistedSyncedRoutes = {};
+        for (const [satId, routes] of Object.entries(parsed)) {
+          if (!Array.isArray(routes)) continue;
+          out[satId] = (routes as unknown[])
+            .filter(
+              (r): r is SyncedRoute =>
+                !!r &&
+                typeof r === 'object' &&
+                typeof (r as SyncedRoute).destination === 'string' &&
+                typeof (r as SyncedRoute).gateway === 'string' &&
+                ((r as SyncedRoute).device === undefined || typeof (r as SyncedRoute).device === 'string'),
+            )
+            .map((r) => ({ destination: r.destination, gateway: r.gateway, ...(r.device ? { device: r.device } : {}) }));
         }
+        return out;
+      } catch {
+        return null;
       }
-    } catch {
-      // Ignore unreadable/corrupt state; the controller proceeds
-      // with no recorded routes (a first sync then has no deletions).
-    }
-  }
-  return null;
+    },
+    label: 'synced-routes.json',
+    mode: 0o600,
+  });
 }
 
-export function persistSyncedRoutes(routes: PersistedSyncedRoutes): void {
-  const paths = process.env.AXONWALL_SYNCED_ROUTES_PATH ? [process.env.AXONWALL_SYNCED_ROUTES_PATH] : SYNCED_ROUTES_STATE_PATHS;
+export function persistSyncedRoutes(routes: PersistedSyncedRoutes): boolean {
+  // R4-B-L4: every path write used to be try/catch with no log, no
+  // return value, no flag — a failed persist was invisible, and
+  // after a controller restart the route-deletion record was gone
+  // and removed routes lingered in edge kernels forever. The
+  // canonical write is now atomic and its failure is returned (and
+  // logged loudly); mirrors are best-effort after it. Callers must
+  // check the return value.
+  const paths = process.env.AXONWALL_SYNCED_ROUTES_PATH
+    ? [process.env.AXONWALL_SYNCED_ROUTES_PATH]
+    : resolveControllerDirs().syncedRoutesStatePaths;
   const payload = JSON.stringify(routes, null, 2);
-  for (const p of paths) {
-    try {
-      fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o775 });
-      fs.writeFileSync(p, payload, { mode: 0o600 });
-    } catch {
-      // Best effort: the in-memory record is still authoritative
-      // for this process lifetime.
-    }
+  try {
+    // Mirror failures are already logged loudly inside
+    // writeCanonicalConfig; only the canonical result is returned.
+    writeCanonicalConfig({
+      canonicalPath: paths[0]!,
+      mirrorPaths: paths.slice(1),
+      serialized: payload,
+      mode: 0o600,
+      label: 'synced-routes.json',
+    });
+    return true;
+  } catch (err: any) {
+    console.error(
+      `[Fleet Manager] FAILED to persist synced-routes record (${err?.message || err}). ` +
+        `The in-memory record is authoritative only for this process lifetime; after a controller restart, routes removed while the record was unpersisted will NOT be deleted from edge kernels and will linger there.`
+    );
+    return false;
   }
 }
 
@@ -730,6 +899,39 @@ export function persistSyncedRoutes(routes: PersistedSyncedRoutes): void {
 // the staleness rule for acks that never arrive, and the
 // last-failure bookkeeping surfaced in /fleet/satellites.
 export const PENDING_COMMAND_STALE_MS = 5 * 60 * 1000;
+
+// R4-B-M3: HA-transition and block commands are safety-critical —
+// a promotion or block that never lands must not sit unnoticed for
+// five minutes. These expire after 60 s (still far above the
+// satellite's 15 s telemetry cadence, so a slow-but-live apply is
+// not misreported; a later successful ack clears the recorded
+// error via recordCommandAck). All other commands keep the 5 min
+// threshold.
+export const PENDING_COMMAND_SHORT_STALE_MS = 60 * 1000;
+
+const SHORT_STALE_COMMANDS = new Set(['PROMOTE', 'DEMOTE', 'BLOCK_TARGET', 'UNBLOCK_TARGET']);
+
+export function pendingCommandStaleMsFor(command: string): number {
+  return SHORT_STALE_COMMANDS.has(command) ? PENDING_COMMAND_SHORT_STALE_MS : PENDING_COMMAND_STALE_MS;
+}
+
+/**
+ * The lastApplyError recorded when a satellite never acks a command
+ * (pure, testable): command, what was sent, and that no ack arrived
+ * within the threshold. Surfaced in /fleet/satellites via
+ * recordCommandAck, so a "notified" HA transition or block that
+ * silently never happened is visible instead of a healthy satellite.
+ */
+export function missingCommandAckError(
+  command: string,
+  commandId: string,
+  sentAtMs: number,
+  nowMs: number,
+  staleMs: number = pendingCommandStaleMsFor(command)
+): string {
+  const waitedSec = Math.round((nowMs - sentAtMs) / 1000);
+  return `${command}: no COMMAND_ACK received within ${Math.round(staleMs / 1000)}s of sending ${command} (${commandId}); sent ${waitedSec}s ago — the command may never have been applied`;
+}
 
 export interface SatelliteCommandAck {
   command: string;
@@ -1058,7 +1260,355 @@ export function createPortMultiplexer(
   return tcpMultiplexer;
 }
 
-async function main() {
+export const VALID_SATELLITE_SKU_PROFILES = [
+  'sku-vm-virtio',
+  'sku-x86-intel-n100-i226',
+  'sku-x86-enterprise-10g-25g',
+  'sku-arm64-router',
+  'generic-edge',
+] as const;
+
+export type SatelliteSkuProfile = (typeof VALID_SATELLITE_SKU_PROFILES)[number];
+
+const VALID_SKU_PROFILE_SET = new Set<string>(VALID_SATELLITE_SKU_PROFILES);
+
+export function normalizeSatelliteSkuProfile(raw: unknown): SatelliteSkuProfile | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return VALID_SKU_PROFILE_SET.has(trimmed) ? (trimmed as SatelliteSkuProfile) : undefined;
+}
+
+export function toFiniteMetricNumber(val: unknown, nonNegative = false): number {
+  if (val === null || val === undefined || typeof val === 'boolean') return 0;
+  if (typeof val === 'string' && val.trim() === '') return 0;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return nonNegative ? Math.max(0, n) : n;
+}
+
+export interface SanitizedSatelliteMetrics {
+  uptimeSeconds: number;
+  cpuUsagePercent: number;
+  memUsagePercent: number;
+  activeConns: number;
+  rxBytesTotal: number;
+  txBytesTotal: number;
+  pid1Mode?: boolean;
+  kernelVersion?: string;
+  skuProfile?: SatelliteSkuProfile;
+}
+
+export function sanitizeSatelliteMetrics(raw: unknown): SanitizedSatelliteMetrics | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const skuProfile = normalizeSatelliteSkuProfile(src.skuProfile);
+  const kernelVersion =
+    typeof src.kernelVersion === 'string' && src.kernelVersion.trim()
+      ? src.kernelVersion.trim().replace(/[\x00-\x1f\x7f]/g, '').slice(0, 128)
+      : undefined;
+
+  return {
+    uptimeSeconds: toFiniteMetricNumber(src.uptimeSeconds, true),
+    cpuUsagePercent: toFiniteMetricNumber(src.cpuUsagePercent, true),
+    memUsagePercent: toFiniteMetricNumber(src.memUsagePercent, true),
+    activeConns: toFiniteMetricNumber(src.activeConns, true),
+    rxBytesTotal: toFiniteMetricNumber(src.rxBytesTotal, true),
+    txBytesTotal: toFiniteMetricNumber(src.txBytesTotal, true),
+    ...(typeof src.pid1Mode === 'boolean' ? { pid1Mode: src.pid1Mode } : {}),
+    ...(kernelVersion ? { kernelVersion } : {}),
+    ...(skuProfile ? { skuProfile } : {}),
+  };
+}
+
+export interface PeerCertificateLike {
+  subject?: { CN?: string | string[] };
+  subjectaltname?: string;
+}
+
+/**
+ * Verifies strict case-insensitive exact binding between an authenticated mTLS
+ * client certificate (SAN URI urn:axonwall:satellite:<satId>, SAN DNS, or fallback
+ * single Subject CN when no identity SANs exist) and the claimed satId.
+ */
+export function verifySatellitePeerCertIdentity(
+  peerCert: PeerCertificateLike | null | undefined,
+  satId: string
+): boolean {
+  if (!isValidSatelliteId(satId)) return false;
+  if (!peerCert || typeof peerCert !== 'object') return false;
+  const normalizedSatId = satId.trim().toLowerCase();
+
+  const sanRaw = typeof peerCert.subjectaltname === 'string' ? peerCert.subjectaltname : '';
+  const dnsSans: string[] = [];
+  const uriSatIds: string[] = [];
+  let hasExplicitSatelliteUriSan = false;
+  let hasAnyIdentitySan = false;
+
+  if (sanRaw.trim()) {
+    for (const part of sanRaw.split(',')) {
+      const entry = part.trim();
+      if (!entry) continue;
+      const colonIdx = entry.indexOf(':');
+      if (colonIdx <= 0) continue;
+      const kind = entry.slice(0, colonIdx).trim().toUpperCase();
+      const value = entry.slice(colonIdx + 1).trim();
+      if (!value) continue;
+
+      if (kind === 'DNS') {
+        hasAnyIdentitySan = true;
+        if (!value.includes('*') && isValidSatelliteId(value)) {
+          dnsSans.push(value.toLowerCase());
+        }
+      } else if (kind === 'URI') {
+        hasAnyIdentitySan = true;
+        const prefix = 'urn:axonwall:satellite:';
+        if (value.toLowerCase().startsWith(prefix)) {
+          hasExplicitSatelliteUriSan = true;
+          const idPart = value.slice(prefix.length);
+          if (isValidSatelliteId(idPart)) {
+            uriSatIds.push(idPart.toLowerCase());
+          }
+        }
+      }
+    }
+  }
+
+  if (hasExplicitSatelliteUriSan) {
+    return uriSatIds.includes(normalizedSatId);
+  }
+  if (hasAnyIdentitySan) {
+    return dnsSans.includes(normalizedSatId);
+  }
+
+  // Fallback to Subject CN only when no DNS/URI SANs exist; reject multi-CN arrays.
+  const rawCn = peerCert.subject?.CN;
+  if (typeof rawCn !== 'string') return false;
+  const cn = rawCn.trim();
+  if (!cn || cn.includes('*') || !isValidSatelliteId(cn)) return false;
+  return cn.toLowerCase() === normalizedSatId;
+}
+
+export function isValidWireGuardPublicKey(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(trimmed)) return false;
+  const buf = Buffer.from(trimmed, 'base64');
+  if (buf.length !== 32) return false;
+  return buf.some((b) => b !== 0);
+}
+
+export const HEADSCALE_REQUEST_COOLDOWN_MS = 60_000;
+
+export function createHeadscaleRequestLimiter(
+  cooldownMs = HEADSCALE_REQUEST_COOLDOWN_MS,
+  maxEntries = 2048
+) {
+  const lastRequestBySat = new Map<string, number>();
+
+  return {
+    allow(satId: string, nowMs = Date.now()): boolean {
+      const prev = lastRequestBySat.get(satId);
+      if (prev !== undefined && nowMs - prev < cooldownMs) {
+        return false;
+      }
+      if (lastRequestBySat.has(satId)) {
+        lastRequestBySat.delete(satId);
+      } else if (lastRequestBySat.size >= maxEntries) {
+        for (const [k, ts] of lastRequestBySat.entries()) {
+          if (nowMs - ts >= cooldownMs) lastRequestBySat.delete(k);
+        }
+        if (lastRequestBySat.size >= maxEntries) {
+          const oldest = lastRequestBySat.keys().next().value;
+          if (oldest !== undefined) lastRequestBySat.delete(oldest);
+        }
+      }
+      lastRequestBySat.set(satId, nowMs);
+      return true;
+    },
+    size(): number {
+      return lastRequestBySat.size;
+    },
+  };
+}
+
+export interface McpAuthFailureLimiterOptions {
+  maxFailuresPerWindow?: number;
+  auditBurstPerWindow?: number;
+  windowMs?: number;
+  maxTrackedIps?: number;
+}
+
+export function createMcpAuthFailureLimiter(opts: McpAuthFailureLimiterOptions = {}) {
+  const maxFailuresPerWindow = opts.maxFailuresPerWindow ?? 15;
+  const auditBurstPerWindow = opts.auditBurstPerWindow ?? 3;
+  const windowMs = opts.windowMs ?? 60_000;
+  const maxTrackedIps = opts.maxTrackedIps ?? 4096;
+
+  interface Bucket {
+    windowStart: number;
+    failures: number;
+    audited: number;
+    suppressedNoticeLogged: boolean;
+  }
+
+  const buckets = new Map<string, Bucket>();
+
+  const evictIfNeeded = (nowMs: number) => {
+    if (buckets.size < maxTrackedIps) return;
+    for (const [ip, b] of buckets.entries()) {
+      if (nowMs - b.windowStart >= windowMs) {
+        buckets.delete(ip);
+      }
+    }
+    while (buckets.size >= maxTrackedIps) {
+      const oldest = buckets.keys().next().value;
+      if (oldest === undefined) break;
+      buckets.delete(oldest);
+    }
+  };
+
+  return {
+    isBlocked(clientIp: string, nowMs = Date.now()): boolean {
+      const key = clientIp || 'unknown';
+      const bucket = buckets.get(key);
+      if (!bucket) return false;
+      if (nowMs - bucket.windowStart >= windowMs) {
+        buckets.delete(key);
+        return false;
+      }
+      return bucket.failures >= maxFailuresPerWindow;
+    },
+    recordFailure(
+      clientIp: string,
+      errorStatus: number,
+      nowMs = Date.now()
+    ): { blocked: boolean; shouldAudit: boolean; coalescedNotice: boolean } {
+      const key = clientIp || 'unknown';
+      // Do not fold an authenticated key's own 429 budget into unauthenticated IP lockout.
+      if (errorStatus !== 401 && errorStatus !== 403) {
+        return { blocked: false, shouldAudit: true, coalescedNotice: false };
+      }
+      let bucket = buckets.get(key);
+      if (!bucket || nowMs - bucket.windowStart >= windowMs) {
+        if (!bucket) evictIfNeeded(nowMs);
+        bucket = { windowStart: nowMs, failures: 0, audited: 0, suppressedNoticeLogged: false };
+      } else {
+        // Refresh insertion order for LRU eviction.
+        buckets.delete(key);
+      }
+      bucket.failures += 1;
+      const blocked = bucket.failures > maxFailuresPerWindow;
+      let shouldAudit = false;
+      let coalescedNotice = false;
+      if (bucket.audited < auditBurstPerWindow) {
+        bucket.audited += 1;
+        shouldAudit = true;
+      } else if (!bucket.suppressedNoticeLogged) {
+        bucket.suppressedNoticeLogged = true;
+        shouldAudit = true;
+        coalescedNotice = true;
+      }
+      buckets.set(key, bucket);
+      return { blocked, shouldAudit, coalescedNotice };
+    },
+    size(): number {
+      return buckets.size;
+    },
+  };
+}
+
+function statSignature(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath, { bigint: true });
+    return `${st.ino}:${st.mtimeNs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+export function computeTlsFilesSignature(certPath: string, keyPath: string, caPath: string): string {
+  return `${statSignature(certPath)}|${statSignature(keyPath)}|${statSignature(caPath)}`;
+}
+
+function isValidPemCaBundle(caBuf: Buffer): boolean {
+  const text = caBuf.toString('utf8');
+  const matches = text.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+  if (!matches || matches.length === 0) return false;
+  try {
+    for (const block of matches) {
+      new crypto.X509Certificate(block);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function refreshControllerTlsContext(
+  httpsServer: https.Server,
+  certPath: string,
+  keyPath: string,
+  caPath: string,
+  state: { lastSignature: string; hasFleetMtlsCa: boolean }
+): { reloaded: boolean; hasFleetMtlsCa: boolean } {
+  const nextSig = computeTlsFilesSignature(certPath, keyPath, caPath);
+  if (nextSig === state.lastSignature) {
+    return { reloaded: false, hasFleetMtlsCa: state.hasFleetMtlsCa };
+  }
+  try {
+    if (!fs.existsSync(certPath) || !fs.existsSync(keyPath)) {
+      return { reloaded: false, hasFleetMtlsCa: state.hasFleetMtlsCa };
+    }
+    const certBuf = fs.readFileSync(certPath);
+    const keyBuf = fs.readFileSync(keyPath);
+    if (certBuf.length === 0 || keyBuf.length === 0) {
+      return { reloaded: false, hasFleetMtlsCa: state.hasFleetMtlsCa };
+    }
+    if (certKeyPairBuffersMatch(certBuf, keyBuf) !== true) {
+      console.warn('[Axonwall Controller] Skipping runtime TLS reload: cert and key on disk do not match');
+      return { reloaded: false, hasFleetMtlsCa: state.hasFleetMtlsCa };
+    }
+
+    let caBuf: Buffer | undefined;
+    if (fs.existsSync(caPath)) {
+      const candidateCa = fs.readFileSync(caPath);
+      if (candidateCa.length === 0 || !isValidPemCaBundle(candidateCa)) {
+        console.warn('[Axonwall Controller] Skipping runtime TLS reload: ca.crt on disk is empty or invalid PEM');
+        return { reloaded: false, hasFleetMtlsCa: state.hasFleetMtlsCa };
+      }
+      caBuf = candidateCa;
+    }
+
+    httpsServer.setSecureContext({
+      cert: certBuf,
+      key: keyBuf,
+      ca: caBuf,
+    });
+    state.lastSignature = nextSig;
+    state.hasFleetMtlsCa = Boolean(caBuf);
+    console.log(`[Axonwall Controller] Reloaded TLS SecureContext from disk (mTLS CA active: ${state.hasFleetMtlsCa})`);
+    return { reloaded: true, hasFleetMtlsCa: state.hasFleetMtlsCa };
+  } catch (err: any) {
+    console.warn(`[Axonwall Controller] Runtime TLS SecureContext reload failed: ${err?.message || err}`);
+    return { reloaded: false, hasFleetMtlsCa: state.hasFleetMtlsCa };
+  }
+}
+
+export interface ControllerServerHandle {
+  port: number;
+  server: net.Server | http.Server;
+  mainServer: https.Server | http.Server;
+  wss: WebSocketServer;
+  getHasFleetMtlsCa: () => boolean;
+  reloadTlsContext: () => boolean;
+  close: () => Promise<void>;
+}
+
+export async function startControllerServer(opts?: {
+  port?: number;
+  host?: string;
+  uiPort?: number;
+}): Promise<ControllerServerHandle> {
   console.log('[Axonwall Controller] Starting Axonwall Control Plane Worker...');
   console.log('[Axonwall Controller] Monitoring config changes and apply pipeline.');
 
@@ -1076,6 +1626,7 @@ async function main() {
     arch?: string;
     wgPrivateKey?: string;
     wgPublicKey?: string;
+    mtlsVerified?: boolean;
     tunnelIp?: string;
     wireguard?: { tunnelIp: string };
     ws?: WebSocket;
@@ -1158,32 +1709,49 @@ async function main() {
   // only until the B2-H2 heartbeat terminates it, so a buffered
   // send into a dead socket no longer counts as notified).
   const sendHaTransition = (sat: SatelliteState, type: 'PROMOTE' | 'DEMOTE', role: 'active' | 'standby', sharedWanMac?: string, lanVip?: string): boolean => {
+    const localState = loadLocalDesiredState();
+    const fleetNode = localState?.fleet?.nodes?.find((n) => n.id === sat.id);
+    const wanDevice = fleetNode?.wanInterface || sat.wanInterface || undefined;
+    const lanDevice = fleetNode?.lanInterface || sat.lanInterface || undefined;
+    const effectiveLanVip = lanVip || localState?.hostedEdge?.lan?.edgeAddress || undefined;
     // The satellite's EdgeHATransitionPayload reads lanVipV4
     // (lanVip is kept for backward compatibility with any
     // consumer that still reads the old field name).
     return sendToSatellite(sat, type, {
       role,
+      ...(wanDevice ? { wanDevice } : {}),
+      ...(lanDevice ? { lanDevice } : {}),
       sharedWanMac,
-      lanVip,
-      lanVipV4: lanVip,
+      ...(effectiveLanVip ? { lanVip: effectiveLanVip, lanVipV4: effectiveLanVip } : {}),
     }) !== null;
   };
 
   function loadLocalDesiredState(): DesiredState | null {
-    const candidates = ['/etc/axonwall/state.json', '/var/lib/axonwall/state.json'];
-    for (const p of candidates) {
-      try {
-        if (fs.existsSync(p)) {
-          const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
-          const parsed = DesiredStateSchema.safeParse(raw);
-          if (parsed.success) return parsed.data;
+    // R4-B-M1: DesiredState used to load first-existing-wins across
+    // [custom, etcDir/state.json, varDir/state.json], so a stale
+    // mirror could defeat a state load (or resurrect a revoked
+    // change). The canonical path is dirs.stateFile
+    // (<varDir>/state.json, env override wins); mirrors are adopted
+    // only when the canonical file is missing entirely, and a
+    // corrupt canonical fails closed instead of falling back.
+    const dirs = resolveControllerDirs();
+    return readCanonicalConfig({
+      canonicalPath: dirs.stateFile,
+      mirrorPaths: [path.join(dirs.etcDir, 'state.json')],
+      parse: (raw) => {
+        try {
+          const parsed = DesiredStateSchema.safeParse(JSON.parse(raw));
+          return parsed.success ? parsed.data : null;
+        } catch {
+          return null;
         }
-      } catch {
-        // Ignore parse/read error
-      }
-    }
-    return null;
+      },
+      label: 'state.json',
+      mode: 0o600,
+    });
   }
+
+  const isFleetPluginPermitted = (): boolean => isFleetPluginEnabledForController(loadLocalDesiredState());
 
   // B-H1: the fleet-sync body is validated by parseFleetSyncBody
   // (exported above, beside validateHaTransition) before any
@@ -1195,8 +1763,13 @@ async function main() {
   // config (WAN DHCP, LAN 10.0.0.1/24) to every connected edge.
   // B2-L2: null is treated like undefined (load from disk), so a
   // future caller passing null cannot reopen that trap.
-  function syncSatelliteDesiredState(sat: SatelliteState, desiredState?: DesiredState | null) {
-    if (!sat.ws || sat.ws.readyState !== WebSocket.OPEN) return;
+  // B-M2 (round 3): returns true only when the SYNC_NFTABLES
+  // command was actually dispatched through sendToSatellite (which
+  // stamps a commandId and tracks the pending ack). /fleet/sync
+  // used to count every OPEN socket as synced even when the send
+  // never went out.
+  function syncSatelliteDesiredState(sat: SatelliteState, desiredState?: DesiredState | null): boolean {
+    if (!sat.ws || sat.ws.readyState !== WebSocket.OPEN) return false;
 
     const localState = desiredState !== undefined && desiredState !== null ? desiredState : loadLocalDesiredState();
     const fleetNode = localState?.fleet?.nodes?.find((n) => n.id === sat.id);
@@ -1236,7 +1809,7 @@ async function main() {
     const { nftScript } = compileSatelliteNftables(mergedNode);
     // B2-M1: every outbound command carries a commandId so the
     // satellite's COMMAND_ACK correlates to this send.
-    sendToSatellite(sat, 'SYNC_NFTABLES', { script: nftScript });
+    const nftSent = sendToSatellite(sat, 'SYNC_NFTABLES', { script: nftScript }) !== null;
 
     // B2-M8 (SUSPECT, confirmed): with no DesiredState on disk
     // there is nothing real to push for interfaces/routes — the
@@ -1247,7 +1820,7 @@ async function main() {
     // invented addressing.
     if (isEdge && localState === null) {
       console.warn(`[fleet] No DesiredState on disk for satellite ${sat.id}; skipping SYNC_INTERFACES/SYNC_ROUTES (nftables sync still sent)`);
-      return;
+      return nftSent;
     }
 
     if (isEdge) {
@@ -1327,15 +1900,22 @@ async function main() {
         // restart still knows what was pushed and can delete routes
         // removed while it was down. Best-effort disk write; the
         // in-memory record is authoritative for this lifetime.
+        // R4-B-L4: a failed persist is now loud (console.error
+        // inside persistSyncedRoutes) and visible here: the
+        // in-memory record still holds, but the next controller
+        // restart will NOT know these routes were pushed, so
+        // deletions of routes removed while down will not happen.
         persistedSyncedRoutes[sat.id] = enabledRoutes;
-        persistSyncedRoutes(persistedSyncedRoutes);
+        if (!persistSyncedRoutes(persistedSyncedRoutes)) {
+          console.error(`[Fleet Manager] Synced-routes record for satellite ${sat.id} was NOT persisted to disk; route deletions for this satellite will be lost on controller restart.`);
+        }
       }
     }
+    return nftSent;
   }
 
 // Prometheus Metrics Definition
 const prometheusRegistry = new promClient.Registry();
-promClient.collectDefaultMetrics({ register: prometheusRegistry });
 
 const satUptimeGauge = new promClient.Gauge({
   name: 'axonwall_satellite_uptime_seconds',
@@ -1388,19 +1968,30 @@ const satFlowsCounter = new promClient.Counter({
 
 // A local tracker to help track monotonic counters without errors when re-setting
 const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
+const headscaleRequestLimiter = createHeadscaleRequestLimiter();
+const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
 
 
   // Set up an HTTP server for WebSocket upgrades and REST queries
   
   
-  const certPath = '/etc/axonwall/certs/hub.crt';
-  const keyPath = '/etc/axonwall/certs/hub.key';
-  const caPath = '/etc/axonwall/certs/ca.crt';
+  const controllerDirs = resolveControllerDirs();
+  const certPath = controllerDirs.certPath;
+  const keyPath = controllerDirs.keyPath;
+  const caPath = controllerDirs.caPath;
 
-  const uiPort = parseInt(process.env.UI_PORT || '3000', 10);
-  const port = parseInt(process.env.CONTROLLER_PORT || '2966', 10);
+  const uiPort = opts?.uiPort ?? parseInt(process.env.UI_PORT || '3000', 10);
+  const port = opts?.port ?? parseInt(process.env.CONTROLLER_PORT || '2966', 10);
+  const listenHost = opts?.host ?? '0.0.0.0';
+  const tlsConfig = ensureControllerTls(certPath, keyPath, caPath);
+  const tlsState = {
+    lastSignature: computeTlsFilesSignature(certPath, keyPath, caPath),
+    hasFleetMtlsCa: Boolean(tlsConfig?.ca),
+  };
   let server: net.Server | http.Server;
   let mainServer: https.Server | http.Server;
+  let reloadTlsContext = (): boolean => false;
+  let tlsRefreshTimer: NodeJS.Timeout | null = null;
   const requestHandler = (req: any, res: any) => {
     let pathname: string;
     try {
@@ -1414,7 +2005,7 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
     
     
     const verifyFleetAuth = (req: any, res: any): boolean => {
-      if (fs.existsSync(caPath)) {
+      if (tlsState.hasFleetMtlsCa) {
         const tlsSocket = req.socket as any;
         let peerCert: any = null;
         try { peerCert = tlsSocket?.getPeerCertificate?.(); } catch { peerCert = null; }
@@ -1446,11 +2037,42 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
       return true;
     };
 
+    const requireFleetPluginEnabled = (res: any): boolean => {
+      if (!isFleetPluginPermitted()) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: "Forbidden: Plugin 'fleet-controller' is not enabled. Enable it in System -> Plugins." }));
+        return false;
+      }
+      return true;
+    };
+
+    const isMcpPluginPermitted = (): { enabled: boolean; reason?: string } => {
+      const status = getMcpServerStatus();
+      if (!status.enabled) {
+        return { enabled: false, reason: status.disabledReason };
+      }
+      const envMcp = process.env.AXONWALL_MCP_ENABLED?.toLowerCase();
+      if (envMcp === 'true' || envMcp === '1') {
+        return { enabled: true };
+      }
+      const st = loadLocalDesiredState();
+      if (st && !isPluginEnabled('mcp-ai-control', st)) {
+        const explicitDisable =
+          st.plugins?.some((p) => p.id === 'mcp-ai-control' && p.enabled === false) ||
+          st.mcp?.enabled === false;
+        if (explicitDisable || status.source !== 'settings_file') {
+          return { enabled: false, reason: "Plugin 'mcp-ai-control' is not enabled." };
+        }
+      }
+      return { enabled: true };
+    };
+
     if (pathname === '/metrics' && req.method === 'GET') {
       // Metrics disclose fleet size, versions and traffic counters: they
-      // require the fleet token or a CA-verified client certificate.
+      // require the fleet token or a client certificate verified against a
+      // configured local fleet CA (never Node's default public root CA store).
       const tlsSocket = req.socket as any;
-      if (!(tlsSocket && tlsSocket.authorized === true) && !verifyFleetAuth(req, res)) return;
+      if (!isMetricsMtlsAuthorized(tlsSocket, tlsState.hasFleetMtlsCa) && !verifyFleetAuth(req, res)) return;
       prometheusRegistry.metrics().then((metricsStr) => {
         res.writeHead(200, { 'Content-Type': prometheusRegistry.contentType });
         res.end(metricsStr);
@@ -1464,7 +2086,7 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
     }
 
     if (pathname === '/api/v1/fleet/flows' && req.method === 'GET') {
-      if (!verifyFleetAuth(req, res)) return;
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
       const nodesData: Record<string, { flows: any[]; firewallLogs: any[]; lastSeen: string }> = {};
       for (const [id, sat] of activeSatellites.entries()) {
         nodesData[id] = {
@@ -1479,7 +2101,7 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
     }
 
     if (pathname === '/api/v1/fleet/block' && req.method === 'POST') {
-      if (!verifyFleetAuth(req, res)) return;
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
       let body = '';
       let aborted = false;
       req.on('data', (chunk: any) => {
@@ -1497,59 +2119,86 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
         if (aborted) return;
         try {
           const payload = JSON.parse(body);
-          const rawTarget = typeof payload.target === 'string' ? payload.target.trim() : '';
-          const isMac = Boolean(payload.isMac);
-          
-          if (!rawTarget) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ error: 'Missing target' }));
+          const validation = validateFleetBlockTarget(payload);
+          if (!validation.ok) {
+            res.writeHead(validation.status, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: validation.error }));
           }
+          const { target, isMac } = validation;
+          // B-H1 (round 3): the TTL travels in the BLOCK_TARGET
+          // envelope so the satellite expires its block on the same
+          // boundary as the hub lease. 0 means no expiry (explicit
+          // permanent block, as before).
+          const ttlSeconds = parseFleetBlockTtl(payload);
 
-          // Strict validation of block target to prevent nft syntax injection
-          let target = rawTarget;
-          if (isMac) {
-            const macRegex = /^([0-9a-fA-F]{2}[:-]){5}([0-9a-fA-F]{2})$/;
-            if (!macRegex.test(rawTarget)) {
-              res.writeHead(400, { 'Content-Type': 'application/json' });
-              return res.end(JSON.stringify({ error: 'Invalid MAC address target' }));
-            }
-            target = rawTarget.toLowerCase().replace(/-/g, ':');
-          } else {
-            const slashParts = rawTarget.split('/');
-            if (slashParts.length > 2) {
-              res.writeHead(400, { 'Content-Type': 'application/json' });
-              return res.end(JSON.stringify({ error: 'Invalid IP address or CIDR target' }));
-            }
-            const ipPart = slashParts[0] || '';
-            const prefixStr = slashParts[1];
-            const ipFamily = net.isIP(ipPart);
-            if (ipFamily !== 4 && ipFamily !== 6) {
-              res.writeHead(400, { 'Content-Type': 'application/json' });
-              return res.end(JSON.stringify({ error: 'Invalid IP address or CIDR target' }));
-            }
-            if (prefixStr !== undefined) {
-              if (!/^\d{1,3}$/.test(prefixStr)) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ error: 'Invalid CIDR prefix length' }));
-              }
-              const prefixNum = Number(prefixStr);
-              const maxPrefix = ipFamily === 4 ? 32 : 128;
-              if (prefixNum < 0 || prefixNum > maxPrefix) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ error: 'Invalid CIDR prefix length' }));
-              }
+          console.log(`[Fleet Manager] AI Copilot requested global block for: ${target} (isMac: ${isMac}, ttlSeconds: ${ttlSeconds})`);
+
+          // B-M2 (round 3): route through sendToSatellite so the
+          // BLOCK_TARGET carries a commandId and the satellite's
+          // COMMAND_ACK correlates to this send (the pending-command
+          // sweep flags a missing ack). The old raw ws.send counted
+          // bytes buffered into the socket as "notified" with no
+          // correlation at all. Counted only when dispatched.
+          let count = 0;
+          for (const sat of activeSatellites.values()) {
+            if (sendToSatellite(sat, 'BLOCK_TARGET', { target, isMac, ttlSeconds }) !== null) {
+              count++;
             }
           }
 
-          console.log(`[Fleet Manager] AI Copilot requested global block for: ${target} (isMac: ${isMac})`);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            success: true,
+            notifiedSatellites: count,
+            ttlSeconds,
+            ...(ttlSeconds > 0 ? { expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString() } : {}),
+          }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid JSON' }));
+        }
+      });
+      return;
+    }
+
+    // B-H1 (round 3): the unblock half of /fleet/block. Before this
+    // endpoint there was no UNBLOCK_TARGET message, no fleet-unblock
+    // call, and no TTL anywhere in the fleet-block path, so a
+    // hub lease that expired (or was reverted/flushed) left every
+    // satellite blocking the target forever. Same target
+    // validation as /fleet/block; the satellite removes the set
+    // element and cancels any pending expiry for it.
+    if (pathname === '/api/v1/fleet/unblock' && req.method === 'POST') {
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
+      let body = '';
+      let aborted = false;
+      req.on('data', (chunk: any) => {
+        if (aborted) return;
+        body += chunk.toString();
+        if (body.length > 65536) {
+          aborted = true;
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Payload too large' }));
+          req.destroy();
+          return;
+        }
+      });
+      req.on('end', () => {
+        if (aborted) return;
+        try {
+          const payload = JSON.parse(body);
+          const validation = validateFleetBlockTarget(payload);
+          if (!validation.ok) {
+            res.writeHead(validation.status, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: validation.error }));
+          }
+          const { target, isMac } = validation;
+
+          console.log(`[Fleet Manager] AI Copilot requested global unblock for: ${target} (isMac: ${isMac})`);
 
           let count = 0;
           for (const sat of activeSatellites.values()) {
-            if (sat.ws && sat.ws.readyState === WebSocket.OPEN) {
-              sat.ws.send(JSON.stringify({
-                type: 'BLOCK_TARGET',
-                payload: { target, isMac }
-              }));
+            if (sendToSatellite(sat, 'UNBLOCK_TARGET', { target, isMac }) !== null) {
               count++;
             }
           }
@@ -1565,7 +2214,7 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
     }
 
     if (pathname === '/api/v1/fleet/satellites' && req.method === 'GET') {
-      if (!verifyFleetAuth(req, res)) return;
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       // Exclude ws and wgPrivateKey from JSON
       const satellitesData = Array.from(activeSatellites.values()).map(s => {
@@ -1581,7 +2230,7 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
     }
 
     if (pathname === '/api/v1/fleet/ha-transition' && req.method === 'POST') {
-      if (!verifyFleetAuth(req, res)) return;
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
       let body = '';
       let aborted = false;
       req.on('data', (chunk: any) => {
@@ -1666,7 +2315,7 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
     }
 
     if (pathname === '/api/v1/fleet/sync' && req.method === 'POST') {
-      if (!verifyFleetAuth(req, res)) return;
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
       let body = '';
       let aborted = false;
       req.on('data', (chunk: any) => {
@@ -1702,8 +2351,12 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
         }
         let synced = 0;
         for (const sat of activeSatellites.values()) {
-          if (sat.ws && sat.ws.readyState === WebSocket.OPEN) {
-            syncSatelliteDesiredState(sat, desired);
+          // B-M2 (round 3): count only satellites the sync was
+          // actually dispatched to. syncSatelliteDesiredState
+          // returns false when the socket is not OPEN (its
+          // SYNC_NFTABLES send never went out); the old code
+          // counted every OPEN socket as synced on readyState alone.
+          if (syncSatelliteDesiredState(sat, desired)) {
             synced++;
           }
         }
@@ -1717,15 +2370,15 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
     // Security AI / VigilSOC Model Context Protocol (MCP) Endpoint (/api/v1/mcp)
     // ========================================================================
     if (pathname === '/api/v1/mcp' || pathname === '/api/v1/mcp/sse') {
-      const serverStatus = getMcpServerStatus();
-      if (!serverStatus.enabled) {
+      const mcpPermitted = isMcpPluginPermitted();
+      if (!mcpPermitted.enabled) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           jsonrpc: '2.0',
           id: null,
           error: {
             code: -32000,
-            message: serverStatus.disabledReason || 'Axonwall MCP server is disabled by administrator policy',
+            message: mcpPermitted.reason || 'Axonwall MCP server is disabled by administrator policy',
           },
         }));
         return;
@@ -1737,24 +2390,52 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
         : ((req.headers['x-axonwall-mcp-token'] as string) || '').trim();
       const clientIp = (req.socket?.remoteAddress || '127.0.0.1').replace(/^::ffff:/i, '');
 
-      const authRes = authenticateMcpToken(rawToken, clientIp, req);
-      if (!authRes.authenticated || !authRes.key) {
-        recordMcpAuditEntry({
-          keyId: authRes.key?.id ?? 'unauthenticated',
-          keyName: authRes.key?.name ?? 'unauthenticated',
-          agentType: authRes.key?.agentType ?? 'unknown',
-          clientIp,
-          toolName: `http:${req.method}:${pathname}`,
-          requiredScope: 'mcp:auth',
-          decision: 'denied',
-          denialReason: authRes.errorMessage || 'Authentication failed',
-          paramsSummary: { pathname, method: req.method },
+      if (mcpAuthFailureLimiter.isBlocked(clientIp)) {
+        res.writeHead(429, {
+          'Content-Type': 'application/json',
+          'Retry-After': '60',
         });
-        res.writeHead(authRes.errorStatus || 401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           jsonrpc: '2.0',
           id: null,
-          error: { code: -32001, message: authRes.errorMessage || 'Unauthorized MCP request' },
+          error: { code: -32001, message: 'Too many failed MCP authentication attempts; rate limited' },
+        }));
+        return;
+      }
+
+      const authRes = authenticateMcpToken(rawToken, clientIp, req);
+      if (!authRes.authenticated || !authRes.key) {
+        const failureStatus = authRes.errorStatus || 401;
+        const limitOutcome = mcpAuthFailureLimiter.recordFailure(clientIp, failureStatus);
+        if (limitOutcome.shouldAudit) {
+          recordMcpAuditEntry({
+            keyId: authRes.key?.id ?? 'unauthenticated',
+            keyName: authRes.key?.name ?? 'unauthenticated',
+            agentType: authRes.key?.agentType ?? 'unknown',
+            clientIp,
+            toolName: `http:${req.method}:${pathname}`,
+            requiredScope: 'mcp:auth',
+            decision: 'denied',
+            denialReason: limitOutcome.coalescedNotice
+              ? `${authRes.errorMessage || 'Authentication failed'} (further unauthenticated failures from ${clientIp} coalesced/rate-limited)`
+              : authRes.errorMessage || 'Authentication failed',
+            paramsSummary: { pathname, method: req.method },
+          });
+        }
+        const statusToSend = limitOutcome.blocked ? 429 : failureStatus;
+        res.writeHead(statusToSend, {
+          'Content-Type': 'application/json',
+          ...(limitOutcome.blocked ? { 'Retry-After': '60' } : {}),
+        });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32001,
+            message: limitOutcome.blocked
+              ? 'Too many failed MCP authentication attempts; rate limited'
+              : authRes.errorMessage || 'Unauthorized MCP request',
+          },
         }));
         return;
       }
@@ -1797,12 +2478,28 @@ const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
             const rpcResp = await processMcpJsonRpcMessage(rpcPayload, {
               key: authenticatedKey,
               clientIp,
-              onFleetBroadcastBlock: (targetIp: string) => {
+              // B-H1 (round 3): carry the lease TTL (seconds) into
+              // the BLOCK_TARGET envelope so the satellite expires
+              // its block with the hub lease instead of forever.
+              // The old callback dropped the third argument entirely.
+              onFleetBroadcastBlock: (targetIp: string, _reason: string, ttlSeconds: number) => {
                 let notified = 0;
                 for (const sat of activeSatellites.values()) {
                   // B2-M1: stamp a commandId so the satellite's
                   // COMMAND_ACK correlates to this block send.
-                  if (sendToSatellite(sat, 'BLOCK_TARGET', { target: targetIp, isMac: false }) !== null) {
+                  if (sendToSatellite(sat, 'BLOCK_TARGET', { target: targetIp, isMac: false, ttlSeconds }) !== null) {
+                    notified++;
+                  }
+                }
+                return notified;
+              },
+              // B-H1 (round 3): the unblock half — mcp_revert_lease
+              // and mcp_emergency_clear_all call this so a reverted
+              // or flushed hub lease is lifted from the fleet too.
+              onFleetBroadcastUnblock: (targetIp: string) => {
+                let notified = 0;
+                for (const sat of activeSatellites.values()) {
+                  if (sendToSatellite(sat, 'UNBLOCK_TARGET', { target: targetIp, isMac: false }) !== null) {
                     notified++;
                   }
                 }
@@ -1920,8 +2617,6 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
     req.pipe(uiReq);
   };
 
-  const tlsConfig = ensureControllerTls(certPath, keyPath, caPath);
-
   if (tlsConfig) {
     console.log(`[Axonwall Controller] Starting in SECURE mTLS mode (HTTP auto-upgrade enabled on port ${port})`);
     const httpsServer = https.createServer({
@@ -1934,10 +2629,20 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       // client cert) and by satellites that only receive their cert
       // during ZTP provisioning, as well as MCP clients using mTLS
       // fingerprint pinning. Fleet paths verify instead: /ws/satellite
-      // requires socket.authorized when a CA exists, and the fleet HTTP
-      // API rejects presented-but-invalid certificates (verifyFleetAuth).
+      // requires socket.authorized + strict cert-to-satId binding when a CA
+      // exists, and the fleet HTTP API rejects presented-but-invalid
+      // certificates (verifyFleetAuth).
       rejectUnauthorized: false
     }, requestHandler);
+
+    reloadTlsContext = () => refreshControllerTlsContext(httpsServer, certPath, keyPath, caPath, tlsState).reloaded;
+    httpsServer.prependListener('connection', () => {
+      reloadTlsContext();
+    });
+    tlsRefreshTimer = setInterval(() => {
+      reloadTlsContext();
+    }, 30_000);
+    tlsRefreshTimer.unref?.();
 
     const redirectServer = createHttpRedirectServer(port);
     const tcpMultiplexer = createPortMultiplexer(httpsServer, redirectServer);
@@ -1952,6 +2657,203 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1048576 });
 
+  const loadControllerJwtSecret = (dirs: ReturnType<typeof resolveControllerDirs>): string | null => {
+    if (process.env.JWT_SECRET?.trim()) {
+      return process.env.JWT_SECRET.trim();
+    }
+    for (const envPath of Array.from(new Set([path.join(dirs.etcDir, 'axonwall.env'), '/etc/axonwall/axonwall.env']))) {
+      try {
+        if (!fs.existsSync(envPath)) continue;
+        for (const line of fs.readFileSync(envPath, 'utf8').split('\n')) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith('JWT_SECRET=')) {
+            const val = trimmed.slice('JWT_SECRET='.length).trim();
+            if (val) return val;
+          }
+        }
+      } catch {}
+    }
+    return null;
+  };
+
+  const isControllerSessionRevoked = (dirs: ReturnType<typeof resolveControllerDirs>, sessionEpoch: number, jti?: string): boolean => {
+    let maxEpoch = 0;
+    for (const p of Array.from(new Set([path.join(dirs.varDir, 'session-epoch'), path.join(dirs.etcDir, 'session-epoch')]))) {
+      try {
+        const v = Number(fs.readFileSync(p, 'utf8').trim());
+        if (Number.isFinite(v) && v > maxEpoch) maxEpoch = v;
+      } catch {}
+    }
+    if (sessionEpoch !== maxEpoch) return true;
+    if (jti) {
+      for (const p of Array.from(new Set([path.join(dirs.varDir, 'revoked-jtis'), path.join(dirs.etcDir, 'revoked-jtis')]))) {
+        try {
+          const lines = fs.readFileSync(p, 'utf8').split('\n').map((l) => l.trim()).filter(Boolean);
+          if (lines.includes(jti)) return true;
+        } catch {}
+      }
+    }
+    return false;
+  };
+
+  const isLocalPasswordChangeRequired = (dirs: ReturnType<typeof resolveControllerDirs>): boolean => {
+    const markerCandidates = Array.from(
+      new Set([path.join(dirs.varDir, '.password_changed'), path.join(dirs.etcDir, '.password_changed'), './.password_changed'])
+    );
+    if (markerCandidates.some((p) => { try { return fs.existsSync(p); } catch { return false; } })) {
+      return false;
+    }
+    return process.env.NODE_ENV === 'production' || process.env.FORCE_PASSWORD_CHANGE === 'true';
+  };
+
+  const handleVirtConsoleWsUpgrade = (request: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
+    const rejectUpgrade = (statusLine: string) => {
+      try {
+        if (!socket.destroyed) socket.end(`${statusLine}\r\nConnection: close\r\n\r\n`);
+      } catch {}
+      try { socket.destroy(); } catch {}
+    };
+
+    const rawUrl = request.url || '';
+    if (!rawUrl || /[\r\n]/.test(rawUrl) || !rawUrl.startsWith('/v1/virt/console/ws')) {
+      return rejectUpgrade('HTTP/1.1 400 Bad Request');
+    }
+
+    const originHeader = Array.isArray(request.headers.origin) ? request.headers.origin[0] : request.headers.origin;
+    const hostHeader = (Array.isArray(request.headers.host) ? request.headers.host[0] : request.headers.host) || '';
+    if (!originHeader || !hostHeader) {
+      return rejectUpgrade('HTTP/1.1 403 Forbidden');
+    }
+    try {
+      const originUrl = new URL(originHeader);
+      const expectedProto = (request.socket as any)?.encrypted ? 'https:' : 'http:';
+      if (originUrl.host !== hostHeader || originUrl.protocol !== expectedProto) {
+        return rejectUpgrade('HTTP/1.1 403 Forbidden');
+      }
+    } catch {
+      return rejectUpgrade('HTTP/1.1 403 Forbidden');
+    }
+
+    let token = '';
+    const rawCookie = Array.isArray(request.headers.cookie) ? request.headers.cookie.join('; ') : (request.headers.cookie || '');
+    for (const part of rawCookie.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      if (part.slice(0, eq).trim() === 'axonwall_session') {
+        try {
+          token = decodeURIComponent(part.slice(eq + 1).trim());
+        } catch {
+          return rejectUpgrade('HTTP/1.1 401 Unauthorized');
+        }
+        break;
+      }
+    }
+    if (!token) {
+      const authHdr = Array.isArray(request.headers.authorization) ? request.headers.authorization[0] : (request.headers.authorization || '');
+      if (authHdr.startsWith('Bearer ')) {
+        token = authHdr.slice(7).trim();
+      }
+    }
+    if (!token) {
+      return rejectUpgrade('HTTP/1.1 401 Unauthorized');
+    }
+
+    const dirs = resolveControllerDirs();
+    const jwtSecret = loadControllerJwtSecret(dirs);
+    if (!jwtSecret) {
+      return rejectUpgrade('HTTP/1.1 503 Service Unavailable');
+    }
+
+    void (async () => {
+      const session = await verifyToken(token, jwtSecret);
+      if (socket.destroyed) return;
+      if (!session || isControllerSessionRevoked(dirs, session.sessionEpoch ?? 0, session.jti)) {
+        return rejectUpgrade('HTTP/1.1 401 Unauthorized');
+      }
+      if (session.passwordChangeRequired || (session.source === 'local_admin' && isLocalPasswordChangeRequired(dirs))) {
+        return rejectUpgrade('HTTP/1.1 403 Forbidden');
+      }
+      const permitted =
+        Boolean(session.privileges?.includes('*')) ||
+        Boolean(session.roles?.some((r) => r === 'admin' || r === 'operator'));
+      if (!permitted) {
+        return rejectUpgrade('HTTP/1.1 403 Forbidden');
+      }
+
+      const agentToken = readAgentToken(dirs);
+      if (!agentToken) {
+        return rejectUpgrade('HTTP/1.1 503 Service Unavailable');
+      }
+
+      const upstreamHeaders: http.OutgoingHttpHeaders = {
+        Host: 'localhost',
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'X-Axonwall-Agent-Token': agentToken,
+      };
+      for (const hName of ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions']) {
+        const val = request.headers[hName];
+        if (typeof val === 'string' && !/[\r\n]/.test(val)) {
+          upstreamHeaders[hName] = val;
+        }
+      }
+
+      const agentReq = http.request({
+        socketPath: dirs.agentSock,
+        path: rawUrl,
+        method: 'GET',
+        headers: upstreamHeaders,
+      });
+
+      let timedOut = false;
+      const destroyUpstream = () => {
+        try { agentReq.destroy(); } catch {}
+      };
+      agentReq.setTimeout(30000, () => {
+        timedOut = true;
+        destroyUpstream();
+        try { socket.destroy(); } catch {}
+      });
+      socket.on('close', destroyUpstream);
+
+      agentReq.on('upgrade', (agentRes, agentSocket, agentHead) => {
+        agentReq.setTimeout(0);
+        if (socket.destroyed) {
+          agentSocket.destroy();
+          return;
+        }
+        const headerLines: string[] = [];
+        for (let i = 0; i < agentRes.rawHeaders.length; i += 2) {
+          headerLines.push(`${agentRes.rawHeaders[i]}: ${agentRes.rawHeaders[i + 1]}`);
+        }
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\n${headerLines.join('\r\n')}\r\n\r\n`);
+        if (agentHead && agentHead.length) socket.write(agentHead);
+        if (head && head.length) agentSocket.write(head);
+        agentSocket.on('error', () => socket.destroy());
+        socket.on('error', () => agentSocket.destroy());
+        agentSocket.pipe(socket);
+        socket.pipe(agentSocket);
+      });
+
+      agentReq.on('response', (agentRes) => {
+        agentReq.setTimeout(0);
+        if (!socket.destroyed) {
+          socket.end(`HTTP/1.1 ${agentRes.statusCode || 502} ${agentRes.statusMessage || 'Bad Gateway'}\r\nConnection: close\r\n\r\n`);
+        }
+        agentRes.resume();
+      });
+
+      agentReq.on('error', () => {
+        if (timedOut) return;
+        rejectUpgrade('HTTP/1.1 502 Bad Gateway');
+      });
+
+      agentReq.end();
+    })().catch(() => {
+      rejectUpgrade('HTTP/1.1 500 Internal Server Error');
+    });
+  };
+
   mainServer.on('upgrade', (request, socket, head) => {
     let pathname: string;
     try {
@@ -1963,6 +2865,12 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
     }
     
     if (pathname === '/ws/satellite') {
+      if (!isFleetPluginPermitted()) {
+        console.log(`[Fleet Manager] Rejected /ws/satellite upgrade: plugin 'fleet-controller' is disabled`);
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       // Basic ZTP token validation
       const satId = (request.headers['x-axonwall-satellite-id'] as string || '').trim();
       const token = request.headers['x-axonwall-ztp-token'] as string;
@@ -1975,7 +2883,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       }
 
       // Validate satellite ID syntax to prevent Prometheus label cardinality explosion / injection
-      if (!/^[a-zA-Z0-9._-]{1,64}$/.test(satId)) {
+      if (!isValidSatelliteId(satId)) {
         console.log(`[Fleet Manager] Rejected connection: invalid satellite ID syntax: ${satId}`);
         socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
         socket.destroy();
@@ -2003,8 +2911,11 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         return;
       }
 
-      // If a CA certificate is configured, enforce valid client certificate
-      if (fs.existsSync(caPath)) {
+      // If a CA certificate is active on the TLS context, enforce valid client certificate
+      // AND strict certificate-to-satId identity binding BEFORE upgrade, socket takeover,
+      // WireGuard key issuance, or HA PROMOTE.
+      let mtlsVerified = false;
+      if (tlsState.hasFleetMtlsCa) {
         const tlsSocket = socket as any;
         if (!tlsSocket.authorized) {
           console.log(`[Fleet Manager] Rejected connection: unauthorized client TLS certificate for ${satId}`);
@@ -2012,6 +2923,24 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
           socket.destroy();
           return;
         }
+        let peerCert: any = null;
+        try {
+          peerCert = tlsSocket.getPeerCertificate?.();
+        } catch {
+          peerCert = null;
+        }
+        if (!verifySatellitePeerCertIdentity(peerCert, satId)) {
+          console.log(`[Fleet Manager] Rejected connection: client TLS certificate identity mismatch for ${satId}`);
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        mtlsVerified = true;
+      } else if (activeSatellites.get(satId)?.mtlsVerified) {
+        console.log(`[Fleet Manager] Rejected connection: unverified claimant cannot replace mTLS-enrolled satellite ${satId}`);
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
       }
 
       // B-M1: fleet-cap eviction runs ONLY for authenticated
@@ -2063,8 +2992,13 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       console.log(`[Fleet Manager] Satellite authenticated successfully: ${satId}`);
 
       wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request, satId);
+        wss.emit('connection', ws, request, satId, mtlsVerified);
       });
+    } else if (pathname === '/v1/virt/console/ws') {
+      // W-H5: Proxy authenticated operator/admin VM/LXC console WebSockets
+      // directly over axonwalld's agent Unix socket instead of forwarding to
+      // Next.js (which has no /v1/virt/console/ws handler and returns 404).
+      handleVirtConsoleWsUpgrade(request, socket, head);
     } else {
       const rawWsHost = (request.headers.host || '127.0.0.1').replace(/[\r\n]/g, '');
       const uiWsReq = http.request({
@@ -2142,7 +3076,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       // for months — was broadcast forever, wasting handshakes and
       // risking traffic to a reassigned IP.
       const peers = allSats
-        .filter(p => p.id !== sat.id && p.ws && p.ws.readyState === WebSocket.OPEN)
+        .filter(p => p.id !== sat.id && p.ws && p.ws.readyState === WebSocket.OPEN && p.wgPublicKey && p.tunnelIp)
         .map(p => {
           const formattedIp = p.ip && p.ip.includes(':') && !p.ip.startsWith('[') ? `[${p.ip}]` : p.ip;
           return {
@@ -2153,16 +3087,21 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
           };
         });
 
-      sat.ws.send(JSON.stringify({
-        type: 'SYNC_WIREGUARD',
-        payload: {
-          interfaceName: 'wg-axon0',
-          tunnelIp: sat.tunnelIp,
-          listenPort: 51820,
-          privateKey: sat.wgPrivateKey,
-          peers: peers,
-        }
-      }));
+      // B-M2 (round 3): route through sendToSatellite so the
+      // SYNC_WIREGUARD carries a commandId and the satellite's
+      // COMMAND_ACK correlates to this send. The old raw ws.send
+      // left the ack uncorrelatable and the pending-command sweep
+      // unable to notice a missing ack.
+      const wgPayload: Record<string, unknown> = {
+        interfaceName: 'wg-axon0',
+        tunnelIp: sat.tunnelIp,
+        listenPort: 51820,
+        peers: peers,
+      };
+      if (sat.wgPrivateKey) {
+        wgPayload.privateKey = sat.wgPrivateKey;
+      }
+      sendToSatellite(sat, 'SYNC_WIREGUARD', wgPayload);
     }
   }
 
@@ -2196,10 +3135,26 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
     // B2-M1: drop outbound commands whose COMMAND_ACK never
     // arrived (a satellite too old to ack, or an ack lost with a
     // dead socket) instead of leaking the entry forever.
+    // R4-B-M3: the expiry used to be only a log line, so
+    // /fleet/satellites showed the satellite as healthy while a
+    // "notified" HA transition or block had silently never
+    // happened. Record the missing ack as the satellite's
+    // lastApplyError (with the command id, what was sent, and the
+    // wait) so it surfaces in /fleet/satellites. HA-transition and
+    // block commands expire on the shorter threshold.
     for (const [commandId, pending] of pendingCommands.entries()) {
-      if (isPendingCommandStale(pending.sentAt, now)) {
+      if (isPendingCommandStale(pending.sentAt, now, pendingCommandStaleMsFor(pending.command))) {
         pendingCommands.delete(commandId);
-        console.warn(`[Fleet Manager] No COMMAND_ACK from ${pending.satId} for ${pending.command} (${commandId}) sent ${Math.round((now - pending.sentAt) / 1000)}s ago`);
+        const sat = activeSatellites.get(pending.satId);
+        if (sat) {
+          recordCommandAck(sat, {
+            command: pending.command,
+            commandId,
+            success: false,
+            error: missingCommandAckError(pending.command, commandId, pending.sentAt, now),
+          });
+        }
+        console.warn(`[Fleet Manager] No COMMAND_ACK from ${pending.satId} for ${pending.command} (${commandId}) sent ${Math.round((now - pending.sentAt) / 1000)}s ago; recorded as lastApplyError for that satellite`);
       }
     }
     for (const [id, sat] of activeSatellites.entries()) {
@@ -2230,11 +3185,12 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
   }, SATELLITE_HEARTBEAT_MS);
   heartbeatTimer.unref?.();
 
-  wss.on('connection', async (ws: WebSocket, request: http.IncomingMessage, satId: string) => {
+  wss.on('connection', async (ws: WebSocket, request: http.IncomingMessage, satId: string, mtlsVerified = false) => {
     const remoteIp = request.socket.remoteAddress || '127.0.0.1';
     console.log(`[Fleet Manager] Satellite Enrolled & Connected: ${satId} from ${remoteIp}`);
 
     const existing = activeSatellites.get(satId);
+    const hadOpenExisting = Boolean(existing?.ws && existing.ws !== ws && existing.ws.readyState === WebSocket.OPEN);
     if (existing?.ws && existing.ws !== ws) {
       try {
         existing.ws.terminate();
@@ -2244,9 +3200,19 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       lastRxTxBytes.delete(satId);
     }
 
-    let wgPrivateKey = existing?.wgPrivateKey;
-    let wgPublicKey = existing?.wgPublicKey;
-    if (!wgPrivateKey || !wgPublicKey) {
+    const headerWgPubKey = Array.isArray(request.headers['x-axonwall-wg-public-key'])
+      ? request.headers['x-axonwall-wg-public-key'][0]
+      : request.headers['x-axonwall-wg-public-key'];
+    let wgPrivateKey: string | undefined;
+    let wgPublicKey: string | undefined;
+    if (isValidWireGuardPublicKey(headerWgPubKey)) {
+      wgPublicKey = headerWgPubKey.trim();
+      wgPrivateKey = undefined;
+    } else if (mtlsVerified && existing?.wgPrivateKey && existing?.wgPublicKey) {
+      wgPrivateKey = existing.wgPrivateKey;
+      wgPublicKey = existing.wgPublicKey;
+    } else {
+      // Do not reuse/disclose an already-enrolled satellite's wgPrivateKey to unverified/bootstrap claimants.
       const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
       const rawPriv = privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32);
       const rawPub = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32);
@@ -2287,6 +3253,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       arch: (request.headers['user-agent']?.includes('arm') ? 'arm64' : 'amd64'),
       wgPrivateKey,
       wgPublicKey,
+      mtlsVerified,
       tunnelIp,
       wireguard: { tunnelIp },
       ws: ws,
@@ -2303,6 +3270,10 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
     // the provisioning section below). Declared here so the close
     // handler can clear it.
     let headscaleRecheckTimer: NodeJS.Timeout | null = null;
+    const isHeadscalePluginEnabled = (): boolean => {
+      const st = loadLocalDesiredState();
+      return Boolean(st && isPluginEnabled('headscale', st));
+    };
 
     // B2-H2: liveness probes for this socket. TCP keepalive catches
     // a dead peer at the transport layer; the ws ping/pong pair (the
@@ -2324,11 +3295,22 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         const text = message.toString();
         const parsed = JSON.parse(text);
         if (parsed.type === 'REQUEST_HEADSCALE') {
-          // B-H4: satellite-initiated re-provision (e.g. a satellite
-          // wiped/reimaged under the same ID, whose latched
-          // headscaleEnrolled flag would otherwise never re-send
-          // credentials). Runs even when the flag is latched.
-          void requestHeadscaleProvision();
+          if (!headscaleRequestLimiter.allow(satId)) {
+            console.warn(`[Fleet Manager] Rate-limited REQUEST_HEADSCALE from ${satId}`);
+          } else {
+            // B-H4: satellite-initiated re-provision (e.g. a satellite
+            // wiped/reimaged under the same ID, whose latched
+            // headscaleEnrolled flag would otherwise never re-send
+            // credentials). Runs even when the flag is latched.
+            void requestHeadscaleProvision();
+          }
+        } else if (parsed.type === 'REGISTER_WIREGUARD') {
+          const pubKey = parsed.payload?.publicKey;
+          if (isValidWireGuardPublicKey(pubKey)) {
+            state.wgPublicKey = pubKey.trim();
+            state.wgPrivateKey = undefined;
+            broadcastMeshTopology();
+          }
         } else if (parsed.type === 'COMMAND_ACK') {
           // B2-M1: the satellite acks every acted-on command
           // (success or failure). These used to fall through the
@@ -2388,51 +3370,68 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
           // every report while a retry is already scheduled.
           if (typeof report.headscaleEnrolled === 'boolean') {
             if (report.headscaleEnrolled === false && state.headscaleEnrolled) {
-              console.log(`[Fleet Manager] Satellite ${satId} reports no Headscale identity; re-provisioning despite the latched enrolled flag`);
               state.headscaleEnrolled = false;
-              if (!headscaleProvisioning && !headscaleRecheckTimer) void requestHeadscaleProvision();
+              if (isHeadscalePluginEnabled() && !headscaleProvisioning && !headscaleRecheckTimer) {
+                console.log(`[Fleet Manager] Satellite ${satId} reports no Headscale identity; re-provisioning despite the latched enrolled flag`);
+                void requestHeadscaleProvision();
+              }
             } else if (report.headscaleEnrolled === true) {
               state.headscaleEnrolled = true;
             }
           }
           if (report.metrics) {
-            state.metrics = report.metrics;
-            // B-M5: telemetry is only a fallback signal for nodes with
-            // no configured fleet role (see deriveSatelliteRole). A
-            // configured role wins over telemetry, and when pid1Mode
-            // stops being reported the latched edge role is cleared
-            // instead of sticking forever.
-            const fleetNode = loadLocalDesiredState()?.fleet?.nodes?.find((n) => n.id === satId);
-            state.role = deriveSatelliteRole({
-              configuredRole: fleetNode?.role,
-              currentRole: state.role,
-              satelliteId: satId,
-              pid1ModeReported: Boolean(report.metrics.pid1Mode),
-            });
-            if (report.metrics?.skuProfile) {
-              state.skuProfile = report.metrics.skuProfile;
+            if (!isValidSatelliteId(satId)) {
+              return;
             }
-            console.log(
-              `[Fleet Manager] Telemetry from ${satId}: CPU ${Number(report.metrics?.cpuUsagePercent ?? 0).toFixed(1)}% | RAM ${Number(report.metrics?.memUsagePercent ?? 0).toFixed(1)}% | Active Conns: ${report.metrics?.activeConns}`
-            );
+            const sanitizedMetrics = sanitizeSatelliteMetrics(report.metrics);
+            if (!sanitizedMetrics) {
+              console.warn(`[Fleet Manager] Ignoring malformed telemetry metrics from ${satId}`);
+            } else {
+              if (report.metrics?.skuProfile !== undefined && !sanitizedMetrics.skuProfile) {
+                console.warn(`[Fleet Manager] Ignoring invalid skuProfile from ${satId}`);
+              }
+              state.metrics = sanitizedMetrics;
+              // B-M5: telemetry is only a fallback signal for nodes with
+              // no configured fleet role (see deriveSatelliteRole). A
+              // configured role wins over telemetry, and when pid1Mode
+              // stops being reported the latched edge role is cleared
+              // instead of sticking forever.
+              const localState = readCachedDesiredStateBestEffort();
+              const fleetNode = localState?.fleet?.nodes?.find((n) => n.id === satId);
+              state.role = deriveSatelliteRole({
+                configuredRole: fleetNode?.role,
+                currentRole: state.role,
+                satelliteId: satId,
+                pid1ModeReported: Boolean(sanitizedMetrics.pid1Mode),
+              });
+              if (sanitizedMetrics.skuProfile) {
+                state.skuProfile = sanitizedMetrics.skuProfile;
+              }
+              console.log(
+                `[Fleet Manager] Telemetry from ${satId}: CPU ${sanitizedMetrics.cpuUsagePercent.toFixed(1)}% | RAM ${sanitizedMetrics.memUsagePercent.toFixed(1)}% | Active Conns: ${sanitizedMetrics.activeConns}`
+              );
 
-            // Update Prometheus metrics
-            satUptimeGauge.set({ satellite_id: satId }, Number(report.metrics.uptimeSeconds) || 0);
-            satCpuGauge.set({ satellite_id: satId }, Number(report.metrics.cpuUsagePercent) || 0);
-            satMemGauge.set({ satellite_id: satId }, Number(report.metrics.memUsagePercent) || 0);
-            satConnsGauge.set({ satellite_id: satId }, Number(report.metrics.activeConns) || 0);
+              // Update Prometheus metrics with finite non-negative values
+              satUptimeGauge.set({ satellite_id: satId }, sanitizedMetrics.uptimeSeconds);
+              satCpuGauge.set({ satellite_id: satId }, sanitizedMetrics.cpuUsagePercent);
+              satMemGauge.set({ satellite_id: satId }, sanitizedMetrics.memUsagePercent);
+              satConnsGauge.set({ satellite_id: satId }, sanitizedMetrics.activeConns);
 
-            // Handle counter increments safely (including counter reset across satellite reboot)
-            const currentRx = Number(report.metrics.rxBytesTotal) || 0;
-            const currentTx = Number(report.metrics.txBytesTotal) || 0;
-            const last = lastRxTxBytes.get(satId) || { rx: 0, tx: 0 };
+              // Handle counter increments safely (including counter reset across satellite reboot)
+              const currentRx = sanitizedMetrics.rxBytesTotal;
+              const currentTx = sanitizedMetrics.txBytesTotal;
+              const last = lastRxTxBytes.get(satId) || { rx: 0, tx: 0 };
 
-            const rxDelta = currentRx >= last.rx ? currentRx - last.rx : currentRx;
-            const txDelta = currentTx >= last.tx ? currentTx - last.tx : currentTx;
-            if (rxDelta > 0) satRxBytesGauge.inc({ satellite_id: satId }, rxDelta);
-            if (txDelta > 0) satTxBytesGauge.inc({ satellite_id: satId }, txDelta);
+              const rxDelta = currentRx >= last.rx ? currentRx - last.rx : currentRx;
+              const txDelta = currentTx >= last.tx ? currentTx - last.tx : currentTx;
+              if (rxDelta > 0) satRxBytesGauge.inc({ satellite_id: satId }, rxDelta);
+              if (txDelta > 0) satTxBytesGauge.inc({ satellite_id: satId }, txDelta);
 
-            lastRxTxBytes.set(satId, { rx: currentRx, tx: currentTx });
+              lastRxTxBytes.set(satId, { rx: currentRx, tx: currentTx });
+
+              const satHost = fleetNode?.name || satId;
+              void bridgeSatelliteMetricsToVM(satId, satHost, sanitizedMetrics, { stateOverride: localState });
+            }
           } else {
             console.log(`[Fleet Manager] Telemetry from ${satId} without metrics; keeping last-known metrics.`);
           }
@@ -2441,16 +3440,53 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
             ws.send(JSON.stringify({ type: 'PING', payload: {} }));
           }
         } else if (parsed.type === 'EDGE_FLOW_BATCH') {
+          if (!isValidSatelliteId(satId)) {
+            return;
+          }
           const batch = typeof parsed.payload === 'string' ? JSON.parse(parsed.payload) : parsed.payload;
+          const localState = readCachedDesiredStateBestEffort();
+          const fleetNode = localState?.fleet?.nodes?.find((n) => n.id === satId);
+          const satHost = fleetNode?.name || satId;
+          const rawExporterIp = state.wireguard?.tunnelIp || state.tunnelIp || state.ip || '';
+          const exporterIp = String(rawExporterIp).trim().split('/')[0] || '';
+          const fallbackFlowEndMs =
+            typeof batch?.timestamp === 'number' && Number.isFinite(batch.timestamp) && batch.timestamp > 0
+              ? batch.timestamp > 1e12
+                ? Math.floor(batch.timestamp)
+                : Math.floor(batch.timestamp * 1000)
+              : Date.now();
+          let sanitizedFlows: Record<string, unknown>[] | undefined;
+          let sanitizedLogs: Record<string, unknown>[] | undefined;
+
           if (Array.isArray(batch?.flows)) {
-            state.edgeFlows = batch.flows.slice(0, 100);
-            satFlowsCounter.inc({ satellite_id: satId }, batch.flows.length);
+            const flows: Record<string, unknown>[] = (batch.flows as unknown[])
+              .slice(0, 500)
+              .filter((f): f is Record<string, unknown> => Boolean(f) && typeof f === 'object' && !Array.isArray(f))
+              .map((f) => sanitizeSatelliteFlowRecord(f, exporterIp, satId, satHost, fallbackFlowEndMs));
+            sanitizedFlows = flows;
+            state.edgeFlows = flows.slice(0, 100);
+            if (flows.length > 0) {
+              satFlowsCounter.inc({ satellite_id: satId }, flows.length);
+            }
           }
           if (Array.isArray(batch?.firewallLogs) && batch.firewallLogs.length > 0) {
+            const logs: Record<string, unknown>[] = (batch.firewallLogs as unknown[])
+              .slice(0, 500)
+              .map((entry) => sanitizeSatelliteFirewallLog(entry, satId, satHost));
+            sanitizedLogs = logs;
             const existingLogs = state.edgeFirewallLogs || [];
-            state.edgeFirewallLogs = [...batch.firewallLogs, ...existingLogs].slice(0, 100);
-            satFlowsCounter.inc({ satellite_id: satId }, batch.firewallLogs.length);
+            state.edgeFirewallLogs = [...logs, ...existingLogs].slice(0, 100);
+            if (logs.length > 0) {
+              satFlowsCounter.inc({ satellite_id: satId }, logs.length);
+            }
           }
+          void bridgeSatelliteFlowsAndLogs(
+            satId,
+            satHost,
+            exporterIp,
+            { timestamp: batch?.timestamp, flows: sanitizedFlows, firewallLogs: sanitizedLogs },
+            { stateOverride: localState }
+          );
         }
       } catch {
         // Ping or non-JSON message
@@ -2521,16 +3557,19 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       // ~110 s, and then nothing retried on this socket even after
       // Headscale recovered. Keep a slow re-check until the
       // satellite is enrolled or the socket closes.
-      if (headscaleRecheckTimer) return;
+      if (headscaleRecheckTimer || !isHeadscalePluginEnabled()) return;
       headscaleRecheckTimer = setTimeout(() => {
         headscaleRecheckTimer = null;
-        if (ws.readyState === WebSocket.OPEN && !state.headscaleEnrolled) {
+        if (ws.readyState === WebSocket.OPEN && !state.headscaleEnrolled && isHeadscalePluginEnabled()) {
           void requestHeadscaleProvision();
         }
       }, HEADSCALE_RECHECK_MS);
       headscaleRecheckTimer.unref?.();
     };
     const requestHeadscaleProvision = (): Promise<boolean> => {
+      if (!isHeadscalePluginEnabled()) {
+        return Promise.resolve(false);
+      }
       if (headscaleProvisioning) return headscaleProvisioning;
       headscaleProvisioning = provisionHeadscale().then((ok) => {
         // On failure the flag clears, so the next connect retries
@@ -2546,7 +3585,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       });
       return headscaleProvisioning;
     };
-    if (!state.headscaleEnrolled) {
+    if (!state.headscaleEnrolled && isHeadscalePluginEnabled()) {
       void requestHeadscaleProvision();
     }
 
@@ -2564,13 +3603,28 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
     // superseded while it was disconnected. A DEMOTE to an edge
     // that was never promoted is a harmless standby no-op.
     if (activeHaEdgeId === satId) {
-      const vip = activeHaLanVip || loadLocalDesiredState()?.hostedEdge?.lan?.edgeAddress;
-      if (vip) {
-        sendHaTransition(state, 'PROMOTE', 'active', activeHaSharedWanMac, vip);
+      if (!mtlsVerified && hadOpenExisting) {
+        console.warn(`[Fleet Manager] Refusing unverified HA PROMOTE takeover for ${satId} while another socket was already open`);
       } else {
-        console.warn(`[Fleet Manager] Not re-asserting HA promotion for ${satId}: no LAN VIP recorded or configured`);
+        const vip = activeHaLanVip || loadLocalDesiredState()?.hostedEdge?.lan?.edgeAddress;
+        if (vip) {
+          sendHaTransition(state, 'PROMOTE', 'active', activeHaSharedWanMac, vip);
+        } else {
+          console.warn(`[Fleet Manager] Not re-asserting HA promotion for ${satId}: no LAN VIP recorded or configured`);
+        }
       }
-    } else if (activeHaEdgeId && (state.role === 'edge-ngfw' || satId.startsWith('edge-') || satId === 'edge')) {
+    } else if (activeHaEdgeId && state.role === 'edge-ngfw') {
+      // B-H4 (round 3): match on the derived role only, exactly
+      // like the untargeted DEMOTE in /fleet/ha-transition (B2-L1).
+      // The id prefix is a fallback inside deriveSatelliteRole, not
+      // a role: syncSatelliteDesiredState above already set
+      // state.role from the fleet node's CONFIGURED role, so a node
+      // configured as 'satellite' but named 'edge-*' has
+      // state.role === 'satellite' here, and the old
+      // `satId.startsWith('edge-')` clause demoted it anyway — and
+      // the satellite's Demote admin-downs its WAN, which for a
+      // plain satellite is its uplink (remotely bricked until local
+      // intervention). Only a derived edge-ngfw is demoted.
       sendHaTransition(state, 'DEMOTE', 'standby');
     }
 
@@ -2578,10 +3632,91 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
     broadcastMeshTopology();
   });
 
-  server.listen(port, '0.0.0.0', () => {
-    console.log(`[Axonwall Controller] Fleet Manager listening on 0.0.0.0:${port}`);
+  await new Promise<void>((resolve, reject) => {
+    const onErr = (err: Error) => {
+      server.removeListener('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.removeListener('error', onErr);
+      const addr = server.address();
+      const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+      console.log(`[Axonwall Controller] Fleet Manager listening on ${listenHost}:${boundPort}`);
+      resolve();
+    };
+    server.once('error', onErr);
+    server.once('listening', onListening);
+    server.listen(port, listenHost);
   });
+
+  const addr = server.address();
+  const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+
+  return {
+    port: boundPort,
+    server,
+    mainServer,
+    wss,
+    getHasFleetMtlsCa: () => tlsState.hasFleetMtlsCa,
+    reloadTlsContext,
+    close: async () => {
+      clearInterval(meshPruneTimer);
+      clearInterval(heartbeatTimer);
+      if (tlsRefreshTimer) {
+        clearInterval(tlsRefreshTimer);
+        tlsRefreshTimer = null;
+      }
+      for (const client of wss.clients) {
+        try { client.terminate(); } catch {}
+      }
+      await new Promise<void>((resolve) => {
+        wss.close(() => resolve());
+      });
+      if (typeof (server as any).closeAllConnections === 'function') {
+        (server as any).closeAllConnections();
+      }
+      if (typeof (mainServer as any).closeAllConnections === 'function') {
+        (mainServer as any).closeAllConnections();
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    },
+  };
 }
+
+async function main() {
+  await startControllerServer();
+}
+
+export function isFleetPluginEnabledForController(state: DesiredState | null | undefined): boolean {
+  const envFleet = process.env.AXONWALL_FLEET_ENABLED?.toLowerCase();
+  if (envFleet === 'true' || envFleet === '1') {
+    return true;
+  }
+  return Boolean(state && isPluginEnabled('fleet-controller', state));
+}
+
+export function isMetricsMtlsAuthorized(
+  tlsSocket: { authorized?: boolean } | null | undefined,
+  hasConfiguredFleetCa: boolean
+): boolean {
+  return Boolean(hasConfiguredFleetCa && tlsSocket && tlsSocket.authorized === true);
+}
+
+export {
+  bridgeSatelliteFlowsAndLogs,
+  bridgeSatelliteMetricsToVM,
+  formatSatellitePromMetrics,
+  isDisallowedObservabilityIp,
+  isValidSatelliteId,
+  normalizeFlowProtocol,
+  readCachedDesiredStateBestEffort,
+  resolveControllerObservabilityTargets,
+  sanitizeSatelliteFirewallLog,
+  sanitizeSatelliteFlowRecord,
+  validateObservabilityTargetUrl,
+} from './telemetry-bridge.js';
 
 const isDirectExecution = () => {
   if (process.env.NODE_ENV === 'test') return false;

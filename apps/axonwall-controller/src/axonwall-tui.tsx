@@ -16,22 +16,26 @@ import { compileNftables } from '@axonwall/lib/compile/nft';
 import {
   BUILTIN_PLUGINS,
   CORE_ROLE_PLUGIN_IDS,
+  PLUGIN_STARTER_PACKS,
   isPluginEnabled,
   resolveCapabilities,
   enablePluginWithDependencies,
   disablePluginWithDependents,
 } from '@axonwall/lib';
-import { getMcpServerStatus, resolveMcpSettingsPath } from '@axonwall/lib/mcp';
+import { enableStarterPack, getStarterPackPluginIdsWithDeps } from '@axonwall/lib/plugins';
+import { getMcpServerStatus, saveMcpSettings, validateVirtWorkloadSafety } from '@axonwall/lib/mcp';
 import { acquireMcpLockFile, desiredStateLockPath } from './mcp/lockfile.js';
+import { writeFileAtomicSync } from './atomic-config.js';
+import { readAgentToken, resolveControllerDirs } from './dev-paths.js';
 import type { DesiredState } from '@axonwall/lib/schemas';
 import { App as NastyMapApp } from './tui/nastymap/App.js';
 
-const ETC_CONFIG_DIR = process.env.AXONWALL_CONFIG_DIR || '/etc/axonwall';
-const VAR_ETC_CONFIG_DIR = process.env.AXONWALL_PERSIST_YAML_DIR || '/var/lib/axonwall/etc-axonwall';
-const STATE_JSON_PATH = process.env.AXONWALL_STATE_FILE || '/var/lib/axonwall/state.json';
-const AGENT_API_SOCKET =
-  process.env.AXONWALL_AGENT_API_SOCK || process.env.AGENT_API_SOCKET || '/run/axonwall/agent-api.sock';
-const AGENT_TOKEN_PATH = process.env.AXONWALL_AGENT_TOKEN_FILE || '/etc/axonwall/agent.token';
+const CONTROLLER_DIRS = resolveControllerDirs();
+const ETC_CONFIG_DIR = CONTROLLER_DIRS.etcDir;
+const VAR_ETC_CONFIG_DIR = CONTROLLER_DIRS.persistYamlDir;
+const STATE_JSON_PATH = CONTROLLER_DIRS.stateFile;
+const AGENT_API_SOCKET = CONTROLLER_DIRS.agentSock;
+const AGENT_TOKEN_PATH = CONTROLLER_DIRS.agentTokenPaths[0] || path.join(ETC_CONFIG_DIR, 'agent.token');
 
 export type TopTab =
   | 'dashboard'
@@ -46,12 +50,13 @@ export type TopTab =
   | 'updates'
   | 'cli_ops';
 
-function detectLocalInstallMode(): 'zbm' | 'rolling' | 'ab' {
-  for (const p of [path.join(ETC_CONFIG_DIR, 'install-mode'), '/var/lib/axonwall/install-mode']) {
+function detectLocalInstallMode(): 'zbm' | 'btrfs' | 'rolling' | 'ab' {
+  for (const p of [path.join(ETC_CONFIG_DIR, 'install-mode'), path.join(CONTROLLER_DIRS.varDir, 'install-mode')]) {
     try {
       if (fs.existsSync(p)) {
         const raw = fs.readFileSync(p, 'utf-8').trim().toLowerCase();
         if (raw.includes('zbm') || raw.includes('zfs')) return 'zbm';
+        if (raw.includes('btrfs') || raw.includes('snapper')) return 'btrfs';
         if (raw.includes('rolling')) return 'rolling';
         if (raw.includes('ab')) return 'ab';
       }
@@ -65,6 +70,9 @@ function detectLocalInstallMode(): 'zbm' | 'rolling' | 'ab' {
         if (parts[1] === '/' && parts[2] === 'zfs') {
           return 'zbm';
         }
+        if (parts[1] === '/' && parts[2] === 'btrfs') {
+          return 'btrfs';
+        }
       }
     }
   } catch {}
@@ -75,9 +83,11 @@ function getTopTabs(installMode: string): Array<{ id: TopTab; key: string; label
   const updatesLabel =
     installMode === 'zbm'
       ? 'ZFS Boot Env'
-      : installMode === 'rolling'
-        ? 'Rolling Updates'
-        : 'A/B Updates';
+      : installMode === 'btrfs'
+        ? 'Btrfs Snapper'
+        : installMode === 'rolling'
+          ? 'Rolling Updates'
+          : 'A/B Updates';
   return [
     { id: 'dashboard', key: '1', label: 'Dashboard' },
     { id: 'interfaces', key: '2', label: 'Interfaces' },
@@ -281,17 +291,21 @@ export function saveStateToDisk(state: DesiredState): { daemonFiles: Record<stri
     const daemonFiles: Record<string, string> = {};
     for (const [fn, content] of Object.entries(serialized)) {
       daemonFiles[path.join(ETC_CONFIG_DIR, fn)] = content;
-      daemonFiles[path.join(VAR_ETC_CONFIG_DIR, fn)] = content;
     }
+    // B-M4: the save used to return non-null even when every write
+    // failed (each `catch {}` swallowed the error), so callers
+    // reported saved success for a save that never landed. Track
+    // whether any write landed; a save that lands nothing returns
+    // null — the same "nothing was written" signal as a lock failure
+    // — and callers that check for null now cover both cases.
+    let anyWriteSucceeded = false;
     for (const dir of [VAR_ETC_CONFIG_DIR, ETC_CONFIG_DIR]) {
       try {
         fs.mkdirSync(dir, { recursive: true, mode: 0o775 });
         for (const [fn, content] of Object.entries(serialized)) {
           const filePath = path.join(dir, fn);
-          fs.writeFileSync(filePath, content, { encoding: 'utf-8', mode: 0o660 });
-          try {
-            fs.chmodSync(filePath, 0o660);
-          } catch {}
+          writeFileAtomicSync(filePath, content, 0o660);
+          anyWriteSucceeded = true;
         }
         const ciOverride = path.join(dir, 'conf.d', '99-cloudinit.yaml');
         if (fs.existsSync(ciOverride)) {
@@ -300,19 +314,34 @@ export function saveStateToDisk(state: DesiredState): { daemonFiles: Record<stri
       } catch {}
     }
     const serializedJson = JSON.stringify(state, null, 2);
+    daemonFiles[path.join(ETC_CONFIG_DIR, 'state.json')] = serializedJson;
     for (const jsonTarget of [STATE_JSON_PATH, path.join(VAR_ETC_CONFIG_DIR, 'state.json'), path.join(ETC_CONFIG_DIR, 'state.json')]) {
       try {
-        fs.mkdirSync(path.dirname(jsonTarget), { recursive: true, mode: 0o775 });
-        fs.writeFileSync(jsonTarget, serializedJson, { encoding: 'utf-8', mode: 0o660 });
-        try {
-          fs.chmodSync(jsonTarget, 0o660);
-        } catch {}
+        writeFileAtomicSync(jsonTarget, serializedJson, 0o660);
+        anyWriteSucceeded = true;
       } catch {}
     }
+    if (!anyWriteSucceeded) return null;
     return { daemonFiles, snapshot };
   } finally {
     release?.();
   }
+}
+
+export function classifyTuiApplyResponse(resp: any): 'timeout' | 'applied' | 'offline' | 'rejected' {
+  if (resp?.errorKind === 'timeout') {
+    return 'timeout';
+  }
+  if (resp && (resp.success || resp.status === 'applied_pending_confirm' || resp.status === 'applied')) {
+    return 'applied';
+  }
+  if (resp?.errorKind === 'offline' || resp?.errorKind === 'malformed') {
+    return 'offline';
+  }
+  if (resp && (resp.error || resp.success === false)) {
+    return 'rejected';
+  }
+  return 'offline';
 }
 
 // B2-M6: callDaemon used to resolve `null` for every failure —
@@ -348,11 +377,7 @@ function callDaemon(
     const body = payload ? JSON.stringify(payload) : '';
     let token = process.env.AXONWALL_AGENT_TOKEN || '';
     if (!token) {
-      for (const candidate of [
-        AGENT_TOKEN_PATH,
-        '/var/lib/axonwall/etc-axonwall/agent.token',
-        '/run/axonwall/agent.token',
-      ]) {
+      for (const candidate of Array.from(new Set([AGENT_TOKEN_PATH, ...CONTROLLER_DIRS.agentTokenPaths]))) {
         try {
           if (fs.existsSync(candidate)) {
             token = fs.readFileSync(candidate, 'utf-8').trim();
@@ -530,6 +555,8 @@ export function AxonwallTuiApp({
       : 'Ready — Use [1-9,u,0] or [Tab] to switch tabs, [n] Subview, [↑/↓] Select, [Space] Toggle, [a] Apply, [q] Quit.'
   );
   const [cursorIdx, setCursorIdx] = useState<number>(0);
+  const [showStarterPacks, setShowStarterPacks] = useState<boolean>(false);
+  const [starterPackIdx, setStarterPackIdx] = useState<number>(0);
   const [cliOutput, setCliOutput] = useState<string>('');
   const [storageOutput, setStorageOutput] = useState<string>('');
   const [computeOutput, setComputeOutput] = useState<string>('');
@@ -545,14 +572,37 @@ export function AxonwallTuiApp({
       callDaemon('/v1/system/partitions', 'GET'),
     ]);
     if (st && !st.error) setDaemonStatus(st);
+    // R4-B-L3: a failed partition/rootkit fetch used to leave the
+    // last-known verdicts on screen as if they were current, with no
+    // staleness marker — the operator read a passing boot-health or
+    // rootkit verdict from a dead daemon. On error, clear to an
+    // explicit UNKNOWN/stale state carrying the last successful
+    // check time, so the stale verdicts are never presented as
+    // current. (Choice recorded: clearing to UNKNOWN, not keeping
+    // prev — the finding demands the stale verdicts not be
+    // presented as current; keeping prev was round-3 B-L4's choice
+    // for MCP leases, a different tradeoff for a different field.)
     if (parts && !parts.error) {
-      setPartitionStatus(parts);
+      setPartitionStatus({ ...parts, lastUpdated: new Date().toISOString() });
+    } else {
+      setPartitionStatus((prev: any) => ({
+        installMode: prev?.installMode || detectLocalInstallMode(),
+        bootEnvironments: [],
+        checks: [],
+        stale: true,
+        staleSince: prev?.lastUpdated || null,
+        error: parts?.errorKind || parts?.error || 'partition status unavailable (daemon unreachable)',
+      }));
     }
-    setMcpStatus({
+    setMcpStatus((prev) => ({
       masterEnabled: localMcp.enabled,
       disabledReason: localMcp.disabledReason,
-      leases: Array.isArray(mcpLeases?.leases) ? mcpLeases.leases : [],
-    });
+      // B-L4: keep the previous lease list when the fetch failed —
+      // the old code collapsed a failed fetch to [], so during a
+      // daemon outage the TUI showed zero active tactical leases
+      // while the kernel may still have been enforcing them.
+      leases: Array.isArray(mcpLeases?.leases) ? mcpLeases.leases : prev.leases ?? [],
+    }));
     if (plg?.plugins && Array.isArray(plg.plugins)) {
       const map: Record<string, any> = {};
       for (const p of plg.plugins) {
@@ -581,7 +631,18 @@ export function AxonwallTuiApp({
       if (Array.isArray(vmsRes?.vms)) setLiveVms(vmsRes.vms);
       if (Array.isArray(ctsRes?.containers)) setLiveContainers(ctsRes.containers);
       if (Array.isArray(soarRes?.blockedIPs)) setSoarBlockedIps(soarRes.blockedIPs);
-      if (rkRes && !rkRes.error) setRootkitStatus(rkRes);
+      // R4-B-L3: same stale-verdict rule as partition status above.
+      if (rkRes && !rkRes.error) {
+        setRootkitStatus({ ...rkRes, lastUpdated: new Date().toISOString() });
+      } else {
+        setRootkitStatus((prev: any) => ({
+          stale: true,
+          staleSince: prev?.lastUpdated || null,
+          error: rkRes?.errorKind || rkRes?.error || 'rootkit status unavailable (daemon unreachable)',
+          summary: `UNKNOWN (stale) — last rootkit check failed (${rkRes?.errorKind || rkRes?.error || 'daemon unreachable'}); no current verdict`,
+          scanners: [],
+        }));
+      }
     } else if (activeTab === 'cli_ops') {
       const [usrRes, dirRes, etcRes, hwRes] = await Promise.all([
         callDaemon('/v1/system/users', 'GET'),
@@ -622,8 +683,10 @@ export function AxonwallTuiApp({
     // lock — another save or MCP propose holds it — so nothing was
     // written. Do not call the daemon (there is nothing new to
     // apply) and say so plainly instead of claiming a save.
+    // B-M4: saveStateToDisk also returns null when every write
+    // failed, so this covers a failed save as well as a lock failure.
     if (!saved) {
-      setStatusMessage('✖ Could not lock DesiredState — another save or MCP propose is in progress; nothing was written. Try again.');
+      setStatusMessage('✖ Could not save DesiredState — the lock could not be taken or no write landed (another save or MCP propose may be in progress, or the disk write failed); nothing was written. Try again.');
       return;
     }
     const diskSnapshot = saved.snapshot;
@@ -652,7 +715,10 @@ export function AxonwallTuiApp({
       })),
     ];
 
-    const jobId = `tui-${Date.now()}`;
+    // B-L1: a bare Date.now() jobId collides when two applies land in
+    // the same millisecond against the daemon's single pending slot
+    // (the MCP side already carries a random suffix for this reason).
+    const jobId = `tui-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     setLastJobId(jobId);
     const resp = await callDaemon(
       '/v1/apply',
@@ -672,7 +738,7 @@ export function AxonwallTuiApp({
         confirmTimeoutSeconds: 120,
         confirm_timeout_seconds: 120,
       },
-      20000
+      120_000
     );
 
     // B2-M6: a timeout is neither a rejection nor an offline save
@@ -683,24 +749,24 @@ export function AxonwallTuiApp({
     // also carry .error. Offline/malformed likewise keep the
     // disk-only save (no restore); only an explicit daemon
     // rejection restores.
-    if (resp?.errorKind === 'timeout') {
+    const verdict = classifyTuiApplyResponse(resp);
+    if (verdict === 'timeout') {
       setStatusMessage('✖ Apply status unknown — the daemon did not answer in time; the bundle may still be pending on the daemon. Check the daemon\'s pending job before retrying.');
-    } else if (resp && (resp.success || resp.status === 'applied_pending_confirm' || resp.status === 'applied')) {
+    } else if (verdict === 'applied') {
       setStatusMessage('✔ Applied to live daemon! Press [c] within 120s to confirm, or [r] to rollback.');
       await refreshAll();
-    } else if (resp?.errorKind === 'offline' || resp?.errorKind === 'malformed') {
+    } else if (verdict === 'offline') {
       setStatusMessage('✔ Saved to /etc/axonwall/*.yaml (daemon socket offline or standalone mode).');
-    } else if (resp?.error) {
+    } else {
       // B2-M4 follow-up: the restore takes the same lock; a restore
       // that cannot take it must not claim to have restored anything.
       const restored = restoreTuiConfigSnapshotLocked(diskSnapshot);
+      const reason = resp?.message || resp?.error || 'Daemon rejected bundle';
       setStatusMessage(
         restored
-          ? `✖ Apply rejected by daemon: ${resp.message || resp.error} (previous on-disk configuration restored)`
-          : `✖ Apply rejected by daemon: ${resp.message || resp.error} (could NOT restore the previous on-disk configuration — the DesiredState lock is held by another save; check /etc/axonwall/*.yaml before retrying)`,
+          ? `✖ Apply rejected by daemon: ${reason} (previous on-disk configuration restored)`
+          : `✖ Apply rejected by daemon: ${reason} (could NOT restore the previous on-disk configuration — the DesiredState lock is held by another save; check /etc/axonwall/*.yaml before retrying)`,
       );
-    } else {
-      setStatusMessage('✔ Saved to /etc/axonwall/*.yaml (daemon socket offline or standalone mode).');
     }
   };
 
@@ -758,67 +824,122 @@ export function AxonwallTuiApp({
         Object.assign(next, depRes.state);
       }
     }
-    return roleId === 'core-firewall'
-      ? nextCaps.firewallEnabled
-      : roleId === 'core-nas'
-        ? nextCaps.nasEnabled
-        : roleId === 'core-k3s'
-          ? nextCaps.k3sEnabled
-          : roleId === 'core-virt'
-            ? nextCaps.virtEnabled
-            : nextCaps.vigilanteEnabled;
+    const nextEnabled =
+      roleId === 'core-firewall'
+        ? nextCaps.firewallEnabled
+        : roleId === 'core-nas'
+          ? nextCaps.nasEnabled
+          : roleId === 'core-k3s'
+            ? nextCaps.k3sEnabled
+            : roleId === 'core-virt'
+              ? nextCaps.virtEnabled
+              : nextCaps.vigilanteEnabled;
+    if (Array.isArray(next.plugins)) {
+      const existingIdx = next.plugins.findIndex((p) => p.id === roleId);
+      if (existingIdx >= 0) {
+        next.plugins[existingIdx] = { ...next.plugins[existingIdx]!, enabled: nextEnabled };
+      }
+    }
+    return nextEnabled;
   };
 
   const toggleExtensionPluginInState = async (pluginId: string) => {
-    let next = structuredClone(state);
-    const currentlyEnabled = isPluginEnabled(pluginId, next);
+    const currentlyEnabled = isPluginEnabled(pluginId, state);
     const nextEnabled = !currentlyEnabled;
     let depNotice = '';
 
-    if (pluginId === 'vigilant-octo-waffle' || pluginId === 'host-malware-rootkit' || pluginId === 'eluvix') {
-      if (nextEnabled) {
-        const depRes = enablePluginWithDependencies(pluginId, next);
-        next = depRes.state;
-        if (depRes.autoEnabledDependencies.length > 0) {
-          depNotice = ` (auto-enabled dependency: ${depRes.autoEnabledDependencies.join(', ')})`;
-        }
-      } else {
-        const depRes = disablePluginWithDependents(pluginId, next);
-        next = depRes.state;
+    let next: DesiredState;
+    if (nextEnabled) {
+      const depRes = enablePluginWithDependencies(pluginId, state);
+      next = depRes.state;
+      if (depRes.autoEnabledDependencies.length > 0) {
+        depNotice = ` (auto-enabled dependency: ${depRes.autoEnabledDependencies.join(', ')})`;
       }
     } else {
-      const filtered = (next.plugins || []).filter((p: any) => p.id !== pluginId);
-      filtered.push({ id: pluginId, enabled: nextEnabled, config: {} });
-      next.plugins = filtered;
-
-      if (pluginId === 'rosenpass') {
-        next.rosenpass = { ...(next.rosenpass || ({} as any)), enabled: nextEnabled };
-      } else if (pluginId === 'haproxy') {
-        next.haproxy = { ...(next.haproxy || ({} as any)), enabled: nextEnabled };
-      } else if (pluginId === 'freeradius') {
-        next.freeradius = { ...(next.freeradius || ({} as any)), enabled: nextEnabled };
-      } else if (pluginId === 'snmp') {
-        next.snmp = { ...(next.snmp || ({} as any)), enabled: nextEnabled };
-      } else if (pluginId === 'nut-ups') {
-        next.ups = { ...(next.ups || ({} as any)), enabled: nextEnabled };
-      } else if (pluginId === 'headscale') {
-        next.headscale = {
-          ...(next.headscale || ({} as any)),
-          enabled: nextEnabled,
-        };
+      const depRes = disablePluginWithDependents(pluginId, state);
+      next = depRes.state;
+      if (depRes.autoDisabledDependents.length > 0) {
+        depNotice = ` (auto-disabled dependent: ${depRes.autoDisabledDependents.join(', ')})`;
       }
     }
 
+    // B-M6: the save result and the daemon action result were both
+    // discarded and the toggle was announced unconditionally — the
+    // UI showed the plugin flipped while disk still held the old
+    // state and the daemon never toggled anything. Save first: a
+    // null return (lock held or no write landed) leaves the UI
+    // untouched and never calls the daemon.
+    const saved = saveStateToDisk(next);
+    if (!saved) {
+      setStatusMessage(`✖ Could not save plugin toggle for '${pluginId}' — DesiredState lock held or disk write failed; nothing changed. Try again.`);
+      await refreshAll();
+      return;
+    }
     setState(next);
-    saveStateToDisk(next);
-    await callDaemon('/v1/system/plugins/action', 'POST', {
+    const pluginRes = await callDaemon('/v1/system/plugins/action', 'POST', {
       pluginId,
       action: nextEnabled ? 'enable' : 'disable',
     });
+    // A 2xx daemon payload carries no `success` field, so only an
+    // explicit failure (success === false or an error) counts as a
+    // failed toggle; the disk state is already saved either way.
+    if (!pluginRes || pluginRes.success === false || pluginRes.error) {
+      setStatusMessage(`✖ Plugin '${pluginId}' toggle failed on the daemon: ${pluginRes?.error || pluginRes?.message || 'daemon unreachable'} — disk state saved; press [a] to apply.`);
+      await refreshAll();
+      return;
+    }
     setStatusMessage(
       `Toggled plugin '${pluginId}' -> ${nextEnabled ? 'ENABLED' : 'DISABLED'}${depNotice}. Press [a] to apply.`
     );
     await refreshAll();
+  };
+
+  const installStarterPackTui = async (packId: string) => {
+    const pack = PLUGIN_STARTER_PACKS.find((p) => p.id === packId);
+    if (!pack) return;
+
+    setBusyAction(`INSTALL PACK ${pack.id}...`);
+    const installedNow: string[] = [];
+    try {
+      const orderedPluginIds = getStarterPackPluginIdsWithDeps(pack.id);
+      for (const pid of orderedPluginIds) {
+        const manifest = BUILTIN_PLUGINS.find((p) => p.id === pid);
+        const hostInfo = hostPlugins[pid];
+        const hasPkgs = Boolean(
+          manifest?.packages &&
+            ((manifest.packages.debian && manifest.packages.debian.length > 0) ||
+              (manifest.packages.alpine && manifest.packages.alpine.length > 0) ||
+              (manifest.packages.arch && manifest.packages.arch.length > 0))
+        );
+        if ((hasPkgs || pid === 'docs-portal' || pid === 'headscale') && !hostInfo?.installed && !hostInfo?.bundled) {
+          setStatusMessage(`⏳ Installing OS packages for '${pid}' (Starter Pack '${pack.id}')...`);
+          const res = await callDaemon('/v1/system/plugins/action', 'POST', { pluginId: pid, action: 'install' }, 300000);
+          if (!res || res.success === false || res.error) {
+            setStatusMessage(
+              `✖ Starter Pack '${pack.id}' stopped installing '${pid}': ${res?.error || res?.message || 'daemon unreachable'}`
+            );
+            await refreshAll();
+            return;
+          }
+          installedNow.push(pid);
+        }
+      }
+
+      const freshState = loadCurrentState();
+      const packRes = enableStarterPack(pack.id, freshState);
+      const saved = saveStateToDisk(packRes.state);
+      if (!saved) {
+        setStatusMessage(`✖ Could not save Starter Pack '${pack.id}' — DesiredState lock held or disk write failed.`);
+        await refreshAll();
+        return;
+      }
+      setState(packRes.state);
+      const pkgNote = installedNow.length > 0 ? ` (installed OS pkgs: ${installedNow.join(', ')})` : '';
+      setStatusMessage(`✔ Enabled Starter Pack '${pack.name}'${pkgNote}. Press [a] to apply.`);
+      await refreshAll();
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const serviceRows = [
@@ -1085,6 +1206,7 @@ export function AxonwallTuiApp({
       }
     }
   }
+  const allBtrfsSnapshots: any[] = Array.isArray(partitionStatus?.btrfsSnapshots) ? partitionStatus.btrfsSnapshots : [];
 
   useInput((input, key) => {
     // Handle inline text prompt mode first
@@ -1111,60 +1233,56 @@ export function AxonwallTuiApp({
       return;
     }
 
-    if (input === 'q' || input === 'Q') {
+    if ((input === 'q' || input === 'Q') && activeTab !== 'nastymap') {
       exit();
       return;
     }
+    if (busyAction) {
+      return;
+    }
+    const switchTab = (nextTab: TopTab) => {
+      setActiveTab(nextTab);
+      setCursorIdx(0);
+      setShowStarterPacks(false);
+    };
     if (key.tab) {
       const idx = topTabs.findIndex((t) => t.id === activeTab);
       const nextTab = topTabs[(idx + 1) % topTabs.length]!;
-      setActiveTab(nextTab.id);
-      setCursorIdx(0);
+      switchTab(nextTab.id);
       return;
     }
     if (input === '1') {
-      setActiveTab('dashboard');
-      setCursorIdx(0);
+      switchTab('dashboard');
       return;
     } else if (input === '2') {
-      setActiveTab('interfaces');
-      setCursorIdx(0);
+      switchTab('interfaces');
       return;
     } else if (input === '3') {
-      setActiveTab('firewall');
-      setCursorIdx(0);
+      switchTab('firewall');
       return;
     } else if (input === '4') {
-      setActiveTab('routing');
-      setCursorIdx(0);
+      switchTab('routing');
       return;
     } else if (input === '5') {
-      setActiveTab('services');
-      setCursorIdx(0);
+      switchTab('services');
       return;
     } else if (input === '6') {
-      setActiveTab('storage');
-      setCursorIdx(0);
+      switchTab('storage');
       return;
     } else if (input === '7') {
-      setActiveTab('compute');
-      setCursorIdx(0);
+      switchTab('compute');
       return;
     } else if (input === '8') {
-      setActiveTab('plugins');
-      setCursorIdx(0);
+      switchTab('plugins');
       return;
     } else if (input === '9') {
-      setActiveTab('nastymap');
-      setCursorIdx(0);
+      switchTab('nastymap');
       return;
     } else if (input === 'u' && activeTab !== 'plugins' && activeTab !== 'compute') {
-      setActiveTab('updates');
-      setCursorIdx(0);
+      switchTab('updates');
       return;
     } else if (input === '0') {
-      setActiveTab('cli_ops');
-      setCursorIdx(0);
+      switchTab('cli_ops');
       if (!cliOutput) runCliToolInline(0);
       return;
     }
@@ -1178,7 +1296,7 @@ export function AxonwallTuiApp({
       }
       handleConfirm();
       return;
-    } else if (input === 'r') {
+    } else if (input === 'r' && activeTab !== 'updates') {
       if (readOnly) {
         setStatusMessage('Read-only operator session: configuration rollback is disabled.');
         return;
@@ -1264,6 +1382,18 @@ export function AxonwallTuiApp({
       }
     }
 
+    const commitInlineStateEdit = (next: DesiredState, successMsg: string, onSaved?: () => void): boolean => {
+      if (!saveStateToDisk(next)) {
+        setStatusMessage('✖ Could not save DesiredState — lock held or disk write failed; change was not saved.');
+        void refreshAll();
+        return false;
+      }
+      setState(next);
+      onSaved?.();
+      setStatusMessage(successMsg);
+      return true;
+    };
+
     // Tab-specific hotkeys
     if (activeTab === 'interfaces' && !readOnly && ifSubView === 'interfaces' && state.interfaces.length > 0) {
       const idx = cursorIdx % state.interfaces.length;
@@ -1274,18 +1404,15 @@ export function AxonwallTuiApp({
         if (target.type === 'static' && !target.ipv4Address) {
           target.ipv4Address = '192.168.10.1/24';
         }
-        setState(next);
-        saveStateToDisk(next);
-        setStatusMessage(`Switched ${target.name} (${target.device}) mode to ${target.type.toUpperCase()}. Press [a] to apply.`);
+        commitInlineStateEdit(next, `Switched ${target.name} (${target.device}) mode to ${target.type.toUpperCase()}. Press [a] to apply.`);
         return;
       }
       if (input === 'd') {
         const next = structuredClone(state);
         const target = next.interfaces[idx]!;
         target.dhcpServer = !target.dhcpServer;
-        setState(next);
-        saveStateToDisk(next);
-        setStatusMessage(
+        commitInlineStateEdit(
+          next,
           `Toggled DHCPv4 Server on ${target.name} -> ${target.dhcpServer ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
         );
         return;
@@ -1299,18 +1426,14 @@ export function AxonwallTuiApp({
         const rule = next.rules[idx]!;
         const order: Array<'pass' | 'block' | 'reject'> = ['pass', 'block', 'reject'];
         rule.action = order[(order.indexOf(rule.action as any) + 1) % order.length]!;
-        setState(next);
-        saveStateToDisk(next);
-        setStatusMessage(`Rule '${rule.description || rule.id}' action -> ${rule.action.toUpperCase()}. Press [a] to apply.`);
+        commitInlineStateEdit(next, `Rule '${rule.description || rule.id}' action -> ${rule.action.toUpperCase()}. Press [a] to apply.`);
         return;
       }
       if (input === 'l') {
         const next = structuredClone(state);
         const rule = next.rules[idx]!;
         rule.log = !rule.log;
-        setState(next);
-        saveStateToDisk(next);
-        setStatusMessage(`Rule '${rule.description || rule.id}' logging -> ${rule.log ? 'ON' : 'OFF'}. Press [a] to apply.`);
+        commitInlineStateEdit(next, `Rule '${rule.description || rule.id}' logging -> ${rule.log ? 'ON' : 'OFF'}. Press [a] to apply.`);
         return;
       }
       if ((input === '+' || input === 'K') && idx > 0) {
@@ -1318,10 +1441,7 @@ export function AxonwallTuiApp({
         const tmp = next.rules[idx - 1]!;
         next.rules[idx - 1] = next.rules[idx]!;
         next.rules[idx] = tmp;
-        setState(next);
-        saveStateToDisk(next);
-        setCursorIdx(idx - 1);
-        setStatusMessage(`Moved firewall rule up to priority #${idx}. Press [a] to apply.`);
+        commitInlineStateEdit(next, `Moved firewall rule up to priority #${idx}. Press [a] to apply.`, () => setCursorIdx(idx - 1));
         return;
       }
       if ((input === '-' || input === 'J') && idx < state.rules.length - 1) {
@@ -1329,10 +1449,7 @@ export function AxonwallTuiApp({
         const tmp = next.rules[idx + 1]!;
         next.rules[idx + 1] = next.rules[idx]!;
         next.rules[idx] = tmp;
-        setState(next);
-        saveStateToDisk(next);
-        setCursorIdx(idx + 1);
-        setStatusMessage(`Moved firewall rule down to priority #${idx + 2}. Press [a] to apply.`);
+        commitInlineStateEdit(next, `Moved firewall rule down to priority #${idx + 2}. Press [a] to apply.`, () => setCursorIdx(idx + 1));
         return;
       }
     }
@@ -1348,8 +1465,19 @@ export function AxonwallTuiApp({
       }
       if (input === 'f') {
         setStatusMessage('Flushing all active MCP tactical leases...');
-        callDaemon('/v1/mcp/flush', 'POST', { reason: 'TUI operator flush' }).then(() => {
-          setStatusMessage('✔ All active MCP leases flushed and revoked.');
+        // B-H2 (round 3): the old handler printed success without
+        // ever looking at the daemon's answer — callDaemon resolves
+        // {success:false} on daemon-down/timeout/refusal, and the
+        // operator was told every blackhole/shaper/redirect/DNS
+        // sinkhole was revoked while all of them were still
+        // enforced. Check res.success (and report the cleared
+        // count) before claiming anything.
+        callDaemon('/v1/mcp/flush', 'POST', { reason: 'TUI operator flush' }).then((res) => {
+          setStatusMessage(
+            res?.success
+              ? `✔ All active MCP leases flushed and revoked (${res?.clearedCount ?? 0} cleared).`
+              : `✖ MCP flush failed (${res?.errorKind || 'daemon-error'}): ${res?.message || res?.error || 'leases NOT flushed — tactical leases are still active'}.`,
+          );
           refreshAll();
         });
         return;
@@ -1423,6 +1551,19 @@ export function AxonwallTuiApp({
         const vm = liveVms[cursorIdx % liveVms.length]!;
         if (input === 's' || input === 'x' || input === 'b') {
           const action = input === 's' ? 'start' : input === 'x' ? 'stop' : 'reset';
+          // B-M5: guard both stop and reset (reboot) on Hosted Edge VMs before posting.
+          if (action === 'stop' || action === 'reset') {
+            const safetyCheck = validateVirtWorkloadSafety(
+              vm.name,
+              action === 'reset' ? 'reboot' : 'stop',
+              state.hostedEdge?.enabled,
+              vm.vmid
+            );
+            if (!safetyCheck.valid) {
+              setStatusMessage(`✖ ${safetyCheck.reason || 'Virtualization action blocked by anti-lockout guard'}`);
+              return;
+            }
+          }
           setStatusMessage(`Executing '${action}' on KVM VM #${vm.vmid} (${vm.name})...`);
           callDaemon('/v1/virt/vms', 'POST', { action, vmid: vm.vmid }).then((res) => {
             setStatusMessage(res?.success ? `✔ VM #${vm.vmid} ${action} initiated.` : `✖ VM ${action} failed: ${res?.message}`);
@@ -1447,8 +1588,17 @@ export function AxonwallTuiApp({
         if (input === 'h') {
           setStatusMessage('Running Host Malware, Rootkit & Ghost-in-the-Ring Kernel Audit...');
           callDaemon('/v1/security/rootkit/scan', 'POST', {}, 30000).then((res) => {
-            if (res && !res.error) setRootkitStatus(res);
-            setStatusMessage('✔ Rootkit & Kernel Integrity Audit complete.');
+            // B-M7: the ✔ message was unconditional — on daemon-down
+            // callDaemon resolves {success: false, error} and the
+            // status was correctly not updated, but the message still
+            // claimed the audit was complete. Claim completion only
+            // when the scan actually ran.
+            if (res && !res.error) {
+              setRootkitStatus(res);
+              setStatusMessage('✔ Rootkit & Kernel Integrity Audit complete.');
+            } else {
+              setStatusMessage(`✖ Rootkit & Kernel Integrity Audit did not run: ${res?.error || res?.message || 'daemon unreachable'}.`);
+            }
             refreshAll();
           });
           return;
@@ -1485,8 +1635,27 @@ export function AxonwallTuiApp({
       const bes = partitionStatus?.bootEnvironments || [];
       if (input === 'h') {
         setStatusMessage('Running partition & ZBM boot health verification...');
+        // B-H3 (round 3): /v1/system/health/verify returns a
+        // PartitionStatus, which has NO `success` field — only
+        // `healthVerified`, `bootCount`, and `checks[]`. The old
+        // `res?.success !== false` test was therefore always true
+        // and printed "verified and bootcount cleared" even when
+        // every check failed and the bootcount commit failed. The
+        // daemon sets healthVerified only after all checks pass AND
+        // the bootcount=0 commit lands on disk, so it is the only
+        // honest signal; name the failed checks otherwise.
         callDaemon('/v1/system/health/verify', 'POST', {}, 15000).then((res) => {
-          setStatusMessage(res?.success !== false ? '✔ System boot health verified and bootcount cleared!' : `✖ Health check: ${res?.message}`);
+          if (res?.success === false) {
+            setStatusMessage(`✖ Health check failed (${res?.errorKind || 'daemon-error'}): ${res?.message || res?.error || 'daemon did not answer'} — boot health unknown, bootcount NOT cleared.`);
+          } else if (res?.healthVerified === true) {
+            setStatusMessage('✔ System boot health verified and bootcount cleared!');
+          } else {
+            const failed = Array.isArray(res?.checks)
+              ? res.checks.filter((c: any) => c?.status === 'FAIL').map((c: any) => c?.name || 'unnamed check')
+              : [];
+            const detail = failed.length > 0 ? `failed checks: ${failed.join(', ')}` : 'verification did not pass';
+            setStatusMessage(`✖ Boot health verification FAILED (${detail}); bootcount NOT cleared (bootCount ${res?.bootCount ?? '?'}). Do not trust this slot.`);
+          }
           refreshAll();
         });
         return;
@@ -1590,6 +1759,67 @@ export function AxonwallTuiApp({
           }
           return;
         }
+      } else if (installMode === 'btrfs') {
+        if (input === 's') {
+          setPromptState({
+            title: 'Create Btrfs Snapper Snapshot (Enter description)',
+            placeholder: `manual-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`,
+            value: '',
+            onSubmit: (description) => {
+              setBusyAction('Creating Snapper snapshot...');
+              callDaemon('/v1/system/btrfs', 'POST', { action: 'snapshot', description }, 30000).then((res) => {
+                setBusyAction(null);
+                setStatusMessage(
+                  res?.success ? `✔ ${res.message}` : `✖ Snapshot failed: ${res?.message || 'Btrfs/Snapper error'}`
+                );
+                refreshAll();
+              });
+            },
+          });
+          return;
+        }
+        if (input === 'r' && allBtrfsSnapshots.length > 0) {
+          if (readOnly) {
+            setStatusMessage('Read-only operator session: Btrfs snapshot rollback is disabled.');
+            return;
+          }
+          const targetSnap = allBtrfsSnapshots[cursorIdx % allBtrfsSnapshots.length]!;
+          setStatusMessage(`Promoting Snapper snapshot #${targetSnap.id} to @...`);
+          callDaemon(
+            '/v1/system/btrfs',
+            'POST',
+            { action: 'rollback-snapshot', snapshotId: targetSnap.id },
+            30000
+          ).then((res) => {
+            setStatusMessage(
+              res?.success ? `✔ ${res.message}` : `✖ Rollback failed: ${res?.message || 'Btrfs error'}`
+            );
+            refreshAll();
+          });
+          return;
+        }
+        if (input === 'x' && allBtrfsSnapshots.length > 0) {
+          const targetSnap = allBtrfsSnapshots[cursorIdx % allBtrfsSnapshots.length]!;
+          setStatusMessage(`Deleting Snapper snapshot #${targetSnap.id}...`);
+          callDaemon(
+            '/v1/system/btrfs',
+            'POST',
+            { action: 'delete-snapshot', snapshotId: targetSnap.id },
+            20000
+          ).then((res) => {
+            setStatusMessage(res?.success ? `✔ ${res.message}` : `✖ Delete failed: ${res?.message}`);
+            refreshAll();
+          });
+          return;
+        }
+        if (input === 'g') {
+          setStatusMessage('Regenerating /boot/grub/btrfs-snapshots.cfg...');
+          callDaemon('/v1/system/btrfs', 'POST', { action: 'sync-grub' }, 20000).then((res) => {
+            setStatusMessage(res?.success ? `✔ ${res.message}` : `✖ GRUB sync failed: ${res?.message}`);
+            refreshAll();
+          });
+          return;
+        }
       } else {
         // A/B or Rolling mode
         if (input === 'b') {
@@ -1621,7 +1851,39 @@ export function AxonwallTuiApp({
       }
     }
 
-    if (activeTab === 'plugins' && !readOnly && (input === 'i' || input === 'u' || input === 's')) {
+    if (activeTab === 'plugins') {
+      if (input === 'p') {
+        setShowStarterPacks((prev) => !prev);
+        return;
+      }
+      if (showStarterPacks) {
+        if (key.escape) {
+          setShowStarterPacks(false);
+          return;
+        }
+        if (key.upArrow) {
+          setStarterPackIdx((prev) => Math.max(0, prev - 1));
+          return;
+        }
+        if (key.downArrow) {
+          setStarterPackIdx((prev) => Math.min(PLUGIN_STARTER_PACKS.length - 1, prev + 1));
+          return;
+        }
+        if (key.return || input === ' ') {
+          if (readOnly) {
+            setStatusMessage('Read-only operator session: Starter Pack installation is disabled.');
+            return;
+          }
+          const pack = PLUGIN_STARTER_PACKS[starterPackIdx];
+          if (pack) {
+            void installStarterPackTui(pack.id);
+          }
+          return;
+        }
+      }
+    }
+
+    if (activeTab === 'plugins' && !showStarterPacks && !readOnly && (input === 'i' || input === 'u' || input === 's')) {
       const plg = BUILTIN_PLUGINS[cursorIdx % BUILTIN_PLUGINS.length]!;
       if (CORE_ROLE_PLUGIN_IDS.has(plg.id)) {
         setStatusMessage(`Core role '${plg.id}' is built into the appliance image. Use [Space] to enable/disable.`);
@@ -1658,9 +1920,8 @@ export function AxonwallTuiApp({
           const next = structuredClone(state);
           const target = next.interfaces[cursorIdx % next.interfaces.length]!;
           target.enabled = !target.enabled;
-          setState(next);
-          saveStateToDisk(next);
-          setStatusMessage(
+          commitInlineStateEdit(
+            next,
             `Toggled interface '${target.name}' (${target.device}) -> ${target.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
           );
         }
@@ -1669,27 +1930,24 @@ export function AxonwallTuiApp({
           const next = structuredClone(state);
           const rule = next.rules[cursorIdx % next.rules.length]!;
           rule.enabled = !rule.enabled;
-          setState(next);
-          saveStateToDisk(next);
-          setStatusMessage(
+          commitInlineStateEdit(
+            next,
             `Toggled firewall rule '${rule.description || rule.id}' -> ${rule.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
           );
         } else if (fwSubView === 'nat' && (state.nat?.length || 0) > 0) {
           const next = structuredClone(state);
           const nr = next.nat![cursorIdx % next.nat!.length]!;
           nr.enabled = !nr.enabled;
-          setState(next);
-          saveStateToDisk(next);
-          setStatusMessage(
+          commitInlineStateEdit(
+            next,
             `Toggled NAT rule '${nr.description || nr.id}' -> ${nr.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
           );
         } else if (fwSubView === 'aliases' && (state.aliases?.length || 0) > 0) {
           const next = structuredClone(state);
           const al = next.aliases![cursorIdx % next.aliases!.length]!;
           al.enabled = !al.enabled;
-          setState(next);
-          saveStateToDisk(next);
-          setStatusMessage(
+          commitInlineStateEdit(
+            next,
             `Toggled alias '${al.name}' -> ${al.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
           );
         } else if (fwSubView === 'shaper') {
@@ -1699,9 +1957,8 @@ export function AxonwallTuiApp({
             interfaces: next.trafficShaper?.interfaces || [],
             enabled: nextEnabled,
           };
-          setState(next);
-          saveStateToDisk(next);
-          setStatusMessage(
+          commitInlineStateEdit(
+            next,
             `Toggled QoS Traffic Shaper -> ${nextEnabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
           );
         }
@@ -1710,33 +1967,31 @@ export function AxonwallTuiApp({
           const next = structuredClone(state);
           const rt = next.routes![cursorIdx % next.routes!.length]!;
           rt.enabled = rt.enabled === false ? true : false;
-          setState(next);
-          saveStateToDisk(next);
-          setStatusMessage(
+          commitInlineStateEdit(
+            next,
             `Toggled static route '${rt.network} via ${rt.gateway}' -> ${rt.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
           );
         } else if (rtSubView === 'gateways' && (state.gateways?.length || 0) > 0) {
           const next = structuredClone(state);
           const gw = next.gateways![cursorIdx % next.gateways!.length]!;
           gw.enabled = !gw.enabled;
-          setState(next);
-          saveStateToDisk(next);
-          setStatusMessage(
+          commitInlineStateEdit(
+            next,
             `Toggled upstream gateway '${gw.name}' (${gw.gatewayIp}) -> ${gw.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
           );
         } else if (rtSubView === 'frr') {
           const next = structuredClone(state);
           const frrObj = (next.frr || { bgp: { enabled: false, asNumber: 65001, neighbors: [] }, ospf: { enabled: false, areas: [] } }) as any;
+          let frrMsg = '';
           if (cursorIdx % 2 === 0) {
             frrObj.bgp = { ...(frrObj.bgp || { asNumber: 65001, neighbors: [] }), enabled: !frrObj.bgp?.enabled };
-            setStatusMessage(`Toggled FRR BGP -> ${frrObj.bgp.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`);
+            frrMsg = `Toggled FRR BGP -> ${frrObj.bgp.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`;
           } else {
             frrObj.ospf = { ...(frrObj.ospf || { areas: [] }), enabled: !frrObj.ospf?.enabled };
-            setStatusMessage(`Toggled FRR OSPF -> ${frrObj.ospf.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`);
+            frrMsg = `Toggled FRR OSPF -> ${frrObj.ospf.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`;
           }
           next.frr = frrObj;
-          setState(next);
-          saveStateToDisk(next);
+          commitInlineStateEdit(next, frrMsg);
         }
       } else if (activeTab === 'services') {
         const row = serviceRows[cursorIdx % serviceRows.length]!;
@@ -1752,29 +2007,66 @@ export function AxonwallTuiApp({
                   disabledBy: 'tui',
                 }),
           };
-          const serialized = JSON.stringify(settingsObj, null, 2);
-          for (const p of Array.from(
-            new Set([
-              resolveMcpSettingsPath(),
-              '/var/lib/axonwall/mcp-settings.json',
-              '/var/lib/axonwall/etc-axonwall/mcp-settings.json',
-              '/etc/axonwall/mcp-settings.json',
-            ])
-          )) {
-            try {
-              fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o775 });
-              fs.writeFileSync(p, serialized, { mode: 0o660 });
-            } catch {}
-          }
-          if (!nextEnabled) {
-            callDaemon('/v1/mcp/flush', 'POST', {}).catch(() => {});
-          }
-          setMcpStatus({
-            masterEnabled: nextEnabled,
-            disabledReason: nextEnabled ? undefined : 'Disabled via Axonwall TUI',
-            leases: nextEnabled ? mcpStatus.leases : [],
-          });
-          setStatusMessage(`Toggled MCP Server Master Switch -> ${nextEnabled ? 'ENABLED' : 'DISABLED'}.`);
+          // R4-B-H1: the disable used to be fire-and-forget — the
+          // flush and the XDP clear-all were .catch(() => {}), all
+          // four settings writes were silent catch {}, and the UI
+          // unconditionally showed 0 leases + DISABLED. Await and
+          // check every step; only flip the UI when all of them
+          // succeeded AND a re-read confirms the new state. On any
+          // failure keep the previous state, name the failed step,
+          // and never claim MCP is disabled. The enable direction
+          // had the same shape (silent writes, unconditional flip),
+          // so it goes through the same checked path.
+          setStatusMessage(
+            `MCP Server Master Switch -> ${nextEnabled ? 'ENABLING' : 'DISABLING'} (flushing leases, clearing XDP blocks, writing settings)...`
+          );
+          void (async () => {
+            const failures: string[] = [];
+            if (!nextEnabled) {
+              // Flush BEFORE writing the disable, so the daemon does
+              // not reject the flush once disabled (same order as
+              // the web console's toggleMcpServerMasterSwitchAction).
+              const flushRes = await callDaemon('/v1/mcp/flush', 'POST', {});
+              if (!flushRes || flushRes.error || flushRes.success === false) {
+                failures.push(
+                  `lease flush failed (${flushRes?.errorKind || 'daemon-error'}: ${flushRes?.message || flushRes?.error || 'daemon unreachable'})`
+                );
+              } else {
+                const xdpRes = await callDaemon('/v1/ebpf/xdp/block', 'DELETE', { clearAll: true });
+                if (!xdpRes || xdpRes.error || xdpRes.success === false) {
+                  failures.push(
+                    `XDP fast-drop clear-all failed (${xdpRes?.errorKind || 'daemon-error'}: ${xdpRes?.message || xdpRes?.error || 'daemon unreachable'})`
+                  );
+                }
+              }
+            }
+            if (failures.length === 0) {
+              const saved = saveMcpSettings(settingsObj);
+              if (!saved.ok) {
+                failures.push(`settings write failed (${saved.error})`);
+              }
+            }
+            if (failures.length === 0) {
+              const verify = getMcpServerStatus();
+              if (verify.enabled !== nextEnabled) {
+                failures.push(
+                  `verification failed: settings now report MCP ${verify.enabled ? 'ENABLED' : 'DISABLED'} (expected ${nextEnabled ? 'ENABLED' : 'DISABLED'})${verify.disabledReason ? ` — ${verify.disabledReason}` : ''}`
+                );
+              }
+            }
+            if (failures.length > 0) {
+              setStatusMessage(
+                `✖ MCP ${nextEnabled ? 'enable' : 'disable'} FAILED — ${failures.join('; ')}. Previous state kept: MCP is still ${mcpStatus.masterEnabled ? 'ENABLED' : 'DISABLED'} with ${mcpStatus.leases?.length || 0} leases shown; tactical leases and XDP blocks may still be enforced.`
+              );
+              return;
+            }
+            setMcpStatus({
+              masterEnabled: nextEnabled,
+              disabledReason: nextEnabled ? undefined : 'Disabled via Axonwall TUI',
+              leases: nextEnabled ? mcpStatus.leases : [],
+            });
+            setStatusMessage(`Toggled MCP Server Master Switch -> ${nextEnabled ? 'ENABLED' : 'DISABLED'}.`);
+          })();
           return;
         }
         const next = structuredClone(state);
@@ -1820,27 +2112,22 @@ export function AxonwallTuiApp({
           next.ups = { ...(next.ups || ({} as any)), enabled: !next.ups?.enabled };
         else if (row.id === 'ha')
           next.ha = { ...(next.ha || ({} as any)), enabled: !next.ha?.enabled };
-        setState(next);
-        saveStateToDisk(next);
-        setStatusMessage(`Toggled ${row.name}. Press [a] to compile & apply.`);
+        commitInlineStateEdit(next, `Toggled ${row.name}. Press [a] to compile & apply.`);
       } else if (activeTab === 'storage') {
         const next = structuredClone(state);
         const nowEnabled = toggleCoreRoleInState(next, 'core-nas');
-        setState(next);
-        saveStateToDisk(next);
-        setStatusMessage(
+        commitInlineStateEdit(
+          next,
           `Toggled Enterprise Grade ZFS NAS (core-nas) -> ${nowEnabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
         );
       } else if (activeTab === 'compute') {
         if (cmpSubView === 'roles') {
-          const roles = ['core-k3s', 'core-virt', 'core-vigilante', 'vigilant-octo-waffle', 'eluvix', 'host-malware-rootkit'];
+          const roles = ['core-k3s', 'core-virt', 'core-vigilante', 'vigilant-octo-waffle', 'eluvix', 'host-malware-rootkit', 'netbox', 'librenms', 'topology-studio', 'netflow-collector', 'ai-copilot', 'docs-portal'];
           const roleId = roles[cursorIdx % roles.length]!;
           if (CORE_ROLE_PLUGIN_IDS.has(roleId)) {
             const next = structuredClone(state);
             const nowEnabled = toggleCoreRoleInState(next, roleId);
-            setState(next);
-            saveStateToDisk(next);
-            setStatusMessage(`Toggled ${roleId} -> ${nowEnabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`);
+            commitInlineStateEdit(next, `Toggled ${roleId} -> ${nowEnabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`);
           } else {
             toggleExtensionPluginInState(roleId);
           }
@@ -1850,9 +2137,8 @@ export function AxonwallTuiApp({
         if (CORE_ROLE_PLUGIN_IDS.has(plg.id)) {
           const next = structuredClone(state);
           const nowEnabled = toggleCoreRoleInState(next, plg.id);
-          setState(next);
-          saveStateToDisk(next);
-          setStatusMessage(
+          commitInlineStateEdit(
+            next,
             `Toggled Core Role '${plg.id}' -> ${nowEnabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`
           );
         } else {
@@ -1884,6 +2170,7 @@ export function AxonwallTuiApp({
   const pluginsViewport = getViewportSlice(BUILTIN_PLUGINS, cursorIdx, 13);
   const zbmBeViewport = getViewportSlice(partitionStatus?.bootEnvironments || [], cursorIdx, 11);
   const zbmSnapViewport = getViewportSlice(allZbmSnapshots, cursorIdx, 11);
+  const btrfsSnapViewport = getViewportSlice(allBtrfsSnapshots, cursorIdx, 11);
 
   return (
     <Box flexDirection="column" paddingX={1}>
@@ -2009,9 +2296,11 @@ export function AxonwallTuiApp({
                 <Text color="magenta" bold>
                   {installMode === 'zbm'
                     ? `ZFSBootMenu (${partitionStatus?.bootEnvironments?.length || 1} BEs, ${allZbmSnapshots.length} snaps)`
-                    : installMode === 'rolling'
-                      ? 'Rolling Standard Linux'
-                      : `A/B Dual-Root (Slot ${partitionStatus?.activeSlot || 'A'})`}
+                    : installMode === 'btrfs'
+                      ? `Btrfs + Snapper (${allBtrfsSnapshots.length} snaps)`
+                      : installMode === 'rolling'
+                        ? 'Rolling Standard Linux'
+                        : `A/B Dual-Root (Slot ${partitionStatus?.activeSlot || 'A'})`}
                 </Text>
               </Text>
               <Text wrap="truncate-end">  • Firewall & NAT    : <Text color="green" bold>{state.rules.length}</Text> rules, <Text color="cyan" bold>{state.nat?.length || 0}</Text> NAT, <Text color="yellow" bold>{state.aliases?.length || 0}</Text> aliases</Text>
@@ -2439,8 +2728,44 @@ export function AxonwallTuiApp({
                 enabled: isPluginEnabled('host-malware-rootkit', state),
                 detail: 'rkhunter, AIDE, YARA, io_uring & eBPF ring audit',
               },
-            ].map((r, idx) => {
-              const sel = idx === cursorIdx % 6;
+              {
+                id: 'netbox',
+                name: 'NetBox DCIM & IPAM Source of Truth',
+                enabled: isPluginEnabled('netbox', state),
+                detail: 'K3s IPAM/DCIM + Axonwall inventory sync (requires core-k3s)',
+              },
+              {
+                id: 'librenms',
+                name: 'LibreNMS SNMP, LLDP & Health Monitoring',
+                enabled: isPluginEnabled('librenms', state),
+                detail: 'SNMP/LLDP/FDB + DOM sensors + NetBox Triad bridge',
+              },
+              {
+                id: 'topology-studio',
+                name: 'Topology Studio Fabric Editor',
+                enabled: isPluginEnabled('topology-studio', state),
+                detail: 'Interactive multi-host, cable, K3s & Triad topology canvas',
+              },
+              {
+                id: 'netflow-collector',
+                name: 'NetFlow, IPFIX & sFlow Collector',
+                enabled: isPluginEnabled('netflow-collector', state),
+                detail: 'v5/v9/IPFIX/sFlow v5 collector, Zstd/ClickHouse & FQL analytics',
+              },
+              {
+                id: 'ai-copilot',
+                name: 'AI Network Copilot (5 LLM Engines)',
+                enabled: isPluginEnabled('ai-copilot', state),
+                detail: 'Natural-language nftables drafter, auditor & log explainer (/ai)',
+              },
+              {
+                id: 'docs-portal',
+                name: 'Offline Documentation Portal (26 Guides)',
+                enabled: isPluginEnabled('docs-portal', state),
+                detail: 'On-demand offline docs bundle (~1.2 MB; falls back to axonwall.com/docs)',
+              },
+            ].map((r, idx, roleItems) => {
+              const sel = idx === cursorIdx % roleItems.length;
               return (
                 <Text key={r.id} wrap="truncate-end">
                   <Text color={sel ? 'cyan' : 'gray'} bold>{sel ? '▶ ' : '  '}</Text>
@@ -2533,59 +2858,97 @@ export function AxonwallTuiApp({
 
       {activeTab === 'plugins' && (
         <Box flexDirection="column" borderStyle="single" borderColor="gray" paddingX={1}>
-          <Text bold color="cyan" wrap="truncate-end">
-            Appliance Roles, Extension Plugins & Shell ({pluginsViewport.activeIndex + 1}/{BUILTIN_PLUGINS.length}){' '}
-            <Text color="gray" bold={false}>— [↑/↓] Select · [Space] Toggle · [i] Install · [u] Uninstall · [s] Re-sync · [a] Apply</Text>
-          </Text>
-          <Text color="green" wrap="truncate-end">
-            ★ Oh My Zsh + Starship + Neovim Super Configurator ENABLED BY DEFAULT (git, kubectl, helm, systemd, sudo, tmux, axonwall).
-          </Text>
-          {pluginsViewport.slice.map((p, i) => {
-            const absIdx = pluginsViewport.startIndex + i;
-            const sel = absIdx === pluginsViewport.activeIndex;
-            const isCore = CORE_ROLE_PLUGIN_IDS.has(p.id);
-            const enabled = isCore
-              ? p.id === 'core-firewall'
-                ? caps.firewallEnabled
-                : p.id === 'core-nas'
-                  ? caps.nasEnabled
-                  : p.id === 'core-k3s'
-                    ? caps.k3sEnabled
-                    : p.id === 'core-virt'
-                      ? caps.virtEnabled
-                      : caps.vigilanteEnabled
-              : isPluginEnabled(p.id, state);
-            const hostInfo = hostPlugins[p.id];
-            const pkgStatus = isCore
-              ? 'Core Role'
-              : hostInfo?.bundled
-                ? 'Bundled'
-                : hostInfo?.installed
-                  ? 'Installed'
-                  : p.defaultEnabled
-                    ? 'Default ON'
-                    : 'Extension';
-            return (
-              <Text key={p.id} wrap="truncate-end">
-                <Text color={sel ? 'cyan' : 'gray'} bold>
-                  {sel ? '▶ ' : '  '}
-                </Text>
-                <Text color={enabled ? 'green' : 'gray'} bold>
-                  {enabled ? '[ENABLED]  ' : '[DISABLED] '}
-                </Text>
-                <Text color={hostInfo?.installed || hostInfo?.bundled || isCore ? 'green' : 'yellow'}>
-                  {`[${pkgStatus}]`.padEnd(13, ' ')}
-                </Text>
-                <Text bold={sel} color={sel ? 'white' : 'cyan'}>
-                  {p.id.padEnd(24, ' ')}
-                </Text>
-                <Text color="white">
-                  {p.name}
-                  {p.dependencies && p.dependencies.length > 0 ? ` [req: ${p.dependencies.join(', ')}]` : ''}
+          {showStarterPacks ? (
+            <>
+              <Text bold color="cyan" wrap="truncate-end">
+                Curated Starter Packs ({starterPackIdx + 1}/{PLUGIN_STARTER_PACKS.length}){' '}
+                <Text color="gray" bold={false}>
+                  — [↑/↓] Select · [Enter/Space] Install &amp; Enable Pack · [p/Esc] Back to Plugins · [a] Apply
                 </Text>
               </Text>
-            );
-          })}
+              {PLUGIN_STARTER_PACKS.map((pack, i) => {
+                const sel = i === starterPackIdx;
+                const enabledCount = pack.pluginIds.filter((pid) => isPluginEnabled(pid, state)).length;
+                const allActive = enabledCount === pack.pluginIds.length;
+                return (
+                  <Box key={pack.id} flexDirection="column" marginTop={i === 0 ? 0 : 1}>
+                    <Text wrap="truncate-end">
+                      <Text color={sel ? 'cyan' : 'gray'} bold>
+                        {sel ? '▶ ' : '  '}
+                      </Text>
+                      <Text color={allActive ? 'green' : enabledCount > 0 ? 'yellow' : 'gray'} bold>
+                        {`[${enabledCount}/${pack.pluginIds.length} active] `.padEnd(15, ' ')}
+                      </Text>
+                      <Text bold={sel} color={sel ? 'white' : 'cyan'}>
+                        {pack.id.padEnd(22, ' ')}
+                      </Text>
+                      <Text color="white">{pack.name}</Text>
+                    </Text>
+                    <Text color="gray" wrap="truncate-end">
+                      {'    '}
+                      {pack.tagline} — plugins: {pack.pluginIds.join(', ')}
+                    </Text>
+                  </Box>
+                );
+              })}
+            </>
+          ) : (
+            <>
+              <Text bold color="cyan" wrap="truncate-end">
+                Appliance Roles, Extension Plugins & Shell ({pluginsViewport.activeIndex + 1}/{BUILTIN_PLUGINS.length}){' '}
+                <Text color="gray" bold={false}>— [↑/↓] Select · [Space] Toggle · [i] Install · [u] Uninstall · [s] Re-sync · [p] Starter Packs · [a] Apply</Text>
+              </Text>
+              <Text color="green" wrap="truncate-end">
+                ★ Starter Packs: {PLUGIN_STARTER_PACKS.map((p) => p.id).join(', ')} (Press [p] or CLI: axonwallctl plugin pack list | install &lt;pack-id&gt;)
+              </Text>
+              {pluginsViewport.slice.map((p, i) => {
+                const absIdx = pluginsViewport.startIndex + i;
+                const sel = absIdx === pluginsViewport.activeIndex;
+                const isCore = CORE_ROLE_PLUGIN_IDS.has(p.id);
+                const enabled = isCore
+                  ? p.id === 'core-firewall'
+                    ? caps.firewallEnabled
+                    : p.id === 'core-nas'
+                      ? caps.nasEnabled
+                      : p.id === 'core-k3s'
+                        ? caps.k3sEnabled
+                        : p.id === 'core-virt'
+                          ? caps.virtEnabled
+                          : caps.vigilanteEnabled
+                  : isPluginEnabled(p.id, state);
+                const hostInfo = hostPlugins[p.id];
+                const pkgStatus = isCore
+                  ? 'Core Role'
+                  : hostInfo?.bundled
+                    ? 'Bundled'
+                    : hostInfo?.installed
+                      ? 'Installed'
+                      : p.defaultEnabled
+                        ? 'Default ON'
+                        : 'Extension';
+                return (
+                  <Text key={p.id} wrap="truncate-end">
+                    <Text color={sel ? 'cyan' : 'gray'} bold>
+                      {sel ? '▶ ' : '  '}
+                    </Text>
+                    <Text color={enabled ? 'green' : 'gray'} bold>
+                      {enabled ? '[ENABLED]  ' : '[DISABLED] '}
+                    </Text>
+                    <Text color={hostInfo?.installed || hostInfo?.bundled || isCore ? 'green' : 'yellow'}>
+                      {`[${pkgStatus}]`.padEnd(13, ' ')}
+                    </Text>
+                    <Text bold={sel} color={sel ? 'white' : 'cyan'}>
+                      {p.id.padEnd(24, ' ')}
+                    </Text>
+                    <Text color="white">
+                      {p.name}
+                      {p.dependencies && p.dependencies.length > 0 ? ` [req: ${p.dependencies.join(', ')}]` : ''}
+                    </Text>
+                  </Text>
+                );
+              })}
+            </>
+          )}
         </Box>
       )}
 
@@ -2611,6 +2974,11 @@ export function AxonwallTuiApp({
                   {partitionStatus?.healthVerified ? 'VERIFIED (bootcount=0)' : `PENDING (${partitionStatus?.bootCount || 0}/${partitionStatus?.bootLimit || 3})`}
                 </Text>
               </Text>
+              {partitionStatus?.stale && (
+                <Text color="yellow" wrap="truncate-end">
+                  Partition status STALE — last successful check {partitionStatus?.staleSince || 'unknown'}; {partitionStatus?.error || 'daemon unreachable'}. Boot verdicts above are not current.
+                </Text>
+              )}
               {updSubView === 'be' && (
                 <Box flexDirection="column" marginTop={1}>
                   <Text bold color="white">
@@ -2678,6 +3046,66 @@ export function AxonwallTuiApp({
                       <Text color="gray">{chk.detail} ({chk.durationMs || 0}ms)</Text>
                     </Text>
                   ))}
+                </Box>
+              )}
+            </>
+          ) : installMode === 'btrfs' ? (
+            <>
+              <Text bold color="cyan" wrap="truncate-end">
+                Btrfs + Snapper Root System Updates &amp; Snapshots [{updSubView === 'checks' ? 'HEALTH' : 'SNAPSHOTS'}]{' '}
+                <Text color="gray" bold={false}>
+                  — [n] View (Snapshots / Health) · [s] New Snapshot · [r] Rollback · [x] Delete · [g] Sync GRUB · [h] Verify
+                </Text>
+              </Text>
+              <Text wrap="truncate-end">
+                Volume: <Text bold color="cyan">{partitionStatus?.btrfsLabel || 'axon_btrfs'}</Text>{' '}
+                ({partitionStatus?.btrfsTopology || 'unknown'}) · Subvolume: <Text bold color="yellow">@</Text> · Health:{' '}
+                <Text bold color={partitionStatus?.healthVerified ? 'green' : 'yellow'}>
+                  {partitionStatus?.healthVerified ? 'VERIFIED' : 'PENDING'}
+                </Text>
+              </Text>
+              {partitionStatus?.stale && (
+                <Text color="yellow" wrap="truncate-end">
+                  Partition status STALE — last successful check {partitionStatus?.staleSince || 'unknown'}; {partitionStatus?.error || 'daemon unreachable'}.
+                </Text>
+              )}
+              {updSubView === 'checks' ? (
+                <Box flexDirection="column" marginTop={1}>
+                  <Text bold color="white">Boot Watchdog Health Quorum Checks ({(partitionStatus?.checks || []).length}):</Text>
+                  {(partitionStatus?.checks || []).map((chk: any, idx: number) => (
+                    <Text key={chk.name || idx} wrap="truncate-end">
+                      {'  '}
+                      <Text color={chk.status === 'PASS' ? 'green' : chk.status === 'WARN' ? 'yellow' : 'red'} bold>
+                        [{chk.status}]
+                      </Text>{' '}
+                      <Text bold color="white">{(chk.name || '').padEnd(28, ' ')}</Text>{' '}
+                      <Text color="gray">{chk.detail} ({chk.durationMs || 0}ms)</Text>
+                    </Text>
+                  ))}
+                </Box>
+              ) : (
+                <Box flexDirection="column" marginTop={1}>
+                  <Text bold color="white">
+                    Snapper Snapshots ({allBtrfsSnapshots.length}) — [s] Create · [r] Rollback Selected · [x] Delete · [g] Sync GRUB:
+                  </Text>
+                  {btrfsSnapViewport.slice.length === 0 ? (
+                    <Text color="gray">  No Snapper snapshots reported yet. Press [s] to create a snapshot.</Text>
+                  ) : (
+                    btrfsSnapViewport.slice.map((sn: any, i: number) => {
+                      const absIdx = btrfsSnapViewport.startIndex + i;
+                      const sel = absIdx === btrfsSnapViewport.activeIndex;
+                      return (
+                        <Text key={sn.id || absIdx} wrap="truncate-end">
+                          <Text color={sel ? 'cyan' : 'gray'} bold>{sel ? '▶ ' : '  '}</Text>
+                          <Text bold color="cyan">{`#${sn.id}`.padEnd(6, ' ')}</Text>
+                          <Text color="yellow">{`[${sn.type || 'single'}]`.padEnd(10, ' ')}</Text>
+                          <Text color={sn.bootable ? 'green' : 'gray'}>{sn.bootable ? '[GRUB] ' : '       '}</Text>
+                          <Text bold color="white">{(sn.description || '').slice(0, 36).padEnd(37, ' ')}</Text>
+                          <Text color="gray">{sn.date || ''}</Text>
+                        </Text>
+                      );
+                    })
+                  )}
                 </Box>
               )}
             </>
@@ -2815,7 +3243,7 @@ export function resolveTabFromArg(val: string): TopTab {
   if (v === 'storage' || v === 'zfs' || v === 'nas') return 'storage';
   if (v === 'compute' || v === 'k3s' || v === 'virt' || v === 'vigilante') return 'compute';
   if (v === 'plugins' || v === 'shell') return 'plugins';
-  if (v === 'updates' || v === 'update' || v === 'zbm' || v === 'be' || v === 'bootenv') return 'updates';
+  if (v === 'updates' || v === 'update' || v === 'zbm' || v === 'btrfs' || v === 'snapper' || v === 'be' || v === 'bootenv') return 'updates';
   if (
     v === 'cli' ||
     v === 'ops' ||
@@ -2853,7 +3281,7 @@ Usage:
 Tabs:
   dashboard, interfaces, firewall (nat), routing, services (vpn, mcp),
   storage (zfs), compute (k3s, virt, vigilante), plugins (shell),
-  nastymap, cli_ops (users, gitops, logs), updates (zbm, be)`);
+  nastymap, cli_ops (users, gitops, logs), updates (zbm, btrfs, be)`);
       process.exit(0);
     } else if (arg === '--readonly' || arg === '-r') {
       readOnlyMode = true;

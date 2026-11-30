@@ -1,5 +1,6 @@
 import type {
   DesiredState,
+  Interface,
   VirtualMachine,
   LxcContainer,
   PciPassthroughDevice,
@@ -11,7 +12,16 @@ import type {
   VmNic,
 } from '../../schemas/index.js';
 import { HostedEdgeConfigSchema, FORBIDDEN_RING0_BPF_PROGS } from '../../schemas/index.js';
+import { resolveOvmfFirmwarePure as resolveOvmfFirmware, type OsFamily } from '../../os/pure.js';
 import { compileSatelliteNftables } from '../nft/index.js';
+
+// Hosted Edge VM identity (B-M5): compileHostedEdge always provisions the
+// edge gateway as this one VM. The anti-lockout guard in mcp/index.ts
+// matches on these constants so a hosted-edge VM renamed to a plain name
+// (e.g. 'fw-01') is still recognised by vmid/id, not only by name pattern.
+export const HOSTED_EDGE_VM_ID = 'edge';
+export const HOSTED_EDGE_VMID = 100;
+export const HOSTED_EDGE_VM_NAME = 'axonwall-edge-ngfw';
 
 export interface CompiledVmProcess {
   id?: string;
@@ -102,22 +112,100 @@ function sanitizeIdentifier(v: string): string {
   return v.replace(/[^a-zA-Z0-9_.-]/g, '_');
 }
 
+function escapeXmlAttr(v: unknown): string {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
 function sanitizeCloudInitScalar(val: string): string {
   const singleLine = String(val).replace(/[\r\n\0]+/g, ' ').trim();
-  if (/[:#{}[\]&*?|>'"%@`]/.test(singleLine) || /\s/.test(singleLine)) {
+  const safeBareword = /^[a-zA-Z0-9_./+-]+$/.test(singleLine) &&
+    !/^(?:true|false|null|yes|no|on|off|~)$/i.test(singleLine) &&
+    !singleLine.startsWith('-') &&
+    !singleLine.startsWith('+') &&
+    !singleLine.includes('---');
+  if (!safeBareword) {
     return JSON.stringify(singleLine);
   }
   return singleLine;
 }
 
 const SAFE_POOL_REGEX = /^[a-zA-Z0-9_.-]+$/;
-const SAFE_ZVOL_PATH_REGEX = /^\/dev\/[a-zA-Z0-9_./-]+$/;
-const SAFE_ISO_PATH_REGEX = /^\/[a-zA-Z0-9_./-]+$/;
+const SAFE_ZVOL_PATH_REGEX = /^\/dev\/zvol\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_./-]+$/;
+const SAFE_ISO_PATH_REGEX = /^\/(?:var\/lib\/axonwall\/isos|mnt)\/[a-zA-Z0-9_./-]+$/;
+const SAFE_KERNEL_PATH_REGEX = /^\/(?:var\/lib\/axonwall\/kernels|boot)\/[a-zA-Z0-9_./-]+$/;
+const SAFE_FWCFG_PATH_REGEX = /^\/(?:var\/lib\/axonwall\/fwcfg|run\/axonwall\/fwcfg)\/[a-zA-Z0-9_./-]+$/;
+const SAFE_VIRTIOFS_PATH_REGEX = /^\/mnt\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_./-]+$/;
+const SAFE_EDGE_KERNEL_PATH_REGEX = /^\/usr\/lib\/axonwall\/edge\/slot-[AB]\/axonwall-edge-[a-z0-9-]+\.efi$/;
+const SAFE_EDGE_FWCFG_PATH_REGEX = /^\/run\/axonwall\/edge\/[a-zA-Z0-9_.-]+$/;
 const SAFE_MAC_REGEX = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
 const SAFE_PCI_BDF_REGEX = /^([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$/;
 const SAFE_PCI_SLOT_REGEX = /^0x[0-9a-fA-F]+$/;
 const SAFE_IFACE_REGEX = /^[a-zA-Z0-9_.:-]+$/;
 const SAFE_FWCFG_NAME_REGEX = /^[a-zA-Z0-9_./-]+$/;
+
+function hasUnsafePathChars(p: string): boolean {
+  return !p || p.includes(',') || p.includes('..') || /[\r\n\0]/.test(p);
+}
+
+function validateVmKernelOrInitrdPath(
+  p: string,
+  kind: 'kernel' | 'initrd',
+  allowHostedEdgePaths?: boolean,
+): string {
+  const allowed =
+    kind === 'kernel' && allowHostedEdgePaths
+      ? SAFE_KERNEL_PATH_REGEX.test(p) || SAFE_EDGE_KERNEL_PATH_REGEX.test(p)
+      : SAFE_KERNEL_PATH_REGEX.test(p);
+  if (hasUnsafePathChars(p) || !allowed) {
+    throw new Error(`Invalid VM ${kind} path: ${p}`);
+  }
+  return p;
+}
+
+function validateVmFwCfgEntry(
+  entry: { name: string; file: string },
+  allowHostedEdgePaths?: boolean,
+): void {
+  const fileAllowed = allowHostedEdgePaths
+    ? SAFE_FWCFG_PATH_REGEX.test(entry.file) || SAFE_EDGE_FWCFG_PATH_REGEX.test(entry.file)
+    : SAFE_FWCFG_PATH_REGEX.test(entry.file);
+  if (
+    !entry.name ||
+    !entry.file ||
+    hasUnsafePathChars(entry.name) ||
+    hasUnsafePathChars(entry.file) ||
+    !SAFE_FWCFG_NAME_REGEX.test(entry.name) ||
+    !fileAllowed
+  ) {
+    throw new Error(`Invalid VM fw_cfg entry: ${entry.name}=${entry.file}`);
+  }
+}
+
+function validateVmZvolPath(zvolPath: string): string {
+  if (hasUnsafePathChars(zvolPath) || !SAFE_ZVOL_PATH_REGEX.test(zvolPath)) {
+    throw new Error(`Invalid VM disk zvol path: ${zvolPath}`);
+  }
+  return zvolPath;
+}
+
+function validateVmIsoPath(isoPath: string): string {
+  if (hasUnsafePathChars(isoPath) || !SAFE_ISO_PATH_REGEX.test(isoPath)) {
+    throw new Error(`Invalid VM ISO image path: ${isoPath}`);
+  }
+  return isoPath;
+}
+
+function validateVmVirtioFsHostPath(hostPath: string): string {
+  if (hasUnsafePathChars(hostPath) || !SAFE_VIRTIOFS_PATH_REGEX.test(hostPath)) {
+    throw new Error(`Invalid VM VirtioFS hostPath: ${hostPath}`);
+  }
+  return hostPath;
+}
 
 export function generateDeterministicMac(vmid: number, nicIdx: number): string {
   const hexVmid = vmid.toString(16).padStart(4, '0');
@@ -127,7 +215,13 @@ export function generateDeterministicMac(vmid: number, nicIdx: number): string {
   return `bc:24:11:${b1}:${b2}:${b3}`;
 }
 
-export function compileVmProcess(vm: VirtualMachine): CompiledVmProcess {
+export interface VirtCompileOptions {
+  osFamily?: OsFamily;
+  existsFn?: (p: string) => boolean;
+  allowHostedEdgePaths?: boolean;
+}
+
+export function compileVmProcess(vm: VirtualMachine, opts?: VirtCompileOptions): CompiledVmProcess {
   const qemuBinary = 'qemu-system-x86_64';
   const qmpSocket = `/run/axonwall/qmp/vm-${vm.vmid}.sock`;
   const vncSocket = `/run/axonwall/vnc/vm-${vm.vmid}.sock`;
@@ -166,19 +260,24 @@ export function compileVmProcess(vm: VirtualMachine): CompiledVmProcess {
   ];
 
   if (vm.bios === 'ovmf' && !vm.kernelPath) {
+    const ovmf = resolveOvmfFirmware({
+      secureBoot: useSecBoot,
+      osFamily: opts?.osFamily,
+      existsFn: opts?.existsFn,
+    });
     if (useSecBoot) {
       args.push(
         '-global',
         'driver=cfi.pflash01,property=secure,value=on',
         '-drive',
-        'if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd',
+        `if=pflash,format=raw,unit=0,readonly=on,file=${ovmf.code}`,
         '-drive',
         `if=pflash,format=raw,unit=1,file=/var/lib/axonwall/nvram/vm-${vm.vmid}.fd`,
       );
     } else {
       args.push(
         '-drive',
-        'if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd',
+        `if=pflash,format=raw,readonly=on,file=${ovmf.code}`,
         '-drive',
         `if=pflash,format=raw,file=/var/lib/axonwall/nvram/vm-${vm.vmid}.fd`,
       );
@@ -186,45 +285,22 @@ export function compileVmProcess(vm: VirtualMachine): CompiledVmProcess {
   }
 
   if (vm.kernelPath) {
-    if (
-      vm.kernelPath.includes(',') ||
-      vm.kernelPath.includes('..') ||
-      /[\r\n\0]/.test(vm.kernelPath) ||
-      !SAFE_ISO_PATH_REGEX.test(vm.kernelPath)
-    ) {
-      throw new Error(`Invalid VM kernel path: ${vm.kernelPath}`);
-    }
+    validateVmKernelOrInitrdPath(vm.kernelPath, 'kernel', opts?.allowHostedEdgePaths);
     args.push('-kernel', vm.kernelPath);
     if (vm.initrdPath) {
-      if (
-        vm.initrdPath.includes(',') ||
-        vm.initrdPath.includes('..') ||
-        /[\r\n\0]/.test(vm.initrdPath) ||
-        !SAFE_ISO_PATH_REGEX.test(vm.initrdPath)
-      ) {
-        throw new Error(`Invalid VM initrd path: ${vm.initrdPath}`);
-      }
+      validateVmKernelOrInitrdPath(vm.initrdPath, 'initrd', opts?.allowHostedEdgePaths);
       args.push('-initrd', vm.initrdPath);
     }
     if (vm.kernelArgs) {
       args.push('-append', String(vm.kernelArgs).replace(/[\r\n\0]+/g, ' ').trim());
     }
+  } else if (vm.initrdPath) {
+    validateVmKernelOrInitrdPath(vm.initrdPath, 'initrd', opts?.allowHostedEdgePaths);
   }
 
   if (vm.fwCfg && vm.fwCfg.length > 0) {
     for (const entry of vm.fwCfg) {
-      if (
-        !entry.name ||
-        !entry.file ||
-        entry.name.includes(',') ||
-        entry.file.includes(',') ||
-        entry.name.includes('..') ||
-        entry.file.includes('..') ||
-        !SAFE_FWCFG_NAME_REGEX.test(entry.name) ||
-        !SAFE_ISO_PATH_REGEX.test(entry.file)
-      ) {
-        throw new Error(`Invalid VM fw_cfg entry: ${entry.name}=${entry.file}`);
-      }
+      validateVmFwCfgEntry(entry, opts?.allowHostedEdgePaths);
       args.push('-fw_cfg', `name=${entry.name},file=${entry.file}`);
     }
   }
@@ -274,16 +350,9 @@ export function compileVmProcess(vm: VirtualMachine): CompiledVmProcess {
         throw new Error(`Invalid VM disk storage pool: ${pool}`);
       }
       const driveId = `drive-disk${idx}`;
-      const zvolPath =
-        disk.zvol || `/dev/zvol/${pool}/vms/vm-${vm.vmid}-disk-${idx}`;
-      if (
-        zvolPath.includes(',') ||
-        zvolPath.includes('..') ||
-        /[\r\n\0]/.test(zvolPath) ||
-        !SAFE_ZVOL_PATH_REGEX.test(zvolPath)
-      ) {
-        throw new Error(`Invalid VM disk zvol path: ${zvolPath}`);
-      }
+      const zvolPath = validateVmZvolPath(
+        disk.zvol || `/dev/zvol/${pool}/vms/vm-${vm.vmid}-disk-${idx}`,
+      );
       const cache = disk.cache || 'none';
       const discardOpt = disk.discard ? ',discard=unmap' : '';
       const aioOpt = cache === 'none' ? ',aio=native' : '';
@@ -335,14 +404,7 @@ export function compileVmProcess(vm: VirtualMachine): CompiledVmProcess {
 
   // ISO / Optical Drive
   if (vm.iso) {
-    if (
-      vm.iso.includes(',') ||
-      vm.iso.includes('..') ||
-      /[\r\n\0]/.test(vm.iso) ||
-      !SAFE_ISO_PATH_REGEX.test(vm.iso)
-    ) {
-      throw new Error(`Invalid VM ISO image path: ${vm.iso}`);
-    }
+    validateVmIsoPath(vm.iso);
     args.push(
       '-drive',
       `file=${vm.iso},media=cdrom,id=cdrom0,readonly=on`
@@ -409,6 +471,7 @@ export function compileVmProcess(vm: VirtualMachine): CompiledVmProcess {
       'node,memdev=mem',
     );
     vm.virtioFsShares.forEach((share, idx) => {
+      validateVmVirtioFsHostPath(share.hostPath);
       const safeTag = share.tag.replace(/[^a-zA-Z0-9_-]/g, '');
       args.push(
         '-chardev',
@@ -481,20 +544,35 @@ export function compileVmProcess(vm: VirtualMachine): CompiledVmProcess {
     virtioFsShares: vm.virtioFsShares ?? [],
     disks: resolvedDisks,
     nics: resolvedNics,
-    libvirtXml: compileLibvirtDomainXml(vm),
+    libvirtXml: compileLibvirtDomainXml(vm, opts),
   };
 }
 
-export function compileLibvirtDomainXml(vm: VirtualMachine): string {
-  const safeName = sanitizeIdentifier(vm.name);
+export function compileLibvirtDomainXml(vm: VirtualMachine, opts?: VirtCompileOptions): string {
+  if (vm.kernelPath) {
+    validateVmKernelOrInitrdPath(vm.kernelPath, 'kernel', opts?.allowHostedEdgePaths);
+  }
+  if (vm.initrdPath) {
+    validateVmKernelOrInitrdPath(vm.initrdPath, 'initrd', opts?.allowHostedEdgePaths);
+  }
+  if (vm.fwCfg) {
+    for (const entry of vm.fwCfg) {
+      validateVmFwCfgEntry(entry, opts?.allowHostedEdgePaths);
+    }
+  }
+  if (vm.iso) {
+    validateVmIsoPath(vm.iso);
+  }
+  const safeName = escapeXmlAttr(sanitizeIdentifier(vm.name));
   const vcpus = (vm.cores || 1) * (vm.sockets || 1);
   const memKib = (vm.memoryMb || 2048) * 1024;
   const secBoot = vm.bios === 'ovmf' && Boolean(vm.secureBoot);
+  const vmidNum = Math.max(0, Math.trunc(vm.vmid));
   const xml: string[] = [
     `<domain type='kvm'>`,
     `  <name>${safeName}</name>`,
     `  <metadata>`,
-    `    <axonwall:vm xmlns:axonwall='https://axonwall.com/xmlns/libvirt/1.0' vmid='${vm.vmid}' ha='${Boolean(vm.haManaged)}'/>`,
+    `    <axonwall:vm xmlns:axonwall='https://axonwall.com/xmlns/libvirt/1.0' vmid='${vmidNum}' ha='${Boolean(vm.haManaged)}'/>`,
     `  </metadata>`,
     `  <memory unit='KiB'>${memKib}</memory>`,
     `  <vcpu placement='static'>${vcpus}</vcpu>`,
@@ -502,7 +580,7 @@ export function compileLibvirtDomainXml(vm: VirtualMachine): string {
 
   if (vm.cpuPinning) {
     xml.push(`  <cputune>`);
-    xml.push(`    <vcpupin vcpu='0' cpuset='${vm.cpuPinning.replace(/[^0-9,-]/g, '')}'/>`);
+    xml.push(`    <vcpupin vcpu='0' cpuset='${escapeXmlAttr(vm.cpuPinning.replace(/[^0-9,-]/g, ''))}'/>`);
     xml.push(`  </cputune>`);
   }
 
@@ -519,52 +597,67 @@ export function compileLibvirtDomainXml(vm: VirtualMachine): string {
   xml.push(`  <os>`);
   xml.push(`    <type arch='x86_64' machine='pc-q35-8.2'>hvm</type>`);
   if (vm.bios === 'ovmf' && !vm.kernelPath) {
-    const loaderPath = secBoot ? '/usr/share/OVMF/OVMF_CODE_4M.secboot.fd' : '/usr/share/OVMF/OVMF_CODE.fd';
-    xml.push(`    <loader readonly='yes' secure='${secBoot ? 'yes' : 'no'}' type='pflash'>${loaderPath}</loader>`);
-    xml.push(`    <nvram>/var/lib/axonwall/nvram/vm-${vm.vmid}.fd</nvram>`);
+    const loaderPath = resolveOvmfFirmware({
+      secureBoot: secBoot,
+      osFamily: opts?.osFamily,
+      existsFn: opts?.existsFn,
+    }).code;
+    xml.push(`    <loader readonly='yes' secure='${secBoot ? 'yes' : 'no'}' type='pflash'>${escapeXmlAttr(loaderPath)}</loader>`);
+    xml.push(`    <nvram>/var/lib/axonwall/nvram/vm-${vmidNum}.fd</nvram>`);
   }
   xml.push(`  </os>`);
   xml.push(`  <features><acpi/><apic/>${secBoot ? "<smm state='on'/>" : ''}</features>`);
-  xml.push(`  <cpu mode='${vm.cpuType === 'host' ? 'host-passthrough' : 'custom'}'>`);
-  xml.push(`    <topology sockets='${vm.sockets || 1}' dies='1' cores='${vm.cores || 1}' threads='1'/>`);
+  if (vm.cpuType === 'host') {
+    xml.push(`  <cpu mode='host-passthrough'>`);
+  } else {
+    const safeCpuModel = escapeXmlAttr(vm.cpuType || 'x86-64-v2-AES');
+    xml.push(`  <cpu mode='custom' match='exact'>`);
+    xml.push(`    <model fallback='allow'>${safeCpuModel}</model>`);
+  }
+  xml.push(`    <topology sockets='${Math.max(1, Math.trunc(vm.sockets || 1))}' dies='1' cores='${Math.max(1, Math.trunc(vm.cores || 1))}' threads='1'/>`);
   xml.push(`  </cpu>`);
   xml.push(`  <devices>`);
   xml.push(`    <emulator>/usr/bin/qemu-system-x86_64</emulator>`);
 
   if (!vm.diskless) {
     vm.disks.forEach((disk, idx) => {
-      const zvolPath = disk.zvol || `/dev/zvol/${disk.pool || 'tank'}/vms/vm-${vm.vmid}-disk-${idx}`;
-      const devPrefix = disk.bus === 'scsi' ? 'sd' : disk.bus === 'nvme' ? 'nvme0n' : 'vd';
-      const targetDev = disk.bus === 'nvme' ? `${devPrefix}${idx + 1}` : `${devPrefix}${String.fromCharCode(97 + idx)}`;
+      const pool = disk.pool || 'tank';
+      if (!SAFE_POOL_REGEX.test(pool) || pool.includes('..')) {
+        throw new Error(`Invalid VM disk storage pool: ${pool}`);
+      }
+      const zvolPath = validateVmZvolPath(disk.zvol || `/dev/zvol/${pool}/vms/vm-${vmidNum}-disk-${idx}`);
       const targetBus = disk.bus === 'nvme' ? 'virtio' : disk.bus || 'virtio';
+      const devPrefix = targetBus === 'scsi' || targetBus === 'sata' ? 'sd' : targetBus === 'ide' ? 'hd' : 'vd';
+      const targetDev = `${devPrefix}${String.fromCharCode(97 + idx)}`;
       xml.push(`    <disk type='block' device='disk'>`);
-      xml.push(`      <driver name='qemu' type='raw' cache='${disk.cache || 'none'}' discard='${disk.discard ? 'unmap' : 'ignore'}'/>`);
-      xml.push(`      <source dev='${zvolPath}'/>`);
-      xml.push(`      <target dev='${targetDev}' bus='${targetBus}'/>`);
+      xml.push(`      <driver name='qemu' type='raw' cache='${escapeXmlAttr(disk.cache || 'none')}' discard='${disk.discard ? 'unmap' : 'ignore'}'/>`);
+      xml.push(`      <source dev='${escapeXmlAttr(zvolPath)}'/>`);
+      xml.push(`      <target dev='${escapeXmlAttr(targetDev)}' bus='${escapeXmlAttr(targetBus)}'/>`);
       if (disk.readOnly) xml.push(`      <readonly/>`);
       xml.push(`    </disk>`);
     });
   }
 
   for (const share of vm.virtioFsShares ?? []) {
+    const hostPath = validateVmVirtioFsHostPath(share.hostPath);
     xml.push(`    <filesystem type='mount' accessmode='passthrough'>`);
     xml.push(`      <driver type='virtiofs' queue='1024'/>`);
-    xml.push(`      <source dir='${share.hostPath}'/>`);
-    xml.push(`      <target dir='${share.tag}'/>`);
+    xml.push(`      <source dir='${escapeXmlAttr(hostPath)}'/>`);
+    xml.push(`      <target dir='${escapeXmlAttr(share.tag)}'/>`);
     if (share.readOnly) xml.push(`      <readonly/>`);
     xml.push(`    </filesystem>`);
   }
 
   vm.nics.forEach((nic, idx) => {
-    const mac = nic.mac || generateDeterministicMac(vm.vmid, idx);
-    const tapName = nic.vnet && SAFE_IFACE_REGEX.test(nic.vnet) ? nic.vnet : `tap${vm.vmid}i${idx}`;
+    const mac = nic.mac || generateDeterministicMac(vmidNum, idx);
+    const tapName = nic.vnet && SAFE_IFACE_REGEX.test(nic.vnet) ? nic.vnet : `tap${vmidNum}i${idx}`;
     xml.push(`    <interface type='bridge'>`);
-    xml.push(`      <mac address='${mac}'/>`);
-    xml.push(`      <source bridge='${nic.bridge || 'br0'}'/>`);
-    xml.push(`      <target dev='${tapName}'/>`);
-    xml.push(`      <model type='${nic.model || 'virtio'}'/>`);
+    xml.push(`      <mac address='${escapeXmlAttr(mac)}'/>`);
+    xml.push(`      <source bridge='${escapeXmlAttr(nic.bridge || 'br0')}'/>`);
+    xml.push(`      <target dev='${escapeXmlAttr(tapName)}'/>`);
+    xml.push(`      <model type='${escapeXmlAttr(nic.model || 'virtio')}'/>`);
     if (nic.vlanTag && nic.vlanTag > 0) {
-      xml.push(`      <vlan><tag id='${nic.vlanTag}'/></vlan>`);
+      xml.push(`      <vlan><tag id='${Math.trunc(nic.vlanTag)}'/></vlan>`);
     }
     xml.push(`    </interface>`);
   });
@@ -574,11 +667,11 @@ export function compileLibvirtDomainXml(vm: VirtualMachine): string {
   }
   if (vm.agent) {
     xml.push(`    <channel type='unix'>`);
-    xml.push(`      <source mode='bind' path='/run/axonwall/qga/vm-${vm.vmid}.sock'/>`);
+    xml.push(`      <source mode='bind' path='/run/axonwall/qga/vm-${vmidNum}.sock'/>`);
     xml.push(`      <target type='virtio' name='org.qemu.guest_agent.0'/>`);
     xml.push(`    </channel>`);
   }
-  xml.push(`    <graphics type='vnc' socket='/run/axonwall/vnc/vm-${vm.vmid}.sock'/>`);
+  xml.push(`    <graphics type='vnc' socket='/run/axonwall/vnc/vm-${vmidNum}.sock'/>`);
   xml.push(`  </devices>`);
   xml.push(`</domain>`);
   return xml.join('\n') + '\n';
@@ -593,13 +686,13 @@ export function compileCloudInit(vm: VirtualMachine): CompiledCloudInit | null {
   const metaDataYaml = [
     '# Axonwall Cloud-Init Meta-Data',
     `instance-id: vm-${vm.vmid}`,
-    `local-hostname: ${hostname}`,
+    `local-hostname: ${sanitizeCloudInitScalar(hostname)}`,
     '',
   ].join('\n');
 
   const userDataLines = [
     '#cloud-config',
-    `hostname: ${hostname}`,
+    `hostname: ${sanitizeCloudInitScalar(hostname)}`,
     'manage_etc_hosts: true',
     'users:',
     `  - name: ${user}`,
@@ -610,8 +703,7 @@ export function compileCloudInit(vm: VirtualMachine): CompiledCloudInit | null {
   if (vm.cloudInit.sshAuthorizedKeys && vm.cloudInit.sshAuthorizedKeys.length > 0) {
     userDataLines.push('    ssh_authorized_keys:');
     for (const key of vm.cloudInit.sshAuthorizedKeys) {
-      const safeKey = String(key).replace(/[\r\n\0]+/g, ' ').trim();
-      userDataLines.push(`      - ${safeKey}`);
+      userDataLines.push(`      - ${sanitizeCloudInitScalar(key)}`);
     }
   }
 
@@ -624,7 +716,7 @@ export function compileCloudInit(vm: VirtualMachine): CompiledCloudInit | null {
   if (vm.cloudInit.customUserData) {
     userDataLines.push('');
     userDataLines.push('# Custom User Data Hook:');
-    userDataLines.push(vm.cloudInit.customUserData);
+    userDataLines.push(String(vm.cloudInit.customUserData).replace(/\0/g, '').replace(/\r/g, ''));
   }
   userDataLines.push('');
 
@@ -659,7 +751,7 @@ export function compileCloudInit(vm: VirtualMachine): CompiledCloudInit | null {
   };
 }
 
-export function compileLxcContainer(ct: LxcContainer): CompiledLxcContainer {
+export function compileLxcContainer(ct: LxcContainer, opts?: VirtCompileOptions): CompiledLxcContainer {
   const pool = ct.rootfsPool || 'tank';
   if (!SAFE_POOL_REGEX.test(pool) || pool.includes('..')) {
     throw new Error(`Invalid LXC rootfs pool: ${pool}`);
@@ -668,11 +760,12 @@ export function compileLxcContainer(ct: LxcContainer): CompiledLxcContainer {
   const cores = Math.max(1, ct.cores || 1);
   const memoryMb = Math.max(256, ct.memoryMb || 1024);
   const swapMb = ct.swapMb ?? 512;
+  const safeCtHostComment = String(ct.hostname).replace(/[\r\n\0]+/g, ' ').trim();
 
   const lines: string[] = [
     `# =============================================================================`,
     `# Axonwall Auto-Generated LXC Container Configuration`,
-    `# Container ID: ${ct.ctid} (${ct.hostname})`,
+    `# Container ID: ${ct.ctid} (${safeCtHostComment})`,
     `# =============================================================================`,
     `lxc.uts.name = ${sanitizeIdentifier(ct.hostname)}`,
     `lxc.arch = x86_64`,
@@ -691,7 +784,13 @@ export function compileLxcContainer(ct: LxcContainer): CompiledLxcContainer {
   }
 
   if (ct.features && ct.features.includes('nesting')) {
-    lines.push('lxc.include = /usr/share/lxc/config/nesting.common.conf');
+    const nestingPath =
+      opts?.osFamily === 'arch'
+        ? '/usr/share/lxc/config/nesting.conf'
+        : opts?.existsFn && !opts.existsFn('/usr/share/lxc/config/nesting.common.conf') && opts.existsFn('/usr/share/lxc/config/nesting.conf')
+          ? '/usr/share/lxc/config/nesting.conf'
+          : '/usr/share/lxc/config/nesting.common.conf';
+    lines.push(`lxc.include = ${nestingPath}`);
   }
 
   // Network Interfaces
@@ -809,12 +908,18 @@ export function compileLxcContainer(ct: LxcContainer): CompiledLxcContainer {
 }
 
 export function compileVfio(devices: PciPassthroughDevice[]): CompiledVfio {
-  const vfioDevices = devices.filter(
-    (d) => d.driver === 'vfio-pci' && d.vendorId && d.deviceId
-  );
+  const safeHexId = /^[0-9a-fA-F]{4}$/;
+  const vfioDevices = devices.filter((d) => {
+    if (d.driver !== 'vfio-pci') return false;
+    if (!d.vendorId && !d.deviceId) return false;
+    if (!d.vendorId || !d.deviceId || !safeHexId.test(d.vendorId) || !safeHexId.test(d.deviceId)) {
+      throw new Error(`Invalid PCI vendor:device ID for ${d.bdf}: ${d.vendorId}:${d.deviceId}`);
+    }
+    return true;
+  });
 
   const ids = Array.from(
-    new Set(vfioDevices.map((d) => `${d.vendorId}:${d.deviceId}`))
+    new Set(vfioDevices.map((d) => `${d.vendorId!.toLowerCase()}:${d.deviceId!.toLowerCase()}`))
   ).join(',');
 
   const modprobeConf = [
@@ -831,10 +936,14 @@ export function compileVfio(devices: PciPassthroughDevice[]): CompiledVfio {
 
   const sriovLines: string[] = ['#!/bin/bash', 'set -e', '# Axonwall SR-IOV Initialization'];
   devices.forEach((d) => {
+    if (!SAFE_PCI_BDF_REGEX.test(d.bdf)) {
+      throw new Error(`Invalid PCI BDF address: ${d.bdf}`);
+    }
     if (d.sriovNumVfs && d.sriovNumVfs > 0) {
+      const vfs = Math.max(0, Math.min(256, Math.trunc(d.sriovNumVfs)));
       sriovLines.push(
         `if [ -f /sys/bus/pci/devices/${d.bdf}/sriov_numvfs ]; then`,
-        `  echo ${d.sriovNumVfs} > /sys/bus/pci/devices/${d.bdf}/sriov_numvfs`,
+        `  echo ${vfs} > /sys/bus/pci/devices/${d.bdf}/sriov_numvfs`,
         `fi`
       );
     }
@@ -848,14 +957,25 @@ export function compileVfio(devices: PciPassthroughDevice[]): CompiledVfio {
   };
 }
 
-export function compileVxlan(zones: VxlanZone[]): CompiledVxlan {
+export function compileVxlan(zones: VxlanZone[], interfaces: Interface[] = []): CompiledVxlan {
   const ipCommands: string[] = [];
+  const ifDeviceMap = new Map<string, string>();
+  for (const iface of interfaces) {
+    if (iface.name && iface.device) {
+      ifDeviceMap.set(iface.name, iface.device);
+    }
+  }
 
   for (const zone of zones) {
     if (!zone.enabled) continue;
-    const name = sanitizeIdentifier(zone.name);
+    const rawName = String(zone.name || '').trim();
+    const name = sanitizeIdentifier(rawName);
+    if (!name || rawName.startsWith('-') || name.startsWith('-')) {
+      throw new Error(`Invalid VXLAN zone name: ${zone.name}`);
+    }
     const port = zone.port || 4789;
-    const dev = zone.underlayInterface || 'lan';
+    const rawDev = zone.underlayInterface || 'lan';
+    const dev = ifDeviceMap.get(rawDev) || rawDev;
     if (!SAFE_IFACE_REGEX.test(dev)) {
       throw new Error(`Invalid VXLAN underlay interface: ${dev}`);
     }
@@ -887,10 +1007,15 @@ export function compileHostedEdge(
   const sku = edgeCfg.skuProfile || 'sku-vm-virtio';
   const hostHostname = sanitizeIdentifier(opts?.hostname || state.system?.hostname || 'axonwall');
   const edgeId = `edge-${hostHostname}`;
-  const ztpToken = opts?.ztpToken || 'ztp_hosted_edge_bootstrap';
+  const ztpToken = opts?.ztpToken?.trim();
+  if (!ztpToken) {
+    throw new Error('compileHostedEdge requires an explicit non-empty ztpToken');
+  }
   const hubIpOnly = (edgeCfg.lan.hostAddress || '10.0.0.2/24').split('/')[0] || '10.0.0.2';
+  const safeHubHost = hubIpOnly.replace(/[^a-zA-Z0-9.:_-]/g, '') || '10.0.0.2';
   const hubPort = state.fleet?.listenPort || 2966;
-  const hubUrl = `wss://${hubIpOnly}:${hubPort}/ws/satellite`;
+  const safeHubPort = Number.isInteger(hubPort) && hubPort >= 1 && hubPort <= 65535 ? hubPort : 2966;
+  const hubUrl = `wss://${safeHubHost}:${safeHubPort}/ws/satellite`;
 
   const wanBridgeName = edgeCfg.wan.bridgeName || 'br-wan';
   const lanBridgeName = edgeCfg.lan.bridgeName || 'br-lan';
@@ -922,9 +1047,9 @@ export function compileHostedEdge(
   });
 
   const edgeVm: VirtualMachine = {
-    id: 'edge',
-    vmid: 100,
-    name: 'axonwall-edge-ngfw',
+    id: HOSTED_EDGE_VM_ID,
+    vmid: HOSTED_EDGE_VMID,
+    name: HOSTED_EDGE_VM_NAME,
     description: 'Hosted Super-Slim Edge NGFW (UKI PID 1)',
     osType: 'linux',
     bios: 'ovmf',
@@ -977,7 +1102,7 @@ export function compileHostedEdge(
     enabled: true,
   };
 
-  const vmSpec = compileVmProcess(edgeVm);
+  const vmSpec = compileVmProcess(edgeVm, { allowHostedEdgePaths: true });
 
   const wanAddrSpec =
     edgeCfg.wan.ipv4Mode === 'static' && edgeCfg.wan.ipv4Address
@@ -988,18 +1113,18 @@ export function compileHostedEdge(
 
   const userDataLines: string[] = [
     '#cloud-config',
-    `hostname: ${edgeId}`,
+    `hostname: ${sanitizeCloudInitScalar(edgeId)}`,
     'axonwall:',
     `  hub: ${hubUrl}`,
-    `  id: ${edgeId}`,
+    `  id: ${sanitizeCloudInitScalar(edgeId)}`,
     `  token: ${sanitizeCloudInitScalar(ztpToken)}`,
-    `  sku: ${sku}`,
-    `  slot: ${slot}`,
+    `  sku: ${sanitizeCloudInitScalar(sku)}`,
+    `  slot: ${sanitizeCloudInitScalar(slot)}`,
   ];
 
   if (opts?.caCertPem && opts.caCertPem.trim()) {
     userDataLines.push('  ca_cert: |');
-    for (const line of opts.caCertPem.trim().split(/\r?\n/)) {
+    for (const line of opts.caCertPem.replace(/\0/g, '').trim().split(/\r?\n/)) {
       userDataLines.push(`    ${line}`);
     }
   }
@@ -1008,17 +1133,17 @@ export function compileHostedEdge(
     '  interfaces:',
     '    - name: wan',
     '      device: eth0',
-    `      address: ${wanAddrSpec}`,
+    `      address: ${sanitizeCloudInitScalar(wanAddrSpec)}`,
   );
   if (edgeCfg.wan.ipv4Mode === 'static' && edgeCfg.wan.ipv4Gateway) {
-    userDataLines.push(`      gateway: ${edgeCfg.wan.ipv4Gateway}`);
+    userDataLines.push(`      gateway: ${sanitizeCloudInitScalar(edgeCfg.wan.ipv4Gateway)}`);
   }
   userDataLines.push(
-    `      ipv6_mode: ${edgeCfg.wan.ipv6Mode}`,
+    `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.wan.ipv6Mode)}`,
     '    - name: lan',
     '      device: eth1',
-    `      address: ${edgeCfg.lan.edgeAddress}`,
-    `      ipv6_mode: ${edgeCfg.lan.ipv6Mode}`,
+    `      address: ${sanitizeCloudInitScalar(edgeCfg.lan.edgeAddress)}`,
+    `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.lan.ipv6Mode)}`,
     'write_files:',
     '  - path: /etc/nftables.conf',
     '    permissions: "0600"',
@@ -1029,8 +1154,8 @@ export function compileHostedEdge(
 
   const metaData = [
     '# Axonwall Hosted Edge NGFW Cloud-Init Meta-Data',
-    `instance-id: ${edgeId}`,
-    `local-hostname: ${edgeId}`,
+    `instance-id: ${sanitizeCloudInitScalar(edgeId)}`,
+    `local-hostname: ${sanitizeCloudInitScalar(edgeId)}`,
     '',
   ].join('\n');
 
@@ -1083,7 +1208,7 @@ export function compileHostedEdge(
   };
 }
 
-export function compileVirtBundle(state: DesiredState): CompiledVirtBundle {
+export function compileVirtBundle(state: DesiredState, opts?: VirtCompileOptions): CompiledVirtBundle {
   const virt: VirtConfig = state.virt ?? {
     enabled: false,
     defaultPool: 'tank',
@@ -1103,7 +1228,7 @@ export function compileVirtBundle(state: DesiredState): CompiledVirtBundle {
 
   for (const vm of virt.vms) {
     if (!vm.enabled) continue;
-    const compiledVm = compileVmProcess(vm);
+    const compiledVm = compileVmProcess(vm, opts);
     vms.push(compiledVm);
     if (virt.exportLibvirtXml !== false && compiledVm.libvirtXml) {
       libvirtDomainsXml[vm.vmid] = compiledVm.libvirtXml;
@@ -1116,7 +1241,7 @@ export function compileVirtBundle(state: DesiredState): CompiledVirtBundle {
 
   for (const ct of virt.containers) {
     if (!ct.enabled) continue;
-    const compiledCt = compileLxcContainer(ct);
+    const compiledCt = compileLxcContainer(ct, opts);
     containers.push({
       ...compiledCt,
       hostname: ct.hostname,
@@ -1133,7 +1258,7 @@ export function compileVirtBundle(state: DesiredState): CompiledVirtBundle {
   }
 
   const vfio = compileVfio(virt.pciDevices);
-  const vxlan = compileVxlan(virt.vxlanZones);
+  const vxlan = compileVxlan(virt.vxlanZones, state.interfaces ?? []);
 
   return {
     vms,

@@ -25,6 +25,51 @@ die() { echo "[axonwall-k3s-firstboot] ERROR: $*" >&2; exit 1; }
 
 mkdir -p "$CONF_DIR" /var/lib/axonwall/etc-axonwall
 
+# D-M9 (marker): this IS the k3s-storage firstboot, so its edition is
+# known by construction. Stamp the canonical edition file (creating it
+# if the installer/builder didn't, correcting it if it disagrees) and
+# log it.
+_edition_now="$(tr -d ' \t\r\n' < "$CONF_DIR/edition" 2>/dev/null || true)"
+if [ "$_edition_now" != "k3s-storage" ]; then
+  printf '%s\n' "k3s-storage" > "$CONF_DIR/edition"
+  log "edition file set to 'k3s-storage' (was '${_edition_now:-<missing>}')"
+fi
+
+if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+    plymouth display-message --text="Provisioning Axonwall K3s Storage Host..." 2>/dev/null || true
+fi
+
+# --- 0. Appliance credentials verification ---
+if [ ! -s "${CONF_DIR}/admin.env" ] && [ ! -s "${CONF_DIR}/initial-admin-password" ]; then
+    if [ -s "/var/lib/axonwall/etc-axonwall/initial-admin-password" ]; then
+        cp -f /var/lib/axonwall/etc-axonwall/initial-admin-password "${CONF_DIR}/initial-admin-password"
+        chmod 0600 "${CONF_DIR}/initial-admin-password"
+    elif [ -s "/var/lib/axonwall/etc-axonwall/admin.env" ]; then
+        cp -f /var/lib/axonwall/etc-axonwall/admin.env "${CONF_DIR}/admin.env"
+        chmod 0600 "${CONF_DIR}/admin.env"
+    else
+        _init_pw="$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+        [ "${#_init_pw}" -ge 32 ] || die "CSPRNG failed to generate initial administrator password"
+        log "no administrator credentials found; generated random initial credentials (see ${CONF_DIR}/initial-admin-password)"
+        (
+            umask 077
+            printf '%s\n' "$_init_pw" > "${CONF_DIR}/initial-admin-password"
+            chown root:root "${CONF_DIR}/initial-admin-password" 2>/dev/null || true
+            chmod 0600 "${CONF_DIR}/initial-admin-password"
+            printf '%s\n' "$_init_pw" > /var/lib/axonwall/etc-axonwall/initial-admin-password 2>/dev/null || true
+            chown root:root /var/lib/axonwall/etc-axonwall/initial-admin-password 2>/dev/null || true
+            chmod 0600 /var/lib/axonwall/etc-axonwall/initial-admin-password 2>/dev/null || true
+        )
+        if command -v chpasswd >/dev/null 2>&1; then
+            printf 'root:%s\n' "$_init_pw" | chpasswd 2>/dev/null || true
+            if grep -q '^admin:' /etc/passwd 2>/dev/null; then
+                printf 'admin:%s\n' "$_init_pw" | chpasswd 2>/dev/null || true
+            fi
+        fi
+        unset _init_pw
+    fi
+fi
+
 # Restore persistent k3s-storage.env across A/B root slot switches if needed
 if [ ! -s "$ENV_FILE" ] && [ -s "$PERSIST_ENV" ]; then
     cp -f "$PERSIST_ENV" "$ENV_FILE"
@@ -35,6 +80,8 @@ K3S_ROLE="server"
 K3S_SERVER_URL=""
 K3S_JOIN_TOKEN=""
 ZFS_ARC_MAX_MB="0"
+ANALYTICS_INGEST_ENABLED="${ANALYTICS_INGEST_ENABLED:-0}"
+ANALYTICS_ALLOWED_CIDRS="${ANALYTICS_ALLOWED_CIDRS:-10.8.0.0/24, 10.99.0.0/24}"
 
 if [ -f "$ENV_FILE" ]; then
     # shellcheck disable=SC1090
@@ -90,6 +137,24 @@ fi
 sysctl --system >/dev/null 2>&1 || true
 
 if command -v nft >/dev/null 2>&1 && [ -f /etc/nftables.conf ]; then
+    if [ "$ANALYTICS_INGEST_ENABLED" = "1" ] || [ "$ANALYTICS_INGEST_ENABLED" = "true" ]; then
+        log "analytics ingest enabled (allowed CIDRs: ${ANALYTICS_ALLOWED_CIDRS}); persisting rules into /etc/nftables.conf"
+        if ! grep -q "Axonwall Analytics ingest" /etc/nftables.conf 2>/dev/null; then
+            _nft_tmp="$(mktemp /etc/nftables.conf.XXXXXX)"
+            awk -v cidrs="${ANALYTICS_ALLOWED_CIDRS}" '
+                /udp dport \{ 8472, 51820, 51821 \} accept/ && !done {
+                    print $0
+                    print ""
+                    print "        # Axonwall Analytics ingest (HTTPS UI/Ingress, NodePort, IPFIX TCP/UDP, NetFlow/sFlow)"
+                    print "        ip saddr { " cidrs " } tcp dport { 80, 443, 2966, 3000, 4739, 8123, 8428, 9428, 30000-32767 } accept"
+                    print "        ip saddr { " cidrs " } udp dport { 2055, 4739, 6343 } accept"
+                    done=1
+                    next
+                }
+                { print }
+            ' /etc/nftables.conf > "$_nft_tmp" && chmod 0644 "$_nft_tmp" && mv -f "$_nft_tmp" /etc/nftables.conf || rm -f "$_nft_tmp"
+        fi
+    fi
     log "applying isolated k3s_host_filter nftables ruleset"
     nft -f /etc/nftables.conf || log "WARNING: nft -f /etc/nftables.conf returned non-zero"
 fi
@@ -102,6 +167,17 @@ has_ifupdown_dropins() {
     return 1
 }
 
+# D-L5: the main interfaces file counts as "configured" only when it has
+# a non-loopback iface stanza. Shipped d-i installs leave it loopback-only
+# (preseed disables netcfg), and that must NOT count as managed, or the
+# box would lose DHCP. A hand-populated main file, however, means ifupdown
+# already owns an interface — writing a networkd unit on top would
+# double-manage the same NIC.
+has_main_interfaces_config() {
+    [ -f /etc/network/interfaces ] || return 1
+    awk '$1 == "iface" && $2 != "lo" {found=1; exit} END {exit !found}' /etc/network/interfaces
+}
+
 has_networkd_units() {
     for _f in /etc/systemd/network/*.network; do
         [ -s "$_f" ] && return 0
@@ -111,11 +187,74 @@ has_networkd_units() {
 
 PHYS_NICS="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -vE '^(lo|wg.*|tailscale.*|tun.*|tap.*|sit.*|ip6tnl.*|gre.*|gretap.*|erspan.*|ip_vti.*|ip6_vti.*|ip6gre.*|docker.*|veth.*|br-.*|cni.*|flannel.*|virbr.*|dummy.*|bond.*|pimreg)$' || true)"
 
-if ! has_ifupdown_dropins && ! has_networkd_units && [ ! -f "${CONF_DIR}/.interfaces_configured" ]; then
+# D-M6: exclude interfaces enslaved to a master (bond slaves, bridge
+# ports). The name filter above drops the bond master itself, but a bond
+# slave (eth0 enslaved to bond0) still passed and was DHCP'd while the
+# master got no address. Only the master carries an address.
+# NOTE: keep the list newline-separated — the role picks below consume it
+# with `sed -n 'Np'`, which would take a space-joined list as one NIC.
+_k3s_nics_filtered=""
+for _nic in $PHYS_NICS; do
+    [ -e "/sys/class/net/${_nic}/master" ] && continue
+    _k3s_nics_filtered="${_k3s_nics_filtered:+$_k3s_nics_filtered
+}$_nic"
+done
+PHYS_NICS="$_k3s_nics_filtered"
+
+# D-M5: exactly one NIC carries the default route. The first detected NIC
+# is the gateway-bearing ("primary") NIC; every other NIC is DHCP'd
+# without a gateway, mirroring the NGFW firstboot's non-WAN handling
+# (dhcpcd -G / dhcpcd.conf nogateway). Without this, multi-NIC hosts get
+# one default route per NIC and the winner is nondeterministic.
+# (PHYS_NICS is newline-separated, so take the first word with a loop.)
+_PRIMARY_NIC=""
+for _nic in $PHYS_NICS; do _PRIMARY_NIC="$_nic"; break; done
+
+if ! has_ifupdown_dropins && ! has_main_interfaces_config && ! has_networkd_units && [ ! -f "${CONF_DIR}/.interfaces_configured" ]; then
     log "configuring Host Mode DHCP client networking on physical NICs"
     if [ -d /run/systemd/system ] && [ -d /lib/systemd ] && command -v networkctl >/dev/null 2>&1; then
         mkdir -p /etc/systemd/network
-        cat << 'NET_EOF' > /etc/systemd/network/20-axonwall-k3s-dhcp.network
+        if [ -n "$_PRIMARY_NIC" ] && [ "$PHYS_NICS" != "$_PRIMARY_NIC" ]; then
+            # Primary NIC: DHCP with gateway. All other NICs: DHCP with
+            # UseGateway=no, so no second default route is ever installed.
+            _secondary_nics=""
+            for _nic in $PHYS_NICS; do
+                [ "$_nic" = "$_PRIMARY_NIC" ] && continue
+                _secondary_nics="${_secondary_nics:+$_secondary_nics }${_nic}"
+            done
+            cat << NET_EOF > /etc/systemd/network/20-axonwall-k3s-dhcp.network
+# Generated by axonwall-k3s-firstboot (Host Mode DHCP client)
+[Match]
+Name=${_PRIMARY_NIC}
+
+[Network]
+DHCP=yes
+IPv6AcceptRA=yes
+
+[DHCPv4]
+UseDNS=yes
+UseMTU=yes
+NET_EOF
+            chmod 0644 /etc/systemd/network/20-axonwall-k3s-dhcp.network
+            cat << NET_EOF > /etc/systemd/network/21-axonwall-k3s-dhcp-nogw.network
+# Generated by axonwall-k3s-firstboot (Host Mode DHCP client, no gateway)
+[Match]
+Name=${_secondary_nics}
+
+[Network]
+DHCP=yes
+IPv6AcceptRA=yes
+
+[DHCPv4]
+UseDNS=yes
+UseMTU=yes
+UseGateway=no
+NET_EOF
+            chmod 0644 /etc/systemd/network/21-axonwall-k3s-dhcp-nogw.network
+        else
+            # Zero or one NIC: the generic unit is unambiguous.
+            rm -f /etc/systemd/network/21-axonwall-k3s-dhcp-nogw.network
+            cat << 'NET_EOF' > /etc/systemd/network/20-axonwall-k3s-dhcp.network
 # Generated by axonwall-k3s-firstboot (Host Mode DHCP client)
 [Match]
 Name=en* eth*
@@ -128,7 +267,8 @@ IPv6AcceptRA=yes
 UseDNS=yes
 UseMTU=yes
 NET_EOF
-        chmod 0644 /etc/systemd/network/20-axonwall-k3s-dhcp.network
+            chmod 0644 /etc/systemd/network/20-axonwall-k3s-dhcp.network
+        fi
         networkctl reload 2>/dev/null || true
     else
         mkdir -p /etc/network /etc/network/interfaces.d
@@ -140,6 +280,11 @@ NET_EOF
             for _nic in $PHYS_NICS; do
                 echo "auto ${_nic}"
                 echo "iface ${_nic} inet dhcp"
+                # D-M5: dhclient/udhcpc have no nogateway flag — delete any
+                # default route the lease installs via a non-primary NIC.
+                if [ -n "$_PRIMARY_NIC" ] && [ "$_nic" != "$_PRIMARY_NIC" ]; then
+                    echo "    post-up ip route del default dev ${_nic} || true"
+                fi
                 echo ""
             done
         } > /etc/network/interfaces
@@ -151,11 +296,30 @@ for _nic in $PHYS_NICS; do
     ip link set up dev "$_nic" 2>/dev/null || true
     if ! ip -4 addr show dev "$_nic" 2>/dev/null | grep -q 'inet '; then
         if command -v dhcpcd >/dev/null 2>&1; then
-            dhcpcd -4 -t 10 "$_nic" >/dev/null 2>&1 || true
+            if [ -n "$_PRIMARY_NIC" ] && [ "$_nic" != "$_PRIMARY_NIC" ]; then
+                # D-M5: -G installs no default route (and -C keeps this
+                # lease from clobbering resolv.conf), as in the NGFW
+                # firstboot's non-WAN handling.
+                dhcpcd -4 -G -C resolv.conf -t 10 "$_nic" >/dev/null 2>&1 || true
+            else
+                dhcpcd -4 -t 10 "$_nic" >/dev/null 2>&1 || true
+            fi
         elif command -v dhclient >/dev/null 2>&1; then
             dhclient -1 -q "$_nic" >/dev/null 2>&1 || true
+            # D-M5: dhclient has no nogateway flag — remove any default
+            # route it just installed via this non-primary NIC.
+            if [ -n "$_PRIMARY_NIC" ] && [ "$_nic" != "$_PRIMARY_NIC" ]; then
+                ip route del default dev "$_nic" 2>/dev/null || true
+            fi
         elif command -v udhcpc >/dev/null 2>&1; then
             udhcpc -i "$_nic" -n -q -t 5 -T 2 >/dev/null 2>&1 || true
+            # D-M5: same post-hoc guard as dhclient (udhcpc has no
+            # nogateway flag either). A daemonised udhcpc can reinstall
+            # the route on a later renewal; the persistent config above
+            # is the durable guard.
+            if [ -n "$_PRIMARY_NIC" ] && [ "$_nic" != "$_PRIMARY_NIC" ]; then
+                ip route del default dev "$_nic" 2>/dev/null || true
+            fi
         fi
     fi
 done
@@ -267,8 +431,23 @@ if command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1; then
     _k3s_stash=""
     if [ -d "$K3S_DATA_DIR" ] && [ -n "$(ls -A "$K3S_DATA_DIR" 2>/dev/null || true)" ]; then
         if ! awk -v mp="$K3S_DATA_DIR" '$2 == mp {found=1} END {exit !found}' /proc/mounts 2>/dev/null; then
+            # D-M11: the stash lives on tmpfs (/run). A runtime dir larger
+            # than the free tmpfs space used to be truncated mid-copy, the
+            # failure swallowed, and the partial stash restored over the
+            # fresh dataset. Measure first and fail closed (the marker
+            # stays, so the next boot retries) instead of corrupting state.
+            _stash_kb="$(du -sk "$K3S_DATA_DIR" 2>/dev/null | awk '{print $1}' || echo "")"
+            _run_avail_kb="$(df -k /run 2>/dev/null | awk 'NR==2 {print $4}' || echo "")"
+            case "$_stash_kb" in ''|*[!0-9]*) die "cannot measure size of ${K3S_DATA_DIR} for the runtime stash; refusing to proceed" ;; esac
+            case "$_run_avail_kb" in ''|*[!0-9]*) die "cannot measure free space on /run for the runtime stash; refusing to proceed" ;; esac
+            if [ "$_stash_kb" -gt "$_run_avail_kb" ]; then
+                die "K3s runtime dir (${_stash_kb} KiB) exceeds free tmpfs space on /run (${_run_avail_kb} KiB); refusing to stash (free space on /run or move the runtime data first)"
+            fi
             _k3s_stash="$(mktemp -d /run/k3s-runtime-stash.XXXXXX)"
-            cp -a "${K3S_DATA_DIR}/." "${_k3s_stash}/" 2>/dev/null || true
+            if ! cp -a "${K3S_DATA_DIR}/." "${_k3s_stash}/" 2>/dev/null; then
+                rm -rf "$_k3s_stash"
+                die "failed to stash ${K3S_DATA_DIR}; refusing to mount over unstashed runtime data"
+            fi
         fi
     fi
 
@@ -339,7 +518,12 @@ if command -v zpool >/dev/null 2>&1 && command -v zfs >/dev/null 2>&1; then
     fi
 
     if [ -n "$_k3s_stash" ] && [ -d "$_k3s_stash" ]; then
-        cp -a "${_k3s_stash}/." "${K3S_DATA_DIR}/" 2>/dev/null || true
+        # D-M11: a failed restore used to be swallowed, leaving a partial
+        # runtime on the fresh dataset with no error. Fail closed; the
+        # stash is left under /run for inspection until reboot.
+        if ! cp -a "${_k3s_stash}/." "${K3S_DATA_DIR}/" 2>/dev/null; then
+            die "failed to restore the stashed K3s runtime from ${_k3s_stash} to ${K3S_DATA_DIR}"
+        fi
         rm -rf "$_k3s_stash"
     fi
 else
@@ -351,8 +535,16 @@ if [ -d /usr/share/axonwall/k3s/images ]; then
     for _img in /usr/share/axonwall/k3s/images/*.tar*; do
         [ -f "$_img" ] || continue
         mkdir -p "${K3S_DATA_DIR}/agent/images"
-        cp -f "$_img" "${K3S_DATA_DIR}/agent/images/"
-        log "staged airgap image bundle: $(basename "$_img")"
+        # D-L8: a failed copy used to be followed by an unconditional
+        # "staged" log line (this script is set -u only, so the failure
+        # did not abort). Log success only on success; warn and continue
+        # on failure — a missing bundle must not block firstboot (k3s can
+        # still pull images), but the log must not claim it staged.
+        if cp -f "$_img" "${K3S_DATA_DIR}/agent/images/"; then
+            log "staged airgap image bundle: $(basename "$_img")"
+        else
+            log "WARNING: failed to stage airgap image bundle: $(basename "$_img")"
+        fi
     done
 fi
 
@@ -362,37 +554,54 @@ chmod 0700 "$K3S_CONF_DIR"
 
 if [ "$K3S_ROLE" = "agent" ]; then
     log "configuring node in K3s AGENT (worker + ZFS storage) mode"
-    touch "${K3S_CONF_DIR}/agent-mode"
-    chmod 0600 "${K3S_CONF_DIR}/agent-mode"
-    printf '%s\n' "${K3S_JOIN_TOKEN:-}" > "${K3S_CONF_DIR}/agent-token"
-    chmod 0600 "${K3S_CONF_DIR}/agent-token"
+    # D-M7: an agent with an empty server URL or join token can never join
+    # the cluster. Fail closed (the marker stays, so the next boot retries)
+    # instead of writing `server: ""` into config.yaml.
+    # (Subsumes main's URL-only guard for the same finding; the token check is branch-only.)
+    if [ -z "${K3S_SERVER_URL:-}" ] || [ -z "${K3S_JOIN_TOKEN:-}" ]; then
+        die "K3s agent role requires K3S_SERVER_URL and K3S_JOIN_TOKEN in ${ENV_FILE}; refusing to write an unjoinable agent config"
+    fi
+    (
+        umask 077
+        touch "${K3S_CONF_DIR}/agent-mode"
+        chmod 0600 "${K3S_CONF_DIR}/agent-mode"
+        printf '%s\n' "${K3S_JOIN_TOKEN:-}" > "${K3S_CONF_DIR}/agent-token"
+        chmod 0600 "${K3S_CONF_DIR}/agent-token"
 
-    cat << EOF > "${K3S_CONF_DIR}/config.yaml"
+        cat << EOF > "${K3S_CONF_DIR}/config.yaml"
 # Generated by axonwall-k3s-firstboot (role: agent)
-server: "${K3S_SERVER_URL:-}"
+server: "${K3S_SERVER_URL}"
 token-file: "${K3S_CONF_DIR}/agent-token"
+node-label:
+  - "axonwall.io/role=k3s-storage"
+  - "node.longhorn.io/create-default-disk=true"
 kubelet-arg:
   - "eviction-hard=memory.available<200Mi,nodefs.available<5%"
 EOF
-    chmod 0600 "${K3S_CONF_DIR}/config.yaml"
+        chmod 0600 "${K3S_CONF_DIR}/config.yaml"
+    )
 else
     log "configuring node in K3s SERVER (control-plane + ZFS storage) mode"
     rm -f "${K3S_CONF_DIR}/agent-mode"
     _hn="$(hostname 2>/dev/null || echo axonwall-storage)"
 
-    {
-        echo "# Generated by axonwall-k3s-firstboot (role: server)"
-        if [ -n "${K3S_SERVER_URL:-}" ]; then
-            printf 'server: "%s"\n' "$K3S_SERVER_URL"
-        fi
-        if [ -n "${K3S_JOIN_TOKEN:-}" ]; then
-            printf '%s\n' "$K3S_JOIN_TOKEN" > "${K3S_CONF_DIR}/agent-token"
-            chmod 0600 "${K3S_CONF_DIR}/agent-token"
-            echo "token-file: \"${K3S_CONF_DIR}/agent-token\""
-        fi
-        cat << 'CFG_STATIC'
+    (
+        umask 077
+        {
+            echo "# Generated by axonwall-k3s-firstboot (role: server)"
+            if [ -n "${K3S_SERVER_URL:-}" ]; then
+                printf 'server: "%s"\n' "$K3S_SERVER_URL"
+            fi
+            if [ -n "${K3S_JOIN_TOKEN:-}" ]; then
+                printf '%s\n' "$K3S_JOIN_TOKEN" > "${K3S_CONF_DIR}/agent-token"
+                chmod 0600 "${K3S_CONF_DIR}/agent-token"
+                echo "token-file: \"${K3S_CONF_DIR}/agent-token\""
+            fi
+            cat << 'CFG_STATIC'
 write-kubeconfig-mode: "0600"
 flannel-backend: "wireguard-native"
+node-label:
+  - "axonwall.io/role=k3s-storage"
 disable:
   - local-storage
   - traefik
@@ -402,16 +611,17 @@ kubelet-arg:
   - "eviction-hard=memory.available<200Mi,nodefs.available<5%"
 tls-san:
 CFG_STATIC
-        printf '  - "%s"\n' "$_hn"
-        echo '  - "axonwall-storage.local"'
-        echo '  - "localhost"'
-        echo '  - "127.0.0.1"'
-        for _ip in $(hostname -I 2>/dev/null || ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true); do
-            [ "$_ip" = "127.0.0.1" ] && continue
-            printf '  - "%s"\n' "$_ip"
-        done
-    } > "${K3S_CONF_DIR}/config.yaml"
-    chmod 0600 "${K3S_CONF_DIR}/config.yaml"
+            printf '  - "%s"\n' "$_hn"
+            echo '  - "axonwall-storage.local"'
+            echo '  - "localhost"'
+            echo '  - "127.0.0.1"'
+            for _ip in $(hostname -I 2>/dev/null || ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true); do
+                [ "$_ip" = "127.0.0.1" ] && continue
+                printf '  - "%s"\n' "$_ip"
+            done
+        } > "${K3S_CONF_DIR}/config.yaml"
+        chmod 0600 "${K3S_CONF_DIR}/config.yaml"
+    )
 
     # Stage OpenEBS ZFS-LocalPV operator & default axonwall-zfs-local StorageClass
     MANIFEST_DIR="${K3S_DATA_DIR}/server/manifests"
@@ -443,6 +653,32 @@ parameters:
   recordsize: "128k"
 EOF
     chmod 0644 "${MANIFEST_DIR}/01-axonwall-openebs.yaml"
+
+    if { [ "$ANALYTICS_INGEST_ENABLED" = "1" ] || [ "$ANALYTICS_INGEST_ENABLED" = "true" ]; } && [ -s /etc/axonwall/analytics-values.yaml ]; then
+        log "staging K3s HelmChart manifest 02-axonwall-analytics.yaml from /etc/axonwall/analytics-values.yaml"
+        (
+            umask 077
+            {
+                cat << 'ANALYTICS_HDR'
+# Generated by axonwall-k3s-firstboot
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: axonwall-analytics
+  namespace: kube-system
+spec:
+  chart: oci://ghcr.io/axonwall/charts/axonwall-analytics
+  version: "0.16.4"
+  targetNamespace: axonwall-analytics
+  createNamespace: true
+  valuesContent: |-
+ANALYTICS_HDR
+                sed 's/^/    /' /etc/axonwall/analytics-values.yaml
+            } > "${MANIFEST_DIR}/02-axonwall-analytics.yaml"
+            chown root:root "${MANIFEST_DIR}/02-axonwall-analytics.yaml" 2>/dev/null || true
+            chmod 0600 "${MANIFEST_DIR}/02-axonwall-analytics.yaml"
+        )
+    fi
 fi
 
 # Update /etc/issue login banner with K3s Storage Host quick hint

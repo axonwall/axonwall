@@ -4,6 +4,11 @@ Documentation=https://k3s.io
 Wants=network-online.target
 After=network-online.target
 ConditionPathExists=/etc/rancher/k3s/config.yaml
+ConditionPathExists=!/etc/rancher/k3s/agent-mode
+ConditionPathExists=!/etc/axonwall/.vault-edition
+ConditionKernelCommandLine=!axonwall_install=1
+ConditionKernelCommandLine=!axonwall.install=1
+ConditionKernelCommandLine=!axonwall.unattended=1
 
 [Install]
 WantedBy=multi-user.target
@@ -18,11 +23,11 @@ Delegate=yes
 User=root
 LimitNOFILE=1048576
 LimitNPROC=infinity
-LimitCORE=infinity
+LimitCORE=0
 TasksMax=infinity
 TimeoutStartSec=0
 Restart=always
 RestartSec=5s
 ExecStartPre=-/usr/sbin/modprobe br_netfilter
 ExecStartPre=-/usr/sbin/modprobe overlay
-ExecStart=/usr/local/bin/k3s server --prefer-bundled-bin
+ExecStart=/var/lib/axonwall/core-k3s/bin/k3s server --prefer-bundled-bin

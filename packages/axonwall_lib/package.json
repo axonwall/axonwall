@@ -1,6 +1,6 @@
 {
   "name": "@axonwall/lib",
-  "version": "0.11.67",
+  "version": "0.16.4",
   "private": true,
   "license": "GPL-2.0-or-later",
   "type": "module",
@@ -86,6 +86,18 @@
     "./compile/nut": {
       "types": "./dist/compile/nut/index.d.ts",
       "default": "./dist/compile/nut/index.js"
+    },
+    "./compile/netbox": {
+      "types": "./dist/compile/netbox/index.d.ts",
+      "default": "./dist/compile/netbox/index.js"
+    },
+    "./compile/librenms": {
+      "types": "./dist/compile/librenms/index.d.ts",
+      "default": "./dist/compile/librenms/index.js"
+    },
+    "./compile/topology": {
+      "types": "./dist/compile/topology/index.d.ts",
+      "default": "./dist/compile/topology/index.js"
     },
     "./plugins": {
       "types": "./dist/plugins/index.d.ts",
@@ -198,24 +210,53 @@
     "./mcp": {
       "types": "./dist/mcp/index.d.ts",
       "default": "./dist/mcp/index.js"
+    },
+    "./kernel": {
+      "types": "./dist/kernel/index.d.ts",
+      "default": "./dist/kernel/index.js"
+    },
+    "./os": {
+      "types": "./dist/os/index.d.ts",
+      "default": "./dist/os/index.js"
+    },
+    "./compile/sdwan": {
+      "types": "./dist/compile/sdwan/index.d.ts",
+      "default": "./dist/compile/sdwan/index.js"
+    },
+    "./compile/netflow": {
+      "types": "./dist/compile/netflow/index.d.ts",
+      "default": "./dist/compile/netflow/index.js"
+    },
+    "./compile/observability": {
+      "types": "./dist/compile/observability/index.d.ts",
+      "default": "./dist/compile/observability/index.js"
+    },
+    "./import/proxmox": {
+      "types": "./dist/import/proxmox/index.d.ts",
+      "default": "./dist/import/proxmox/index.js"
+    },
+    "./import/truenas": {
+      "types": "./dist/import/truenas/index.d.ts",
+      "default": "./dist/import/truenas/index.js"
     }
   },
   "scripts": {
     "build": "tsc --build",
+    "dev": "tsc --build --watch --preserveWatchOutput",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "clean": "rm -rf dist tsconfig.tsbuildinfo"
   },
   "dependencies": {
     "fast-xml-parser": "^5.4.1",
-    "jose": "^6.0.8",
+    "jose": "^6.2.18",
     "ldapts": "^9.2.0",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^26.6.5",
+    "@types/node": "^26.6.6",
     "typescript": "^7.0.2",
-    "vitest": "^5.0.4"
+    "vitest": "^5.1.1"
   }
 }

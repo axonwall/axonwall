@@ -147,13 +147,65 @@ func (d *DirectoryManager) savePersistedPolicy(p PasswordPolicyConfig) {
 func DefaultShellForRole(role string) string {
 	switch role {
 	case "admin":
-		return "/usr/bin/zsh"
+		return defaultInteractiveAdminShell()
 	case "operator":
 		return "/usr/local/bin/axonwall-opshell"
-	case "readonly":
+	case "readonly", "vpn_user":
 		return "/usr/sbin/nologin"
 	default:
-		return "/usr/bin/zsh"
+		return defaultInteractiveAdminShell()
+	}
+}
+
+func defaultInteractiveAdminShell() string {
+	return defaultInteractiveAdminShellWithStat(func(p string) bool {
+		info, err := os.Stat(p)
+		return err == nil && !info.IsDir()
+	})
+}
+
+func defaultInteractiveAdminShellWithStat(exists func(string) bool) string {
+	for _, cand := range []string{"/usr/bin/zsh", "/bin/zsh", "/bin/bash"} {
+		if exists(cand) {
+			return cand
+		}
+	}
+	return "/bin/sh"
+}
+
+func resolveLocalNSSShell(requestedShell, role string) string {
+	sh := cleanNSSField(requestedShell)
+	if sh == "" {
+		sh = DefaultShellForRole(role)
+	}
+	switch sh {
+	case "/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false", "/sbin/false":
+		for _, cand := range []string{sh, "/usr/sbin/nologin", "/sbin/nologin", "/bin/false"} {
+			if _, err := os.Stat(cand); err == nil {
+				return cand
+			}
+		}
+		return "/sbin/nologin"
+	case "/usr/local/bin/axonwall-opshell":
+		if _, err := os.Stat(sh); err == nil {
+			return sh
+		}
+		for _, cand := range []string{"/usr/sbin/nologin", "/sbin/nologin", "/bin/false"} {
+			if _, err := os.Stat(cand); err == nil {
+				return cand
+			}
+		}
+		return "/sbin/nologin"
+	default:
+		if _, err := os.Stat(sh); err == nil {
+			return sh
+		}
+		for _, fb := range []string{"/bin/bash", "/bin/ash", "/bin/sh"} {
+			if _, err := os.Stat(fb); err == nil {
+				return fb
+			}
+		}
+		return "/bin/sh"
 	}
 }
 
@@ -286,10 +338,10 @@ func (d *DirectoryManager) ensureBreakGlassAdmin() error {
 		if u.ApplianceRole == "admin" && !u.PasswordLocked {
 			hasAdmin = true
 		}
-		// Upgrade existing shell users (admin / os_only) from legacy /bin/bash to /usr/bin/zsh
-		if (u.ApplianceRole == "admin" || u.ApplianceRole == "os_only") && (u.Shell == "/bin/bash" || u.Shell == "") {
-			zshShell := "/usr/bin/zsh"
-			_ = d.UpdateUser(u.Username, UpdateUserRequest{Shell: &zshShell})
+		// Upgrade existing shell users (admin / os_only) from legacy /bin/bash to /usr/bin/zsh only when zsh is installed
+		adminShell := defaultInteractiveAdminShell()
+		if (u.ApplianceRole == "admin" || u.ApplianceRole == "os_only") && ((u.Shell == "/bin/bash" && adminShell == "/usr/bin/zsh") || u.Shell == "") {
+			_ = d.UpdateUser(u.Username, UpdateUserRequest{Shell: &adminShell})
 		}
 		if u.HomeDir != "" && u.UID >= 1000 {
 			seedUserZshrc(u.HomeDir, u.UID, u.GID)
@@ -311,13 +363,14 @@ func (d *DirectoryManager) ensureBreakGlassAdmin() error {
 			}
 		}
 	}
+	adminShell := defaultInteractiveAdminShell()
 	for attempt := 0; attempt < 3; attempt++ {
 		err = d.CreateUser(CreateUserRequest{
 			Username:      "admin",
 			Comment:       "Axonwall Break-Glass Administrator",
 			Password:      adminPass,
 			ApplianceRole: "admin",
-			Shell:         "/usr/bin/zsh",
+			Shell:         adminShell,
 		})
 		if err == nil {
 			break
@@ -701,7 +754,7 @@ func (d *DirectoryManager) listLDAPGroupsInternal() ([]LocalGroup, map[int]strin
 		for _, m := range members {
 			userGroups[m] = append(userGroups[m], name)
 		}
-		protected := name == "axonwall-admin" || name == "axonwall-operator" || name == "axonwall-readonly" || name == "sudo" || name == "adm"
+		protected := name == "axonwall-admin" || name == "axonwall-operator" || name == "axonwall-readonly" || name == "axonwall-vpn" || name == "sudo" || name == "adm" || name == "wheel"
 		groups = append(groups, LocalGroup{
 			Name:      name,
 			GID:       gid,
@@ -975,8 +1028,8 @@ func (d *DirectoryManager) CreateUser(req CreateUserRequest) error {
 	if shell == "" {
 		shell = DefaultShellForRole(role)
 	}
-	if strings.ContainsAny(shell, "\n\r\x00") || !allowedLoginShells[shell] {
-		return fmt.Errorf("invalid or disallowed login shell '%s'", shell)
+	if err := validateLoginShellExists(shell); err != nil {
+		return err
 	}
 
 	comment := strings.TrimSpace(req.Comment)
@@ -1065,10 +1118,18 @@ loginShell: %s
 			groupErrs = append(groupErrs, fmt.Sprintf("group %s: attach failed: %v", g, err))
 			continue
 		}
-		// Also mirror membership in /etc/group for local groups like sudo/adm so OS tools work even if nsswitch caches
-		if g == "sudo" || g == "adm" {
-			if err := exec.Command("usermod", "-a", "-G", g, username).Run(); err != nil {
-				groupErrs = append(groupErrs, fmt.Sprintf("group %s: local mirror failed: %v", g, err))
+		// Mirror membership in /etc/group for local admin groups (sudo/adm on Debian, wheel on Arch) on SSSD hosts.
+		// Non-SSSD/Alpine hosts mirror LDAP groups via syncLocalNSSMirrorIfNoSSSD below.
+		// Use gpasswd -a because shadow-utils usermod requires the user to already exist in /etc/passwd.
+		if hasSSSD() && (g == "sudo" || g == "adm" || g == "wheel") && localEtcGroupExists("/etc/group", g) {
+			var cmd *exec.Cmd
+			if gpasswdBin, gErr := exec.LookPath("gpasswd"); gErr == nil {
+				cmd = exec.Command(gpasswdBin, "-a", username, g)
+			} else {
+				cmd = exec.Command("usermod", "-a", "-G", g, username)
+			}
+			if err := cmd.Run(); err != nil {
+				log.Printf("[Directory] Warning: local group mirror (%s += %s) failed: %v", g, username, err)
 			}
 		}
 	}
@@ -1143,8 +1204,8 @@ func (d *DirectoryManager) UpdateUser(username string, req UpdateUserRequest) er
 
 	if req.Shell != nil && strings.TrimSpace(*req.Shell) != "" {
 		sh := strings.TrimSpace(*req.Shell)
-		if strings.ContainsAny(sh, "\n\r\x00") || !allowedLoginShells[sh] {
-			return fmt.Errorf("invalid or disallowed login shell '%s'", sh)
+		if err := validateLoginShellExists(sh); err != nil {
+			return err
 		}
 		mods = append(mods, fmt.Sprintf("replace: loginShell\nloginShell: %s", sh))
 	} else if req.ApplianceRole != nil && req.Shell == nil {
@@ -1200,7 +1261,7 @@ func (d *DirectoryManager) UpdateUser(username string, req UpdateUserRequest) er
 			}
 		} else {
 			for _, g := range target.Groups {
-				if g != "axonwall-admin" && g != "axonwall-operator" && g != "axonwall-readonly" && g != "sudo" {
+				if g != "axonwall-admin" && g != "axonwall-operator" && g != "axonwall-readonly" && g != "axonwall-vpn" && g != "sudo" && g != "wheel" {
 					desired[g] = true
 				}
 			}
@@ -1209,6 +1270,7 @@ func (d *DirectoryManager) UpdateUser(username string, req UpdateUserRequest) er
 			delete(desired, "axonwall-admin")
 			delete(desired, "axonwall-operator")
 			delete(desired, "axonwall-readonly")
+			delete(desired, "axonwall-vpn")
 			for _, g := range RoleToGroups(*req.ApplianceRole) {
 				desired[g] = true
 			}
@@ -1497,6 +1559,90 @@ func (d *DirectoryManager) Authenticate(req AuthUserRequest) AuthUserResponse {
 	}
 }
 
+// ChangeOwnPassword allows an authenticated non-root directory user to change
+// only their own password after verifying their current password.
+func (d *DirectoryManager) ChangeOwnPassword(username, currentPassword, newPassword string) error {
+	if err := d.checkWritePermitted(); err != nil {
+		return err
+	}
+
+	username = strings.TrimSpace(username)
+	if username == "root" {
+		return fmt.Errorf("root password cannot be changed via self-service")
+	}
+	if !validUsernameRegex.MatchString(username) {
+		return fmt.Errorf("invalid username '%s'", username)
+	}
+	if currentPassword == "" || newPassword == "" {
+		return fmt.Errorf("current and new passwords are required")
+	}
+	if strings.ContainsAny(currentPassword, "\n\r\x00") || strings.ContainsAny(newPassword, "\n\r\x00") {
+		return fmt.Errorf("invalid control character in password")
+	}
+	if newPassword == currentPassword {
+		return fmt.Errorf("new password must differ from current password")
+	}
+
+	d.mu.RLock()
+	minLen := d.policy.MinLength
+	baseDN := d.baseDN
+	d.mu.RUnlock()
+	if minLen < 8 {
+		minLen = 8
+	}
+	if len(newPassword) < minLen {
+		return fmt.Errorf("password must be at least %d characters long (per appliance password policy)", minLen)
+	}
+
+	authRes := d.Authenticate(AuthUserRequest{
+		Username: username,
+		Password: currentPassword,
+	})
+	if !authRes.Success {
+		msg := strings.TrimSpace(authRes.Message)
+		if msg == "" {
+			msg = "current password verification failed"
+		}
+		return fmt.Errorf("%s", msg)
+	}
+
+	inLDAP := false
+	if ldapUsers, err := d.listLDAPUsersInternal(); err == nil {
+		for _, u := range ldapUsers {
+			if u.Username == username {
+				inLDAP = true
+				break
+			}
+		}
+	}
+
+	if inLDAP {
+		hash, err := HashSSHA(newPassword)
+		if err != nil {
+			return err
+		}
+		mod := fmt.Sprintf("replace: userPassword\nuserPassword: %s", hash)
+		if err := d.runLDAPModify(username, baseDN, mod); err != nil {
+			return err
+		}
+	} else {
+		if d.localUsers == nil {
+			return fmt.Errorf("local user manager is unavailable")
+		}
+		if err := d.localUsers.SetPassword(username, newPassword); err != nil {
+			return err
+		}
+	}
+
+	if username == "admin" {
+		d.syncBreakGlassPasswordFile(newPassword)
+	}
+
+	d.syncLocalNSSMirrorIfNoSSSD("")
+	InvalidateSSSDCache(username)
+	return nil
+}
+
 // UpdatePasswordPolicy updates the OpenLDAP cn=default,ou=policies,<baseDN> entry and persists the policy.
 func (d *DirectoryManager) UpdatePasswordPolicy(policy PasswordPolicyConfig) error {
 	if err := d.checkWritePermitted(); err != nil {
@@ -1570,6 +1716,79 @@ func isValidNSSIdent(s string) bool {
 	return true
 }
 
+var (
+	mirroredNSSStatePath = "/var/lib/axonwall/ldap/mirrored-nss.json"
+	etcPasswdPath        = "/etc/passwd"
+	etcGroupPath         = "/etc/group"
+	etcShadowPath        = "/etc/shadow"
+)
+
+type mirroredNSSState struct {
+	Users  []string `json:"users"`
+	Groups []string `json:"groups"`
+}
+
+func loadMirroredNSSState(path string) (map[string]bool, map[string]bool) {
+	users := make(map[string]bool)
+	groups := make(map[string]bool)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return users, groups
+	}
+	var st mirroredNSSState
+	if json.Unmarshal(raw, &st) != nil {
+		return users, groups
+	}
+	for _, u := range st.Users {
+		if u != "" {
+			users[u] = true
+		}
+	}
+	for _, g := range st.Groups {
+		if g != "" {
+			groups[g] = true
+		}
+	}
+	return users, groups
+}
+
+func saveMirroredNSSState(path string, users, groups []string) {
+	if path == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0750)
+	b, err := json.MarshalIndent(mirroredNSSState{Users: users, Groups: groups}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = writeAtomicNSSFile(path, append(b, '\n'), 0640)
+}
+
+func localEtcGroupExists(groupFilePath, groupName string) bool {
+	b, err := os.ReadFile(groupFilePath)
+	if err != nil {
+		return false
+	}
+	prefix := groupName + ":"
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendAxonwallLDAPTag(gecos string) string {
+	gecos = strings.TrimSpace(gecos)
+	if strings.Contains(gecos, "[axonwall-ldap]") {
+		return gecos
+	}
+	if gecos == "" {
+		return "[axonwall-ldap]"
+	}
+	return gecos + " [axonwall-ldap]"
+}
+
 func writeAtomicNSSFile(targetPath string, data []byte, perm os.FileMode) error {
 	tmpPath := targetPath + ".axon_tmp"
 	if err := os.WriteFile(tmpPath, data, perm); err != nil {
@@ -1590,14 +1809,37 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 		return
 	}
 	ldapGroups, _, _, _ := d.listLDAPGroupsInternal()
+	d.applyLocalNSSMirror(deletedUser, ldapUsers, ldapGroups)
+}
+
+func isPrivilegedNSSGroup(name string, gid int) bool {
+	if gid < 1000 || gid == 65534 {
+		return true
+	}
+	return privilegedSystemGroups[name]
+}
+
+func isPrivilegedNSSUser(name string, uid, gid int) bool {
+	if name == "root" || name == "axonwall" || name == "axonwall-api" || name == "sshd" || name == "nobody" {
+		return true
+	}
+	return uid < 1000 || gid < 1000 || uid == 65534 || gid == 65534
+}
+
+func (d *DirectoryManager) applyLocalNSSMirror(deletedUser string, ldapUsers []LocalUser, ldapGroups []LocalGroup) {
+	mirroredUsers, mirroredGroups := loadMirroredNSSState(mirroredNSSStatePath)
 
 	ldapUserByName := make(map[string]LocalUser, len(ldapUsers))
+	var activeUsers []string
 	for _, u := range ldapUsers {
 		cleanU := cleanNSSField(u.Username)
-		if !isValidNSSIdent(cleanU) {
+		if !isValidNSSIdent(cleanU) || isPrivilegedNSSUser(cleanU, u.UID, u.GID) {
 			continue
 		}
 		ldapUserByName[cleanU] = u
+		if cleanU != deletedUser {
+			activeUsers = append(activeUsers, cleanU)
+		}
 		if u.HomeDir != "" && u.UID >= 1000 {
 			seedUserZshrc(u.HomeDir, u.UID, u.GID)
 		}
@@ -1605,13 +1847,18 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 
 	// 1. Synchronize /etc/group
 	ldapGroupByName := make(map[string]LocalGroup, len(ldapGroups))
+	var activeGroups []string
 	for _, g := range ldapGroups {
 		cleanG := cleanNSSField(g.Name)
-		if isValidNSSIdent(cleanG) {
-			ldapGroupByName[cleanG] = g
+		if !isValidNSSIdent(cleanG) || isPrivilegedNSSGroup(cleanG, g.GID) {
+			continue
+		}
+		ldapGroupByName[cleanG] = g
+		if cleanG != deletedUser {
+			activeGroups = append(activeGroups, cleanG)
 		}
 	}
-	if groupBytes, err := os.ReadFile("/etc/group"); err == nil {
+	if groupBytes, err := os.ReadFile(etcGroupPath); err == nil {
 		var newGroupLines []string
 		seenGroups := make(map[string]bool)
 		for _, line := range strings.Split(string(groupBytes), "\n") {
@@ -1628,12 +1875,17 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 				continue
 			}
 			gName := parts[0]
-			gGID, _ := strconv.Atoi(parts[2])
-			if deletedUser != "" && gName == deletedUser {
+			gGID, gErr := strconv.Atoi(parts[2])
+			if deletedUser != "" && gName == deletedUser && mirroredGroups[gName] {
 				continue
 			}
 			if lg, ok := ldapGroupByName[gName]; ok {
 				seenGroups[gName] = true
+				// Never merge LDAP members into low-GID (< 1000) or privileged local system groups.
+				if gErr != nil || isPrivilegedNSSGroup(gName, gGID) {
+					newGroupLines = append(newGroupLines, line)
+					continue
+				}
 				// Merge existing local system members with LDAP members
 				memberMap := make(map[string]bool)
 				var mergedMembers []string
@@ -1658,8 +1910,8 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 					}
 				}
 				newGroupLines = append(newGroupLines, fmt.Sprintf("%s:%s:%s:%s", cleanNSSField(gName), parts[1], parts[2], strings.Join(mergedMembers, ",")))
-			} else if gGID >= 10000 && gGID < 60000 {
-				// Stale LDAP group that was deleted from directory
+			} else if gGID >= 10000 && gGID < 60000 && mirroredGroups[gName] {
+				// Stale LDAP-mirrored group removed from directory (pre-existing local GIDs are preserved)
 				continue
 			} else {
 				newGroupLines = append(newGroupLines, line)
@@ -1667,7 +1919,7 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 		}
 		for _, lg := range ldapGroups {
 			cleanG := cleanNSSField(lg.Name)
-			if !isValidNSSIdent(cleanG) || seenGroups[cleanG] || (deletedUser != "" && cleanG == deletedUser) {
+			if !isValidNSSIdent(cleanG) || isPrivilegedNSSGroup(cleanG, lg.GID) || seenGroups[cleanG] || (deletedUser != "" && cleanG == deletedUser) {
 				continue
 			}
 			var cleanMembers []string
@@ -1681,13 +1933,13 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 		}
 		newGroupContent := strings.Join(newGroupLines, "\n") + "\n"
 		if newGroupContent != string(groupBytes) {
-			_ = writeAtomicNSSFile("/etc/group", []byte(newGroupContent), 0644)
+			_ = writeAtomicNSSFile(etcGroupPath, []byte(newGroupContent), 0644)
 		}
 	}
 
 	// 2. Synchronize /etc/passwd
 	validUsers := make(map[string]bool)
-	if passwdBytes, err := os.ReadFile("/etc/passwd"); err == nil {
+	if passwdBytes, err := os.ReadFile(etcPasswdPath); err == nil {
 		var newPasswdLines []string
 		seenUsers := make(map[string]bool)
 		for _, line := range strings.Split(string(passwdBytes), "\n") {
@@ -1705,24 +1957,22 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 			}
 			uName := parts[0]
 			uUID, _ := strconv.Atoi(parts[2])
-			if deletedUser != "" && uName == deletedUser {
+			isTrackedMirror := mirroredUsers[uName] || strings.Contains(parts[4], "[axonwall-ldap]")
+			if deletedUser != "" && uName == deletedUser && isTrackedMirror {
 				continue
 			}
-			if lu, ok := ldapUserByName[uName]; ok && uName != "root" {
+			if lu, ok := ldapUserByName[uName]; ok && !isPrivilegedNSSUser(uName, uUID, lu.GID) {
 				seenUsers[uName] = true
 				validUsers[uName] = true
-				gecos := cleanNSSField(strings.ReplaceAll(lu.Comment, ":", " "))
+				gecos := appendAxonwallLDAPTag(cleanNSSField(strings.ReplaceAll(lu.Comment, ":", " ")))
 				home := cleanNSSField(lu.HomeDir)
 				if home == "" {
 					home = "/home/" + cleanNSSField(lu.Username)
 				}
-				sh := cleanNSSField(lu.Shell)
-				if sh == "" {
-					sh = DefaultShellForRole(lu.ApplianceRole)
-				}
+				sh := resolveLocalNSSShell(lu.Shell, lu.ApplianceRole)
 				newPasswdLines = append(newPasswdLines, fmt.Sprintf("%s:x:%d:%d:%s:%s:%s", cleanNSSField(lu.Username), lu.UID, lu.GID, gecos, home, sh))
-			} else if uUID >= 10000 && uUID < 60000 {
-				// Stale LDAP user removed from directory
+			} else if uUID >= 10000 && uUID < 60000 && isTrackedMirror {
+				// Stale LDAP-mirrored user removed from directory (local UIDs in 10000-59999 are preserved)
 				continue
 			} else {
 				validUsers[uName] = true
@@ -1731,29 +1981,26 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 		}
 		for _, lu := range ldapUsers {
 			cleanU := cleanNSSField(lu.Username)
-			if !isValidNSSIdent(cleanU) || seenUsers[cleanU] || cleanU == "root" || (deletedUser != "" && cleanU == deletedUser) {
+			if !isValidNSSIdent(cleanU) || isPrivilegedNSSUser(cleanU, lu.UID, lu.GID) || seenUsers[cleanU] || (deletedUser != "" && cleanU == deletedUser) {
 				continue
 			}
 			validUsers[cleanU] = true
-			gecos := cleanNSSField(strings.ReplaceAll(lu.Comment, ":", " "))
+			gecos := appendAxonwallLDAPTag(cleanNSSField(strings.ReplaceAll(lu.Comment, ":", " ")))
 			home := cleanNSSField(lu.HomeDir)
 			if home == "" {
 				home = "/home/" + cleanU
 			}
-			sh := cleanNSSField(lu.Shell)
-			if sh == "" {
-				sh = DefaultShellForRole(lu.ApplianceRole)
-			}
+			sh := resolveLocalNSSShell(lu.Shell, lu.ApplianceRole)
 			newPasswdLines = append(newPasswdLines, fmt.Sprintf("%s:x:%d:%d:%s:%s:%s", cleanU, lu.UID, lu.GID, gecos, home, sh))
 		}
 		newPasswdContent := strings.Join(newPasswdLines, "\n") + "\n"
 		if newPasswdContent != string(passwdBytes) {
-			_ = writeAtomicNSSFile("/etc/passwd", []byte(newPasswdContent), 0644)
+			_ = writeAtomicNSSFile(etcPasswdPath, []byte(newPasswdContent), 0644)
 		}
 	}
 
 	// 3. Synchronize /etc/shadow (use '*' for unlocked LDAP accounts so OpenSSH without PAM permits publickey auth)
-	if shadowBytes, err := os.ReadFile("/etc/shadow"); err == nil {
+	if shadowBytes, err := os.ReadFile(etcShadowPath); err == nil {
 		var newShadowLines []string
 		seenShadow := make(map[string]bool)
 		for _, line := range strings.Split(string(shadowBytes), "\n") {
@@ -1770,8 +2017,10 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 				continue
 			}
 			uName := parts[0]
-			if !validUsers[uName] || (deletedUser != "" && uName == deletedUser) {
-				continue
+			if !validUsers[uName] || (deletedUser != "" && uName == deletedUser && (mirroredUsers[uName] || len(ldapUserByName) > 0)) {
+				if !validUsers[uName] {
+					continue
+				}
 			}
 			if lu, ok := ldapUserByName[uName]; ok && uName != "root" {
 				seenShadow[uName] = true
@@ -1798,9 +2047,11 @@ func (d *DirectoryManager) syncLocalNSSMirrorIfNoSSSD(deletedUser string) {
 		}
 		newShadowContent := strings.Join(newShadowLines, "\n") + "\n"
 		if newShadowContent != string(shadowBytes) {
-			_ = writeAtomicNSSFile("/etc/shadow", []byte(newShadowContent), 0640)
+			_ = writeAtomicNSSFile(etcShadowPath, []byte(newShadowContent), 0640)
 		}
 	}
+
+	saveMirroredNSSState(mirroredNSSStatePath, activeUsers, activeGroups)
 }
 
 // axonwallSshdConfPath is the sshd drop-in written by SyncRootSshPolicy.
@@ -1860,8 +2111,8 @@ MaxAuthTries 3
 		if err := os.WriteFile(confPath, []byte(sshdConf), 0644); err != nil {
 			return fmt.Errorf("failed to write sshd config %s: %w", confPath, err)
 		}
-		if exec.Command("systemctl", "reload", "ssh").Run() != nil {
-			if exec.Command("systemctl", "reload", "sshd").Run() != nil {
+		if exec.Command("systemctl", "--no-ask-password", "reload", "ssh").Run() != nil {
+			if exec.Command("systemctl", "--no-ask-password", "reload", "sshd").Run() != nil {
 				if err := exec.Command("rc-service", "sshd", "reload").Run(); err != nil {
 					return fmt.Errorf("failed to reload sshd after updating %s (tried systemctl reload ssh, systemctl reload sshd, rc-service sshd reload): %w", confPath, err)
 				}
@@ -1916,8 +2167,9 @@ func (d *DirectoryManager) MigrateLocalHumanUsers() ([]string, error) {
 			comment = u.Username
 		}
 		shell := strings.TrimSpace(u.Shell)
-		if shell == "" || shell == "/bin/bash" || !allowedLoginShells[shell] {
-			shell = "/usr/bin/zsh"
+		adminShell := defaultInteractiveAdminShell()
+		if shell == "" || (shell == "/bin/bash" && adminShell == "/usr/bin/zsh") || !allowedLoginShells[shell] {
+			shell = adminShell
 		}
 
 		var sshLines strings.Builder
@@ -2087,10 +2339,45 @@ var (
 	ldapPluginSecretsDir = LDAPPluginSecretsDir
 )
 
+func isValidPluginLDAPID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLower && !isDigit {
+			return false
+		}
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidPluginServiceCN(cn string) bool {
+	if len(cn) == 0 || len(cn) > 64 || strings.Contains(cn, "..") {
+		return false
+	}
+	for i := 0; i < len(cn); i++ {
+		c := cn[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // EnsurePluginLDAPIntegration idempotently provisions a dedicated least-privilege LDAP
 // service bind account in ou=services,<baseDN>, creates plugin POSIX groups in ou=groups,<baseDN>,
 // and writes standard credentials to /etc/axonwall/ldap-plugins/<pluginId>.json and .env.
 func (d *DirectoryManager) EnsurePluginLDAPIntegration(pluginID string, spec PluginLDAPSpec) (*PluginLDAPBinding, error) {
+	if !isValidPluginLDAPID(pluginID) {
+		return nil, fmt.Errorf("invalid plugin LDAP identifier %q: must match ^[a-z0-9][a-z0-9-]{0,63}$", pluginID)
+	}
 	d.mu.RLock()
 	baseDN := d.baseDN
 	d.mu.RUnlock()
@@ -2118,6 +2405,9 @@ func (d *DirectoryManager) EnsurePluginLDAPIntegration(pluginID string, spec Plu
 	svcCN := spec.ServiceAccountCN
 	if svcCN == "" {
 		svcCN = "svc-" + pluginID
+	}
+	if !isValidPluginServiceCN(svcCN) {
+		return nil, fmt.Errorf("invalid plugin LDAP service account CN %q", svcCN)
 	}
 	svcDN := fmt.Sprintf("cn=%s,ou=services,%s", svcCN, baseDN)
 
@@ -2270,6 +2560,14 @@ userPassword: %s
 	if pluginID == "vigilant-octo-waffle" {
 		_ = os.MkdirAll("/etc/axonwall/vow", 0755)
 		mirrorWrite("/etc/axonwall/vow/ldap.json", jsonBytes)
+	}
+	if pluginID == "netbox" {
+		_ = os.MkdirAll("/etc/axonwall/netbox", 0755)
+		mirrorWrite("/etc/axonwall/netbox/ldap.json", jsonBytes)
+	}
+	if pluginID == "librenms" {
+		_ = os.MkdirAll("/etc/axonwall/librenms", 0755)
+		mirrorWrite("/etc/axonwall/librenms/ldap.json", jsonBytes)
 	}
 	if pluginID == "core-vigilante" || pluginID == "vigilante" {
 		mirrorWrite(filepath.Join(ldapPluginClientsDir, "vigilante.json"), jsonBytes)

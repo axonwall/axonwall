@@ -17,23 +17,57 @@ spec:
         app.kubernetes.io/name: axonwalld
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      automountServiceAccountToken: false
       hostNetwork: true
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: CriticalAddonsOnly
+          operator: Exists
+          effect: NoExecute
       containers:
         - name: axonwalld
-          image: "{{ .Values.nodeFirewall.image.repository }}:{{ .Values.nodeFirewall.image.tag }}"
+          image: "{{ .Values.nodeFirewall.image.repository }}:{{ .Values.nodeFirewall.image.tag }}{{- if .Values.nodeFirewall.image.digest }}@{{ .Values.nodeFirewall.image.digest }}{{- end }}"
           imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" }}
+          env:
+            - name: AXONWALL_SOCKET_GROUP
+              value: "1001"
+            - name: AXONWALL_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default "axonwall-auth-secret" }}
+                  key: {{ .Values.auth.agentTokenKey | default "agent-token" }}
           securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
+              drop: ["ALL"]
               add:
                 - NET_ADMIN
                 - NET_RAW
-                - SYS_ADMIN
+                - BPF
+                - PERFMON
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /run
             - name: run-axonwalld
               mountPath: /run/axonwalld
             - name: var-lib-axonwall
               mountPath: /var/lib/axonwall
+            - name: lib-modules
+              mountPath: /lib/modules
+              readOnly: true
       volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
         - name: run-axonwalld
           hostPath:
             path: /run/axonwalld
@@ -41,6 +75,10 @@ spec:
         - name: var-lib-axonwall
           hostPath:
             path: /var/lib/axonwall
+            type: DirectoryOrCreate
+        - name: lib-modules
+          hostPath:
+            path: /lib/modules
             type: DirectoryOrCreate
 ---
 {{- end }}
@@ -63,14 +101,74 @@ spec:
         app.kubernetes.io/name: axonwall-ui
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: axonwall-ui
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}{{- if .Values.image.digest }}@{{ .Values.image.digest }}{{- end }}"
           imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: AGENT_API_SOCKET
+              value: /run/axonwalld/agent-api.sock
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default "axonwall-auth-secret" }}
+                  key: {{ .Values.auth.jwtSecretKey | default "jwt-secret" }}
+            - name: AXONWALL_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default "axonwall-auth-secret" }}
+                  key: {{ .Values.auth.agentTokenKey | default "agent-token" }}
+            - name: LOCAL_ADMIN_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default "axonwall-auth-secret" }}
+                  key: {{ .Values.auth.localAdminUserKey | default "local-admin-user" }}
+                  optional: true
+            - name: LOCAL_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default "axonwall-auth-secret" }}
+                  key: {{ .Values.auth.localAdminPasswordKey | default "local-admin-password" }}
+            - name: LDAP_URL
+              value: "ldaps://{{ .Values.ldap.host | default "axonwall-ldap" }}:{{ .Values.ldap.port | default 636 }}"
+            - name: LDAP_BASE_DN
+              value: {{ .Values.ldap.baseDn | default "dc=axonwall,dc=internal" | quote }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /run
+            - name: run-axonwalld
+              mountPath: /run/axonwalld
           ports:
             - name: http
               containerPort: {{ .Values.service.port | default 3000 }}
               protocol: TCP
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+        - name: run-axonwalld
+          hostPath:
+            path: /run/axonwalld
+            type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service

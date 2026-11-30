@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,6 +29,7 @@ type EdgeHAEngine struct {
 	mu         sync.RWMutex
 	placement  string
 	role       string
+	lastWanDev string
 	lastLanDev string
 	lastVipV4  string
 	lastVipV6  string
@@ -77,6 +80,12 @@ func (h *EdgeHAEngine) Promote(netEngine *EdgeNetworkEngine, p EdgeHATransitionP
 	}
 
 	slog.Info("Promoting Edge NGFW to ACTIVE master", "placement", h.placement, "wan", wanDev, "lan", lanDev)
+	// C-M3: program shared WAN MAC onto wanDev before unfencing WAN.
+	if mac := strings.TrimSpace(p.SharedWanMac); mac != "" {
+		if err := netEngine.SetLinkMAC(wanDev, mac); err != nil {
+			return fmt.Errorf("promote: failed to set shared WAN MAC %s on %s: %w", mac, wanDev, err)
+		}
+	}
 	// A-M11: every kernel operation is checked, and the recorded
 	// role changes only after all of them succeed. The old code
 	// discarded every error and recorded "active" unconditionally,
@@ -93,7 +102,6 @@ func (h *EdgeHAEngine) Promote(netEngine *EdgeNetworkEngine, p EdgeHATransitionP
 			Name:    "lan-vip4",
 			Device:  lanDev,
 			Address: p.LanVipV4,
-			MTU:     1500,
 			Enabled: true,
 		}); err != nil {
 			errs = append(errs, fmt.Errorf("promote: failed to assign LAN VIP %s on %s: %w", p.LanVipV4, lanDev, err))
@@ -106,7 +114,6 @@ func (h *EdgeHAEngine) Promote(netEngine *EdgeNetworkEngine, p EdgeHATransitionP
 			Name:    "lan-vip6",
 			Device:  lanDev,
 			Address: p.LanVipV6,
-			MTU:     1500,
 			Enabled: true,
 		}); err != nil {
 			errs = append(errs, fmt.Errorf("promote: failed to assign LAN VIP %s on %s: %w", p.LanVipV6, lanDev, err))
@@ -134,6 +141,7 @@ func (h *EdgeHAEngine) Promote(netEngine *EdgeNetworkEngine, p EdgeHATransitionP
 		return errors.Join(errs...)
 	}
 
+	h.lastWanDev = wanDev
 	h.lastLanDev = lanDev
 	if p.LanVipV4 != "" {
 		h.lastVipV4 = p.LanVipV4
@@ -152,11 +160,15 @@ func (h *EdgeHAEngine) Promote(netEngine *EdgeNetworkEngine, p EdgeHATransitionP
 func (h *EdgeHAEngine) Demote(netEngine *EdgeNetworkEngine, p EdgeHATransitionPayload) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	priorRole := h.role
 
 	if p.Placement != "" {
 		h.placement = p.Placement
 	}
 	wanDev := p.WanDevice
+	if wanDev == "" {
+		wanDev = h.lastWanDev
+	}
 	if wanDev == "" {
 		wanDev = "eth0"
 	}
@@ -197,20 +209,108 @@ func (h *EdgeHAEngine) Demote(netEngine *EdgeNetworkEngine, p EdgeHATransitionPa
 		}
 	}
 	if len(errs) > 0 {
-		// A-M41 (round 2): the WAN is already fenced while the
-		// role still says "active" — a node that claims active but
-		// cannot forward. Roll the fence back (bring the WAN back
-		// up) so the recorded role matches the kernel state and a
-		// retry starts from a consistent state. (With idempotent
-		// RemoveAddress above, the routine "VIP already absent"
-		// case no longer reaches this path at all.)
-		if rerr := netEngine.SetLinkUp(wanDev, true); rerr != nil {
-			errs = append(errs, fmt.Errorf("demote: rollback failed to restore WAN %s: %w", wanDev, rerr))
+		// A-M41 (round 2): only bring WAN back up if this node was previously
+		// "active". If the node was already "standby", a failed VIP removal must
+		// NOT unfence the standby WAN link and trigger dual-active split-brain.
+		if priorRole == "active" {
+			if rerr := netEngine.SetLinkUp(wanDev, true); rerr != nil {
+				errs = append(errs, fmt.Errorf("demote: rollback failed to restore WAN %s: %w", wanDev, rerr))
+			}
 		}
 		return errors.Join(errs...)
 	}
+	h.lastWanDev = wanDev
+	h.lastLanDev = lanDev
+	if vip4 != "" {
+		h.lastVipV4 = vip4
+	}
+	if vip6 != "" {
+		h.lastVipV6 = vip6
+	}
 	h.role = "standby"
 	return nil
+}
+
+func sameHAAddrOrCIDR(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	aIP, _, aErr := net.ParseCIDR(a)
+	if aErr != nil {
+		aIP = net.ParseIP(a)
+	}
+	bIP, _, bErr := net.ParseCIDR(b)
+	if bErr != nil {
+		bIP = net.ParseIP(b)
+	}
+	return aIP != nil && bIP != nil && aIP.Equal(bIP)
+}
+
+// PrepareSyncedInterface enforces standby fencing when a hub SYNC_INTERFACES
+// payload arrives while this node is in "standby" HA role: WAN stays admin-down
+// and shared LAN VIPs are stripped before kernel application.
+func (h *EdgeHAEngine) PrepareSyncedInterface(iface EdgeInterfaceSpec) (EdgeInterfaceSpec, bool) {
+	h.mu.RLock()
+	role := h.role
+	wanDev := h.lastWanDev
+	lanDev := h.lastLanDev
+	vip4 := h.lastVipV4
+	vip6 := h.lastVipV6
+	h.mu.RUnlock()
+
+	if role != "standby" {
+		return iface, true
+	}
+
+	dev := strings.TrimSpace(iface.Device)
+	isWan := (wanDev != "" && dev == wanDev) || (wanDev == "" && strings.EqualFold(strings.TrimSpace(iface.Name), "wan"))
+	if isWan {
+		iface.Enabled = false
+	}
+
+	// R4-A-L3: the old `lanDev == "" || dev == lanDev` treated every
+	// non-WAN interface as LAN when the LAN device was unknown (the
+	// node never went through a Promote/Demote transition), so a VIP
+	// on any interface was silently stripped. Require an explicit
+	// device match; the only backstop is the interface name itself —
+	// Promote creates the VIP interfaces as `lan-vip4`/`lan-vip6`,
+	// so a lan-vip-named interface is by definition the LAN VIP
+	// interface even when the device name differs across the pair.
+	isLan := (lanDev != "" && dev == lanDev) ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(iface.Name)), "lan-vip")
+	if isLan {
+		if sameHAAddrOrCIDR(iface.Address, vip4) || sameHAAddrOrCIDR(iface.Address, vip6) {
+			iface.Address = ""
+		}
+		if sameHAAddrOrCIDR(iface.IPv6Address, vip6) || sameHAAddrOrCIDR(iface.IPv6Address, vip4) {
+			iface.IPv6Address = ""
+		}
+		if iface.Address == "" && iface.IPv6Address == "" &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(iface.Name)), "lan-vip") {
+			return iface, false
+		}
+	}
+
+	return iface, true
+}
+
+// ApplySyncedInterface applies a hub-pushed EdgeInterfaceSpec while preserving HA standby fencing.
+//
+// R4-A-L3: the old code returned nil when the interface was dropped
+// by fencing, so the hub's SYNC ack claimed success for an interface
+// that was never applied. A dropped lan-vip interface is now an
+// error, which the SYNC_INTERFACES handler joins into the ack.
+func (h *EdgeHAEngine) ApplySyncedInterface(netEngine *EdgeNetworkEngine, iface EdgeInterfaceSpec) error {
+	filtered, apply := h.PrepareSyncedInterface(iface)
+	if !apply {
+		return fmt.Errorf("standby fencing dropped lan-vip interface %q on device %q: shared VIP addresses were stripped and the interface carries no address", iface.Name, iface.Device)
+	}
+	return netEngine.ConfigureInterface(filtered)
 }
 
 // StartHardwareWatchdog pets /dev/watchdog (e.g. QEMU i6300esb or Intel iTCO_wdt) every 10s.

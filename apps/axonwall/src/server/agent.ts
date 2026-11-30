@@ -1,21 +1,24 @@
 'use server';
 
 import { compileNftables } from '@axonwall/lib/compile/nft';
+import { buildNetBoxSyncPlan, resolveNetBoxConfig } from '@axonwall/lib/compile/netbox';
+import { buildLibreNmsEnrollmentPlan, resolveLibreNmsConfig } from '@axonwall/lib/compile/librenms';
 import { lintRuleset } from '@axonwall/lib/lint';
 import {
   DesiredStateSchema,
   InterfaceSchema,
+  ThreatHarvesterConfigSchema,
   inferInterfaceRole,
   isInterfaceAuthoritativeDhcp,
   type DesiredState,
   type InterfaceRole,
+  type ThreatHarvesterConfig,
 } from '@axonwall/lib/schemas';
 import { isValidDevice } from '@axonwall/lib/util';
 import {
   AXONWALL_YAML_FILENAMES,
   serializeDesiredStateToYamlFiles,
   serializeDesiredStateToSingleYaml,
-  parseDesiredStateFromYamlFiles,
   validateYamlConfigFiles,
 } from '@axonwall/lib/yaml';
 import {
@@ -41,22 +44,111 @@ import {
   type McpTacticalLease,
   type McpServerStatus,
 } from '@axonwall/lib/mcp';
+import { isPluginEnabled } from '@axonwall/lib/plugins';
 import http from 'node:http';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
+import dns from 'node:dns';
 import { execSync, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { getSession } from './auth';
-import { assertActionPermitted } from './auth-guard';
+import { assertActionPermitted, assertInteractiveSession, isPasswordChangeEnforced } from './auth-guard';
+import { assertPluginEnabled } from './plugin-guard';
+import {
+  assertSafeOutboundUrl,
+  createPinnedLookup,
+  isDisallowedSsrfIp,
+  isLoopbackSsrfIp,
+  ssrfSafeFetch,
+} from './ssrf-guard';
 import type { UserSession } from '@axonwall/lib/rbac';
 import { headers } from 'next/headers';
+import {
+  normalizeEbpfOverviewResponse,
+  createEmptyKernelBpfInventory,
+  createEmptyKernelRca,
+  createEmptySoftnetTelemetry,
+  createEmptyKernelSocketTelemetry,
+  FORBIDDEN_RING0_PROG_TYPES,
+  type BpfTokenProfileStatus,
+  type BpfTokenCapabilityReport,
+  type XdpVerdictStats,
+  type XdpPerCpuStat,
+  type XdpFlowEntry,
+  type XdpProtocolSummary,
+  type XdpPortSummary,
+  type XdpVlanSummary,
+  type XdpSynMeterEntry,
+  type XdpBlockedEntry,
+  type BpfLsmAllowlistEntry,
+  type BpfLsmEventEntry,
+  type BpfProgramInventoryItem,
+  type BpfMapInventoryItem,
+  type BpfTypeAggregate,
+  type KernelBpfInventory,
+  type KernelRcaTelemetry,
+  type NetdevTrafficStat,
+  type VirtWorkloadSummary,
+  type NasPoolIoStat,
+  type ThreatHarvesterOverviewSummary,
+  type ZfsDeepTelemetry,
+  type VirtDutyTelemetry,
+  type K3sDutyTelemetry,
+  type EbpfOverviewTelemetry,
+} from '@/lib/ebpf-telemetry';
 
 const execFileAsync = promisify(execFile);
 
-import { callAgentApi } from './agent-client';
+import { callAgentApi, callAgentApiDetailed, callAgentApiResponse } from './agent-client';
+import type {
+  K3sClusterPulse,
+  K3sAPIResource,
+  K3sNamespaceSummary,
+  K3sResourceListResponse,
+  K3sResourceInspectResponse,
+  K3sLogsResponse,
+  K3sActionRequest,
+  K3sActionResponse,
+} from '@/components/k3s/types';
+import {
+  BASELINE_STATE,
+  ETC_CONFIG_DIR,
+  PERSIST_CONFIG_DIR,
+  YAML_CONFIG_DIRS,
+  computeSubnetAndDefaultPool,
+  findOverlappingSubnet,
+  getDesiredStateInternal,
+  invalidateDesiredStateCacheInternal,
+  ipToUint32,
+  persistDesiredStateToDisk,
+  prepareDesiredStateBundle,
+  readAllYamlConfigFiles,
+  readLiveKernelIpv4Addrs,
+  writeConfigFileSafe,
+} from './desired-state-internal';
+import {
+  getStateDir,
+  isApplianceRuntime,
+  isDevRuntime,
+  isVirtualOrLoopbackInterface,
+  readHostOSRelease,
+} from './dev-paths';
+import {
+  buildDaemonBundleFiles,
+  clearMockPendingConfirm,
+  getLastPendingJobId,
+  getMockApplyState,
+  isDevModeRuntimeInternal,
+  runDesiredStateApplyPipeline,
+  setLastPendingJobId,
+} from './apply-state-internal';
+
+function isDevModeRuntime(): boolean {
+  return isDevModeRuntimeInternal();
+}
 
 export interface AgentStatus {
   nodeId: string;
@@ -65,6 +157,16 @@ export interface AgentStatus {
   activeBundleHash: string;
   pendingConfirm: boolean;
   confirmDeadlineUnix: number;
+  // R4-C-H1: true when axonwalld did not answer /v1/status, so every
+  // daemon-sourced field below is UNKNOWN (not a live measurement).
+  // Consumers must render an explicit "daemon unavailable" state
+  // instead of treating the placeholders as live data.
+  daemonDown: boolean;
+  osName?: string;
+  osId?: string;
+  osFamily?: string;
+  kernelVersion?: string;
+  runtimeMode?: string;
   interfaces: Array<{
     name: string;
     device: string;
@@ -72,11 +174,6 @@ export interface AgentStatus {
     ipAddresses: string[];
   }>;
 }
-
-let mockPendingConfirm = false;
-let mockDeadline = 0;
-let mockActiveRuleset = '';
-let lastPendingJobId = '';
 
 const actionRateLimit = new Map<string, { count: number, resetAt: number }>();
 
@@ -140,25 +237,67 @@ export async function getAgentStatus(): Promise<AgentStatus> {
   const session = await getSession();
   assertActionPermitted(session);
 
+  const hostOs = readHostOSRelease();
+  const fallbackMode = isApplianceRuntime() ? 'appliance' : isDevRuntime() ? 'dev' : 'host';
+
   // Try live communication with root daemon over Unix socket first
   const daemonStatus = await callAgentApi<any>('/v1/status');
   if (daemonStatus) {
     return {
       nodeId: daemonStatus.node_id || daemonStatus.nodeId || `axonwall-${os.hostname()}`,
-      version: daemonStatus.version || '0.11.67',
-      uptimeSeconds: Number(daemonStatus.uptime_seconds || daemonStatus.uptimeSeconds || os.uptime()),
-      activeBundleHash: daemonStatus.active_bundle_hash || daemonStatus.activeBundleHash || 'hash-active',
+      // R4-C-H1: a daemon that answers without a version / bundle hash /
+      // uptime is UNKNOWN on those fields — never stamp the UI's own
+      // version, a placeholder hash, or the UI host's uptime onto it.
+      // (Main's only change here was bumping the stale literal
+      // '0.12.3' → '0.12.4'; the literal itself is the bug this fix
+      // removes, so the branch version stands.)
+      version: daemonStatus.version || 'UNKNOWN',
+      uptimeSeconds: Number(daemonStatus.uptime_seconds ?? daemonStatus.uptimeSeconds ?? 0),
+      activeBundleHash: daemonStatus.active_bundle_hash || daemonStatus.activeBundleHash || 'UNKNOWN',
       pendingConfirm: Boolean(daemonStatus.pending_confirm ?? daemonStatus.pendingConfirm),
       confirmDeadlineUnix: Number(daemonStatus.confirm_deadline_unix || daemonStatus.confirmDeadlineUnix || 0),
+      osName: daemonStatus.os_name || hostOs.prettyName,
+      osId: daemonStatus.os_id || hostOs.id,
+      osFamily: daemonStatus.os_family || hostOs.family,
+      kernelVersion: daemonStatus.kernel_version || hostOs.kernelVersion,
+      runtimeMode: daemonStatus.runtime_mode || fallbackMode,
       interfaces: (daemonStatus.interfaces || []).map((iface: any) => ({
         name: iface.name || iface.device,
         device: iface.device || iface.name,
         isUp: Boolean(iface.is_up ?? iface.isUp),
         ipAddresses: iface.ip_addresses || iface.ipAddresses || [],
       })),
+      daemonDown: false,
     };
   }
 
+  // R4-C-H1: the daemon did not answer. In production, surface
+  // daemon-down explicitly with UNKNOWN placeholders — never build a
+  // healthy-looking node out of local OS data (os.networkInterfaces()
+  // lists interfaces regardless of link state, os.uptime() is the UI
+  // host's uptime, and the version / bundle hash literals are not
+  // daemon measurements). The lobby and layout render an explicit
+  // "daemon unavailable — status unknown" state from daemonDown.
+  if (!isDevModeRuntime()) {
+    return {
+      nodeId: `axonwall-${os.hostname()}`,
+      version: 'UNKNOWN',
+      uptimeSeconds: 0,
+      activeBundleHash: 'UNKNOWN',
+      pendingConfirm: false,
+      confirmDeadlineUnix: 0,
+      osName: hostOs.prettyName,
+      osId: hostOs.id,
+      osFamily: hostOs.family,
+      kernelVersion: hostOs.kernelVersion,
+      runtimeMode: fallbackMode,
+      interfaces: [],
+      daemonDown: true,
+    };
+  }
+
+  // Dev mode only (fc576368 gate): demo fallback from local OS data,
+  // standing in for a daemon that does not exist in a dev checkout.
   // Fallback: Gather real OS interfaces and system uptime directly
   const ifaces = os.networkInterfaces();
   const interfaceList: Array<{
@@ -170,6 +309,7 @@ export async function getAgentStatus(): Promise<AgentStatus> {
 
   for (const [name, addrs] of Object.entries(ifaces)) {
     if (!addrs) continue;
+    if (!isApplianceRuntime() && name === 'lo') continue;
     const ipAddresses = addrs.map((a) => a.cidr || `${a.address}/${a.family === 'IPv4' ? '24' : '64'}`);
     interfaceList.push({
       name,
@@ -179,655 +319,112 @@ export async function getAgentStatus(): Promise<AgentStatus> {
     });
   }
 
+  const mockState = getMockApplyState();
   return {
     nodeId: `axonwall-${os.hostname()}`,
-    version: '0.11.67',
+    version: '0.16.4',
     uptimeSeconds: Math.floor(os.uptime()),
-    activeBundleHash: mockActiveRuleset ? 'hash-active-ruleset' : 'hash-initial-default',
-    pendingConfirm: mockPendingConfirm,
-    confirmDeadlineUnix: mockDeadline,
+    activeBundleHash: mockState.activeBundleHash,
+    pendingConfirm: mockState.pendingConfirm,
+    confirmDeadlineUnix: mockState.confirmDeadlineUnix,
+    osName: hostOs.prettyName,
+    osId: hostOs.id,
+    osFamily: hostOs.family,
+    kernelVersion: hostOs.kernelVersion,
+    runtimeMode: fallbackMode,
     interfaces: interfaceList,
+    // Dev-mode demo data stands in for the daemon by design (see the
+    // fc576368 gate above); it is not a daemon-down signal.
+    daemonDown: false,
   };
 }
 
-function buildBaselineState(): DesiredState {
-  let wanDev = 'eth0';
-  let wanMode: 'dhcp' | 'static' = 'dhcp';
-  let wanIp: string | undefined;
-  let wanGw: string | undefined;
-  let lanDev = 'eth1';
-  let lanMode: 'dhcp' | 'static' = 'static';
-  let lanIp = '192.168.1.1/24';
-  let opt1Dev = '';
-  let opt1Mode: 'dhcp' | 'static' = 'dhcp';
-  let opt1Ip: string | undefined;
-  let opt2Dev = '';
-  let opt2Mode: 'dhcp' | 'static' = 'dhcp';
-  let opt2Ip: string | undefined;
+const REDACT_MASK = '********';
+const RECURSIVE_SECRET_KEY_PATTERN =
+  /(?:password|passphrase|secret|token|salt|apiKey|accessKey|accessKeyId|presharedKey|psk|privateKey|encryptionKey|hmacKey|secretKey|mtlsKey|serverKey|caKey|tlsAuthKey|authKey|authPass|privPass|cryptoPass|webhookUrl|customUpdateUrl|externalDatastoreEndpoint)(?:Base64|Pem)?$/i;
+const SENSITIVE_URI_PARAM_PATTERN =
+  /^(?:token|secret|password|pass|apikey|api_key|access_key|secret_key|key|sig|signature|auth)$/i;
+const NON_REDACT_KEY_NAMES = new Set([
+  'keyPreview',
+  'publicKey',
+  'sshPublicKey',
+  'peerPublicKey',
+  'passwordPolicy',
+  'tokenType',
+  'saltLength',
+  'keyType',
+  'keySize',
+]);
 
+function redactCredentialUri(value: string): string {
+  if (!value.includes('://')) {
+    return value;
+  }
   try {
-    if (fs.existsSync('/etc/axonwall/interfaces.conf')) {
-      const conf = fs.readFileSync('/etc/axonwall/interfaces.conf', 'utf8');
-      for (const rawLine of conf.split('\n')) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#') || !line.includes('=')) continue;
-        const idx = line.indexOf('=');
-        const k = line.slice(0, idx).trim();
-        const v = line.slice(idx + 1).trim();
-        if (k === 'WAN_INTERFACE') wanDev = isValidDevice(v) ? v : '';
-        else if (k === 'WAN_MODE' && (v === 'dhcp' || v === 'static')) wanMode = v;
-        else if (k === 'WAN_IPV4_ADDRESS' && v) wanIp = v;
-        else if (k === 'WAN_IPV4_GATEWAY' && v) wanGw = v;
-        else if (k === 'LAN_INTERFACE') lanDev = isValidDevice(v) ? v : '';
-        else if (k === 'LAN_MODE' && (v === 'dhcp' || v === 'static')) lanMode = v;
-        else if (k === 'LAN_IPV4_ADDRESS' && v) lanIp = v;
-        else if (k === 'OPT1_INTERFACE') opt1Dev = isValidDevice(v) ? v : '';
-        else if (k === 'OPT1_MODE' && (v === 'dhcp' || v === 'static')) opt1Mode = v;
-        else if (k === 'OPT1_IPV4_ADDRESS' && v) opt1Ip = v;
-        else if (k === 'OPT2_INTERFACE') opt2Dev = isValidDevice(v) ? v : '';
-        else if (k === 'OPT2_MODE' && (v === 'dhcp' || v === 'static')) opt2Mode = v;
-        else if (k === 'OPT2_IPV4_ADDRESS' && v) opt2Ip = v;
-      }
+    const parsed = new URL(value);
+    if (parsed.username || parsed.password) {
+      return REDACT_MASK;
     }
-  } catch {}
-
-  const antiLockoutIfaces = ['lan'];
-  if (opt1Dev) antiLockoutIfaces.push('opt1');
-  if (opt2Dev) antiLockoutIfaces.push('opt2');
-
-  return DesiredStateSchema.parse({
-    version: 1,
-    system: {
-      hostname: 'axonwall-core',
-      domain: 'axonwall.local',
-      dnsServers: ['1.1.1.1', '8.8.8.8'],
-      timezone: 'UTC',
-      flowtableOffload: true,
-      antiLockout: {
-        enabled: true,
-        interface: 'lan',
-        interfaces: antiLockoutIfaces,
-        ports: [22, 80, 443, 2966, 3000],
-      },
-    },
-    interfaces: [
-      {
-        name: 'wan',
-        role: 'wan',
-        device: wanDev || 'none',
-        type: wanMode,
-        enabled: Boolean(wanDev),
-        dhcpServer: false,
-        ...(wanMode === 'static' && wanIp ? { ipv4Address: wanIp } : {}),
-        ...(wanMode === 'static' && wanGw ? { ipv4Gateway: wanGw } : {}),
-        mtu: 1500,
-        description: 'WAN Gateway',
-      },
-      {
-        name: 'lan',
-        role: 'lan',
-        device: lanDev || 'none',
-        type: lanMode,
-        enabled: Boolean(lanDev),
-        dhcpServer: lanMode === 'static',
-        ...(lanMode === 'static' && lanIp ? { ipv4Address: lanIp } : {}),
-        mtu: 1500,
-        description: 'LAN Network',
-      },
-      ...(opt1Dev
-        ? [
-            {
-              name: 'opt1',
-              role: 'lan' as const,
-              device: opt1Dev,
-              type: opt1Mode,
-              enabled: true,
-              dhcpServer: false,
-              ...(opt1Mode === 'static' && opt1Ip ? { ipv4Address: opt1Ip } : {}),
-              mtu: 1500,
-              description: 'OPT1 (Attached Network / Non-authoritative)',
-            },
-          ]
-        : []),
-      ...(opt2Dev
-        ? [
-            {
-              name: 'opt2',
-              role: 'lan' as const,
-              device: opt2Dev,
-              type: opt2Mode,
-              enabled: true,
-              dhcpServer: false,
-              ...(opt2Mode === 'static' && opt2Ip ? { ipv4Address: opt2Ip } : {}),
-              mtu: 1500,
-              description: 'OPT2 (Attached Network / Non-authoritative)',
-            },
-          ]
-        : []),
-    ],
-    aliases: [],
-    rules: [],
-    nat: [],
-    gateways: [],
-    gatewayGroups: [],
-    vlans: [],
-    bridges: [],
-    bonds: [],
-    virtualIps: [],
-    vrfs: [],
-    dhcp: { enabled: true, subnets: [] },
-    dns: { enabled: true, listenPort: 53, dnssec: true, dotEnabled: true, dotUpstreams: [], hostOverrides: [] },
-    routes: [],
-  });
-}
-
-const BASELINE_STATE: DesiredState = buildBaselineState();
-
-const ETC_CONFIG_DIR = process.env.AXONWALL_CONFIG_DIR || process.env.AXONWALL_ETC_DIR || '/etc/axonwall';
-const PERSIST_CONFIG_DIR = process.env.AXONWALL_PERSIST_YAML_DIR || '/var/lib/axonwall/etc-axonwall';
-const YAML_CONFIG_DIRS = [PERSIST_CONFIG_DIR, ETC_CONFIG_DIR];
-
-let cachedDesiredState: DesiredState | null = null;
-let lastLoadedFingerprint = '';
-
-function readAllYamlConfigFiles(): {
-  files: Record<string, string>;
-  fingerprint: string;
-} {
-  const files: Record<string, string> = {};
-
-  // Read fallback from /var/lib/axonwall/etc-axonwall first, then overlay /etc/axonwall
-  for (const dir of [PERSIST_CONFIG_DIR, ETC_CONFIG_DIR]) {
-    if (!fs.existsSync(dir)) continue;
-    for (const filename of AXONWALL_YAML_FILENAMES) {
-      const fullPath = path.join(dir, filename);
-      if (fs.existsSync(fullPath)) {
-        try {
-          files[filename] = fs.readFileSync(fullPath, 'utf8');
-        } catch {}
-      }
-    }
-    const singlePath = path.join(dir, 'axonwall.yaml');
-    if (fs.existsSync(singlePath)) {
-      try {
-        files['axonwall.yaml'] = fs.readFileSync(singlePath, 'utf8');
-      } catch {}
-    }
-    const confD = path.join(dir, 'conf.d');
-    if (fs.existsSync(confD)) {
-      try {
-        for (const entry of fs.readdirSync(confD).sort()) {
-          if (entry.endsWith('.yaml') || entry.endsWith('.yml')) {
-            const entryPath = path.join(confD, entry);
-            files[`conf.d/${entry}`] = fs.readFileSync(entryPath, 'utf8');
-          }
-        }
-      } catch {}
-    }
-  }
-
-  const hash = crypto.createHash('sha256');
-  for (const [k, v] of Object.entries(files).sort()) {
-    hash.update(`${k}:${v}\n`);
-  }
-
-  return { files, fingerprint: hash.digest('hex') };
-}
-
-function writeConfigFileSafe(targetPath: string, content: string, mode = 0o660): boolean {
-  try {
-    const parent = path.dirname(targetPath);
-    if (!fs.existsSync(parent)) {
-      fs.mkdirSync(parent, { recursive: true, mode: 0o775 });
-    }
-    try {
-      fs.writeFileSync(targetPath, content, { mode });
-      return true;
-    } catch {
-      try {
-        if (fs.existsSync(targetPath)) {
-          fs.unlinkSync(targetPath);
-        }
-        fs.writeFileSync(targetPath, content, { mode });
-        return true;
-      } catch {}
-    }
-  } catch {}
-  return false;
-}
-
-function persistDesiredStateToDisk(state: DesiredState): Record<string, string> {
-  const normalized = DesiredStateSchema.parse(state);
-
-  // Ensure any enabled authoritative LAN interface with a static CIDR has a matching subnet in normalized.dhcp.subnets
-  if (normalized.dhcp?.enabled !== false) {
-    if (!normalized.dhcp) {
-      normalized.dhcp = { enabled: true, subnets: [] };
-    }
-    for (const iface of normalized.interfaces || []) {
-      if (!iface.enabled || !isValidDevice(iface.device)) continue;
-      if (inferInterfaceRole(iface) === 'wan') continue;
-      if (iface.type !== 'static' || iface.dhcpServer !== true || !iface.ipv4Address) continue;
-      const hasSubnet = (normalized.dhcp.subnets || []).some((s) => s.interface === iface.name);
-      if (!hasSubnet) {
-        const subnetInfo = computeSubnetAndDefaultPool(iface.ipv4Address);
-        if (subnetInfo) {
-          normalized.dhcp.subnets.push({
-            id: crypto.randomUUID(),
-            interface: iface.name,
-            subnet: subnetInfo.subnetCidr,
-            poolStart: subnetInfo.poolStart,
-            poolEnd: subnetInfo.poolEnd,
-            routers: [subnetInfo.routerIp],
-            dnsServers: [subnetInfo.routerIp],
-            staticMappings: [],
-            enabled: true,
-          });
-        }
-      }
-    }
-  }
-
-  const yamlFiles = serializeDesiredStateToYamlFiles(normalized);
-  const daemonFileMap: Record<string, string> = {};
-
-  for (const [filename, content] of Object.entries(yamlFiles)) {
-    daemonFileMap[`/etc/axonwall/${filename}`] = content;
-  }
-
-  for (const dir of [PERSIST_CONFIG_DIR, ETC_CONFIG_DIR]) {
-    try {
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true, mode: 0o775 });
-      }
-      for (const [filename, content] of Object.entries(yamlFiles)) {
-        writeConfigFileSafe(path.join(dir, filename), content, 0o660);
-      }
-      // Remove legacy monolithic axonwall.yaml so it cannot shadow split YAML files on reload
-      const legacyMonolithic = path.join(dir, 'axonwall.yaml');
-      if (fs.existsSync(legacyMonolithic)) {
-        try {
-          fs.unlinkSync(legacyMonolithic);
-        } catch {}
-      }
-    } catch {}
-  }
-
-  const jsonSerialized = JSON.stringify(normalized, null, 2);
-  for (const jsonPath of [
-    '/var/lib/axonwall/state.json',
-    '/var/lib/axonwall/etc-axonwall/state.json',
-    '/etc/axonwall/state.json',
-  ]) {
-    writeConfigFileSafe(jsonPath, jsonSerialized, 0o660);
-  }
-
-  // Keep interfaces.conf and /etc/network/interfaces synchronized whenever desired state is persisted
-  const { confContent } = syncNetworkInterfacesFiles(normalized);
-  daemonFileMap['/etc/axonwall/interfaces.conf'] = confContent;
-
-  cachedDesiredState = normalized;
-  const { fingerprint } = readAllYamlConfigFiles();
-  lastLoadedFingerprint = fingerprint;
-  return daemonFileMap;
-}
-
-function syncNetworkInterfacesFiles(state: DesiredState): { ifacesContent: string; confContent: string } {
-  const wanIface =
-    state.interfaces?.find((i) => i.name === 'wan') ||
-    state.interfaces?.find((i) => inferInterfaceRole(i) === 'wan' && i.enabled);
-  const lanIface =
-    state.interfaces?.find((i) => i.name === 'lan') ||
-    state.interfaces?.find((i) => inferInterfaceRole(i) === 'lan' && i.enabled);
-  const opt1Iface = state.interfaces?.find((i) => i.name === 'opt1');
-  const opt2Iface = state.interfaces?.find((i) => i.name === 'opt2');
-
-  const cleanDev = (iface?: typeof wanIface): string => {
-    if (!iface || !iface.enabled || !isValidDevice(iface.device)) return '';
-    return iface.device;
-  };
-
-  const confLines = [
-    `WAN_INTERFACE=${cleanDev(wanIface)}`,
-    `WAN_MODE=${wanIface?.type || 'dhcp'}`,
-    `WAN_IPV4_ADDRESS=${wanIface?.ipv4Address || ''}`,
-    `WAN_IPV4_GATEWAY=${wanIface?.ipv4Gateway || ''}`,
-    `WAN_DNS1=${state.system?.dnsServers?.[0] || '1.1.1.1'}`,
-    `WAN_DNS2=${state.system?.dnsServers?.[1] || '8.8.8.8'}`,
-    `LAN_INTERFACE=${cleanDev(lanIface)}`,
-    `LAN_MODE=${lanIface?.type || 'static'}`,
-    `LAN_IPV4_ADDRESS=${lanIface?.ipv4Address || '192.168.1.1/24'}`,
-    `LAN_DHCP_ENABLED=${Boolean(cleanDev(lanIface)) && isInterfaceAuthoritativeDhcp(lanIface || { name: 'lan', type: 'static' }, state.dhcp)}`,
-    `OPT1_INTERFACE=${cleanDev(opt1Iface)}`,
-    `OPT1_MODE=${opt1Iface?.type || 'dhcp'}`,
-    `OPT1_IPV4_ADDRESS=${opt1Iface?.ipv4Address || ''}`,
-    `OPT2_INTERFACE=${cleanDev(opt2Iface)}`,
-    `OPT2_MODE=${opt2Iface?.type || 'dhcp'}`,
-    `OPT2_IPV4_ADDRESS=${opt2Iface?.ipv4Address || ''}`,
-  ];
-
-  // Also emit N-interface metadata for boot scripts and console tools
-  const allIfaces = state.interfaces || [];
-  const activeNames = allIfaces.filter((i) => Boolean(cleanDev(i))).map((i) => i.name);
-  confLines.push(`AXONWALL_INTERFACES=${activeNames.join(',')}`);
-  for (const iface of allIfaces) {
-    const dev = cleanDev(iface);
-    if (!dev) continue;
-    const keyPrefix = `IFACE_${iface.name.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
-    const role = inferInterfaceRole(iface);
-    const authDhcp = isInterfaceAuthoritativeDhcp(iface, state.dhcp);
-    confLines.push(`${keyPrefix}_NAME=${iface.name}`);
-    confLines.push(`${keyPrefix}_DEVICE=${dev}`);
-    confLines.push(`${keyPrefix}_ROLE=${role}`);
-    confLines.push(`${keyPrefix}_MODE=${iface.type}`);
-    confLines.push(`${keyPrefix}_IPV4_ADDRESS=${iface.ipv4Address || ''}`);
-    confLines.push(`${keyPrefix}_IPV4_GATEWAY=${iface.ipv4Gateway || ''}`);
-    confLines.push(`${keyPrefix}_DHCP_SERVER=${authDhcp ? 'true' : 'false'}`);
-  }
-
-  const confContent = confLines.join('\n') + '\n';
-
-  for (const dir of ['/etc/axonwall', '/var/lib/axonwall/etc-axonwall']) {
-    writeConfigFileSafe(path.join(dir, 'interfaces.conf'), confContent, 0o664);
-  }
-
-  const cidrToNetmask = (cidr: number): string => {
-    const mask = [];
-    for (let i = 0; i < 4; i++) {
-      const bits = Math.max(0, Math.min(8, cidr - i * 8));
-      mask.push(256 - Math.pow(2, 8 - bits));
-    }
-    return mask.join('.');
-  };
-
-  const routes = (state.routes || []).filter((r) => r.enabled ?? true);
-
-  const renderIfaceStanza = (label: string, ifaceObj?: typeof wanIface) => {
-    if (!ifaceObj || !ifaceObj.device || !ifaceObj.enabled || !isValidDevice(ifaceObj.device)) return '';
-    const roleLabel = inferInterfaceRole(ifaceObj).toUpperCase();
-    let s = `# ${label} (${roleLabel}) Interface\nauto ${ifaceObj.device}\n`;
-    if (ifaceObj.type === 'static' && ifaceObj.ipv4Address) {
-      const parts = ifaceObj.ipv4Address.split('/');
-      const ip = parts[0];
-      const cidr = parts[1] ? parseInt(parts[1], 10) : 24;
-      s += `iface ${ifaceObj.device} inet static\n`;
-      s += `    address ${ip}\n`;
-      s += `    netmask ${cidrToNetmask(cidr)}\n`;
-      if (ifaceObj.ipv4Gateway) {
-        s += `    gateway ${ifaceObj.ipv4Gateway}\n`;
-      }
-      if (state.system?.dnsServers && state.system.dnsServers.length > 0) {
-        s += `    dns-nameservers ${state.system.dnsServers.join(' ')}\n`;
-      }
-    } else {
-      s += `iface ${ifaceObj.device} inet dhcp\n`;
-    }
-
-    // Attach static routes bound to this interface
-    const ifaceRoutes = routes.filter((r) => {
-      const iface = (r.interface || '').toLowerCase().trim();
-      return iface === label.toLowerCase() || iface === ifaceObj.name?.toLowerCase() || iface === ifaceObj.device.toLowerCase();
-    });
-
-    for (const r of ifaceRoutes) {
-      if (r.network && r.gateway) {
-        s += `    up ip route replace ${r.network} via ${r.gateway} dev ${ifaceObj.device} proto static || true\n`;
-        s += `    down ip route del ${r.network} proto static || true\n`;
-      }
-    }
-
-    return s + '\n';
-  };
-
-  let ifaces = '# /etc/network/interfaces -- Generated by Axonwall\n';
-  ifaces += '# This file is managed by Axonwall. Manual changes will be overwritten.\n\n';
-  ifaces += 'auto lo\niface lo inet loopback\n\n';
-
-  const seenDevices = new Set<string>();
-  for (const ifaceObj of allIfaces) {
-    if (!ifaceObj || !ifaceObj.device || !ifaceObj.enabled || !isValidDevice(ifaceObj.device)) continue;
-    if (seenDevices.has(ifaceObj.device)) continue;
-    seenDevices.add(ifaceObj.device);
-    ifaces += renderIfaceStanza(ifaceObj.name.toUpperCase(), ifaceObj);
-  }
-
-  const unboundRoutes = routes.filter((r) => {
-    const iface = (r.interface || '').toLowerCase().trim();
-    return !iface || iface === 'auto';
-  });
-
-  if (unboundRoutes.length > 0) {
-    ifaces += '# System-wide Static Routes\n';
-    for (const r of unboundRoutes) {
-      if (r.network && r.gateway) {
-        ifaces += `# Route ${r.network} via ${r.gateway}\n`;
-      }
-    }
-  }
-
-  try {
-    if (!fs.existsSync('/etc/network')) {
-      fs.mkdirSync('/etc/network', { recursive: true });
-    }
-    fs.writeFileSync('/etc/network/interfaces', ifaces, 'utf8');
-    if (fs.existsSync('/etc/network/interfaces.d/axonwall')) {
-      try {
-        fs.unlinkSync('/etc/network/interfaces.d/axonwall');
-      } catch {}
-    }
-  } catch {}
-
-  return { ifacesContent: ifaces, confContent };
-}
-
-function reconcileStateWithInterfacesConf(state: DesiredState): boolean {
-  let rawConf = '';
-  let activeConfPath = '';
-  for (const confPath of ['/var/lib/axonwall/etc-axonwall/interfaces.conf', '/etc/axonwall/interfaces.conf']) {
-    try {
-      if (fs.existsSync(confPath)) {
-        const text = fs.readFileSync(confPath, 'utf8');
-        if (text && text.includes('AXONWALL_INTERFACES=')) {
-          rawConf = text;
-          activeConfPath = confPath;
-          break;
-        }
-        if (!rawConf && text) {
-          rawConf = text;
-          activeConfPath = confPath;
-        }
-      }
-    } catch {}
-  }
-  if (!rawConf) return false;
-
-  // If interfaces.yaml was edited more recently than interfaces.conf (e.g. via CLI/vim),
-  // do not resurrect deleted interfaces from a stale interfaces.conf.
-  try {
-    if (activeConfPath && fs.existsSync(activeConfPath) && Array.isArray(state.interfaces) && state.interfaces.length > 0) {
-      const confMtimeMs = fs.statSync(activeConfPath).mtimeMs;
-      for (const yamlPath of ['/etc/axonwall/interfaces.yaml', '/var/lib/axonwall/etc-axonwall/interfaces.yaml']) {
-        if (fs.existsSync(yamlPath)) {
-          const yamlMtimeMs = fs.statSync(yamlPath).mtimeMs;
-          if (yamlMtimeMs > confMtimeMs + 2000) {
-            return false;
-          }
-        }
-      }
-    }
-  } catch {}
-
-  const kv: Record<string, string> = {};
-  for (const line of rawConf.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('=')) continue;
-    const idx = trimmed.indexOf('=');
-    kv[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1).trim();
-  }
-
-  if (!('AXONWALL_INTERFACES' in kv)) return false;
-
-  const activeNames = (kv.AXONWALL_INTERFACES || '')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  if (activeNames.length === 0) return false;
-
-  let changed = false;
-  if (!Array.isArray(state.interfaces)) {
-    state.interfaces = [];
-  }
-
-  for (const name of activeNames) {
-    const keyPrefix = `IFACE_${name.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
-    const dev = (kv[`${keyPrefix}_DEVICE`] || '').trim();
-    if (!isValidDevice(dev)) continue;
-
-    const rawRole = (kv[`${keyPrefix}_ROLE`] || '').trim().toLowerCase();
-    const role: InterfaceRole = rawRole === 'wan' ? 'wan' : rawRole === 'lan' ? 'lan' : name.startsWith('wan') ? 'wan' : 'lan';
-    const rawMode = (kv[`${keyPrefix}_MODE`] || '').trim().toLowerCase();
-    const mode: 'dhcp' | 'static' = rawMode === 'static' ? 'static' : 'dhcp';
-    const ipv4Address = (kv[`${keyPrefix}_IPV4_ADDRESS`] || '').trim() || undefined;
-    const ipv4Gateway = (kv[`${keyPrefix}_IPV4_GATEWAY`] || '').trim() || undefined;
-    const dhcpServer = role === 'lan' && mode === 'static' && (kv[`${keyPrefix}_DHCP_SERVER`] || '').trim().toLowerCase() === 'true';
-
-    const existingIdx = state.interfaces.findIndex((i) => i.name.toLowerCase() === name);
-    const devUsedElsewhere = state.interfaces.some(
-      (i, idx) => idx !== existingIdx && i.enabled && i.device === dev,
-    );
-    if (devUsedElsewhere) continue;
-
-    const defaultDesc =
-      role === 'wan'
-        ? `${name.toUpperCase()} WAN Uplink`
-        : dhcpServer
-          ? `${name.toUpperCase()} LAN (Authoritative DHCP)`
-          : `${name.toUpperCase()} LAN (Joined Network)`;
-
-    if (existingIdx < 0) {
-      state.interfaces.push(
-        InterfaceSchema.parse({
-          name,
-          role,
-          device: dev,
-          enabled: true,
-          type: mode,
-          dhcpServer,
-          ipv4Address: mode === 'static' ? ipv4Address : undefined,
-          ipv4Gateway: mode === 'static' ? ipv4Gateway : undefined,
-          description: defaultDesc,
-          mtu: 1500,
-        }),
-      );
-      changed = true;
-    } else {
-      const cur = state.interfaces[existingIdx];
-      if (!cur.enabled || !isValidDevice(cur.device)) {
-        state.interfaces[existingIdx] = InterfaceSchema.parse({
-          ...cur,
-          name,
-          role,
-          device: dev,
-          enabled: true,
-          type: mode,
-          dhcpServer,
-          ipv4Address: mode === 'static' ? ipv4Address || cur.ipv4Address : undefined,
-          ipv4Gateway: mode === 'static' ? ipv4Gateway || cur.ipv4Gateway : undefined,
-          description: cur.description || defaultDesc,
-          mtu: cur.mtu || 1500,
-        });
+    let changed = false;
+    for (const [k] of parsed.searchParams.entries()) {
+      if (SENSITIVE_URI_PARAM_PATTERN.test(k)) {
+        parsed.searchParams.set(k, REDACT_MASK);
         changed = true;
       }
     }
-
-    if (role === 'lan' && mode === 'static' && dhcpServer && ipv4Address) {
-      if (!state.dhcp) {
-        state.dhcp = { enabled: true, subnets: [] };
-      }
-      const hasSubnet = (state.dhcp.subnets || []).some((s) => s.interface === name);
-      if (!hasSubnet) {
-        const subnetInfo = computeSubnetAndDefaultPool(ipv4Address);
-        if (subnetInfo) {
-          state.dhcp.subnets.push({
-            id: crypto.randomUUID(),
-            interface: name,
-            subnet: subnetInfo.subnetCidr,
-            poolStart: subnetInfo.poolStart,
-            poolEnd: subnetInfo.poolEnd,
-            routers: [subnetInfo.routerIp],
-            dnsServers: [subnetInfo.routerIp],
-            staticMappings: [],
-            enabled: true,
-          });
-          state.dhcp.enabled = true;
-          changed = true;
-        }
-      }
+    return changed ? parsed.toString() : value;
+  } catch {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/@\s]+@/.test(value)) {
+      return REDACT_MASK;
     }
+    return value;
   }
-
-  if (changed && state.system?.antiLockout) {
-    const lanNames = state.interfaces
-      .filter((i) => inferInterfaceRole(i) === 'lan' && i.enabled && isValidDevice(i.device))
-      .map((i) => i.name);
-    if (lanNames.length > 0) {
-      state.system.antiLockout.interfaces = Array.from(new Set(lanNames));
-      state.system.antiLockout.interface = lanNames[0] || 'lan';
-    }
-  }
-
-  return changed;
 }
 
-async function getDesiredStateInternal(): Promise<DesiredState> {
-  // 1. Read overlaid /var/lib/axonwall/etc-axonwall and /etc/axonwall YAML configuration
-  const { files, fingerprint } = readAllYamlConfigFiles();
+function redactSecretsRecursively(node: unknown, visited = new Set<object>()): void {
+  if (!node || typeof node !== 'object') {
+    return;
+  }
+  if (visited.has(node)) {
+    return;
+  }
+  visited.add(node);
 
-  if (Object.keys(files).length > 0) {
-    if (cachedDesiredState && fingerprint === lastLoadedFingerprint) {
-      return structuredClone(cachedDesiredState);
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      const item = node[i];
+      if (typeof item === 'string' && item !== REDACT_MASK) {
+        node[i] = redactCredentialUri(item);
+      } else if (item && typeof item === 'object') {
+        redactSecretsRecursively(item, visited);
+      }
     }
-    try {
-      const parsed = parseDesiredStateFromYamlFiles(files);
-      if (reconcileStateWithInterfacesConf(parsed)) {
-        persistDesiredStateToDisk(parsed);
+    return;
+  }
+
+  const record = node as Record<string, unknown>;
+  for (const [key, val] of Object.entries(record)) {
+    if (typeof val === 'string') {
+      if (val.length === 0 || val === REDACT_MASK) {
+        continue;
+      }
+      if (!NON_REDACT_KEY_NAMES.has(key) && RECURSIVE_SECRET_KEY_PATTERN.test(key)) {
+        record[key] = REDACT_MASK;
       } else {
-        cachedDesiredState = parsed;
-        lastLoadedFingerprint = fingerprint;
+        record[key] = redactCredentialUri(val);
       }
-      return structuredClone(cachedDesiredState!);
-    } catch (err: any) {
-      console.error('[axonwall] Failed to parse YAML files:', err?.message || err);
+    } else if (val && typeof val === 'object') {
+      redactSecretsRecursively(val, visited);
     }
   }
-
-  if (cachedDesiredState) {
-    return structuredClone(cachedDesiredState);
-  }
-
-  // 2. Fallback/migration from legacy state.json if /etc/axonwall/*.yaml was not initialized yet
-  for (const jsonPath of ['/var/lib/axonwall/state.json', '/etc/axonwall/state.json', './state.json']) {
-    try {
-      if (fs.existsSync(jsonPath)) {
-        const raw = fs.readFileSync(jsonPath, 'utf8');
-        const parsed = DesiredStateSchema.parse(JSON.parse(raw));
-        persistDesiredStateToDisk(parsed);
-        return structuredClone(parsed);
-      }
-    } catch {}
-  }
-
-  // 3. First boot: initialize /etc/axonwall/*.yaml with BASELINE_STATE
-  persistDesiredStateToDisk(BASELINE_STATE);
-  return structuredClone(BASELINE_STATE);
 }
 
 function redactDesiredStateForSession(state: DesiredState, session: UserSession): DesiredState {
-  if (!session.passwordChangeRequired && (session.roles?.includes('admin') || session.privileges?.includes('*'))) {
+  if (isAdminSession(session)) {
     return state;
   }
   const redacted: any = structuredClone(state);
-  const MASK = '********';
+  const MASK = REDACT_MASK;
 
   if (redacted.vpn?.wireguard) {
     if (redacted.vpn.wireguard.privateKey) {
@@ -840,6 +437,10 @@ function redactDesiredStateForSession(state: DesiredState, session: UserSession)
         }
       }
     }
+  }
+
+  if (redacted.headscale?.wanInvite?.portKnocking?.sequence) {
+    redacted.headscale.wanInvite.portKnocking.sequence = [];
   }
 
   if (Array.isArray(redacted.vpn?.ipsec?.connections)) {
@@ -872,6 +473,9 @@ function redactDesiredStateForSession(state: DesiredState, session: UserSession)
     }
     if (redacted.ha.sqliteSync?.authToken) {
       redacted.ha.sqliteSync.authToken = MASK;
+    }
+    if (redacted.ha.stateSync?.litestreamAccessKeyId) {
+      redacted.ha.stateSync.litestreamAccessKeyId = MASK;
     }
     if (redacted.ha.stateSync?.litestreamSecretAccessKey) {
       redacted.ha.stateSync.litestreamSecretAccessKey = MASK;
@@ -914,8 +518,16 @@ function redactDesiredStateForSession(state: DesiredState, session: UserSession)
     redacted.observability.s3.secretAccessKey = MASK;
   }
 
-  if (redacted.snmp?.community) {
-    redacted.snmp.community = MASK;
+  if (redacted.snmp) {
+    if (redacted.snmp.community) {
+      redacted.snmp.community = MASK;
+    }
+    if (Array.isArray(redacted.snmp.v3Users)) {
+      for (const u of redacted.snmp.v3Users) {
+        if (u?.authPassword) u.authPassword = MASK;
+        if (u?.privPassword) u.privPassword = MASK;
+      }
+    }
   }
 
   if (Array.isArray(redacted.virt?.vms)) {
@@ -973,6 +585,9 @@ function redactDesiredStateForSession(state: DesiredState, session: UserSession)
         if (v?.authPassword) v.authPassword = MASK;
       }
     }
+    if (redacted.ha.sqliteSync?.litestreamAccessKeyId) {
+      redacted.ha.sqliteSync.litestreamAccessKeyId = MASK;
+    }
     if (redacted.ha.sqliteSync?.litestreamSecretAccessKey) {
       redacted.ha.sqliteSync.litestreamSecretAccessKey = MASK;
     }
@@ -983,12 +598,17 @@ function redactDesiredStateForSession(state: DesiredState, session: UserSession)
     }
   }
   if (redacted.nas) {
+    if (redacted.nas.s3?.accessKey) redacted.nas.s3.accessKey = MASK;
     if (redacted.nas.s3?.secretKey) redacted.nas.s3.secretKey = MASK;
     if (Array.isArray(redacted.nas.iscsiTargets)) {
       for (const t of redacted.nas.iscsiTargets) {
         if (t?.chapSecret) t.chapSecret = MASK;
       }
     }
+  }
+  if (redacted.k3s) {
+    if (redacted.k3s.externalDatastoreEndpoint) redacted.k3s.externalDatastoreEndpoint = MASK;
+    if (redacted.k3s.token) redacted.k3s.token = MASK;
   }
   if (redacted.sso?.clientSecret) {
     redacted.sso.clientSecret = MASK;
@@ -1040,7 +660,107 @@ function redactDesiredStateForSession(state: DesiredState, session: UserSession)
       }
     }
   }
+  if (redacted.ddns && Array.isArray(redacted.ddns.entries)) {
+    for (const entry of redacted.ddns.entries) {
+      if (entry?.apiToken) entry.apiToken = MASK;
+      if (entry?.customUpdateUrl) entry.customUpdateUrl = MASK;
+    }
+  }
+  if (redacted.captivePortal) {
+    if (redacted.captivePortal.radiusSecret) redacted.captivePortal.radiusSecret = MASK;
+    if (Array.isArray(redacted.captivePortal.zones)) {
+      for (const zone of redacted.captivePortal.zones) {
+        if (zone?.radiusSecret) zone.radiusSecret = MASK;
+      }
+    }
+  }
+  if (redacted.crowdsec?.apiKey) {
+    redacted.crowdsec.apiKey = MASK;
+  }
+  if (redacted.ha?.mtlsKey) {
+    redacted.ha.mtlsKey = MASK;
+  }
+  if (redacted.observability) {
+    if (redacted.observability.alerting?.webhookUrl) {
+      redacted.observability.alerting.webhookUrl = MASK;
+    }
+    if (redacted.observability.victoriaMetrics?.bearerToken) {
+      redacted.observability.victoriaMetrics.bearerToken = MASK;
+    }
+    if (redacted.observability.victoriaLogs?.bearerToken) {
+      redacted.observability.victoriaLogs.bearerToken = MASK;
+    }
+    if (redacted.observability.offload) {
+      if (redacted.observability.offload.ingestToken) {
+        redacted.observability.offload.ingestToken = MASK;
+      }
+      if (redacted.observability.offload.metrics?.scrapeToken) {
+        redacted.observability.offload.metrics.scrapeToken = MASK;
+      }
+    }
+  }
+  if (redacted.fleet && Array.isArray(redacted.fleet.nodes)) {
+    for (const node of redacted.fleet.nodes) {
+      if (node?.ztpToken) node.ztpToken = MASK;
+    }
+  }
+  if (redacted.threatHarvester) {
+    if (redacted.threatHarvester.anonymizationSalt) {
+      redacted.threatHarvester.anonymizationSalt = MASK;
+    }
+    if (redacted.threatHarvester.teacherLlm?.apiKey) {
+      redacted.threatHarvester.teacherLlm.apiKey = MASK;
+    }
+    if (redacted.threatHarvester.fleetShipper?.accessKey) {
+      redacted.threatHarvester.fleetShipper.accessKey = MASK;
+    }
+    if (redacted.threatHarvester.fleetShipper?.secretKey) {
+      redacted.threatHarvester.fleetShipper.secretKey = MASK;
+    }
+  }
+  if (redacted.netbox) {
+    if (redacted.netbox.apiToken) redacted.netbox.apiToken = MASK;
+    if (redacted.netbox.superuserPassword) redacted.netbox.superuserPassword = MASK;
+  }
+  if (redacted.librenms) {
+    if (redacted.librenms.apiToken) redacted.librenms.apiToken = MASK;
+    if (redacted.librenms.webhookSecret) redacted.librenms.webhookSecret = MASK;
+    if (redacted.librenms.adminPassword) redacted.librenms.adminPassword = MASK;
+    if (redacted.librenms.snmpDefaults) {
+      if (redacted.librenms.snmpDefaults.community) redacted.librenms.snmpDefaults.community = MASK;
+      if (redacted.librenms.snmpDefaults.v3AuthPass) redacted.librenms.snmpDefaults.v3AuthPass = MASK;
+      if (redacted.librenms.snmpDefaults.v3CryptoPass) redacted.librenms.snmpDefaults.v3CryptoPass = MASK;
+    }
+  }
+  if (redacted.topology && Array.isArray(redacted.topology.peers)) {
+    for (const peer of redacted.topology.peers) {
+      if (peer?.apiToken) peer.apiToken = MASK;
+    }
+  }
+  if (redacted.netflow) {
+    if (redacted.netflow.storage?.clickhouse?.password) {
+      redacted.netflow.storage.clickhouse.password = MASK;
+    }
+    if (redacted.netflow.reporting?.webhookUrl) {
+      redacted.netflow.reporting.webhookUrl = MASK;
+    }
+    if (redacted.netflow.enrichment?.geoipCityDownloadUrl) {
+      redacted.netflow.enrichment.geoipCityDownloadUrl = MASK;
+    }
+    if (redacted.netflow.enrichment?.geoipAsnDownloadUrl) {
+      redacted.netflow.enrichment.geoipAsnDownloadUrl = MASK;
+    }
+    if (redacted.netflow.selfExport?.metadataSync?.apiToken) {
+      redacted.netflow.selfExport.metadataSync.apiToken = MASK;
+    }
+    if (Array.isArray(redacted.netflow.alerting?.rules)) {
+      for (const rule of redacted.netflow.alerting.rules) {
+        if (rule?.webhookUrl) rule.webhookUrl = MASK;
+      }
+    }
+  }
 
+  redactSecretsRecursively(redacted);
   return redacted as DesiredState;
 }
 
@@ -1059,6 +779,23 @@ export async function getDesiredStateFingerprint(): Promise<{ fingerprint: strin
   const session = await getSession();
   assertActionPermitted(session);
   return { fingerprint: readAllYamlConfigFiles().fingerprint };
+}
+
+// C2: state-version precondition, shared by applyDesiredState and the
+// server actions that persist desired state without going through it
+// (save/deleteInterfaceAssignment). When the caller passes the
+// Refuse to persist over newer on-disk state instead of silently
+// overwriting another operator's (or tab's) change. Internal-only:
+// NOT exported — a non-async export in this 'use server' file breaks
+// `next build` ("Server Actions must be async functions"; C-C2 follow-up).
+function assertDesiredStateFingerprint(expectedFingerprint?: string): void {
+  if (!expectedFingerprint) return;
+  const { fingerprint: currentFingerprint } = readAllYamlConfigFiles();
+  if (currentFingerprint !== expectedFingerprint) {
+    throw new Error(
+      'Configuration changed since it was loaded; reload the latest configuration and retry instead of overwriting it.'
+    );
+  }
 }
 
 export async function getYamlConfigFilesSnapshot(): Promise<{
@@ -1081,7 +818,8 @@ export async function getYamlConfigFilesSnapshot(): Promise<{
 export async function saveYamlDomainFile(
   filename: string,
   yamlContent: string,
-  applyImmediately = true
+  applyImmediately = true,
+  options?: { expectedFingerprint?: string }
 ): Promise<{ success: boolean; message: string; warnings: string[] }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
@@ -1111,7 +849,13 @@ export async function saveYamlDomainFile(
     // was applied. Same for a fingerprint conflict, if one is ever
     // threaded through this path.
     try {
-      const res = await applyDesiredState(validation.state);
+      // C-M8: thread the caller's fingerprint through so a concurrent
+      // save in another tab cannot be silently reverted by this apply.
+      const res = await applyDesiredState(
+        validation.state,
+        120,
+        options?.expectedFingerprint ? { expectedFingerprint: options.expectedFingerprint } : undefined
+      );
       return {
         success: res.success,
         message: `Saved /etc/axonwall/${filename} and applied configuration.`,
@@ -1225,7 +969,14 @@ async function collectHostIntrospectionData(): Promise<HostIntrospectionData> {
   // 2. Admin credentials & ZTP metadata
   let adminUsername = 'admin';
   let adminPassword: string | undefined;
-  for (const envPath of ['/etc/axonwall/admin.env', '/var/lib/axonwall/etc-axonwall/admin.env']) {
+  for (const envPath of Array.from(
+    new Set([
+      path.join(ETC_CONFIG_DIR, 'admin.env'),
+      path.join(PERSIST_CONFIG_DIR, 'admin.env'),
+      '/etc/axonwall/admin.env',
+      '/var/lib/axonwall/etc-axonwall/admin.env',
+    ]),
+  )) {
     try {
       if (fs.existsSync(envPath)) {
         const raw = fs.readFileSync(envPath, 'utf8');
@@ -1244,8 +995,15 @@ async function collectHostIntrospectionData(): Promise<HostIntrospectionData> {
   let controllerUrl: string | undefined;
   let enrollmentToken: string | undefined;
   try {
-    if (fs.existsSync('/etc/axonwall/controller.env')) {
-      const raw = fs.readFileSync('/etc/axonwall/controller.env', 'utf8');
+    const controllerEnvPath = Array.from(
+      new Set([
+        path.join(ETC_CONFIG_DIR, 'controller.env'),
+        path.join(PERSIST_CONFIG_DIR, 'controller.env'),
+        '/etc/axonwall/controller.env',
+      ]),
+    ).find((p) => fs.existsSync(p));
+    if (controllerEnvPath) {
+      const raw = fs.readFileSync(controllerEnvPath, 'utf8');
       for (const line of raw.split('\n')) {
         const [k, ...vParts] = line.trim().split('=');
         const v = vParts.join('=').trim();
@@ -1275,6 +1033,7 @@ async function collectHostIntrospectionData(): Promise<HostIntrospectionData> {
     }
   >();
 
+  const defaultAdminShell = fs.existsSync('/usr/bin/zsh') ? '/usr/bin/zsh' : '/bin/bash';
   try {
     const daemonUsers = await callAgentApi<{ users: any[] }>('/v1/system/users', 'GET');
     if (daemonUsers && Array.isArray(daemonUsers.users)) {
@@ -1287,7 +1046,7 @@ async function collectHostIntrospectionData(): Promise<HostIntrospectionData> {
           name: u.username,
           gecos: u.comment || `${u.username} (${u.applianceRole || 'operator'})`,
           sudo: isPriv ? 'ALL=(ALL) NOPASSWD:ALL' : undefined,
-          shell: u.shell || '/usr/bin/zsh',
+          shell: u.shell || defaultAdminShell,
           lockPasswd: Boolean(u.passwordLocked),
           sshAuthorizedKeys: Array.isArray(u.sshKeys) ? u.sshKeys : [],
         });
@@ -1318,7 +1077,7 @@ async function collectHostIntrospectionData(): Promise<HostIntrospectionData> {
             name: dirName,
             gecos: `${dirName} Administrator`,
             sudo: 'ALL=(ALL) NOPASSWD:ALL',
-            shell: '/usr/bin/zsh',
+            shell: defaultAdminShell,
             sshAuthorizedKeys: keys,
           });
         }
@@ -1342,6 +1101,7 @@ export async function exportCloudInitConfigAction(
   options: CloudInitExportOptions = {}
 ): Promise<CloudInitExportSnapshot> {
   const session = await getSession();
+  assertInteractiveSession(session);
   assertActionPermitted(session, 'admin');
 
   const data = await collectHostIntrospectionData();
@@ -1383,269 +1143,286 @@ export async function exportCloudInitConfigAction(
   };
 }
 
-type OnDiskConfigSnapshotEntry = {
-  path: string;
-  existed: boolean;
-  content: string | null;
-};
-
-// Snapshot every file persistDesiredStateToDisk / syncNetworkInterfacesFiles
-// can write, so a daemon rejection (C9) or a rejected interface change (C10)
-// can roll the on-disk config back to its pre-apply contents instead of
-// leaving disk ahead of the live daemon ruleset.
-function snapshotDesiredStateOnDisk(): OnDiskConfigSnapshotEntry[] {
-  const paths = new Set<string>();
-  for (const dir of [PERSIST_CONFIG_DIR, ETC_CONFIG_DIR, '/etc/axonwall', '/var/lib/axonwall/etc-axonwall']) {
-    for (const filename of AXONWALL_YAML_FILENAMES) {
-      paths.add(path.join(dir, filename));
-    }
-    paths.add(path.join(dir, 'interfaces.conf'));
-  }
-  for (const jsonPath of [
-    '/var/lib/axonwall/state.json',
-    '/var/lib/axonwall/etc-axonwall/state.json',
-    '/etc/axonwall/state.json',
-    '/etc/network/interfaces',
-  ]) {
-    paths.add(jsonPath);
-  }
-  const snapshot: OnDiskConfigSnapshotEntry[] = [];
-  for (const filePath of paths) {
-    try {
-      if (fs.existsSync(filePath)) {
-        snapshot.push({ path: filePath, existed: true, content: fs.readFileSync(filePath, 'utf8') });
-      } else {
-        snapshot.push({ path: filePath, existed: false, content: null });
-      }
-    } catch {
-      snapshot.push({ path: filePath, existed: false, content: null });
-    }
-  }
-  return snapshot;
-}
-
-// Best-effort restore of a snapshot from snapshotDesiredStateOnDisk.
-// Returns false if any file could not be restored, so the caller can report
-// the disk/daemon divergence instead of silently claiming success.
-function restoreDesiredStateSnapshot(snapshot: OnDiskConfigSnapshotEntry[]): boolean {
-  let ok = true;
-  for (const entry of snapshot) {
-    try {
-      if (entry.existed && entry.content !== null) {
-        fs.writeFileSync(entry.path, entry.content, 'utf8');
-      } else if (fs.existsSync(entry.path)) {
-        fs.unlinkSync(entry.path);
-      }
-    } catch {
-      ok = false;
-    }
-  }
-  return ok;
-}
-
-export async function invalidateDesiredStateCache(): Promise<void> {
-  cachedDesiredState = null;
-  lastLoadedFingerprint = '';
-}
-
 export async function applyDesiredState(
   state: DesiredState,
   confirmTimeoutSeconds = 120,
   options?: { expectedFingerprint?: string }
-): Promise<{ success: boolean; message: string; nftScript: string; warnings: string[] }> {
+): Promise<{ success: boolean; message: string; nftScript: string; warnings: string[]; jobId?: string }> {
   const session = await getSession();
   await enforceRateLimit(10, 60000); // Max 10 applies per minute per IP
   assertActionPermitted(session, 'admin');
 
-  const normalizedState = DesiredStateSchema.parse(state);
-
-  // C2: state-version precondition. When the caller passes the fingerprint
-  // the page loaded with, refuse to apply over newer on-disk state instead
-  // of silently reverting another operator's (or tab's) change.
-  if (options?.expectedFingerprint) {
-    const { fingerprint: currentFingerprint } = readAllYamlConfigFiles();
-    if (currentFingerprint !== options.expectedFingerprint) {
-      throw new Error(
-        'Configuration changed since it was loaded; reload the latest configuration and retry instead of overwriting it.'
-      );
+  // Preserve redacted headscale port-knocking sequence before Zod .min(2) validation runs.
+  let candidateState: any = state;
+  if (
+    candidateState &&
+    typeof candidateState === 'object' &&
+    Array.isArray(candidateState?.headscale?.wanInvite?.portKnocking?.sequence) &&
+    candidateState.headscale.wanInvite.portKnocking.sequence.length === 0
+  ) {
+    const existingForKnock = await getDesiredStateInternal().catch(() => null);
+    candidateState = structuredClone(candidateState);
+    if (existingForKnock?.headscale?.wanInvite?.portKnocking?.sequence?.length) {
+      candidateState.headscale.wanInvite.portKnocking.sequence =
+        existingForKnock.headscale.wanInvite.portKnocking.sequence;
+    } else {
+      delete candidateState.headscale.wanInvite.portKnocking.sequence;
     }
   }
 
-  // C9: snapshot on-disk config before persisting, so a daemon rejection
-  // below can roll it back rather than leaving disk ahead of the daemon.
-  const diskSnapshot = snapshotDesiredStateOnDisk();
-
-  // 1. Run linter
-  const lintIssues = lintRuleset(normalizedState);
-
-  // 2. Compile to nftables & daemon config files
-  const { nftScript, files, reloadServices, warnings: compileWarnings } = compileNftables(normalizedState);
-  const warnings = [...lintIssues.map((i) => i.message), ...(compileWarnings || [])];
-  const bundleHash = crypto.createHash('sha256').update(nftScript).digest('hex');
-
-  // 3. Persist /etc/axonwall/*.yaml to disk and include them in the daemon bundle
-  const yamlDaemonFiles = persistDesiredStateToDisk(normalizedState);
-  const { confContent, ifacesContent } = syncNetworkInterfacesFiles(normalizedState);
-
-  const allFiles = [
-    ...files.map((f: any) => ({
-      ...f,
-      fileMode: f.fileMode ?? f.file_mode ?? 0o600,
-      file_mode: f.file_mode ?? f.fileMode ?? 0o600,
-    })),
-    ...Object.entries(yamlDaemonFiles).map(([filePath, content]) => ({
-      path: filePath,
-      content,
-      fileMode: 0o660,
-      file_mode: 0o660,
-    })),
-    {
-      path: '/etc/axonwall/interfaces.conf',
-      content: confContent,
-      fileMode: 0o664,
-      file_mode: 0o664,
-    },
-    {
-      path: '/etc/network/interfaces',
-      content: ifacesContent,
-      fileMode: 0o644,
-      file_mode: 0o644,
-    },
-    {
-      path: '/etc/axonwall/state.json',
-      content: JSON.stringify(normalizedState, null, 2),
-      fileMode: 0o660,
-      file_mode: 0o660,
-    },
-  ];
-
-  // 4. Delegate to root axonwalld daemon if active
-  const jobId = `ui-${Date.now()}`;
-  lastPendingJobId = jobId;
-  const daemonResp = await callAgentApi<any>('/v1/apply', 'POST', {
-    job_id: jobId,
-    bundle_hash: bundleHash,
-    nft_script: nftScript,
-    files: allFiles,
-    reload_services: reloadServices,
-    confirm_timeout_seconds: confirmTimeoutSeconds,
-  });
-
-  if (daemonResp) {
-    if (!daemonResp.success) {
-      // C9: the daemon rejected the bundle. Roll the on-disk config back
-      // to its pre-apply contents so disk, daemon, and UI agree again, and
-      // report the divergence if the rollback itself could not complete.
-      // The rejected bundle never entered pending-confirm, so drop its job id.
-      const restored = restoreDesiredStateSnapshot(diskSnapshot);
-      invalidateDesiredStateCache();
-      lastPendingJobId = '';
-      throw new Error(
-        (daemonResp.message || 'Ruleset validation failed on daemon') +
-          (restored
-            ? ''
-            : ' WARNING: on-disk configuration could not be fully restored to its pre-apply state; disk and daemon state may diverge.')
-      );
-    }
-    // Automatically record state changeset (including modular YAML files) in GitOps audit repository.
-    // Recorded only once the daemon has accepted the bundle, never on rejection.
-    try {
-      const { recordGitOpsChange } = await import('./gitops');
-      await recordGitOpsChange(
-        normalizedState,
-        session?.username || 'admin',
-        `Configuration applied to /etc/axonwall/*.yaml (SHA256: ${bundleHash.slice(0, 12)})`
-      );
-    } catch {}
-    return {
-      success: true,
-      message: daemonResp.message,
-      nftScript,
-      warnings,
-    };
-  }
-
-  // Automatically record state changeset (including modular YAML files) in GitOps audit repository
-  try {
-    const { recordGitOpsChange } = await import('./gitops');
-    await recordGitOpsChange(
-      normalizedState,
-      session?.username || 'admin',
-      `Configuration applied to /etc/axonwall/*.yaml (SHA256: ${bundleHash.slice(0, 12)})`
+  const normalizedState = DesiredStateSchema.parse(candidateState);
+  const needsExistingForMask =
+    (normalizedState.netbox &&
+      (normalizedState.netbox.apiToken === '********' ||
+        normalizedState.netbox.superuserPassword === '********')) ||
+    (normalizedState.librenms &&
+      (normalizedState.librenms.apiToken === '********' ||
+        normalizedState.librenms.webhookSecret === '********' ||
+        normalizedState.librenms.adminPassword === '********' ||
+        normalizedState.librenms.snmpDefaults?.community === '********' ||
+        normalizedState.librenms.snmpDefaults?.v3AuthPass === '********' ||
+        normalizedState.librenms.snmpDefaults?.v3CryptoPass === '********')) ||
+    Boolean(normalizedState.topology?.peers?.some((p) => p.apiToken === '********')) ||
+    Boolean(
+      normalizedState.ddns?.entries?.some(
+        (e) => e.apiToken === '********' || e.customUpdateUrl === '********'
+      )
+    ) ||
+    normalizedState.threatHarvester?.anonymizationSalt === '********' ||
+    normalizedState.threatHarvester?.teacherLlm?.apiKey === '********' ||
+    normalizedState.threatHarvester?.fleetShipper?.accessKey === '********' ||
+    normalizedState.threatHarvester?.fleetShipper?.secretKey === '********' ||
+    normalizedState.k3s?.externalDatastoreEndpoint === '********' ||
+    normalizedState.ha?.sqliteSync?.litestreamAccessKeyId === '********' ||
+    normalizedState.ha?.sqliteSync?.litestreamSecretAccessKey === '********' ||
+    normalizedState.nas?.s3?.accessKey === '********' ||
+    normalizedState.nas?.s3?.secretKey === '********' ||
+    normalizedState.netflow?.storage?.clickhouse?.password === '********' ||
+    normalizedState.netflow?.reporting?.webhookUrl === '********' ||
+    normalizedState.netflow?.enrichment?.geoipCityDownloadUrl === '********' ||
+    normalizedState.netflow?.enrichment?.geoipAsnDownloadUrl === '********' ||
+    normalizedState.netflow?.selfExport?.metadataSync?.apiToken === '********' ||
+    Boolean(normalizedState.netflow?.alerting?.rules?.some((r) => r.webhookUrl === '********')) ||
+    normalizedState.observability?.clickhouse?.password === '********' ||
+    normalizedState.observability?.alerting?.webhookUrl === '********' ||
+    normalizedState.observability?.victoriaMetrics?.bearerToken === '********' ||
+    normalizedState.observability?.victoriaLogs?.bearerToken === '********' ||
+    normalizedState.observability?.offload?.ingestToken === '********' ||
+    normalizedState.observability?.offload?.metrics?.scrapeToken === '********' ||
+    normalizedState.snmp?.community === '********' ||
+    Boolean(
+      normalizedState.snmp?.v3Users?.some(
+        (u) => u.authPassword === '********' || u.privPassword === '********'
+      )
     );
-  } catch {}
-
-  // C-B2: the daemon did not answer, so the live ruleset was never
-  // changed. Never report "applied" and never arm a (mock)
-  // commit-confirm: no daemon watchdog will roll anything back at the
-  // mock deadline. The local fallback below runs ONLY in explicit dev
-  // mode (AXONWALL_DEV_MODE=1, or a Next.js dev server), where there
-  // is no daemon to apply to. On a production box the on-disk config
-  // is rolled back to its pre-apply contents (C9) and the apply fails
-  // loudly instead.
-  const devMode =
-    process.env.AXONWALL_DEV_MODE === '1' ||
-    process.env.AXONWALL_DEV_MODE === 'true' ||
-    process.env.NODE_ENV === 'development';
-  if (!devMode) {
-    const restored = restoreDesiredStateSnapshot(diskSnapshot);
-    invalidateDesiredStateCache();
-    lastPendingJobId = '';
-    throw new Error(
-      'axonwalld is unreachable — the configuration was NOT applied and no commit-confirm is active' +
-        (restored
-          ? '. On-disk configuration was restored to its pre-apply state.'
-          : ' WARNING: on-disk configuration could not be fully restored to its pre-apply state; disk and daemon state may diverge.')
-    );
-  }
-
-  // Fallback for dev mode / local execution only (see C-B2 above).
-  try {
-    const routes = normalizedState.routes || [];
-    for (const r of routes) {
-      if (!r.network || !r.gateway) continue;
-      const isV6 = r.network.includes(':') || r.gateway.includes(':');
-      const family = isV6 ? '-6' : '-4';
-      if (r.enabled ?? true) {
-        const args = [family, 'route', 'replace', r.network, 'via', r.gateway, 'proto', 'static'];
-        try {
-          execFileSync('ip', args, { stdio: 'ignore', timeout: 2000 });
-        } catch {}
-      } else {
-        const args = [family, 'route', 'del', r.network, 'proto', 'static'];
-        try {
-          execFileSync('ip', args, { stdio: 'ignore', timeout: 2000 });
-        } catch {}
+  if (needsExistingForMask) {
+    const existing = await getDesiredStateInternal().catch(() => null);
+    if (normalizedState.observability && existing?.observability) {
+      if (normalizedState.observability.clickhouse?.password === '********') {
+        normalizedState.observability.clickhouse.password = existing.observability.clickhouse?.password;
+      }
+      if (normalizedState.observability.alerting?.webhookUrl === '********') {
+        normalizedState.observability.alerting.webhookUrl = existing.observability.alerting?.webhookUrl;
+      }
+      if (normalizedState.observability.victoriaMetrics?.bearerToken === '********') {
+        normalizedState.observability.victoriaMetrics.bearerToken =
+          existing.observability.victoriaMetrics?.bearerToken;
+      }
+      if (normalizedState.observability.victoriaLogs?.bearerToken === '********') {
+        normalizedState.observability.victoriaLogs.bearerToken =
+          existing.observability.victoriaLogs?.bearerToken;
+      }
+      if (normalizedState.observability.offload) {
+        if (normalizedState.observability.offload.ingestToken === '********') {
+          normalizedState.observability.offload.ingestToken =
+            existing.observability.offload?.ingestToken;
+        }
+        if (normalizedState.observability.offload.metrics?.scrapeToken === '********') {
+          normalizedState.observability.offload.metrics.scrapeToken =
+            existing.observability.offload?.metrics?.scrapeToken;
+        }
       }
     }
-  } catch {}
-
-  mockPendingConfirm = true;
-  mockDeadline = Math.floor(Date.now() / 1000) + confirmTimeoutSeconds;
-  mockActiveRuleset = nftScript;
-
-  return {
-    success: true,
-    message: `Configuration saved to /etc/axonwall/*.yaml and applied (DEV MODE — no daemon running). Commit-confirm active for ${confirmTimeoutSeconds}s.`,
-    nftScript,
-    warnings,
-  };
+    if (normalizedState.snmp && existing?.snmp) {
+      if (normalizedState.snmp.community === '********' && existing.snmp.community) {
+        normalizedState.snmp.community = existing.snmp.community;
+      }
+      if (normalizedState.snmp.v3Users?.length) {
+        const existingUsers = new Map((existing.snmp.v3Users ?? []).map((u) => [u.username, u]));
+        normalizedState.snmp.v3Users = normalizedState.snmp.v3Users.map((u) => ({
+          ...u,
+          authPassword:
+            u.authPassword === '********'
+              ? existingUsers.get(u.username)?.authPassword || u.authPassword
+              : u.authPassword,
+          privPassword:
+            u.privPassword === '********'
+              ? existingUsers.get(u.username)?.privPassword || u.privPassword
+              : u.privPassword,
+        }));
+      }
+    }
+    if (normalizedState.netbox) {
+      if (normalizedState.netbox.apiToken === '********') {
+        normalizedState.netbox.apiToken = existing?.netbox?.apiToken;
+      }
+      if (normalizedState.netbox.superuserPassword === '********') {
+        normalizedState.netbox.superuserPassword = existing?.netbox?.superuserPassword;
+      }
+    }
+    if (normalizedState.librenms) {
+      if (normalizedState.librenms.apiToken === '********') {
+        normalizedState.librenms.apiToken = existing?.librenms?.apiToken;
+      }
+      if (normalizedState.librenms.webhookSecret === '********') {
+        normalizedState.librenms.webhookSecret = existing?.librenms?.webhookSecret;
+      }
+      if (normalizedState.librenms.adminPassword === '********') {
+        normalizedState.librenms.adminPassword = existing?.librenms?.adminPassword;
+      }
+      if (normalizedState.librenms.snmpDefaults) {
+        if (normalizedState.librenms.snmpDefaults.community === '********' && existing?.librenms?.snmpDefaults?.community) {
+          normalizedState.librenms.snmpDefaults.community = existing.librenms.snmpDefaults.community;
+        }
+        if (normalizedState.librenms.snmpDefaults.v3AuthPass === '********') {
+          normalizedState.librenms.snmpDefaults.v3AuthPass = existing?.librenms?.snmpDefaults?.v3AuthPass;
+        }
+        if (normalizedState.librenms.snmpDefaults.v3CryptoPass === '********') {
+          normalizedState.librenms.snmpDefaults.v3CryptoPass = existing?.librenms?.snmpDefaults?.v3CryptoPass;
+        }
+      }
+    }
+    if (normalizedState.topology?.peers?.length) {
+      const existingPeers = new Map((existing?.topology?.peers ?? []).map((p) => [p.id, p]));
+      normalizedState.topology.peers = normalizedState.topology.peers.map((p) =>
+        p.apiToken === '********' ? { ...p, apiToken: existingPeers.get(p.id)?.apiToken } : p,
+      );
+    }
+    if (normalizedState.ddns?.entries?.length && existing?.ddns?.entries?.length) {
+      const existingById = new Map(existing.ddns.entries.map((e) => [e.id, e]));
+      const existingByHost = new Map(existing.ddns.entries.map((e) => [e.hostname, e]));
+      normalizedState.ddns.entries = normalizedState.ddns.entries.map((e) => {
+        const prev = existingById.get(e.id) || existingByHost.get(e.hostname);
+        if (!prev) return e;
+        return {
+          ...e,
+          apiToken: e.apiToken === '********' ? prev.apiToken : e.apiToken,
+          customUpdateUrl:
+            e.customUpdateUrl === '********' ? prev.customUpdateUrl : e.customUpdateUrl,
+        };
+      });
+    }
+    if (normalizedState.threatHarvester) {
+      if (normalizedState.threatHarvester.anonymizationSalt === '********') {
+        normalizedState.threatHarvester.anonymizationSalt =
+          existing?.threatHarvester?.anonymizationSalt;
+      }
+      if (
+        normalizedState.threatHarvester.teacherLlm &&
+        normalizedState.threatHarvester.teacherLlm.apiKey === '********'
+      ) {
+        normalizedState.threatHarvester.teacherLlm.apiKey =
+          existing?.threatHarvester?.teacherLlm?.apiKey;
+      }
+      if (normalizedState.threatHarvester.fleetShipper) {
+        if (normalizedState.threatHarvester.fleetShipper.accessKey === '********') {
+          normalizedState.threatHarvester.fleetShipper.accessKey =
+            existing?.threatHarvester?.fleetShipper?.accessKey;
+        }
+        if (normalizedState.threatHarvester.fleetShipper.secretKey === '********') {
+          normalizedState.threatHarvester.fleetShipper.secretKey =
+            existing?.threatHarvester?.fleetShipper?.secretKey;
+        }
+      }
+    }
+    if (
+      normalizedState.k3s &&
+      normalizedState.k3s.externalDatastoreEndpoint === '********'
+    ) {
+      normalizedState.k3s.externalDatastoreEndpoint = existing?.k3s?.externalDatastoreEndpoint;
+    }
+    if (normalizedState.ha?.sqliteSync) {
+      if (normalizedState.ha.sqliteSync.litestreamAccessKeyId === '********') {
+        normalizedState.ha.sqliteSync.litestreamAccessKeyId =
+          existing?.ha?.sqliteSync?.litestreamAccessKeyId;
+      }
+      if (normalizedState.ha.sqliteSync.litestreamSecretAccessKey === '********') {
+        normalizedState.ha.sqliteSync.litestreamSecretAccessKey =
+          existing?.ha?.sqliteSync?.litestreamSecretAccessKey;
+      }
+    }
+    if (normalizedState.nas?.s3) {
+      if (normalizedState.nas.s3.accessKey === '********' && existing?.nas?.s3?.accessKey !== undefined) {
+        normalizedState.nas.s3.accessKey = existing.nas.s3.accessKey;
+      }
+      if (normalizedState.nas.s3.secretKey === '********' && existing?.nas?.s3?.secretKey !== undefined) {
+        normalizedState.nas.s3.secretKey = existing.nas.s3.secretKey;
+      }
+    }
+    if (normalizedState.netflow) {
+      if (normalizedState.netflow.storage?.clickhouse?.password === '********') {
+        normalizedState.netflow.storage.clickhouse.password = existing?.netflow?.storage?.clickhouse?.password;
+      }
+      if (normalizedState.netflow.reporting?.webhookUrl === '********') {
+        normalizedState.netflow.reporting.webhookUrl = existing?.netflow?.reporting?.webhookUrl ?? '';
+      }
+      if (normalizedState.netflow.enrichment?.geoipCityDownloadUrl === '********') {
+        normalizedState.netflow.enrichment.geoipCityDownloadUrl =
+          existing?.netflow?.enrichment?.geoipCityDownloadUrl ?? '';
+      }
+      if (normalizedState.netflow.enrichment?.geoipAsnDownloadUrl === '********') {
+        normalizedState.netflow.enrichment.geoipAsnDownloadUrl =
+          existing?.netflow?.enrichment?.geoipAsnDownloadUrl ?? '';
+      }
+      if (normalizedState.netflow.selfExport?.metadataSync?.apiToken === '********') {
+        normalizedState.netflow.selfExport.metadataSync.apiToken =
+          existing?.netflow?.selfExport?.metadataSync?.apiToken ?? '';
+      }
+      if (normalizedState.netflow.alerting?.rules?.length) {
+        const existingRules = new Map((existing?.netflow?.alerting?.rules ?? []).map((r) => [r.id, r]));
+        normalizedState.netflow.alerting.rules = normalizedState.netflow.alerting.rules.map((r) =>
+          r.webhookUrl === '********' ? { ...r, webhookUrl: existingRules.get(r.id)?.webhookUrl } : r,
+        );
+      }
+    }
+  }
+  const { devMode: _devMode, ...result } = await runDesiredStateApplyPipeline(
+    normalizedState,
+    confirmTimeoutSeconds,
+    {
+      expectedFingerprint: options?.expectedFingerprint,
+      actorUsername: session?.username || 'admin',
+    }
+  );
+  return result;
 }
 
-export async function confirmActiveRuleset(): Promise<{ success: boolean; message: string }> {
+export async function applyDesiredStateAction(
+  state: DesiredState,
+  confirmTimeoutSeconds = 120,
+  options?: { expectedFingerprint?: string }
+): Promise<
+  | { ok: true; result: { success: boolean; message: string; nftScript: string; warnings: string[] } }
+  | { ok: false; error: string }
+> {
+  try {
+    const result = await applyDesiredState(state, confirmTimeoutSeconds, options);
+    return { ok: true, result };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || 'Failed to apply configuration',
+    };
+  }
+}
+
+export async function confirmActiveRuleset(explicitJobId?: string): Promise<{ success: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
-  // Retrieve any pending job ID from daemon if available. C10/C11-
-  // downstream: never send the literal 'confirm' as a job id — the
-  // daemon now requires an exact match, and before that fix the
-  // literal wildcard-confirmed whatever bundle happened to be
-  // pending. If no job id is known, fail without calling the daemon.
-  // (The dev-mode mock path is unaffected: every apply, daemon or
-  // mock, sets lastPendingJobId first.)
-  let targetJobId: string | null = lastPendingJobId || null;
+  let targetJobId: string | null = explicitJobId?.trim() || getLastPendingJobId() || null;
   try {
-    const daemonStatus = await callAgentApi<any>('/v1/status');
+    const daemonStatus = await callAgentApi<any>('/v1/status', 'GET', undefined, 5000);
     if (daemonStatus?.pending_job_id || daemonStatus?.pendingJobId) {
       targetJobId = daemonStatus.pending_job_id || daemonStatus.pendingJobId;
     }
@@ -1657,28 +1434,39 @@ export async function confirmActiveRuleset(): Promise<{ success: boolean; messag
     };
   }
 
-  const daemonResp = await callAgentApi<any>('/v1/confirm', 'POST', {
-    job_id: targetJobId,
-    jobId: targetJobId,
-  });
-  if (daemonResp) {
-    // C11: clear pending state only once the daemon has acknowledged the
-    // confirm. On failure the job id and banner survive, so the operator
-    // can retry the confirm before the daemon auto-rolls back.
+  const confirmRes = await callAgentApiDetailed<any>(
+    '/v1/confirm',
+    'POST',
+    {
+      job_id: targetJobId,
+      jobId: targetJobId,
+    },
+    60_000
+  );
+  if (confirmRes.kind === 'ok') {
+    const daemonResp = confirmRes.data;
     if (daemonResp.success) {
-      mockPendingConfirm = false;
-      mockDeadline = 0;
-      lastPendingJobId = '';
+      clearMockPendingConfirm();
+      setLastPendingJobId('');
     }
     return {
       success: daemonResp.success,
       message: daemonResp.message,
     };
   }
+  if (confirmRes.kind === 'http_error') {
+    return {
+      success: false,
+      message: confirmRes.message || 'Daemon rejected ruleset confirmation.',
+    };
+  }
+  if (confirmRes.kind === 'timeout') {
+    return {
+      success: false,
+      message: 'Daemon confirm timed out — pending commit-confirm state preserved; retry confirm or check status.',
+    };
+  }
 
-  // C11: daemon unreachable — do NOT clear the local pending state or
-  // claim success. The daemon may still auto-roll back at its deadline,
-  // so the job id and banner survive for a retry once it is back.
   return {
     success: false,
     message: 'Daemon unavailable — confirm not acknowledged; pending state preserved. Retry once axonwalld is reachable.',
@@ -1689,26 +1477,37 @@ export async function rollbackActiveRuleset(): Promise<{ success: boolean; messa
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
-  const daemonResp = await callAgentApi<any>('/v1/rollback', 'POST', { reason: 'operator rollback' });
-  if (daemonResp) {
-    // C11: clear local pending/cache state only once the daemon has
-    // acknowledged the rollback. On failure the cache still describes the
-    // ruleset the daemon is actually running.
+  const rollbackRes = await callAgentApiDetailed<any>(
+    '/v1/rollback',
+    'POST',
+    { reason: 'operator rollback' },
+    60_000
+  );
+  if (rollbackRes.kind === 'ok') {
+    const daemonResp = rollbackRes.data;
     if (daemonResp.success) {
-      mockPendingConfirm = false;
-      mockDeadline = 0;
-      cachedDesiredState = null;
-      lastLoadedFingerprint = '';
+      clearMockPendingConfirm();
+      setLastPendingJobId('');
+      invalidateDesiredStateCacheInternal();
     }
     return {
       success: daemonResp.success,
       message: daemonResp.message,
     };
   }
+  if (rollbackRes.kind === 'http_error') {
+    return {
+      success: false,
+      message: rollbackRes.message || 'Daemon rejected ruleset rollback.',
+    };
+  }
+  if (rollbackRes.kind === 'timeout') {
+    return {
+      success: false,
+      message: 'Daemon rollback timed out — check pending commit-confirm status before retrying.',
+    };
+  }
 
-  // C11: daemon unreachable — do NOT clear the local pending/cache state
-  // or claim success. The daemon still holds the unconfirmed ruleset, so
-  // the cached state keeps describing what it is actually running.
   return {
     success: false,
     message: 'Daemon unavailable — rollback not acknowledged; pending state preserved. Retry once axonwalld is reachable.',
@@ -1735,9 +1534,57 @@ export async function runDiagnostic(
   }
 
   if (type === 'port_probe') {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { success: false, output: 'Invalid port number' };
+    }
+    const lowerTarget = cleanTarget.toLowerCase();
+    if (
+      lowerTarget === 'localhost' ||
+      lowerTarget.endsWith('.localhost') ||
+      lowerTarget === 'metadata.google.internal' ||
+      lowerTarget === 'metadata.goog' ||
+      lowerTarget === 'metadata' ||
+      lowerTarget === 'instance-data'
+    ) {
+      return {
+        success: false,
+        output: `Port probe blocked for ${cleanTarget}: loopback and cloud metadata hosts are disallowed`,
+      };
+    }
+
+    let resolvedAddrs: Array<{ address: string; family: number }>;
+    const ipFamily = net.isIP(cleanTarget);
+    if (ipFamily !== 0) {
+      resolvedAddrs = [{ address: cleanTarget, family: ipFamily }];
+    } else {
+      try {
+        const lookedUp = await dns.promises.lookup(cleanTarget, { all: true, verbatim: true });
+        resolvedAddrs = Array.isArray(lookedUp) ? lookedUp : [lookedUp];
+      } catch (err: any) {
+        return {
+          success: false,
+          output: `Port probe DNS lookup failed for ${cleanTarget}: ${err?.message || 'lookup failed'}`,
+        };
+      }
+    }
+    if (!resolvedAddrs.length) {
+      return { success: false, output: `Port probe DNS lookup returned no addresses for ${cleanTarget}` };
+    }
+    for (const addr of resolvedAddrs) {
+      if (isDisallowedSsrfIp(addr.address, { allowPrivate: true }) || isLoopbackSsrfIp(addr.address)) {
+        return {
+          success: false,
+          output: `Port probe blocked for ${cleanTarget}: target resolves to disallowed loopback, link-local, or metadata address`,
+        };
+      }
+    }
+
+    const pinnedLookup = createPinnedLookup(resolvedAddrs);
     return new Promise((resolve) => {
       const start = Date.now();
-      const socket = net.createConnection({ host: cleanTarget, port, timeout: 3000 }, () => {
+      const socket = net.createConnection(
+        { host: cleanTarget, port, timeout: 3000, lookup: pinnedLookup as any },
+        () => {
         const latency = Date.now() - start;
         socket.destroy();
         resolve({
@@ -1797,6 +1644,7 @@ export async function startPacketCapture(
   const session = await getSession();
   await enforceRateLimit(10, 60000);
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('packet-diagnostics');
 
   return executeCapture({ iface, filter, count });
 }
@@ -1906,6 +1754,7 @@ export interface HASyncTrustStatus {
 export async function getHASyncTrustStatus(): Promise<HASyncTrustStatus | null> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('high-availability');
 
   const resp = await callAgentApi<HASyncTrustStatus>('/v1/ha/sync-trust');
   return resp ?? null;
@@ -1926,6 +1775,7 @@ export interface UpsStatus {
 export async function getUpsStatus(): Promise<UpsStatus> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('nut-ups');
 
   let isVirtual = false;
   try {
@@ -2014,6 +1864,8 @@ export interface SystemServiceInfo {
   name: string;
   unit: string;
   description: string;
+  pluginId?: string;
+  pluginEnabled?: boolean;
   // C-B15: 'unknown' means the state could not be read (systemctl
   // failed); it is distinct from 'not-installed' (no unit file) and
   // from 'inactive' (installed but stopped).
@@ -2025,25 +1877,117 @@ export interface SystemServiceInfo {
 
 export type LiveServiceInfo = SystemServiceInfo;
 
-// C-B15: file-based unit existence check, used when `systemctl show`
-// fails and the state is otherwise unreadable. `list-unit-files`
-// reads unit files from disk (no manager connection), so it still
-// answers during a dbus outage. Returns true when the unit file
-// exists, false when it is provably absent (exit 1, no output), and
-// null when the probe itself is inconclusive (binary missing,
-// timeout, unexpected exit) — inconclusive must never be reported
-// as "not installed".
-function isSystemdUnitFilePresent(unit: string): boolean | null {
+interface SystemdUnitProbe {
+  unit: string;
+  loadState?: string;
+  status: 'active' | 'inactive' | 'failed' | 'not-installed' | 'unknown';
+  pid: number | null;
+  memory: string | null;
+  uptime: string | null;
+}
+
+const SERVICE_UNIT_ALIASES: Record<string, string[]> = {
+  'kea-dhcp4-server.service': ['kea-dhcp4-server.service', 'kea-dhcp4.service'],
+  'kea-dhcp6-server.service': ['kea-dhcp6-server.service', 'kea-dhcp6.service'],
+  'nut-server.service': ['nut-server.service', 'upsd.service'],
+  'chrony.service': ['chrony.service', 'chronyd.service'],
+  'smbd.service': ['smbd.service', 'smb.service'],
+  'ssh.service': ['ssh.service', 'sshd.service'],
+  'freeradius.service': ['freeradius.service', 'radiusd.service'],
+  'rtslib-fb-targetctl.service': ['rtslib-fb-targetctl.service', 'target.service'],
+  'openvpn-server@axonwall.service': ['openvpn-server@axonwall.service', 'openvpn-server@server.service'],
+  'strongswan-starter.service': ['strongswan-starter.service', 'strongswan.service', 'charon.service'],
+};
+
+/**
+ * Queries multiple systemd units in a single batched async invocation so the
+ * Next.js event loop is never blocked by sequential `execFileSync` calls.
+ */
+async function querySystemdUnitsBatch(units: string[]): Promise<Map<string, SystemdUnitProbe>> {
+  const uniqueUnits = Array.from(new Set(units.filter(Boolean)));
+  const resultMap = new Map<string, SystemdUnitProbe>();
+  if (uniqueUnits.length === 0) return resultMap;
+
   try {
-    const out = execFileSync('systemctl', ['list-unit-files', unit, '--no-legend', '--no-pager'], {
-      encoding: 'utf8',
-      timeout: 1000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return out.split('\n').some((line) => line.trim().startsWith(unit));
-  } catch (err: any) {
-    if (err?.status === 1) return false;
-    return null;
+    const { stdout } = await execFileAsync(
+      'systemctl',
+      [
+        '--no-ask-password',
+        'show',
+        '--property=Id,LoadState,ActiveState,SubState,MainPID,MemoryCurrent',
+        ...uniqueUnits,
+      ],
+      { encoding: 'utf8', timeout: 2500, maxBuffer: 4 * 1024 * 1024 }
+    );
+    const blocks = stdout.trim() ? stdout.trim().split(/\r?\n\r?\n+/) : [];
+    for (let i = 0; i < blocks.length; i++) {
+      const props: Record<string, string> = {};
+      for (const line of blocks[i]!.split(/\r?\n/)) {
+        const idx = line.indexOf('=');
+        if (idx > 0) {
+          props[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+        }
+      }
+      const unitId = props['Id'] || (blocks.length === uniqueUnits.length ? uniqueUnits[i]! : '');
+      if (!unitId) continue;
+
+      const activeState = props['ActiveState'];
+      let status: SystemdUnitProbe['status'] = 'inactive';
+      if (props['LoadState'] === 'not-found') status = 'not-installed';
+      else if (activeState === 'active') status = 'active';
+      else if (activeState === 'failed') status = 'failed';
+      else status = 'inactive';
+
+      let pid: number | null = null;
+      const parsedPid = parseInt(props['MainPID'] || '0', 10);
+      if (parsedPid > 0) pid = parsedPid;
+
+      let memory: string | null = null;
+      const memBytes = parseInt(props['MemoryCurrent'] || '0', 10);
+      if (memBytes > 0 && memBytes < 1e15) {
+        memory = `${(memBytes / (1024 * 1024)).toFixed(1)} MB`;
+      }
+
+      const requestedUnit = blocks.length === uniqueUnits.length ? uniqueUnits[i]! : unitId;
+      const probe: SystemdUnitProbe = {
+        unit: requestedUnit,
+        loadState: props['LoadState'],
+        status,
+        pid,
+        memory,
+        uptime: status === 'active' && pid ? 'Active' : null,
+      };
+      resultMap.set(requestedUnit, probe);
+      if (!resultMap.has(unitId)) resultMap.set(unitId, probe);
+    }
+    return resultMap;
+  } catch {
+    // Fallback when dbus/manager is unavailable: list unit files from disk in one async call.
+    // Preserves the C-B15 invariant: inconclusive probes report 'unknown', never 'not-installed'.
+    let presentUnits: Set<string> | null = null;
+    try {
+      const { stdout } = await execFileAsync(
+        'systemctl',
+        ['--no-ask-password', 'list-unit-files', '--no-legend', '--no-pager', ...uniqueUnits],
+        { encoding: 'utf8', timeout: 1500, maxBuffer: 2 * 1024 * 1024 }
+      );
+      presentUnits = new Set(
+        stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim().split(/\s+/)[0] || '')
+          .filter(Boolean)
+      );
+    } catch (err: any) {
+      if (err?.code === 1 || err?.status === 1) {
+        presentUnits = new Set<string>();
+      }
+    }
+    for (const unit of uniqueUnits) {
+      const status: SystemdUnitProbe['status'] =
+        presentUnits === null ? 'unknown' : presentUnits.has(unit) ? 'unknown' : 'not-installed';
+      resultMap.set(unit, { unit, status, pid: null, memory: null, uptime: null });
+    }
+    return resultMap;
   }
 }
 
@@ -2051,80 +1995,126 @@ export async function getSystemServicesStatus(): Promise<SystemServiceInfo[]> {
   const session = await getSession();
   assertActionPermitted(session);
 
-  const units = [
+  const desiredState = await getDesiredStateInternal().catch(() => null);
+
+  const units: Array<{ name: string; unit: string; description: string; pluginId?: string }> = [
     { name: 'Axonwall Privileged Daemon', unit: 'axonwalld.service', description: 'Go privileged nftables & netlink transaction supervisor' },
     { name: 'Axonwall Web Console', unit: 'axonwall-ui.service', description: 'Next.js web management application' },
     { name: 'Axonwall Controller', unit: 'axonwall-controller.service', description: 'State synchronization and orchestration engine' },
-    { name: 'Keepalived VRRP Daemon', unit: 'keepalived.service', description: 'High availability virtual router failover daemon' },
-    { name: 'Conntrack State Sync', unit: 'conntrackd.service', description: 'Connection tracking state table sync over FTFW' },
-    { name: 'Suricata IDS/IPS', unit: 'suricata.service', description: 'Next-gen intrusion detection and prevention (NFQUEUE)' },
-    { name: 'Unbound DNS Resolver', unit: 'unbound.service', description: 'Recursive DNSSEC validating caching resolver with RPZ blocklists' },
-    { name: 'ISC Kea DHCPv4 Server', unit: 'kea-dhcp4-server.service', description: 'High-performance DHCPv4 server' },
-    { name: 'FRRouting Dynamic Engine', unit: 'frr.service', description: 'BGP, OSPF, and BFD routing protocol daemon' },
-    { name: 'CrowdSec Security Engine', unit: 'crowdsec.service', description: 'Collaborative IPS agent and nftables set bouncer' },
-    { name: 'Headscale Mesh VPN', unit: 'headscale.service', description: 'Private WireGuard mesh coordination server' },
-    { name: 'Network UPS Tools (NUT)', unit: 'nut-server.service', description: 'UPS hardware monitoring and shutdown supervisor' },
+    { name: 'Keepalived VRRP Daemon', unit: 'keepalived.service', description: 'High availability virtual router failover daemon', pluginId: 'high-availability' },
+    { name: 'Conntrack State Sync', unit: 'conntrackd.service', description: 'Connection tracking state table sync over FTFW', pluginId: 'high-availability' },
+    { name: 'Suricata IDS/IPS', unit: 'suricata.service', description: 'Next-gen intrusion detection and prevention (NFQUEUE)', pluginId: 'suricata-ids' },
+    { name: 'Unbound DNS Resolver', unit: 'unbound.service', description: 'Recursive DNSSEC validating caching resolver with RPZ blocklists', pluginId: 'core-firewall' },
+    { name: 'ISC Kea DHCPv4 Server', unit: 'kea-dhcp4-server.service', description: 'High-performance DHCPv4 server', pluginId: 'core-firewall' },
+    { name: 'FRRouting Dynamic Engine', unit: 'frr.service', description: 'BGP, OSPF, and BFD routing protocol daemon', pluginId: 'frr-routing' },
+    { name: 'CrowdSec Security Engine', unit: 'crowdsec.service', description: 'Collaborative IPS agent and nftables set bouncer', pluginId: 'crowdsec-bouncer' },
+    { name: 'Headscale Mesh VPN', unit: 'headscale.service', description: 'Private WireGuard mesh coordination server', pluginId: 'headscale' },
+    { name: 'Tailscale Mesh Client', unit: 'tailscaled.service', description: 'Zero-config WireGuard mesh VPN daemon', pluginId: 'tailscale' },
+    { name: 'OpenVPN Server', unit: 'openvpn-server@axonwall.service', description: 'SSL/TLS routed and bridged VPN tunnel server', pluginId: 'openvpn' },
+    { name: 'strongSwan IPsec', unit: 'strongswan-starter.service', description: 'IKEv2 site-to-site and roadwarrior IPsec VPN', pluginId: 'ipsec-strongswan' },
+    { name: 'OpenLDAP Directory Server', unit: 'slapd.service', description: 'Enterprise LDAP directory authentication backend', pluginId: 'directory-ldap' },
+    { name: 'SSSD Identity Cache', unit: 'sssd.service', description: 'System Security Services Daemon for LDAP/AD auth', pluginId: 'directory-ldap' },
+    { name: 'HAProxy Load Balancer', unit: 'haproxy.service', description: 'L4/L7 reverse proxy and TLS termination daemon', pluginId: 'haproxy' },
+    { name: 'FreeRADIUS Server', unit: 'freeradius.service', description: 'RADIUS authentication, authorization, and accounting server', pluginId: 'freeradius' },
+    { name: 'SNMP Telemetry Agent', unit: 'snmpd.service', description: 'SNMPv3 telemetry and MIB exporter daemon', pluginId: 'snmp' },
+    { name: 'Network UPS Tools (NUT)', unit: 'nut-server.service', description: 'UPS hardware monitoring and shutdown supervisor', pluginId: 'nut-ups' },
+    { name: 'Coroot eBPF Node Agent', unit: 'coroot-node-agent.service', description: 'Kernel eBPF APM and service-map collector', pluginId: 'coroot-ebpf-apm' },
+    { name: 'ntopng Flow Monitor', unit: 'ntopng.service', description: 'High-speed deep packet inspection and flow monitor', pluginId: 'ntopng' },
+    { name: 'Samba File Server', unit: 'smbd.service', description: 'SMB/CIFS enterprise file sharing service', pluginId: 'core-nas' },
+    { name: 'K3s Kubernetes Cluster', unit: 'k3s.service', description: 'Lightweight embedded Kubernetes cluster runtime', pluginId: 'core-k3s' },
   ];
+
+  const allCandidates = units.flatMap((u) => SERVICE_UNIT_ALIASES[u.unit] || [u.unit]);
+  const probeMap = await querySystemdUnitsBatch(allCandidates);
 
   const results: SystemServiceInfo[] = [];
 
   for (const u of units) {
-    let status: 'active' | 'inactive' | 'failed' | 'not-installed' | 'unknown' = 'inactive';
-    let pid: number | null = null;
-    let memory: string | null = null;
-    let uptime: string | null = null;
-
-    try {
-      const showOut = execFileSync(
-        'systemctl',
-        ['show', u.unit, '--property=ActiveState,SubState,MainPID,MemoryCurrent'],
-        { encoding: 'utf8', timeout: 500, stdio: ['ignore', 'pipe', 'ignore'] }
-      );
-      const props: Record<string, string> = {};
-      for (const line of showOut.split('\n')) {
-        const [k, v] = line.split('=');
-        if (k && v) props[k.trim()] = v.trim();
+    const candidates = SERVICE_UNIT_ALIASES[u.unit] || [u.unit];
+    let probe: SystemdUnitProbe =
+      probeMap.get(candidates[0]!) ?? { unit: candidates[0]!, status: 'unknown', pid: null, memory: null, uptime: null };
+    if (probe.status === 'not-installed' && candidates.length > 1) {
+      for (const altUnit of candidates.slice(1)) {
+        const altProbe = probeMap.get(altUnit);
+        if (altProbe && altProbe.status !== 'not-installed') {
+          probe = altProbe;
+          break;
+        }
       }
-
-      const activeState = props['ActiveState'];
-      // C-B15: `systemctl show` exits 0 for a unit with no unit file
-      // (LoadState=not-found, ActiveState=inactive) — without this
-      // check a missing unit rendered as "Inactive (stopped)".
-      if (props['LoadState'] === 'not-found') status = 'not-installed';
-      else if (activeState === 'active') status = 'active';
-      else if (activeState === 'failed') status = 'failed';
-      else status = 'inactive';
-
-      const parsedPid = parseInt(props['MainPID'] || '0', 10);
-      if (parsedPid > 0) pid = parsedPid;
-
-      const memBytes = parseInt(props['MemoryCurrent'] || '0', 10);
-      if (memBytes > 0 && memBytes < 1e15) {
-        memory = `${(memBytes / (1024 * 1024)).toFixed(1)} MB`;
-      }
-
-      if (status === 'active' && pid) {
-        uptime = 'Active';
-      }
-    } catch {
-      // C-B15: any `systemctl show` failure used to mark the unit "Not
-      // Installed" — so a systemd/dbus outage rendered all 12 services
-      // as not installed. A failed probe means the state is unknown;
-      // only a unit file provably absent is not-installed.
-      status = isSystemdUnitFilePresent(u.unit) === false ? 'not-installed' : 'unknown';
     }
+
+    const pluginEnabled = u.pluginId ? isPluginEnabled(u.pluginId, desiredState ?? undefined) : true;
 
     results.push({
       ...u,
-      status,
-      pid,
-      memory: memory || (status === 'active' ? 'Running' : '-'),
-      uptime: uptime || (status === 'active' ? 'Active' : '-'),
+      pluginEnabled,
+      unit: probe.unit,
+      status: probe.status,
+      pid: probe.pid,
+      memory: probe.memory || (probe.status === 'active' ? 'Running' : '-'),
+      uptime: probe.uptime || (probe.status === 'active' ? 'Active' : '-'),
     });
   }
 
   return results;
 }
+
+// C3: real service control for the Service Supervisor page. The buttons
+// used to be a setTimeout that reported success without executing
+// anything. This runs the actual systemctl action against an allowlist
+// of the units the page lists — never an arbitrary unit name — and
+// reports the real outcome, so a failed restart is a visible failure,
+// not a success banner. There is no daemon service-control RPC; the UI
+// server already runs privileged systemctl/journalctl reads, so the
+// control action lives here beside them. The console's own unit is
+// excluded by the page: restarting it from this page would kill the
+// request itself.
+const CONTROLLABLE_SERVICE_UNITS = [
+  'axonwalld.service',
+  'axonwall-ui.service',
+  'axonwall-controller.service',
+  'keepalived.service',
+  'conntrackd.service',
+  'suricata.service',
+  'unbound.service',
+  'kea-dhcp4-server.service',
+  'kea-dhcp4.service',
+  'kea-dhcp6-server.service',
+  'kea-dhcp6.service',
+  'frr.service',
+  'crowdsec.service',
+  'headscale.service',
+  'tailscaled.service',
+  'openvpn-server@axonwall.service',
+  'openvpn-server@server.service',
+  'strongswan-starter.service',
+  'strongswan.service',
+  'charon.service',
+  'slapd.service',
+  'sssd.service',
+  'haproxy.service',
+  'snmpd.service',
+  'coroot-node-agent.service',
+  'ntopng.service',
+  'k3s.service',
+  'nut-server.service',
+  'upsd.service',
+  'chrony.service',
+  'chronyd.service',
+  'smbd.service',
+  'smb.service',
+  'ssh.service',
+  'sshd.service',
+  'freeradius.service',
+  'radiusd.service',
+  'rtslib-fb-targetctl.service',
+  'target.service',
+];
+
+const ALLOWED_SERVICE_JOURNAL_UNITS = new Set<string>([
+  ...CONTROLLABLE_SERVICE_UNITS,
+  ...Object.values(SERVICE_UNIT_ALIASES).flat(),
+]);
 
 export async function getServiceJournalLogs(unit: string): Promise<string> {
   const session = await getSession();
@@ -2134,7 +2124,11 @@ export async function getServiceJournalLogs(unit: string): Promise<string> {
   if (!trimmed || trimmed.startsWith('-') || !/^[a-zA-Z0-9_@.-]+$/.test(trimmed)) {
     throw new Error('Invalid service unit name');
   }
-  const safeUnit = trimmed;
+  const normalizedUnit = trimmed.endsWith('.service') ? trimmed : `${trimmed}.service`;
+  if (!ALLOWED_SERVICE_JOURNAL_UNITS.has(trimmed) && !ALLOWED_SERVICE_JOURNAL_UNITS.has(normalizedUnit)) {
+    throw new Error(`Forbidden: Service unit '${trimmed}' is not in the managed appliance allowlist`);
+  }
+  const safeUnit = ALLOWED_SERVICE_JOURNAL_UNITS.has(trimmed) ? trimmed : normalizedUnit;
   try {
     const logs = execFileSync('journalctl', ['-u', safeUnit, '-n', '50', '--no-pager'], {
       encoding: 'utf8',
@@ -2167,30 +2161,13 @@ export async function getServiceJournalLogs(unit: string): Promise<string> {
   return `-- No service logs found for ${safeUnit} --`;
 }
 
-// C3: real service control for the Service Supervisor page. The buttons
-// used to be a setTimeout that reported success without executing
-// anything. This runs the actual systemctl action against an allowlist
-// of the units the page lists — never an arbitrary unit name — and
-// reports the real outcome, so a failed restart is a visible failure,
-// not a success banner. There is no daemon service-control RPC; the UI
-// server already runs privileged systemctl/journalctl reads, so the
-// control action lives here beside them. The console's own unit is
-// excluded by the page: restarting it from this page would kill the
-// request itself.
-const CONTROLLABLE_SERVICE_UNITS = [
+const CRITICAL_NO_STOP_UNITS = new Set([
   'axonwalld.service',
   'axonwall-ui.service',
   'axonwall-controller.service',
-  'keepalived.service',
-  'conntrackd.service',
-  'suricata.service',
-  'unbound.service',
-  'kea-dhcp4-server.service',
-  'frr.service',
-  'crowdsec.service',
-  'headscale.service',
-  'nut-server.service',
-];
+  'ssh.service',
+  'sshd.service',
+]);
 
 export async function controlSystemService(
   unit: string,
@@ -2206,19 +2183,47 @@ export async function controlSystemService(
   if (action !== 'start' && action !== 'stop' && action !== 'restart') {
     return { success: false, message: `Invalid service action '${action}'.` };
   }
+  if (action === 'stop' && CRITICAL_NO_STOP_UNITS.has(cleanUnit)) {
+    return {
+      success: false,
+      message: `Refusing to stop critical control-plane unit '${cleanUnit}': stopping it would sever appliance management or rollback safety.`,
+    };
+  }
+  if (action === 'restart' && cleanUnit === 'axonwall-ui.service') {
+    return {
+      success: false,
+      message: `Refusing to restart '${cleanUnit}' from within the Web Console request handler.`,
+    };
+  }
+
+  let resolvedUnit = cleanUnit;
+  const aliases = SERVICE_UNIT_ALIASES[cleanUnit];
+  if (aliases && aliases.length > 1) {
+    const probeMap = await querySystemdUnitsBatch(aliases);
+    const primary = probeMap.get(aliases[0]!);
+    if (!primary || primary.status === 'not-installed') {
+      for (const alt of aliases.slice(1)) {
+        const altProbe = probeMap.get(alt);
+        if (altProbe && altProbe.status !== 'not-installed') {
+          resolvedUnit = alt;
+          break;
+        }
+      }
+    }
+  }
 
   try {
-    execFileSync('systemctl', [action, cleanUnit], {
+    execFileSync('systemctl', ['--no-ask-password', action, resolvedUnit], {
       encoding: 'utf8',
       timeout: 30000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    return { success: true, message: `systemctl ${action} ${cleanUnit} completed.` };
+    return { success: true, message: `systemctl ${action} ${resolvedUnit} completed.` };
   } catch (err: any) {
     const detail = (err?.stderr || err?.stdout || err?.message || 'command failed').toString().trim();
     return {
       success: false,
-      message: `systemctl ${action} ${cleanUnit} failed: ${detail.slice(0, 300)}`,
+      message: `systemctl ${action} ${resolvedUnit} failed: ${detail.slice(0, 300)}`,
     };
   }
 }
@@ -2234,43 +2239,27 @@ export async function testOidcDiscoveryAction(
 ): Promise<{ ok: boolean; message: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('enterprise-sso');
 
   const issuer = (issuerUrl || '').trim().replace(/\/+$/, '');
   if (!issuer) {
     return { ok: false, message: 'Enter an OIDC issuer URL first.' };
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(issuer);
-  } catch {
-    return { ok: false, message: `Issuer URL '${issuerUrl}' is not a valid URL.` };
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    return { ok: false, message: 'Issuer URL must use http(s).' };
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '0.0.0.0' ||
-    host.startsWith('127.') ||
-    host.startsWith('169.254.') ||
-    host.startsWith('fe80:') ||
-    host === 'metadata.google.internal'
-  ) {
-    return { ok: false, message: 'OIDC issuer URL cannot target loopback or link-local/metadata addresses.' };
-  }
 
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
-    let res: Response;
+    let res: Awaited<ReturnType<typeof ssrfSafeFetch>>;
     try {
-      res = await fetch(`${issuer}/.well-known/openid-configuration`, {
-        headers: { accept: 'application/json' },
-        signal: controller.signal,
-        redirect: 'error',
-      });
+      res = await ssrfSafeFetch(
+        `${issuer}/.well-known/openid-configuration`,
+        {
+          headers: { accept: 'application/json' },
+          signal: controller.signal,
+          timeoutMs: 10000,
+        },
+        { allowHttp: true, allowPrivate: false }
+      );
     } finally {
       clearTimeout(timeoutId);
     }
@@ -2311,8 +2300,9 @@ export interface LiveInterfaceInfo {
 function getLogicalInterfaceMappings(): Record<string, string> {
   const mapping: Record<string, string> = {};
   try {
-    if (fs.existsSync('/etc/axonwall/interfaces.conf')) {
-      const content = fs.readFileSync('/etc/axonwall/interfaces.conf', 'utf8');
+    const confPath = path.join(ETC_CONFIG_DIR, 'interfaces.conf');
+    if (fs.existsSync(confPath)) {
+      const content = fs.readFileSync(confPath, 'utf8');
       const rawKv: Record<string, string> = {};
       for (const line of content.split('\n')) {
         const trimmed = line.trim();
@@ -2350,84 +2340,6 @@ function getLogicalInterfaceMappings(): Record<string, string> {
     }
   } catch {}
   return mapping;
-}
-
-function ipToUint32(ipStr: string): number | null {
-  const octets = ipStr.trim().split('.').map((n) => parseInt(n, 10));
-  if (octets.length !== 4 || octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-    return null;
-  }
-  return (((octets[0] << 24) >>> 0) + (octets[1] << 16) + (octets[2] << 8) + octets[3]) >>> 0;
-}
-
-function uint32ToIp(val: number): string {
-  return `${(val >>> 24) & 255}.${(val >>> 16) & 255}.${(val >>> 8) & 255}.${val & 255}`;
-}
-
-function computeSubnetAndDefaultPool(ipv4Cidr?: string): {
-  routerIp: string;
-  subnetCidr: string;
-  poolStart: string;
-  poolEnd: string;
-  firstUsableInt: number;
-  lastUsableInt: number;
-} | null {
-  if (!ipv4Cidr) return null;
-  const parts = ipv4Cidr.trim().split('/');
-  const ipStr = parts[0] || '';
-  const prefix = parts[1] ? parseInt(parts[1], 10) : 24;
-  const ipInt = ipToUint32(ipStr);
-  if (ipInt === null || Number.isNaN(prefix) || prefix < 8 || prefix > 30) {
-    return null;
-  }
-  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-  const netInt = (ipInt & mask) >>> 0;
-  const bcastInt = (netInt | (~mask >>> 0)) >>> 0;
-  const firstUsableInt = (netInt + 1) >>> 0;
-  const lastUsableInt = (bcastInt - 1) >>> 0;
-
-  const subnetCidr = `${uint32ToIp(netInt)}/${prefix}`;
-  if (prefix <= 24) {
-    const base24 = (ipInt & 0xffffff00) >>> 0;
-    let startInt = (base24 + 100) >>> 0;
-    let endInt = (base24 + 200) >>> 0;
-    if (ipInt >= startInt && ipInt <= endInt) {
-      startInt = (base24 + 10) >>> 0;
-      endInt = (base24 + 99) >>> 0;
-    }
-    return {
-      routerIp: ipStr,
-      subnetCidr,
-      poolStart: uint32ToIp(startInt),
-      poolEnd: uint32ToIp(endInt),
-      firstUsableInt,
-      lastUsableInt,
-    };
-  }
-  // For /25 to /30 subnets, choose the largest contiguous host range that excludes routerIp
-  let startInt = firstUsableInt;
-  let endInt = lastUsableInt;
-  if (ipInt === firstUsableInt && firstUsableInt < lastUsableInt) {
-    startInt = (firstUsableInt + 1) >>> 0;
-  } else if (ipInt === lastUsableInt && lastUsableInt > firstUsableInt) {
-    endInt = (lastUsableInt - 1) >>> 0;
-  } else if (ipInt > firstUsableInt && ipInt < lastUsableInt) {
-    const lowerSpan = ipInt - firstUsableInt;
-    const upperSpan = lastUsableInt - ipInt;
-    if (upperSpan >= lowerSpan) {
-      startInt = (ipInt + 1) >>> 0;
-    } else {
-      endInt = (ipInt - 1) >>> 0;
-    }
-  }
-  return {
-    routerIp: ipStr,
-    subnetCidr,
-    poolStart: uint32ToIp(Math.min(startInt, endInt)),
-    poolEnd: uint32ToIp(Math.max(startInt, endInt)),
-    firstUsableInt,
-    lastUsableInt,
-  };
 }
 
 function isPoolValidForSubnet(
@@ -2761,6 +2673,101 @@ export async function getPhysicalNetworkDevices(): Promise<string[]> {
   return list.length > 0 ? list : ['eth0', 'eth1', 'eth2', 'eth3'];
 }
 
+type InterfaceApplyOutcome =
+  | { status: 'applied'; preparedState: DesiredState; jobId: string }
+  | { status: 'failed'; message: string }
+  | { status: 'dev_unreachable'; preparedState: DesiredState; reason: string };
+
+async function submitInterfaceMutationBundle(params: {
+  state: DesiredState;
+  jobPrefix: string;
+  label: string;
+  actionNoun: string;
+  verbPast: string;
+}): Promise<InterfaceApplyOutcome> {
+  const { normalizedState: preparedState, yamlDaemonFiles, confContent, ifacesContent } =
+    prepareDesiredStateBundle(params.state);
+
+  const jobId = `${params.jobPrefix}-${Date.now()}`;
+  let daemonError: string | null = null;
+  let daemonTimedOut: string | null = null;
+  let daemonUnreachable: string | null = null;
+
+  try {
+    const { nftScript, files, reloadServices } = compileNftables(preparedState);
+    const bundleHash = crypto.createHash('sha256').update(nftScript).digest('hex');
+    const allFiles = buildDaemonBundleFiles({
+      preparedState,
+      compiledFiles: files,
+      yamlDaemonFiles,
+      confContent,
+      ifacesContent,
+    });
+
+    setLastPendingJobId(jobId);
+    const applyRes = await callAgentApiDetailed<any>(
+      '/v1/apply',
+      'POST',
+      {
+        job_id: jobId,
+        bundle_hash: bundleHash,
+        nft_script: nftScript,
+        files: allFiles,
+        reload_services: reloadServices,
+        confirm_timeout_seconds: 120,
+      },
+      120_000
+    );
+
+    if (applyRes.kind === 'ok' && applyRes.data?.success) {
+      // Do NOT auto-confirm over localhost: operator must verify reachability
+      // and confirm via header/API within 120s or axonwalld reverts.
+      invalidateDesiredStateCacheInternal();
+      return { status: 'applied', preparedState, jobId };
+    }
+    if (applyRes.kind === 'timeout') {
+      try {
+        const st = await callAgentApi<any>('/v1/status', 'GET', undefined, 5000);
+        const livePending = st?.pending_job_id || st?.pendingJobId;
+        if (livePending) setLastPendingJobId(livePending);
+      } catch {}
+      daemonTimedOut = `apply request timed out after 120s — ${params.actionNoun} may still be committing on axonwalld.`;
+    } else if (applyRes.kind === 'http_error' || applyRes.kind === 'ok') {
+      daemonError =
+        applyRes.kind === 'http_error'
+          ? applyRes.message
+          : applyRes.data?.message || applyRes.data?.error || `Daemon rejected ${params.actionNoun}`;
+    } else {
+      daemonUnreachable = 'apply call failed';
+    }
+  } catch (err: any) {
+    daemonUnreachable = err?.message || 'daemon call threw';
+  }
+
+  if (daemonError) {
+    invalidateDesiredStateCacheInternal();
+    setLastPendingJobId('');
+    return { status: 'failed', message: `${params.label} was not ${params.verbPast}: ${daemonError}` };
+  }
+
+  if (daemonTimedOut) {
+    return { status: 'failed', message: `${params.label} ${daemonTimedOut}` };
+  }
+
+  const reason = daemonUnreachable || 'daemon unreachable';
+  if (!isDevModeRuntime()) {
+    invalidateDesiredStateCacheInternal();
+    setLastPendingJobId('');
+    return {
+      status: 'failed',
+      message: `${params.label} was NOT ${params.verbPast}: axonwalld is unreachable (${reason}). On-disk configuration was left unchanged.`,
+    };
+  }
+
+  persistDesiredStateToDisk(preparedState);
+  return { status: 'dev_unreachable', preparedState, reason };
+}
+
 export async function saveInterfaceAssignment(data: {
   name: string;
   originalName?: string;
@@ -2775,7 +2782,11 @@ export async function saveInterfaceAssignment(data: {
   dhcpServer?: boolean;
   dhcpPoolStart?: string;
   dhcpPoolEnd?: string;
-}): Promise<{ success: boolean; message: string }> {
+},
+  // C2: fingerprint captured by the calling page at load time; the save
+  // is refused instead of silently overwriting newer on-disk state.
+  options?: { expectedFingerprint?: string }
+): Promise<{ success: boolean; message: string; pendingConfirm?: boolean; jobId?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
@@ -2804,6 +2815,9 @@ export async function saveInterfaceAssignment(data: {
       : false;
 
   const state = await getCurrentDesiredState();
+  // C2: refuse a stale save before any mutation or persist, so a page
+  // loaded before another operator's change cannot overwrite it.
+  assertDesiredStateFingerprint(options?.expectedFingerprint);
   const lookupName = (data.originalName || cleanName).trim().toLowerCase();
   // C18: a create (no originalName) must not silently overwrite an
   // existing interface. The Interfaces page sends no originalName for
@@ -2849,32 +2863,33 @@ export async function saveInterfaceAssignment(data: {
     type: data.type,
     dhcpServer,
     ipv4Address: data.type === 'static' ? data.ipv4Address : undefined,
-    ipv4Gateway: data.type === 'static' && data.ipv4Gateway ? data.ipv4Gateway : undefined,
+    ipv4Gateway:
+      (role === 'wan' || role === 'wan-delegated') && data.type === 'static' && data.ipv4Gateway
+        ? data.ipv4Gateway
+        : undefined,
     description: data.description || defaultDesc,
     mtu: data.mtu || 1500,
   });
 
-  // A15: reject a static LAN subnet that overlaps another LAN
-  // interface's subnet. Two LANs on the same subnet would each get
-  // a Kea DHCP subnet on the same CIDR. The interface being edited
-  // or renamed is excluded (matched by its pre-edit name).
-  if (role === 'lan' && data.type === 'static' && data.ipv4Address) {
-    const newSubnet = computeSubnetAndDefaultPool(data.ipv4Address);
-    if (newSubnet) {
-      for (const other of state.interfaces) {
-        if (other.name === lookupName) continue;
-        if (other.role !== 'lan' || other.type !== 'static' || !other.ipv4Address) continue;
-        const otherSubnet = computeSubnetAndDefaultPool(other.ipv4Address);
-        if (!otherSubnet) continue;
-        if (
-          newSubnet.firstUsableInt <= otherSubnet.lastUsableInt &&
-          otherSubnet.firstUsableInt <= newSubnet.lastUsableInt
-        ) {
-          throw new Error(
-            `Subnet ${newSubnet.subnetCidr} overlaps interface '${other.name}' (${otherSubnet.subnetCidr}). Choose a different subnet for '${cleanName}'.`
-          );
-        }
-      }
+  // Reject any static IPv4 subnet that overlaps either another static interface
+  // (LAN or WAN) OR a live kernel IPv4 address (e.g. a DHCP lease on OPT1).
+  if (data.type === 'static' && data.ipv4Address && normalizedEnabled) {
+    const existingIface = idx >= 0 ? state.interfaces[idx] : undefined;
+    const excludeDevices = [
+      normalizedDevice !== 'none' ? normalizedDevice : '',
+      existingIface?.device && existingIface.device !== 'none' ? existingIface.device : '',
+    ].filter(Boolean);
+    const overlap = findOverlappingSubnet(
+      data.ipv4Address,
+      state.interfaces,
+      readLiveKernelIpv4Addrs(),
+      { excludeNames: [lookupName, cleanName], excludeDevices }
+    );
+    if (overlap) {
+      const candidateSub = computeSubnetAndDefaultPool(data.ipv4Address);
+      throw new Error(
+        `Subnet ${candidateSub?.subnetCidr || data.ipv4Address} overlaps ${overlap.source} (${overlap.cidr}). Assigning an overlapping static subnet on '${normalizedDevice}' creates a competing kernel route that can sever connectivity. Choose a different subnet for '${cleanName}'.`
+      );
     }
   }
 
@@ -2988,109 +3003,26 @@ export async function saveInterfaceAssignment(data: {
     state.system.antiLockout.interface = lanNames[0] || 'lan';
   }
 
-  const normalizedState = DesiredStateSchema.parse(state);
-  // C10: snapshot on-disk config before persisting, so an explicit daemon
-  // rejection below can roll it back instead of presenting a disk-only
-  // change as applied.
-  const diskSnapshot = snapshotDesiredStateOnDisk();
-  const yamlDaemonFiles = persistDesiredStateToDisk(normalizedState);
+  const outcome = await submitInterfaceMutationBundle({
+    state,
+    jobPrefix: 'iface',
+    label: `Interface ${cleanName.toUpperCase()}`,
+    actionNoun: 'the interface change',
+    verbPast: 'applied',
+  });
 
-  // Persist device mappings and interface configuration into /etc/axonwall/interfaces.conf and /etc/network/interfaces
-  const { confContent, ifacesContent } = syncNetworkInterfacesFiles(normalizedState);
-
-  // Delegate persistence, interface bring-up, Kea reload, and nftables commit to root axonwalld daemon
-  let daemonApplied = false;
-  let daemonError: string | null = null;
-  // C10 residual: set when the daemon was never reached at all
-  // (callAgentApi resolves null on socket error/timeout, and the old bare
-  // `catch {}` discarded it). Distinct from an explicit rejection above:
-  // the disk write stands, but nothing may report the change as applied.
-  let daemonUnreachable: string | null = null;
-  try {
-    const { nftScript, files, reloadServices } = compileNftables(normalizedState);
-    const bundleHash = crypto.createHash('sha256').update(nftScript).digest('hex');
-    const allFiles = [
-      ...files.map((f: any) => ({
-        ...f,
-        fileMode: f.fileMode ?? f.file_mode ?? 0o600,
-        file_mode: f.file_mode ?? f.fileMode ?? 0o600,
-      })),
-      ...Object.entries(yamlDaemonFiles).map(([filePath, content]) => ({
-        path: filePath,
-        content,
-        fileMode: 0o660,
-        file_mode: 0o660,
-      })),
-      {
-        path: '/etc/axonwall/interfaces.conf',
-        content: confContent,
-        fileMode: 0o664,
-        file_mode: 0o664,
-      },
-      {
-        path: '/etc/network/interfaces',
-        content: ifacesContent,
-        fileMode: 0o644,
-        file_mode: 0o644,
-      },
-      {
-        path: '/etc/axonwall/state.json',
-        content: JSON.stringify(normalizedState, null, 2),
-        fileMode: 0o660,
-        file_mode: 0o660,
-      },
-    ];
-
-    // C10: confirm with the job id that was actually submitted, not a
-    // literal — the daemon checks confirm job ids against the pending job.
-    const ifaceJobId = `iface-${Date.now()}`;
-    const applyResp = await callAgentApi<any>('/v1/apply', 'POST', {
-      job_id: ifaceJobId,
-      bundle_hash: bundleHash,
-      nft_script: nftScript,
-      files: allFiles,
-      reload_services: reloadServices,
-      confirm_timeout_seconds: 120,
-    });
-    if (applyResp?.success) {
-      const confirmResp = await callAgentApi<any>('/v1/confirm', 'POST', {
-        job_id: ifaceJobId,
-      });
-      if (confirmResp && !confirmResp.success) {
-        daemonError = confirmResp.message || confirmResp.error || 'Daemon refused to confirm the interface change';
-      } else if (confirmResp) {
-        daemonApplied = true;
-      } else {
-        // C10 residual: the confirm call never reached the daemon.
-        daemonUnreachable = 'confirm call failed';
-      }
-    } else if (applyResp) {
-      // C10: the daemon answered and rejected the change. Do not fall
-      // through to a success return; the caller handles the rollback below.
-      daemonError = applyResp.message || applyResp.error || 'Daemon rejected the interface change';
-    } else {
-      // C10 residual: callAgentApi resolves null when the daemon socket is
-      // unreachable — the daemon never saw this change.
-      daemonUnreachable = 'apply call failed';
-    }
-  } catch (err: any) {
-    daemonUnreachable = err?.message || 'daemon call threw';
-  }
-
-  // C10: on an explicit daemon rejection, roll the disk write back and
-  // report failure — never present the disk-only change as applied.
-  if (daemonError) {
-    restoreDesiredStateSnapshot(diskSnapshot);
-    invalidateDesiredStateCache();
+  if (outcome.status === 'failed') {
     return {
       success: false,
-      message: `Interface ${cleanName.toUpperCase()} was not applied: ${daemonError}`,
+      message: outcome.message,
     };
   }
 
+  const normalizedState = outcome.preparedState;
+
   try {
-    const { recordGitOpsChange } = await import('./gitops');
-    await recordGitOpsChange(
+    const { recordGitOpsChangeInternal } = await import('./gitops-internal');
+    await recordGitOpsChangeInternal(
       normalizedState,
       session?.username || 'admin',
       `Updated interface ${cleanName.toUpperCase()} (${role.toUpperCase()}, ${
@@ -3099,9 +3031,16 @@ export async function saveInterfaceAssignment(data: {
     );
   } catch {}
 
-  // C10 residual: the local fallback below used to swallow every step's
-  // failure (`catch {}`) and still return success. Every step is now
-  // checked and its failure recorded, so the final return can report it.
+  if (outcome.status === 'applied') {
+    return {
+      success: true,
+      pendingConfirm: true,
+      jobId: outcome.jobId,
+      message: `Interface ${cleanName.toUpperCase()} (${role.toUpperCase()}) applied on ${validDev ? normalizedDevice : '<none>'}. Commit-Confirm active for 120s — click Confirm in the header bar to keep changes, or they will automatically revert.`,
+    };
+  }
+
+  // Dev-mode unreachable fallback: apply Kea/ip best-effort when axonwalld is not running in dev mode.
   const localErrors: string[] = [];
   const runLocalStep = (label: string, fn: () => void) => {
     try {
@@ -3111,37 +3050,26 @@ export async function saveInterfaceAssignment(data: {
     }
   };
 
-  // Sync Kea DHCPv4 config directly if running in standalone/dev mode (when axonwalld did not apply)
-  if (!daemonApplied) {
-    try {
-      const { files } = compileNftables(normalizedState);
-      const keaFile = files.find((f) => f.path === '/etc/kea/kea-dhcp4.conf');
-      if (keaFile && fs.existsSync('/etc/kea')) {
-        fs.writeFileSync('/etc/kea/kea-dhcp4.conf', keaFile.content, { mode: 0o640 });
-        runLocalStep('kea reload', () =>
-          execFileSync('systemctl', ['reload-or-restart', 'kea-dhcp4-server'], { stdio: 'ignore', timeout: 3000 })
-        );
-      }
-    } catch (err: any) {
-      localErrors.push(`kea sync: ${err?.message || 'failed'}`);
+  try {
+    const { files } = compileNftables(normalizedState);
+    const keaFile = files.find((f) => f.path === '/etc/kea/kea-dhcp4.conf');
+    if (keaFile && fs.existsSync('/etc/kea')) {
+      fs.writeFileSync('/etc/kea/kea-dhcp4.conf', keaFile.content, { mode: 0o640 });
+      runLocalStep('kea reload', () =>
+        execFileSync('systemctl', ['reload-or-restart', 'kea-dhcp4-server'], { stdio: 'ignore', timeout: 3000 })
+      );
     }
+  } catch (err: any) {
+    localErrors.push(`kea sync: ${err?.message || 'failed'}`);
   }
 
-  // Apply basic network state directly only when axonwalld was not reachable
-  if (!daemonApplied && validDev) {
+  if (validDev) {
     if (normalizedEnabled) {
       runLocalStep('ip link up', () =>
         execFileSync('ip', ['link', 'set', normalizedDevice, 'up'], { stdio: 'ignore', timeout: 2000 })
       );
       if (data.type === 'static' && data.ipv4Address) {
-        // C10 residual: the old order flushed the interface BEFORE adding
-        // the new address, so a failed add left the interface address-less
-        // while the UI reported success. Add first, then delete only the
-        // old addresses that differ — and verify the new address is
-        // actually present afterwards.
         const newAddr = data.ipv4Address;
-        // An add that fails only because the address is already present
-        // is not a failure — the verify step below is the arbiter.
         let addrAddError: string | null = null;
         try {
           execFileSync('ip', ['addr', 'add', newAddr, 'dev', normalizedDevice], { stdio: 'ignore', timeout: 2000 });
@@ -3196,7 +3124,13 @@ export async function saveInterfaceAssignment(data: {
           const dhcpcdBin = fs.existsSync('/usr/sbin/dhcpcd') ? '/usr/sbin/dhcpcd' : '/sbin/dhcpcd';
           const before = localErrors.length;
           runLocalStep('dhcpcd', () =>
-            execFileSync(dhcpcdBin, ['-4', normalizedDevice], { stdio: 'ignore', timeout: 8000 })
+            execFileSync(
+              dhcpcdBin,
+              role !== 'wan'
+                ? ['-4', '-G', '-C', 'resolv.conf', normalizedDevice]
+                : ['-4', normalizedDevice],
+              { stdio: 'ignore', timeout: 8000 }
+            )
           );
           handledByDhcpcd = localErrors.length === before;
         }
@@ -3216,28 +3150,22 @@ export async function saveInterfaceAssignment(data: {
     }
   }
 
-  // C10 residual: when the daemon was never reached, the change was saved
-  // to disk (and the local commands above ran best-effort) but the daemon
-  // — owner of nftables/Kea — never applied anything. Report that
-  // explicitly instead of "saved on eth1" success.
-  if (daemonUnreachable) {
-    const localNote =
-      localErrors.length > 0
-        ? ` Local fallback steps failed: ${localErrors.join('; ')}.`
-        : ' Local interface commands ran as a best-effort fallback only.';
-    return {
-      success: false,
-      message: `Interface ${cleanName.toUpperCase()} was saved to disk but NOT applied: axonwalld is unreachable (${daemonUnreachable}).${localNote}`,
-    };
-  }
-
+  const localNote =
+    localErrors.length > 0
+      ? ` Local fallback steps failed: ${localErrors.join('; ')}.`
+      : ' Local interface commands ran as a best-effort fallback only.';
   return {
-    success: true,
-    message: `Interface ${cleanName.toUpperCase()} (${role.toUpperCase()}) saved on ${validDev ? normalizedDevice : '<none>'}.`,
+    success: false,
+    message: `Interface ${cleanName.toUpperCase()} was saved to disk but NOT applied: axonwalld is unreachable (${outcome.reason}).${localNote}`,
   };
 }
 
-export async function deleteInterfaceAssignment(name: string): Promise<{ success: boolean; message: string }> {
+export async function deleteInterfaceAssignment(
+  name: string,
+  // C2: fingerprint captured by the calling page at load time; the delete
+  // is refused instead of silently overwriting newer on-disk state.
+  options?: { expectedFingerprint?: string }
+): Promise<{ success: boolean; message: string; pendingConfirm?: boolean; jobId?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
 
@@ -3247,6 +3175,8 @@ export async function deleteInterfaceAssignment(name: string): Promise<{ success
   }
 
   const state = await getCurrentDesiredState();
+  // C2: refuse a stale delete before any mutation or persist.
+  assertDesiredStateFingerprint(options?.expectedFingerprint);
   state.interfaces = state.interfaces.filter((i) => i.name !== cleanName);
   if (state.dhcp?.subnets) {
     state.dhcp.subnets = state.dhcp.subnets.filter((s) => s.interface !== cleanName);
@@ -3260,123 +3190,32 @@ export async function deleteInterfaceAssignment(name: string): Promise<{ success
     state.system.antiLockout.interface = lanNames[0] || 'lan';
   }
 
-  const normalizedState = DesiredStateSchema.parse(state);
-  // C10: snapshot on-disk config before persisting, so an explicit daemon
-  // rejection below can roll it back instead of presenting a disk-only
-  // removal as applied.
-  const diskSnapshot = snapshotDesiredStateOnDisk();
-  const yamlDaemonFiles = persistDesiredStateToDisk(normalizedState);
-  const { confContent, ifacesContent } = syncNetworkInterfacesFiles(normalizedState);
+  const outcome = await submitInterfaceMutationBundle({
+    state,
+    jobPrefix: 'iface-del',
+    label: `Interface ${cleanName.toUpperCase()}`,
+    actionNoun: 'the interface removal',
+    verbPast: 'removed',
+  });
 
-  let daemonError: string | null = null;
-  // C10 residual: set when the daemon was never reached at all (see the
-  // save path above). The removal was written to disk but the daemon —
-  // owner of nftables/Kea — never applied it.
-  let daemonUnreachable: string | null = null;
-  try {
-    const { nftScript, files, reloadServices } = compileNftables(normalizedState);
-    const bundleHash = crypto.createHash('sha256').update(nftScript).digest('hex');
-    const allFiles = [
-      ...files.map((f: any) => ({
-        ...f,
-        fileMode: f.fileMode ?? f.file_mode ?? 0o600,
-        file_mode: f.file_mode ?? f.fileMode ?? 0o600,
-      })),
-      ...Object.entries(yamlDaemonFiles).map(([filePath, content]) => ({
-        path: filePath,
-        content,
-        fileMode: 0o660,
-        file_mode: 0o660,
-      })),
-      {
-        path: '/etc/axonwall/interfaces.conf',
-        content: confContent,
-        fileMode: 0o664,
-        file_mode: 0o664,
-      },
-      {
-        path: '/etc/network/interfaces',
-        content: ifacesContent,
-        fileMode: 0o644,
-        file_mode: 0o644,
-      },
-      {
-        path: '/etc/axonwall/state.json',
-        content: JSON.stringify(normalizedState, null, 2),
-        fileMode: 0o660,
-        file_mode: 0o660,
-      },
-    ];
-
-    // C10: confirm with the job id that was actually submitted, not a
-    // literal — the daemon checks confirm job ids against the pending job.
-    const ifaceDelJobId = `iface-del-${Date.now()}`;
-    const applyResp = await callAgentApi<any>('/v1/apply', 'POST', {
-      job_id: ifaceDelJobId,
-      bundle_hash: bundleHash,
-      nft_script: nftScript,
-      files: allFiles,
-      reload_services: reloadServices,
-      confirm_timeout_seconds: 120,
-    });
-    if (applyResp?.success) {
-      const confirmResp = await callAgentApi<any>('/v1/confirm', 'POST', {
-        job_id: ifaceDelJobId,
-      });
-      if (confirmResp && !confirmResp.success) {
-        daemonError = confirmResp.message || confirmResp.error || 'Daemon refused to confirm the interface removal';
-      } else if (!confirmResp) {
-        // C10 residual: the confirm call never reached the daemon.
-        daemonUnreachable = 'confirm call failed';
-      }
-    } else if (applyResp) {
-      // C10: the daemon answered and rejected the removal.
-      daemonError = applyResp.message || applyResp.error || 'Daemon rejected the interface removal';
-    } else {
-      // C10 residual: callAgentApi resolves null when the daemon socket
-      // is unreachable — the daemon never saw this removal.
-      daemonUnreachable = 'apply call failed';
-    }
-  } catch (err: any) {
-    daemonUnreachable = err?.message || 'daemon call threw';
-  }
-
-  // C10: on an explicit daemon rejection, roll the disk write back and
-  // report failure — never present the disk-only removal as applied.
-  if (daemonError) {
-    restoreDesiredStateSnapshot(diskSnapshot);
-    invalidateDesiredStateCache();
+  if (outcome.status === 'failed') {
     return {
       success: false,
-      message: `Interface ${cleanName.toUpperCase()} was not removed: ${daemonError}`,
+      message: outcome.message,
     };
   }
 
-  // C10 residual: when the daemon was never reached, the removal was
-  // written to disk but never applied by the daemon. Report that
-  // explicitly instead of "removed" success.
-  if (daemonUnreachable) {
+  if (outcome.status === 'dev_unreachable') {
     return {
       success: false,
-      message: `Interface ${cleanName.toUpperCase()} was removed from disk state but NOT applied: axonwalld is unreachable (${daemonUnreachable}).`,
+      message: `Interface ${cleanName.toUpperCase()} was removed from disk state but NOT applied: axonwalld is unreachable (${outcome.reason}).`,
     };
   }
 
   try {
-    const { files } = compileNftables(normalizedState);
-    const keaFile = files.find((f) => f.path === '/etc/kea/kea-dhcp4.conf');
-    if (keaFile && fs.existsSync('/etc/kea')) {
-      fs.writeFileSync('/etc/kea/kea-dhcp4.conf', keaFile.content, { mode: 0o640 });
-      try {
-        execFileSync('systemctl', ['reload-or-restart', 'kea-dhcp4-server'], { stdio: 'ignore', timeout: 3000 });
-      } catch {}
-    }
-  } catch {}
-
-  try {
-    const { recordGitOpsChange } = await import('./gitops');
-    await recordGitOpsChange(
-      normalizedState,
+    const { recordGitOpsChangeInternal } = await import('./gitops-internal');
+    await recordGitOpsChangeInternal(
+      outcome.preparedState,
       session?.username || 'admin',
       `Removed interface ${cleanName.toUpperCase()}`
     );
@@ -3384,7 +3223,9 @@ export async function deleteInterfaceAssignment(name: string): Promise<{ success
 
   return {
     success: true,
-    message: `Interface ${cleanName.toUpperCase()} removed.`,
+    pendingConfirm: true,
+    jobId: outcome.jobId,
+    message: `Interface ${cleanName.toUpperCase()} removed. Commit-Confirm active for 120s — click Confirm in the header bar to keep changes, or they will automatically revert.`,
   };
 }
 
@@ -3440,6 +3281,7 @@ export interface ThreatAlert {
 export async function getRecentThreatAlerts(): Promise<ThreatAlert[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('suricata-ids');
   const evePath = '/var/log/suricata/eve.json';
   if (!fs.existsSync(evePath)) {
     return [];
@@ -3584,7 +3426,7 @@ function getCurrentInstalledVersion(): string {
       }
     } catch {}
   }
-  return '0.11.67';
+  return '0.16.4';
 }
 
 function compareSemver(v1: string, v2: string): number {
@@ -3602,8 +3444,8 @@ function compareSemver(v1: string, v2: string): number {
 
 export async function getReleaseInfo(forceRefresh = false): Promise<ReleaseInfo> {
   const session = await getSession();
-  if (!session) throw new Error('Unauthorized');
-  if (session.passwordChangeRequired) throw new Error('Forbidden: Password change required');
+  assertActionPermitted(session);
+  if (isPasswordChangeEnforced(session)) throw new Error('Forbidden: Password change required');
   const currentVersion = getCurrentInstalledVersion();
   const now = Date.now();
 
@@ -3778,8 +3620,20 @@ export interface ZfsBootEnvironmentTelemetry {
   snapshotDetails?: ZfsSnapshotDetailTelemetry[];
 }
 
+export interface BtrfsSnapperSnapshotTelemetry {
+  id: number;
+  type: string;
+  preNum?: number;
+  date: string;
+  description: string;
+  cleanup?: string;
+  important?: boolean;
+  bootable: boolean;
+  subvolume: string;
+}
+
 export interface SystemPartitionsTelemetry {
-  installMode?: 'ab' | 'rolling' | 'zbm';
+  installMode?: 'ab' | 'rolling' | 'zbm' | 'btrfs';
   slots: PartitionSlotInfo[];
   bootCount: number;
   bootLimit: number;
@@ -3795,9 +3649,12 @@ export interface SystemPartitionsTelemetry {
   zbmPoolTopology?: string;
   zbmPoolHealth?: string;
   bootEnvironments?: ZfsBootEnvironmentTelemetry[];
+  btrfsLabel?: string;
+  btrfsTopology?: string;
+  btrfsSnapshots?: BtrfsSnapperSnapshotTelemetry[];
 }
 
-export async function getSystemInstallMode(): Promise<'ab' | 'rolling' | 'zbm'> {
+export async function getSystemInstallMode(): Promise<'ab' | 'rolling' | 'zbm' | 'btrfs'> {
   const session = await getSession();
   assertActionPermitted(session);
 
@@ -3808,6 +3665,9 @@ export async function getSystemInstallMode(): Promise<'ab' | 'rolling' | 'zbm'> 
         const content = fs.readFileSync(p, 'utf8').toLowerCase();
         if (content.includes('zbm') || content.includes('zfsbootmenu')) {
           return 'zbm';
+        }
+        if (content.includes('btrfs') || content.includes('snapper')) {
+          return 'btrfs';
         }
         if (content.includes('rolling')) {
           return 'rolling';
@@ -3826,16 +3686,30 @@ export async function getSystemInstallMode(): Promise<'ab' | 'rolling' | 'zbm'> 
       if (cmdline.includes('root=zfs:') || cmdline.includes('zfsbootmenu') || cmdline.includes('spl.spl_hostid')) {
         return 'zbm';
       }
+      if (cmdline.includes('axon_btrfs') || cmdline.includes('rootfstype=btrfs') || cmdline.includes('subvol=@')) {
+        return 'btrfs';
+      }
       if (cmdline.includes('axon_rolling') || cmdline.includes('rolling')) {
         return 'rolling';
       }
     }
   } catch {}
 
+  try {
+    if (fs.existsSync('/proc/mounts') && fs.readFileSync('/proc/mounts', 'utf8').includes(' / btrfs ')) {
+      return 'btrfs';
+    }
+  } catch {}
+
   // 3. Fallback to daemon if available
   try {
     const daemonData = await callAgentApi<any>('/v1/system/partitions');
-    if (daemonData?.installMode === 'zbm' || daemonData?.installMode === 'rolling' || daemonData?.installMode === 'ab') {
+    if (
+      daemonData?.installMode === 'zbm' ||
+      daemonData?.installMode === 'btrfs' ||
+      daemonData?.installMode === 'rolling' ||
+      daemonData?.installMode === 'ab'
+    ) {
       return daemonData.installMode;
     }
   } catch {}
@@ -3843,13 +3717,16 @@ export async function getSystemInstallMode(): Promise<'ab' | 'rolling' | 'zbm'> 
   return 'ab';
 }
 
-function detectLocalInstallMode(): 'ab' | 'rolling' | 'zbm' {
+function detectLocalInstallMode(): 'ab' | 'rolling' | 'zbm' | 'btrfs' {
   for (const p of ['/etc/axonwall/install-mode', '/var/lib/axonwall/install-mode']) {
     try {
       if (fs.existsSync(p)) {
         const content = fs.readFileSync(p, 'utf8').toLowerCase();
         if (content.includes('zbm') || content.includes('zfsbootmenu')) {
           return 'zbm';
+        }
+        if (content.includes('btrfs') || content.includes('snapper')) {
+          return 'btrfs';
         }
         if (content.includes('rolling')) {
           return 'rolling';
@@ -3866,6 +3743,14 @@ function detectLocalInstallMode(): 'ab' | 'rolling' | 'zbm' {
       if (cmdline.includes('root=zfs:') || cmdline.includes('zfsbootmenu') || cmdline.includes('spl.spl_hostid')) {
         return 'zbm';
       }
+      if (cmdline.includes('axon_btrfs') || cmdline.includes('rootfstype=btrfs') || cmdline.includes('subvol=@')) {
+        return 'btrfs';
+      }
+    }
+  } catch {}
+  try {
+    if (fs.existsSync('/proc/mounts') && fs.readFileSync('/proc/mounts', 'utf8').includes(' / btrfs ')) {
+      return 'btrfs';
     }
   } catch {}
   return 'ab';
@@ -3873,21 +3758,23 @@ function detectLocalInstallMode(): 'ab' | 'rolling' | 'zbm' {
 
 export async function getSystemPartitionsTelemetry(): Promise<SystemPartitionsTelemetry> {
   const session = await getSession();
-  if (!session) throw new Error('Unauthorized');
-  if (session.passwordChangeRequired) throw new Error('Forbidden: Password change required');
+  assertActionPermitted(session);
+  if (isPasswordChangeEnforced(session)) throw new Error('Forbidden: Password change required');
   const currentVersion = getCurrentInstalledVersion();
-  const kernel = os.release() || 'Linux 6.12.111+deb13-amd64';
+  const kernel = os.release() || '6.12.0';
   const localInstallMode = detectLocalInstallMode();
 
   // 1. Check daemon API if available
   const daemonData = await callAgentApi<any>('/v1/system/partitions');
   if (daemonData && daemonData.activeSlot) {
-    const installMode: 'ab' | 'rolling' | 'zbm' =
+    const installMode: 'ab' | 'rolling' | 'zbm' | 'btrfs' =
       daemonData.installMode === 'zbm' || localInstallMode === 'zbm'
         ? 'zbm'
-        : daemonData.installMode === 'rolling' || localInstallMode === 'rolling'
-          ? 'rolling'
-          : 'ab';
+        : daemonData.installMode === 'btrfs' || localInstallMode === 'btrfs'
+          ? 'btrfs'
+          : daemonData.installMode === 'rolling' || localInstallMode === 'rolling'
+            ? 'rolling'
+            : 'ab';
     const activeSlot = daemonData.activeSlot.toUpperCase();
     const defaultInactive = 'Standby';
     const slotAVer = daemonData.slotAVersion || (activeSlot === 'A' ? currentVersion : defaultInactive);
@@ -3898,6 +3785,16 @@ export async function getSystemPartitionsTelemetry(): Promise<SystemPartitionsTe
     const runningHealthKnown =
       daemonData.healthVerified !== undefined && daemonData.healthVerified !== null;
     const runningHealthy = Boolean(daemonData.healthVerified);
+    // E-L5 (round-3): derive the standby BE's device from the daemon's
+    // bootEnvironments list instead of synthesising it from the version
+    // string. The old code assumed every BE is named axonwall-<version>
+    // and produced the literal "zroot/ROOT/axonwall-Standby BE" when no
+    // BE was known. Prefer the armed (ActiveNext) BE, else the last
+    // non-running entry in list order; with no BE known, fall back to
+    // the parent dataset label rather than inventing a dataset.
+    const standbyBe =
+      (daemonData.bootEnvironments || []).find((be: any) => be.activeNext) ||
+      [...(daemonData.bootEnvironments || [])].reverse().find((be: any) => !be.activeNow);
     return {
       installMode,
       zbmPoolName: daemonData.zbmPoolName || 'zroot',
@@ -3911,6 +3808,9 @@ export async function getSystemPartitionsTelemetry(): Promise<SystemPartitionsTe
       // the page shows no BE rows instead of an invented BE that
       // claims activeNow and activeNext with a made-up size.
       bootEnvironments: daemonData.bootEnvironments || [],
+      btrfsLabel: daemonData.btrfsLabel,
+      btrfsTopology: daemonData.btrfsTopology,
+      btrfsSnapshots: daemonData.btrfsSnapshots || [],
       slots:
         installMode === 'rolling'
           ? [
@@ -3928,7 +3828,23 @@ export async function getSystemPartitionsTelemetry(): Promise<SystemPartitionsTe
                 lastUpdated: 'In-Place Rolling Root + Full APT',
               },
             ]
-          : installMode === 'zbm'
+          : installMode === 'btrfs'
+            ? [
+                {
+                  slot: 'A',
+                  name: 'Btrfs + Snapper Root (@)',
+                  isActive: true,
+                  isHealthy: runningHealthy,
+                  healthKnown: runningHealthKnown,
+                  version: slotAVer,
+                  kernel: daemonData.kernelVersion || kernel,
+                  device: daemonData.activeRootDevice || '/dev/disk/by-label/axon_btrfs',
+                  label: daemonData.btrfsLabel || 'axon_btrfs',
+                  size: 'Btrfs CoW Subvolumes (@ + Snapper)',
+                  lastUpdated: slotBVer || 'Btrfs + Snapper Snapshots',
+                },
+              ]
+            : installMode === 'zbm'
             ? [
                 {
                   slot: 'A',
@@ -3952,7 +3868,7 @@ export async function getSystemPartitionsTelemetry(): Promise<SystemPartitionsTe
                   healthKnown: false,
                   version: slotBVer,
                   kernel: daemonData.kernelVersion || kernel,
-                  device: `zroot/ROOT/axonwall-${slotBVer}`,
+                  device: standbyBe ? standbyBe.dataset : 'zroot/ROOT',
                   label: 'zroot/ROOT',
                   size: 'Root-on-ZFS (Copy-on-Write)',
                   lastUpdated: 'Standby Boot Environment',
@@ -4043,6 +3959,7 @@ export async function getSystemPartitionsTelemetry(): Promise<SystemPartitionsTe
   return {
     installMode: localInstallMode,
     daemonUnreachable: true,
+    btrfsLabel: localInstallMode === 'btrfs' ? 'axon_btrfs' : undefined,
     slots:
       localInstallMode === 'rolling'
         ? [
@@ -4060,7 +3977,23 @@ export async function getSystemPartitionsTelemetry(): Promise<SystemPartitionsTe
               lastUpdated: 'In-Place Rolling Root + Full APT',
             },
           ]
-        : [
+        : localInstallMode === 'btrfs'
+          ? [
+              {
+                slot: 'A',
+                name: 'Btrfs + Snapper Root (@)',
+                isActive: true,
+                isHealthy: false,
+                healthKnown: false,
+                version: slotAVersion,
+                kernel,
+                device: '/dev/disk/by-label/axon_btrfs',
+                label: 'axon_btrfs',
+                size: 'Btrfs CoW Subvolumes (@ + Snapper)',
+                lastUpdated: slotBVersion || 'Btrfs + Snapper Snapshots',
+              },
+            ]
+          : [
             {
               slot: 'A',
               name: 'Slot A (Primary Rootfs)',
@@ -4106,11 +4039,71 @@ export async function getSystemPartitionsTelemetry(): Promise<SystemPartitionsTe
 
 function isAdminSession(session: Awaited<ReturnType<typeof getSession>>): boolean {
   if (!session) return false;
-  if (session.passwordChangeRequired) return false;
+  if (isPasswordChangeEnforced(session)) return false;
+  if (session.source === 'service_token') {
+    return Array.isArray(session.scopes) && session.scopes.includes('*') && Boolean(session.roles?.includes('admin'));
+  }
   if (session.source === 'local_admin') return true;
   if (Array.isArray(session.roles) && session.roles.includes('admin')) return true;
   if (Array.isArray(session.privileges) && session.privileges.includes('*')) return true;
   return false;
+}
+
+function writeAndMirrorAbGrubEnv(
+  args: string[],
+  actionLabel: string
+): string | null {
+  try {
+    execFileSync('grub-editenv', ['/boot/grub/grubenv', 'set', ...args], {
+      stdio: 'ignore',
+      timeout: 1500,
+    });
+  } catch (err: any) {
+    return `${actionLabel}: ${err?.message || 'grub-editenv write failed'}`;
+  }
+
+  // E2-4: when running on slot B, GRUB reads slot A's grubenv, so mirror onto slot A.
+  try {
+    const cmdline = fs.existsSync('/proc/cmdline') ? fs.readFileSync('/proc/cmdline', 'utf8') : '';
+    if (cmdline.includes('axon_root_b') || cmdline.includes('slot=B')) {
+      const slotADev = '/dev/disk/by-label/axon_root_a';
+      if (!fs.existsSync(slotADev)) {
+        return `${actionLabel}, but the Slot A mirror could not be made (device ${slotADev} not found)`;
+      }
+      const runParent = isDevRuntime() ? path.join(getStateDir(), 'run') : '/run/axonwall';
+      fs.mkdirSync(runParent, { recursive: true, mode: 0o700 });
+      const mntDir = fs.mkdtempSync(path.join(runParent, 'grubenv-slot-a-'));
+      let mounted = false;
+      try {
+        try {
+          execFileSync('mount', [slotADev, mntDir], { stdio: 'ignore', timeout: 5000 });
+          mounted = true;
+        } catch (mountErr: any) {
+          return `${actionLabel}, but Slot A could not be mounted to mirror it (${mountErr?.message || 'mount failed'})`;
+        }
+        try {
+          execFileSync('grub-editenv', [`${mntDir}/boot/grub/grubenv`, 'set', ...args], {
+            stdio: 'ignore',
+            timeout: 1500,
+          });
+        } catch (mirrorErr: any) {
+          return `${actionLabel}, but the Slot A grubenv mirror failed (${mirrorErr?.message || 'grub-editenv failed'})`;
+        }
+      } finally {
+        if (mounted) {
+          try {
+            execFileSync('umount', [mntDir], { stdio: 'ignore', timeout: 5000 });
+          } catch {}
+        }
+        try {
+          fs.rmdirSync(mntDir);
+        } catch {}
+      }
+    }
+  } catch (err: any) {
+    return `Failed to mirror the GRUB environment to Slot A: ${err?.message || 'mirror failed'}`;
+  }
+  return null;
 }
 
 export async function activatePartitionSlot(slot: 'A' | 'B'): Promise<{ success: boolean; message: string }> {
@@ -4138,70 +4131,34 @@ export async function activatePartitionSlot(slot: 'A' | 'B'): Promise<{ success:
       };
     }
 
-    // 2. Direct grub-editenv execution if running as root or with sudo
-    try {
-      execFileSync('grub-editenv', ['/boot/grub/grubenv', 'set', `active_slot=${cleanSlot}`, 'bootcount=0'], {
-        stdio: 'ignore',
-        timeout: 1500,
-      });
-    } catch (err: any) {
-      // C7: a failed privileged grub-editenv write is a failure, not an
-      // "emulated environment" success. The active slot was not changed.
+    // 2. Direct grub-editenv execution if running as root or with sudo.
+    // E-L6 (round-3): this grubenv fallback only arms dual-root A/B
+    // installs. On rolling installs there are no slots to arm, and on
+    // ZBM installs GRUB's grubenv is not the boot mechanism at all
+    // (bootfs is) — neither installer creates /boot/grub/grubenv on
+    // those modes, so a write there would report an arming that never
+    // happens (grub-editenv creates the file if it does not exist).
+    // Refuse instead of reporting success.
+    const localInstallMode = detectLocalInstallMode();
+    if (localInstallMode !== 'ab') {
       return {
         success: false,
-        message: `Failed to arm Slot ${cleanSlot}: ${err?.message || 'grub-editenv write failed'}. The active slot was not changed; do not reboot on the basis of this result.`,
+        message:
+          localInstallMode === 'zbm'
+            ? `Cannot arm Slot ${cleanSlot} via the GRUB environment: this is a ZFSBootMenu install, where the boot target is the pool's bootfs property, not grubenv. The daemon is unreachable, so the slot was NOT armed; do not reboot on the basis of this result.`
+            : localInstallMode === 'btrfs'
+              ? `Cannot arm Slot ${cleanSlot}: this is a Btrfs + Snapper install with no A/B slots; select a Snapper snapshot to roll back.`
+              : `Cannot arm Slot ${cleanSlot}: this is a Rolling Single-Root install with no A/B slots. The slot was NOT armed.`,
       };
     }
-
-    // E2-4: when running on slot B, GRUB reads slot A's grubenv, so
-    // the write above went to a grubenv GRUB never reads. Mirror it
-    // onto slot A the way the daemon and axonwall-update do; a mirror
-    // failure means the slot was NOT armed, and must be reported as
-    // such rather than as success.
-    try {
-      const cmdline = fs.existsSync('/proc/cmdline') ? fs.readFileSync('/proc/cmdline', 'utf8') : '';
-      if (cmdline.includes('axon_root_b') || cmdline.includes('slot=B')) {
-        const slotADev = '/dev/disk/by-label/axon_root_a';
-        if (!fs.existsSync(slotADev)) {
-          return {
-            success: false,
-            message: `Slot ${cleanSlot} was written to the local GRUB environment, but the Slot A mirror could not be made (device ${slotADev} not found); GRUB reads Slot A's grubenv, so the slot was NOT armed. Do not reboot on the basis of this result.`,
-          };
-        }
-        const mntDir = '/tmp/axonwall-grubenv-slot-a';
-        fs.mkdirSync(mntDir, { recursive: true });
-        try {
-          execFileSync('mount', [slotADev, mntDir], { stdio: 'ignore', timeout: 5000 });
-        } catch (mountErr: any) {
-          return {
-            success: false,
-            message: `Slot ${cleanSlot} was written to the local GRUB environment, but Slot A could not be mounted to mirror it (${mountErr?.message || 'mount failed'}); GRUB reads Slot A's grubenv, so the slot was NOT armed. Do not reboot on the basis of this result.`,
-          };
-        }
-        try {
-          execFileSync('grub-editenv', [`${mntDir}/boot/grub/grubenv`, 'set', `active_slot=${cleanSlot}`, 'bootcount=0'], {
-            stdio: 'ignore',
-            timeout: 1500,
-          });
-        } catch (mirrorErr: any) {
-          try {
-            execFileSync('umount', [mntDir], { stdio: 'ignore', timeout: 5000 });
-          } catch {}
-          return {
-            success: false,
-            message: `Slot ${cleanSlot} was written to the local GRUB environment, but the Slot A grubenv mirror failed (${mirrorErr?.message || 'grub-editenv failed'}); GRUB reads Slot A's grubenv, so the slot was NOT armed. Do not reboot on the basis of this result.`,
-          };
-        }
-        // A stuck unmount after a successful mirror write does not
-        // change what GRUB will boot; ignore it.
-        try {
-          execFileSync('umount', [mntDir], { stdio: 'ignore', timeout: 5000 });
-        } catch {}
-      }
-    } catch (err: any) {
+    const grubErr = writeAndMirrorAbGrubEnv(
+      [`active_slot=${cleanSlot}`, 'bootcount=0'],
+      `Failed to arm Slot ${cleanSlot}`
+    );
+    if (grubErr) {
       return {
         success: false,
-        message: `Failed to mirror the GRUB environment to Slot A: ${err?.message || 'mirror failed'}. The slot was NOT armed; do not reboot on the basis of this result.`,
+        message: `${grubErr}. The active slot was not changed; do not reboot on the basis of this result.`,
       };
     }
 
@@ -4274,8 +4231,9 @@ export async function applySystemFirmwareUpdate(targetSlot: 'A' | 'B'): Promise<
     };
   }
   const cleanSlot: 'A' | 'B' = targetSlot;
+  const session = await getSession();
+  assertInteractiveSession(session);
   try {
-    const session = await getSession();
     if (!isAdminSession(session)) {
       return {
         success: false,
@@ -4287,7 +4245,7 @@ export async function applySystemFirmwareUpdate(targetSlot: 'A' | 'B'): Promise<
 
     const currentVersion = getCurrentInstalledVersion();
     const release = await getReleaseInfo(true);
-    const targetVersion = (release.latestVersion || '0.11.67').replace(/[^0-9a-zA-Z._-]/g, '');
+    const targetVersion = (release.latestVersion || '0.16.4').replace(/[^0-9a-zA-Z._-]/g, '');
 
     // 1. Delegate privileged firmware update to root daemon (axonwalld) first
     const daemonResp = await callAgentApi<any>(
@@ -4333,9 +4291,11 @@ export async function applySystemFirmwareUpdate(targetSlot: 'A' | 'B'): Promise<
           const cliArgs =
             localInstallMode === 'zbm'
               ? ['--zbm', '--version', targetVersion]
-              : localInstallMode === 'rolling'
-                ? ['--rolling', '--version', targetVersion]
-                : ['--slot', cleanSlot, '--version', targetVersion];
+              : localInstallMode === 'btrfs'
+                ? ['--btrfs', '--version', targetVersion]
+                : localInstallMode === 'rolling'
+                  ? ['--rolling', '--version', targetVersion]
+                  : ['--slot', cleanSlot, '--version', targetVersion];
           execFileSync(up, cliArgs, {
             stdio: 'pipe',
             timeout: 300000,
@@ -4365,24 +4325,16 @@ export async function applySystemFirmwareUpdate(targetSlot: 'A' | 'B'): Promise<
       };
     }
 
-    // Update GRUB environment for standby slot (skip on Rolling Single-Root systems)
-    if (localInstallMode !== 'rolling') {
-      try {
-        execFileSync(
-          'grub-editenv',
-          ['/boot/grub/grubenv', 'set', `active_slot=${cleanSlot}`, 'bootcount=0', 'bootlimit=3'],
-          { stdio: 'ignore', timeout: 1500 }
-        );
-      } catch (err: any) {
-        // C-B11: a failed grubenv write used to be swallowed while the
-        // success message below claimed "Watchdog bootcount armed
-        // (bootlimit=3)". Like activatePartitionSlot (C7), a failed
-        // privileged write is a failure: the firmware WAS flashed, but
-        // the watchdog was NOT armed, so a bad boot will not count
-        // toward the rollback limit. Say so loudly instead.
+    // Update GRUB environment only for A/B partitioned installs (skip on Rolling & ZBM)
+    if (localInstallMode === 'ab') {
+      const grubErr = writeAndMirrorAbGrubEnv(
+        [`active_slot=${cleanSlot}`, 'bootcount=0', 'bootlimit=3'],
+        `Firmware v${targetVersion} was flashed to Slot ${cleanSlot}, but the watchdog bootcount could NOT be armed`
+      );
+      if (grubErr) {
         return {
           success: false,
-          message: `Firmware v${targetVersion} was flashed to Slot ${cleanSlot}, but the watchdog bootcount could NOT be armed: ${err?.message || 'grub-editenv write failed'}. A failed boot will not count toward the rollback limit; fix /boot/grub/grubenv and re-arm before relying on watchdog rollback.`,
+          message: `${grubErr}. A failed boot will not count toward the rollback limit; fix /boot/grub/grubenv and re-arm before relying on watchdog rollback.`,
           targetSlot: cleanSlot,
           newVersion: targetVersion,
         };
@@ -4458,12 +4410,17 @@ export async function createZbmSnapshot(
   if (!isAdminSession(session)) {
     return { success: false, message: 'Unauthorized: Administrator credentials required' };
   }
-  const daemonResp = await callAgentApi<any>('/v1/system/zbm', 'POST', {
-    action: 'snapshot',
-    beName,
-    label,
-    newBeName,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/system/zbm',
+    'POST',
+    {
+      action: 'snapshot',
+      beName,
+      label,
+      newBeName,
+    },
+    120_000
+  );
   if (daemonResp && daemonResp.success) {
     return {
       success: true,
@@ -4480,10 +4437,15 @@ export async function deleteZbmSnapshot(snapshot: string): Promise<{ success: bo
   if (!isAdminSession(session)) {
     return { success: false, message: 'Unauthorized: Administrator credentials required' };
   }
-  const daemonResp = await callAgentApi<any>('/v1/system/zbm', 'POST', {
-    action: 'delete-snapshot',
-    snapshot,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/system/zbm',
+    'POST',
+    {
+      action: 'delete-snapshot',
+      snapshot,
+    },
+    120_000
+  );
   if (daemonResp && daemonResp.success) {
     return { success: true, message: daemonResp.message };
   }
@@ -4495,10 +4457,15 @@ export async function rollbackZbmSnapshot(snapshot: string): Promise<{ success: 
   if (!isAdminSession(session)) {
     return { success: false, message: 'Unauthorized: Administrator credentials required' };
   }
-  const daemonResp = await callAgentApi<any>('/v1/system/zbm', 'POST', {
-    action: 'rollback-snapshot',
-    snapshot,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/system/zbm',
+    'POST',
+    {
+      action: 'rollback-snapshot',
+      snapshot,
+    },
+    120_000
+  );
   if (daemonResp && daemonResp.success) {
     return { success: true, message: daemonResp.message };
   }
@@ -4513,7 +4480,12 @@ export async function cloneZbmSnapshot(
   if (!isAdminSession(session)) {
     return { success: false, message: 'Unauthorized: Administrator credentials required' };
   }
-  const daemonResp = await callAgentApi<any>('/v1/system/zbm', 'POST', { action: 'clone', snapshot, newBeName });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/system/zbm',
+    'POST',
+    { action: 'clone', snapshot, newBeName },
+    120_000
+  );
   if (daemonResp && daemonResp.success) {
     return { success: true, message: daemonResp.message, dataset: daemonResp.dataset };
   }
@@ -4525,7 +4497,12 @@ export async function activateZbmBootEnvironment(beName: string): Promise<{ succ
   if (!isAdminSession(session)) {
     return { success: false, message: 'Unauthorized: Administrator credentials required' };
   }
-  const daemonResp = await callAgentApi<any>('/v1/system/zbm', 'POST', { action: 'activate', beName });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/system/zbm',
+    'POST',
+    { action: 'activate', beName },
+    120_000
+  );
   if (daemonResp && daemonResp.success) {
     return { success: true, message: daemonResp.message };
   }
@@ -4537,11 +4514,60 @@ export async function deleteZbmBootEnvironment(beName: string): Promise<{ succes
   if (!isAdminSession(session)) {
     return { success: false, message: 'Unauthorized: Administrator credentials required' };
   }
-  const daemonResp = await callAgentApi<any>('/v1/system/zbm', 'POST', { action: 'delete', beName });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/system/zbm',
+    'POST',
+    { action: 'delete', beName },
+    120_000
+  );
   if (daemonResp && daemonResp.success) {
     return { success: true, message: daemonResp.message };
   }
   return { success: false, message: daemonResp?.message || 'Failed to delete Boot Environment' };
+}
+
+async function callBtrfsAction(
+  body: Record<string, unknown>,
+  fallbackError: string
+): Promise<{ success: boolean; message: string; snapshotId?: number }> {
+  const session = await getSession();
+  if (!isAdminSession(session)) {
+    return { success: false, message: 'Unauthorized: Administrator credentials required' };
+  }
+  const daemonResp = await callAgentApiResponse<any>('/v1/system/btrfs', 'POST', body, 120_000);
+  if (daemonResp && daemonResp.success) {
+    return {
+      success: true,
+      message: daemonResp.message,
+      snapshotId: typeof daemonResp.snapshotId === 'number' ? daemonResp.snapshotId : undefined,
+    };
+  }
+  return { success: false, message: daemonResp?.message || fallbackError };
+}
+
+export async function createBtrfsSnapshot(
+  description: string,
+  important = false
+): Promise<{ success: boolean; message: string; snapshotId?: number }> {
+  return callBtrfsAction({ action: 'snapshot', description, important }, 'Failed to create Btrfs Snapper snapshot');
+}
+
+export async function deleteBtrfsSnapshot(snapshotId: number): Promise<{ success: boolean; message: string }> {
+  if (!Number.isInteger(snapshotId) || snapshotId < 1) {
+    return { success: false, message: 'Invalid snapshot ID' };
+  }
+  return callBtrfsAction({ action: 'delete-snapshot', snapshotId }, 'Failed to delete Btrfs Snapper snapshot');
+}
+
+export async function rollbackBtrfsSnapshot(snapshotId: number): Promise<{ success: boolean; message: string }> {
+  if (!Number.isInteger(snapshotId) || snapshotId < 1) {
+    return { success: false, message: 'Invalid snapshot ID' };
+  }
+  return callBtrfsAction({ action: 'rollback-snapshot', snapshotId }, 'Failed to roll back Btrfs Snapper snapshot');
+}
+
+export async function syncBtrfsGrubSnapshots(): Promise<{ success: boolean; message: string }> {
+  return callBtrfsAction({ action: 'sync-grub' }, 'Failed to synchronize GRUB Btrfs snapshot menu');
 }
 
 export interface PowerActionResult {
@@ -4553,6 +4579,7 @@ export interface PowerActionResult {
 
 export async function rebootSystemAction(slot?: 'A' | 'B'): Promise<PowerActionResult> {
   const session = await getSession();
+  assertInteractiveSession(session);
   if (!isAdminSession(session)) {
     return {
       success: false,
@@ -4564,10 +4591,15 @@ export async function rebootSystemAction(slot?: 'A' | 'B'): Promise<PowerActionR
   const cleanSlot = slot === 'A' || slot === 'B' ? slot : undefined;
 
   // 1. Try privileged daemon API
-  const daemonResp = await callAgentApi<any>('/v1/system/power', 'POST', {
-    action: 'reboot',
-    slot: cleanSlot,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/system/power',
+    'POST',
+    {
+      action: 'reboot',
+      slot: cleanSlot,
+    },
+    60_000
+  );
   if (daemonResp && daemonResp.success) {
     return {
       success: true,
@@ -4638,6 +4670,7 @@ export async function rebootSystemAction(slot?: 'A' | 'B'): Promise<PowerActionR
 
 export async function poweroffSystemAction(): Promise<PowerActionResult> {
   const session = await getSession();
+  assertInteractiveSession(session);
   if (!isAdminSession(session)) {
     return {
       success: false,
@@ -4647,9 +4680,14 @@ export async function poweroffSystemAction(): Promise<PowerActionResult> {
   }
 
   // 1. Try privileged daemon API
-  const daemonResp = await callAgentApi<any>('/v1/system/power', 'POST', {
-    action: 'poweroff',
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/system/power',
+    'POST',
+    {
+      action: 'poweroff',
+    },
+    60_000
+  );
   if (daemonResp) {
     return {
       success: Boolean(daemonResp.success),
@@ -4746,8 +4784,10 @@ export async function getHardwareTelemetry(): Promise<HardwareTelemetry> {
 
 export async function executeTerminalCommand(command: string): Promise<TerminalExecResponse> {
   const session = await getSession();
+  assertInteractiveSession(session);
   await enforceRateLimit(30, 60000);
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('web-terminal');
 
   const cleanCmd = command.trim();
   if (!cleanCmd) {
@@ -4755,11 +4795,34 @@ export async function executeTerminalCommand(command: string): Promise<TerminalE
   }
 
   // Try live execution on axonwalld privileged agent
-  const daemonResp = await callAgentApi<TerminalExecResponse>('/v1/terminal/exec', 'POST', {
-    command: cleanCmd,
-  });
-  if (daemonResp) {
-    return daemonResp;
+  const execRes = await callAgentApiDetailed<TerminalExecResponse>(
+    '/v1/terminal/exec',
+    'POST',
+    {
+      command: cleanCmd,
+    },
+    60_000
+  );
+  if (execRes.kind === 'ok') {
+    return execRes.data;
+  }
+  if (execRes.kind === 'http_error') {
+    return {
+      command: cleanCmd,
+      output: execRes.message || 'Terminal command failed on daemon.',
+      exitCode: 1,
+      latencyMs: 0,
+      success: false,
+    };
+  }
+  if (execRes.kind === 'timeout') {
+    return {
+      command: cleanCmd,
+      output: 'Terminal command timed out after 60s on axonwalld.',
+      exitCode: 124,
+      latencyMs: 60000,
+      success: false,
+    };
   }
 
   return {
@@ -4807,6 +4870,22 @@ export interface NasSnapshotItem {
   createdAt: string;
 }
 
+export interface K3sNodeTaintItem {
+  key: string;
+  value?: string;
+  effect: 'NoSchedule' | 'PreferNoSchedule' | 'NoExecute';
+}
+
+export interface K3sNodeUpdatePayload {
+  nodeName: string;
+  roles: string[];
+  customLabels?: Record<string, string>;
+  removeLabels?: string[];
+  taints: K3sNodeTaintItem[];
+  removeTaints?: K3sNodeTaintItem[];
+  unschedulable?: boolean;
+}
+
 export interface K3sRuntimeStatus {
   enabled: boolean;
   installed: boolean;
@@ -4819,11 +4898,17 @@ export interface K3sRuntimeStatus {
     roles: string;
     version: string;
     internalIp: string;
+    unschedulable?: boolean;
+    labels?: Record<string, string>;
+    taints?: K3sNodeTaintItem[];
   }>;
   storageClasses: string[];
   podsRunning: number;
   podsTotal: number;
   openEbsHealthy: boolean;
+  // C-H3: true when the daemon did not answer, so the page can say the
+  // cluster state is unknown instead of rendering a healthy cluster.
+  daemonDown: boolean;
 }
 
 export async function getNasDisksInventory(): Promise<{
@@ -4837,16 +4922,25 @@ export async function getNasDisksInventory(): Promise<{
     systemRaidDisks: string;
     autoCreatePool: boolean;
   } | null;
+  // C-M9: true when the daemon did not answer, so callers can say the
+  // inventory is unknown instead of rendering an empty (or invented) list.
+  daemonDown: boolean;
 }> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-nas');
 
   const daemonResp = await callAgentApi<any>('/v1/nas/disks');
   if (daemonResp && Array.isArray(daemonResp.disks)) {
     return {
       disks: daemonResp.disks,
       installSpec: daemonResp.installSpec || null,
+      daemonDown: false,
     };
+  }
+
+  if (!isDevModeRuntime()) {
+    throw new Error('Daemon unavailable: could not load disk inventory from axonwalld.');
   }
 
   let installSpec: any = null;
@@ -4856,80 +4950,44 @@ export async function getNasDisksInventory(): Promise<{
     }
   } catch {}
 
+  // C-M9: the daemon did not answer, so no disk inventory is known.
+  // Returning invented disks with serial numbers and passing SMART
+  // results told the operator a failing (or absent) disk set was healthy.
+  // The install spec above is real local file data, so it is kept.
   return {
-    disks: [
-      {
-        name: 'sda6',
-        path: '/dev/disk/by-partlabel/axon_zfs_1',
-        sizeBytes: 214748364800,
-        model: 'Samsung PM9A3 NVMe (Boot ZFS Partition)',
-        serial: 'S64ENX0T801921',
-        type: 'part',
-        fsType: 'zfs_member',
-        mountpoint: '',
-        partLabel: 'axon_zfs_1',
-        rotational: false,
-        smartPassed: true,
-        temperatureC: 37,
-        eligibleForZfs: true,
-        role: 'boot_zfs_partition',
-      },
-      {
-        name: 'sdb',
-        path: '/dev/sdb',
-        sizeBytes: 4000787030016,
-        model: 'WDC WD40EFPX-68C6CN0',
-        serial: 'WD-WX42D91A8321',
-        type: 'disk',
-        fsType: '',
-        mountpoint: '',
-        partLabel: '',
-        rotational: true,
-        smartPassed: true,
-        temperatureC: 34,
-        eligibleForZfs: true,
-        role: 'available',
-      },
-      {
-        name: 'sdc',
-        path: '/dev/sdc',
-        sizeBytes: 4000787030016,
-        model: 'WDC WD40EFPX-68C6CN0',
-        serial: 'WD-WX42D91A8322',
-        type: 'disk',
-        fsType: '',
-        mountpoint: '',
-        partLabel: '',
-        rotational: true,
-        smartPassed: true,
-        temperatureC: 35,
-        eligibleForZfs: true,
-        role: 'available',
-      },
-    ],
+    disks: [],
     installSpec,
+    daemonDown: true,
   };
 }
 
 export async function getNasPoolsRuntime(): Promise<NasPoolStatus[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-nas');
 
   const daemonResp = await callAgentApi<any>('/v1/nas/pools');
   if (daemonResp && Array.isArray(daemonResp.pools)) {
     return daemonResp.pools;
   }
 
+  if (!isDevModeRuntime()) {
+    throw new Error('Daemon unavailable: could not load ZFS pool telemetry from axonwalld.');
+  }
+
   const state = await getCurrentDesiredState();
+  // C-M9: the daemon did not answer, so no pool runtime is known. Report
+  // each configured pool as UNKNOWN with zeroed counters (sizes are
+  // unknown, not zero) instead of inventing a 4 TB ONLINE pool.
   return (state.nas?.pools ?? []).map((p) => ({
     name: p.name,
     topology: p.topology,
-    sizeBytes: 4000787030016,
-    allocBytes: 185899345920,
-    freeBytes: 3814887684096,
-    fragmentation: 2,
-    capacityPct: 4,
-    health: 'ONLINE',
+    sizeBytes: 0,
+    allocBytes: 0,
+    freeBytes: 0,
+    fragmentation: 0,
+    capacityPct: 0,
+    health: 'UNKNOWN',
     dataDisks: p.dataDisks,
   }));
 }
@@ -4937,11 +4995,23 @@ export async function getNasPoolsRuntime(): Promise<NasPoolStatus[]> {
 export async function getNasSnapshotsRuntime(): Promise<NasSnapshotItem[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-nas');
 
   const daemonResp = await callAgentApi<any>('/v1/nas/snapshots');
   if (daemonResp && Array.isArray(daemonResp.snapshots)) {
     return daemonResp.snapshots;
   }
+
+  // R4-C-M2: daemon-down must not collapse to an empty list — the
+  // snapshots page cannot tell "no snapshots exist" from "the daemon
+  // did not answer". Throw in production (same shape as
+  // getNasDisksInventory / getNasPoolsRuntime); the page renders an
+  // explicit "Daemon unavailable — snapshot list unknown" banner.
+  // Dev mode keeps the empty demo list.
+  if (!isDevModeRuntime()) {
+    throw new Error('Daemon unavailable: could not load snapshots from axonwalld.');
+  }
+
   return [];
 }
 
@@ -4953,6 +5023,7 @@ export async function createNasSnapshotAction(
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-nas');
 
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_./-]*$/.test(dataset) || dataset.includes('..')) {
     throw new Error('Invalid ZFS dataset name');
@@ -4961,7 +5032,7 @@ export async function createNasSnapshotAction(
     throw new Error('Invalid ZFS snapshot label');
   }
 
-  const daemonResp = await callAgentApi<any>('/v1/nas/snapshots', 'POST', { dataset, label });
+  const daemonResp = await callAgentApiResponse<any>('/v1/nas/snapshots', 'POST', { dataset, label }, 120_000);
   if (daemonResp) {
     return {
       success: Boolean(daemonResp.success),
@@ -4970,9 +5041,6 @@ export async function createNasSnapshotAction(
     };
   }
 
-  // C-B1: the daemon is unreachable, so no snapshot was taken anywhere.
-  // Never invent a snapshot name and report success — an operator about
-  // to upgrade on the strength of that banner would have no safety net.
   return {
     success: false,
     snapshot: '',
@@ -4985,12 +5053,13 @@ export async function scrubNasPoolAction(poolName: string): Promise<{ success: b
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-nas');
 
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(poolName)) {
     throw new Error('Invalid ZFS pool name');
   }
 
-  const daemonResp = await callAgentApi<any>('/v1/nas/scrub', 'POST', { pool: poolName });
+  const daemonResp = await callAgentApiResponse<any>('/v1/nas/scrub', 'POST', { pool: poolName }, 120_000);
   if (daemonResp) {
     return {
       success: Boolean(daemonResp.success),
@@ -4998,8 +5067,6 @@ export async function scrubNasPoolAction(poolName: string): Promise<{ success: b
     };
   }
 
-  // Daemon unreachable: no scrub ran. Never report success for a scrub
-  // that was never started — silent data-rot is the failure mode here.
   return {
     success: false,
     message: `Daemon unavailable: ZFS pool scrub was not started on '${poolName}'.`,
@@ -5013,13 +5080,19 @@ export async function rollbackNasSnapshotAction(
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-nas');
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_./-]*@[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(snapshot) || snapshot.includes('..')) {
     throw new Error('Invalid ZFS snapshot identifier (expected dataset@label)');
   }
-  const daemonResp = await callAgentApi<any>('/v1/nas/snapshots/rollback', 'POST', {
-    snapshot,
-    destroyNewer: false,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/nas/snapshots/rollback',
+    'POST',
+    {
+      snapshot,
+      destroyNewer: false,
+    },
+    120_000
+  );
   if (!daemonResp) {
     return {
       success: false,
@@ -5039,12 +5112,15 @@ export async function deleteNasSnapshotAction(
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-nas');
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_./-]*@[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(snapshot) || snapshot.includes('..')) {
     throw new Error('Invalid ZFS snapshot identifier (expected dataset@label)');
   }
-  const daemonResp = await callAgentApi<any>(
+  const daemonResp = await callAgentApiResponse<any>(
     `/v1/nas/snapshots?snapshot=${encodeURIComponent(snapshot)}`,
-    'DELETE'
+    'DELETE',
+    undefined,
+    60_000
   );
   if (!daemonResp) {
     return {
@@ -5065,10 +5141,11 @@ export async function trimNasPoolAction(
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-nas');
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(poolName)) {
     throw new Error('Invalid ZFS pool name');
   }
-  const daemonResp = await callAgentApi<any>('/v1/nas/trim', 'POST', { pool: poolName });
+  const daemonResp = await callAgentApiResponse<any>('/v1/nas/trim', 'POST', { pool: poolName }, 120_000);
   if (!daemonResp) {
     return {
       success: false,
@@ -5089,13 +5166,19 @@ export async function checkpointNasPoolAction(
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-nas');
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(poolName)) {
     throw new Error('Invalid ZFS pool name');
   }
-  const daemonResp = await callAgentApi<any>('/v1/nas/checkpoint', 'POST', {
-    pool: poolName,
-    discard: Boolean(discard),
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/nas/checkpoint',
+    'POST',
+    {
+      pool: poolName,
+      discard: Boolean(discard),
+    },
+    60_000
+  );
   if (!daemonResp) {
     return {
       success: false,
@@ -5120,14 +5203,20 @@ export async function manageNasDatasetEncryptionAction(
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-nas');
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_./-]*$/.test(dataset) || dataset.includes('..')) {
     throw new Error('Invalid ZFS dataset name');
   }
-  const daemonResp = await callAgentApi<any>('/v1/nas/encryption', 'POST', {
-    dataset,
-    action,
-    keyMaterial,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/nas/encryption',
+    'POST',
+    {
+      dataset,
+      action,
+      keyMaterial,
+    },
+    60_000
+  );
   if (!daemonResp) {
     return {
       success: false,
@@ -5148,13 +5237,19 @@ export async function runNasSmartTestAction(
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-nas');
   if (!/^\/dev\/[a-zA-Z0-9/_-]+$/.test(device) || device.includes('..')) {
     throw new Error('Invalid block device path');
   }
-  const daemonResp = await callAgentApi<any>('/v1/nas/smart-test', 'POST', {
-    device,
-    testType,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/nas/smart-test',
+    'POST',
+    {
+      device,
+      testType,
+    },
+    60_000
+  );
   if (!daemonResp) {
     return {
       success: false,
@@ -5178,12 +5273,18 @@ export async function runNasCloudSyncAction(
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-nas');
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(taskName)) {
     throw new Error('Invalid Cloud Sync task name');
   }
-  const daemonResp = await callAgentApi<any>('/v1/nas/cloud-sync', 'POST', {
-    taskName,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/nas/cloud-sync',
+    'POST',
+    {
+      taskName,
+    },
+    120_000
+  );
   if (!daemonResp) {
     return {
       success: false,
@@ -5234,7 +5335,11 @@ export interface K3sEtcdSnapshotItem {
 export async function getK3sEtcdSnapshotsAction(): Promise<K3sEtcdSnapshotItem[]> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-k3s');
   const daemonResp = await callAgentApi<{ snapshots?: K3sEtcdSnapshotItem[] }>('/v1/k3s/etcd-snapshots');
+  if (!daemonResp && !isDevModeRuntime()) {
+    throw new Error('Daemon unavailable: could not load K3s etcd snapshots from axonwalld.');
+  }
   return Array.isArray(daemonResp?.snapshots) ? daemonResp!.snapshots! : [];
 }
 
@@ -5246,13 +5351,19 @@ export async function manageK3sEtcdSnapshotAction(
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-k3s');
   if (name && !/^[a-zA-Z0-9_.-]{1,128}$/.test(name)) {
     throw new Error('Invalid etcd snapshot name');
   }
-  const daemonResp = await callAgentApi<any>('/v1/k3s/etcd-snapshots', 'POST', {
-    action,
-    name,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/k3s/etcd-snapshots',
+    'POST',
+    {
+      action,
+      name,
+    },
+    120_000
+  );
   if (!daemonResp) {
     return {
       success: false,
@@ -5268,56 +5379,93 @@ export async function manageK3sEtcdSnapshotAction(
 export async function getK3sRuntimeStatus(): Promise<K3sRuntimeStatus> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('core-k3s');
 
   const daemonResp = await callAgentApi<any>('/v1/k3s/status');
   if (daemonResp) {
     return {
       enabled: Boolean(daemonResp.enabled ?? daemonResp.service_active ?? daemonResp.serviceActive),
-      installed: Boolean(daemonResp.installed ?? true),
+      installed: Boolean(daemonResp.installed ?? false),
       serviceActive: Boolean(daemonResp.service_active ?? daemonResp.serviceActive),
       clusterJoined: Boolean(daemonResp.cluster_joined ?? daemonResp.clusterJoined),
       role: daemonResp.role || (daemonResp.is_server || daemonResp.isServer ? 'primary-server' : 'agent-worker'),
       nodes: (daemonResp.nodes || []).map((n: any) => ({
         name: n.name || '',
-        status: n.status || 'Ready',
+        status: n.status || 'Unknown',
         roles: n.roles || n.role || '',
         version: n.version || '',
         internalIp: n.internal_ip || n.internalIp || '',
+        unschedulable: Boolean(n.unschedulable),
+        labels: n.labels && typeof n.labels === 'object' ? n.labels : {},
+        taints: Array.isArray(n.taints) ? n.taints : [],
       })),
       storageClasses: daemonResp.storage_classes || daemonResp.storageClasses || [],
       podsRunning: Number(daemonResp.pods_running ?? daemonResp.podsRunning ?? 0),
       podsTotal: Number(daemonResp.pods_total ?? daemonResp.podsTotal ?? 0),
       openEbsHealthy: Boolean(daemonResp.openebs_healthy ?? daemonResp.openEbsHealthy),
+      daemonDown: false,
     };
+  }
+
+  if (!isDevModeRuntime()) {
+    throw new Error('Daemon unavailable: could not load K3s runtime status from axonwalld.');
   }
 
   const state = await getCurrentDesiredState();
   const k3sEnabled = Boolean(state.capabilities?.k3sEnabled ?? state.k3s?.enabled);
-  const role = state.ha?.enabled && (state.ha.role === 'backup' || state.ha.nodeRole === 'backup')
-    ? 'secondary-ha-server'
-    : 'primary-server';
 
+  // C-H3: the daemon did not answer, so the live cluster state is
+  // unknown. Report that (plus the configured enabled flag, which is real
+  // desired-state data) instead of fabricating a healthy Ready cluster
+  // with an invented node, version, storage classes and pod counts.
   return {
     enabled: k3sEnabled,
-    installed: true,
-    serviceActive: k3sEnabled,
-    clusterJoined: k3sEnabled,
-    role,
-    nodes: k3sEnabled
-      ? [
-          {
-            name: state.system.hostname || 'axonwall-core',
-            status: 'Ready',
-            roles: 'control-plane,etcd,master',
-            version: 'v1.31.2+k3s1',
-            internalIp: state.interfaces.find((i) => i.name === 'lan')?.ipv4Address?.split('/')[0] || '192.168.1.1',
-          },
-        ]
-      : [],
-    storageClasses: k3sEnabled ? ['axonwall-zfs-local', 'axonwall-replicated-ha (default)'] : [],
-    podsRunning: k3sEnabled ? 8 + (state.k3s?.workloads?.filter((w) => w.enabled).length ?? 0) : 0,
-    podsTotal: k3sEnabled ? 8 + (state.k3s?.workloads?.filter((w) => w.enabled).length ?? 0) : 0,
-    openEbsHealthy: k3sEnabled,
+    installed: false,
+    serviceActive: false,
+    clusterJoined: false,
+    role: 'unknown',
+    nodes: [],
+    storageClasses: [],
+    podsRunning: 0,
+    podsTotal: 0,
+    openEbsHealthy: false,
+    daemonDown: true,
+  };
+}
+
+export async function updateK3sNodeSchedulingAction(
+  payload: K3sNodeUpdatePayload
+): Promise<{ success: boolean; message: string }> {
+  const session = await getSession();
+  if (!isAdminSession(session)) {
+    throw new Error('Unauthorized: Admin privileges required');
+  }
+  await assertPluginEnabled('core-k3s');
+  const nodeName = (payload.nodeName || '').trim();
+  if (!/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(nodeName)) {
+    throw new Error(`Invalid Kubernetes node name: ${payload.nodeName}`);
+  }
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/k3s/nodes/scheduling',
+    'POST',
+    {
+      ...payload,
+      nodeName,
+    },
+    30_000
+  );
+  if (!daemonResp) {
+    return {
+      success: false,
+      message: `Daemon unavailable: could not update scheduling on node '${nodeName}'.`,
+    };
+  }
+  return {
+    success: Boolean(daemonResp.success),
+    message:
+      daemonResp.message ||
+      daemonResp.error ||
+      `Updated roles and taints on node ${nodeName}.`,
   };
 }
 
@@ -5326,20 +5474,26 @@ export async function triggerK3sHaAutoJoin(): Promise<{ success: boolean; messag
   if (!isAdminSession(session)) {
     throw new Error('Unauthorized: Admin privileges required');
   }
+  await assertPluginEnabled('core-k3s');
 
   const state = await getCurrentDesiredState();
   const peerIp = state.ha?.peerIp || state.ha?.peerAddress || '';
   const syncPort = state.ha?.sqliteSync?.listenPort || state.ha?.peerPort || 9876;
   const authToken = state.ha?.sqliteSync?.authToken || '';
 
-  const daemonResp = await callAgentApi<any>('/v1/k3s/join', 'POST', {
-    peerIp,
-    syncPort,
-    authToken,
-  });
+  const daemonResp = await callAgentApiResponse<any>(
+    '/v1/k3s/join',
+    'POST',
+    {
+      peerIp,
+      syncPort,
+      authToken,
+    },
+    120_000
+  );
   if (daemonResp) {
     if (!daemonResp.success) {
-      throw new Error(daemonResp.message || 'Failed to auto-join K3s cluster');
+      throw new Error(daemonResp.message || daemonResp.error || 'Failed to auto-join K3s cluster');
     }
     return {
       success: Boolean(daemonResp.success),
@@ -5347,9 +5501,20 @@ export async function triggerK3sHaAutoJoin(): Promise<{ success: boolean; messag
     };
   }
 
+  // C-H4 (round-3) is preserved in production by the non-dev branch
+  // above: a null response means the daemon never ran the join, so it is
+  // a failure, not a success. The dev-mode success below is main's
+  // deliberate dev-mode simulation, explicitly labelled DEV MODE.
+  if (!isDevModeRuntime()) {
+    return {
+      success: false,
+      message: 'Daemon unavailable: K3s HA peer auto-join requires live axonwalld.',
+    };
+  }
+
   return {
     success: true,
-    message: 'Fetched K3s join token from HA primary node over mTLS and joined cluster with OpenEBS storage classes.',
+    message: 'Fetched K3s join token from HA primary node over mTLS and joined cluster with OpenEBS storage classes (DEV MODE).',
   };
 }
 
@@ -5565,24 +5730,31 @@ export async function runNmapScan(params: {
   const session = await getSession();
   await enforceRateLimit(10, 60000);
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('cli-diagnostics-nastymap');
 
   const cleanTarget = params.target.trim();
-  if (!cleanTarget || cleanTarget.startsWith('-') || !/^[a-zA-Z0-9.:/_-]+$/.test(cleanTarget)) {
-    return {
-      success: false,
-      command: '',
-      mode: 'simulated',
-      durationMs: 0,
-      error: 'Invalid scan target. Specify a valid IPv4/IPv6 address, CIDR subnet, or hostname.',
-    };
+  const invalidTargetResp = {
+    success: false,
+    command: '',
+    mode: 'simulated' as const,
+    durationMs: 0,
+    error: 'Invalid scan target. Specify a valid IPv4/IPv6 address, narrow CIDR subnet, or hostname.',
+  };
+  if (!cleanTarget || cleanTarget.startsWith('-')) {
+    return invalidTargetResp;
   }
 
-  // Prevent denial of service from scanning broad CIDR blocks (e.g. /0 or /8)
+  // Prevent denial of service from scanning broad CIDR blocks or hyphenated IP ranges (e.g. 192.168.1.1-254)
   if (cleanTarget.includes('/')) {
     const parts = cleanTarget.split('/');
-    const prefix = parseInt(parts[1] || '', 10);
-    const isIpv6 = cleanTarget.includes(':');
-    if (isNaN(prefix) || (isIpv6 ? prefix < 120 : prefix < 24)) {
+    const ipPart = parts[0] || '';
+    const prefixStr = parts[1] || '';
+    const ipFamily = net.isIP(ipPart);
+    if (parts.length !== 2 || ipFamily === 0 || !/^\d+$/.test(prefixStr)) {
+      return invalidTargetResp;
+    }
+    const prefix = parseInt(prefixStr, 10);
+    if (ipFamily === 6 ? prefix < 120 || prefix > 128 : prefix < 24 || prefix > 32) {
       return {
         success: false,
         command: '',
@@ -5590,6 +5762,17 @@ export async function runNmapScan(params: {
         durationMs: 0,
         error: 'Subnet scan range is too broad. Minimum allowed prefix is /24 for IPv4 and /120 for IPv6.',
       };
+    }
+  } else if (net.isIP(cleanTarget) === 0) {
+    const isValidHostname =
+      cleanTarget.length <= 253 &&
+      /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/.test(
+        cleanTarget
+      ) &&
+      /[a-zA-Z]/.test(cleanTarget) &&
+      !/(?:^|\.)\d+-\d+(?:\.|$)/.test(cleanTarget);
+    if (!isValidHostname) {
+      return invalidTargetResp;
     }
   }
 
@@ -5605,7 +5788,16 @@ export async function runNmapScan(params: {
   const displayCmd = `nmap ${flags.join(' ')} ${cleanTarget}`;
   const startMs = Date.now();
 
-  if (!params.simulated && hasBinary('nmap')) {
+  if (!params.simulated) {
+    if (!hasBinary('nmap')) {
+      return {
+        success: false,
+        command: displayCmd,
+        mode: 'live',
+        durationMs: Date.now() - startMs,
+        error: 'nmap binary is not installed on this appliance',
+      };
+    }
     try {
       const args = [...flags, '-oX', '-', cleanTarget];
       const { stdout: xmlOut } = await execFileAsync('nmap', args, {
@@ -5622,6 +5814,13 @@ export async function runNmapScan(params: {
           durationMs: Date.now() - startMs,
         };
       }
+      return {
+        success: false,
+        command: displayCmd,
+        mode: 'live',
+        durationMs: Date.now() - startMs,
+        error: 'Live Nmap scan completed without valid XML output',
+      };
     } catch (err: any) {
       const stdoutStr = typeof err?.stdout === 'string' ? err.stdout : err?.stdout?.toString?.('utf-8') || '';
       if (stdoutStr.includes('<nmaprun')) {
@@ -5633,6 +5832,13 @@ export async function runNmapScan(params: {
           durationMs: Date.now() - startMs,
         };
       }
+      return {
+        success: false,
+        command: displayCmd,
+        mode: 'live',
+        durationMs: Date.now() - startMs,
+        error: err?.message || 'Live Nmap scan failed',
+      };
     }
   }
 
@@ -5878,43 +6084,47 @@ const MCP_GENESIS_HASH = '000000000000000000000000000000000000000000000000000000
 
 function getMcpKeysStoragePath(): string {
   if (process.env.AXONWALL_MCP_KEYS_PATH) return process.env.AXONWALL_MCP_KEYS_PATH;
-  const primary = '/var/lib/axonwall';
+  const primary = getStateDir();
   const primaryFile = path.join(primary, 'mcp-keys.json');
   try {
     if (fs.existsSync(primaryFile)) {
       fs.accessSync(primaryFile, fs.constants.R_OK);
       return primaryFile;
     }
-    fs.mkdirSync(primary, { recursive: true, mode: 0o775 });
+    fs.mkdirSync(primary, { recursive: true, mode: 0o700 });
     fs.accessSync(primary, fs.constants.W_OK);
     return primaryFile;
   } catch {
-    for (const candidate of ['/var/lib/axonwall/etc-axonwall/mcp-keys.json', '/etc/axonwall/mcp-keys.json']) {
+    for (const candidate of [
+      path.join(PERSIST_CONFIG_DIR, 'mcp-keys.json'),
+      path.join(ETC_CONFIG_DIR, 'mcp-keys.json'),
+    ]) {
       if (fs.existsSync(candidate)) return candidate;
     }
-    const fallback = '/tmp/axonwall';
-    fs.mkdirSync(fallback, { recursive: true, mode: 0o775 });
+    const fallback = isDevRuntime() ? path.join(getStateDir(), 'run') : '/run/axonwall';
+    fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
     return path.join(fallback, 'mcp-keys.json');
   }
 }
 
 function getMcpAuditStoragePath(): string {
   if (process.env.AXONWALL_MCP_AUDIT_PATH) return process.env.AXONWALL_MCP_AUDIT_PATH;
-  for (const dir of ['/var/lib/axonwall', '/var/log/axonwall']) {
+  const dirs = isDevRuntime()
+    ? [getStateDir(), path.join(getStateDir(), 'log'), path.join(getStateDir(), 'run')]
+    : [getStateDir(), '/var/log/axonwall', '/run/axonwall'];
+  for (const dir of dirs) {
     const file = path.join(dir, 'mcp-audit.jsonl');
     try {
       if (fs.existsSync(file)) {
         fs.accessSync(file, fs.constants.R_OK);
         return file;
       }
-      fs.mkdirSync(dir, { recursive: true, mode: 0o775 });
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       fs.accessSync(dir, fs.constants.W_OK);
       return file;
     } catch {}
   }
-  const fallback = '/tmp/axonwall';
-  fs.mkdirSync(fallback, { recursive: true, mode: 0o775 });
-  return path.join(fallback, 'mcp-audit.jsonl');
+  throw new Error('Unable to initialize a private MCP audit storage directory');
 }
 
 function readStoredMcpKeys(): McpApiKey[] {
@@ -5923,9 +6133,9 @@ function readStoredMcpKeys(): McpApiKey[] {
     : Array.from(
         new Set([
           getMcpKeysStoragePath(),
-          '/var/lib/axonwall/mcp-keys.json',
-          '/var/lib/axonwall/etc-axonwall/mcp-keys.json',
-          '/etc/axonwall/mcp-keys.json',
+          path.join(getStateDir(), 'mcp-keys.json'),
+          path.join(PERSIST_CONFIG_DIR, 'mcp-keys.json'),
+          path.join(ETC_CONFIG_DIR, 'mcp-keys.json'),
         ]),
       );
   for (const filePath of candidates) {
@@ -5950,8 +6160,8 @@ function writeStoredMcpKeys(keys: McpApiKey[]): void {
     ? [process.env.AXONWALL_MCP_KEYS_PATH]
     : [
         getMcpKeysStoragePath(),
-        '/var/lib/axonwall/etc-axonwall/mcp-keys.json',
-        '/etc/axonwall/mcp-keys.json',
+        path.join(PERSIST_CONFIG_DIR, 'mcp-keys.json'),
+        path.join(ETC_CONFIG_DIR, 'mcp-keys.json'),
       ];
   for (const filePath of Array.from(new Set(targets))) {
     writeConfigFileSafe(filePath, serialized, 0o660);
@@ -6051,21 +6261,31 @@ export interface McpDashboardData {
     brokenAtIndex?: number;
     headHash: string;
   };
+  // C-M7: true when the daemon did not answer the posture call, so the
+  // page can say lease/posture state is unknown instead of rendering an
+  // empty lease list and invented anti-lockout data as fact.
+  daemonDown: boolean;
 }
 
 export async function getMcpDashboardData(): Promise<McpDashboardData> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('mcp-ai-control');
 
   const keys = readStoredMcpKeys().map(({ secretHashSha256: _omit, ...pub }) => pub);
   const { entries, integrity } = readAndVerifyMcpAuditLog(100);
 
   let leases: McpTacticalLease[] = [];
+  // C-M7: no invented posture. When the daemon does not answer, the
+  // anti-lockout posture is unknown — the daemon owns the kernel leases
+  // and the protected IPs/ports, so empty arrays plus daemonDown: true is
+  // the honest answer, not a plausible-looking default.
   let protectedPosture = {
-    applianceIps: ['192.168.1.1'],
+    applianceIps: [] as string[],
     gatewayAndHaIps: [] as string[],
-    antiLockoutPorts: [2966, 22, 9876],
+    antiLockoutPorts: [] as number[],
   };
+  let daemonDown = false;
 
   const postureRes = await callAgentApi<any>('/v1/mcp/posture');
   if (postureRes && postureRes.success) {
@@ -6079,6 +6299,8 @@ export async function getMcpDashboardData(): Promise<McpDashboardData> {
         antiLockoutPorts: postureRes.posture.antiLockoutPorts || [2966, 22, 9876],
       };
     }
+  } else {
+    daemonDown = true;
   }
 
   const serverStatus = getMcpServerStatus();
@@ -6090,6 +6312,7 @@ export async function getMcpDashboardData(): Promise<McpDashboardData> {
     protectedPosture,
     auditEntries: entries,
     auditIntegrity: integrity,
+    daemonDown,
   };
 }
 
@@ -6103,7 +6326,9 @@ export async function createMcpApiKeyAction(input: {
   expiresInDays?: number;
 }): Promise<{ success: boolean; rawToken?: string; key?: McpApiKeyPublic; error?: string }> {
   const session = await getSession();
+  assertInteractiveSession(session);
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('mcp-ai-control');
 
   if (!input.name || input.name.trim().length < 2) {
     return { success: false, error: 'Key name must be at least 2 characters' };
@@ -6124,7 +6349,15 @@ export async function createMcpApiKeyAction(input: {
       ? new Date(now.getTime() + input.expiresInDays * 86400 * 1000).toISOString()
       : undefined;
 
-  const parsedLimits = McpPolicyLimitsSchema.parse(input.policyLimits || {});
+  // C-L8: a Zod throw here used to surface as an unhandled rejection in
+  // the page (modal stuck open, no key, no message). Return it as a
+  // structured failure like the sibling key actions do.
+  let parsedLimits: McpPolicyLimits;
+  try {
+    parsedLimits = McpPolicyLimitsSchema.parse(input.policyLimits || {});
+  } catch (err: any) {
+    return { success: false, error: `Invalid policy limits: ${err?.message || 'out-of-range value'}` };
+  }
 
   const record = McpApiKeySchema.parse({
     id: `mcp_key_${shortId}`,
@@ -6156,7 +6389,9 @@ export async function createMcpApiKeyAction(input: {
 
 export async function revokeMcpApiKeyAction(keyId: string): Promise<{ success: boolean; error?: string }> {
   const session = await getSession();
+  assertInteractiveSession(session);
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('mcp-ai-control');
 
   const existing = readStoredMcpKeys();
   const idx = existing.findIndex((k) => k.id === keyId);
@@ -6173,7 +6408,9 @@ export async function toggleMcpApiKeyAction(
   enabled: boolean
 ): Promise<{ success: boolean; error?: string }> {
   const session = await getSession();
+  assertInteractiveSession(session);
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('mcp-ai-control');
 
   const existing = readStoredMcpKeys();
   const target = existing.find((k) => k.id === keyId);
@@ -6191,10 +6428,9 @@ export async function revertMcpLeaseAction(
 ): Promise<{ success: boolean; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('mcp-ai-control');
 
-  const res = await callAgentApi<any>('/v1/mcp/revert', 'POST', { leaseId, reason });
-  // C-B6: a null response means the daemon never ran the revert — it is
-  // a failure, not a success. The lease is still in the kernel.
+  const res = await callAgentApiResponse<any>('/v1/mcp/revert', 'POST', { leaseId, reason }, 30_000);
   if (!res) {
     return { success: false, error: 'Daemon unavailable — lease was not reverted.' };
   }
@@ -6209,8 +6445,9 @@ export async function emergencyFlushMcpLeasesAction(
 ): Promise<{ success: boolean; clearedCount: number; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('mcp-ai-control');
 
-  const res = await callAgentApi<any>('/v1/mcp/flush', 'POST', { reason });
+  const res = await callAgentApiResponse<any>('/v1/mcp/flush', 'POST', { reason }, 30_000);
   // C-B6: a null response means the daemon never ran the flush — the
   // blackholes/shapers/DNAT/DNS sinkholes are all still in the kernel.
   // A daemon-reported failure is a failure too. Never report purged
@@ -6236,7 +6473,9 @@ export async function toggleMcpServerMasterSwitchAction(
   reason?: string
 ): Promise<{ success: boolean; status: McpServerStatus; error?: string }> {
   const session = await getSession();
+  assertInteractiveSession(session);
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('mcp-ai-control');
 
   const settingsPath = resolveMcpSettingsPath();
   const currentStatus = getMcpServerStatus(settingsPath);
@@ -6258,23 +6497,28 @@ export async function toggleMcpServerMasterSwitchAction(
   };
 
   try {
+    // When disabling MCP, flush active tactical & XDP leases BEFORE disabling mcp-settings.json
+    // so axonwalld does not reject the flush once disabled.
+    if (!enabled) {
+      await callAgentApi<any>(
+        '/v1/mcp/flush',
+        'POST',
+        { reason: 'Master MCP Server switch disabled by administrator' },
+        30_000
+      ).catch(() => {});
+      await callAgentApi<any>('/v1/ebpf/xdp/block', 'DELETE', { clearAll: true }, 15_000).catch(() => {});
+    }
+
     const serialized = JSON.stringify(payload, null, 2);
     const targets = process.env.AXONWALL_MCP_SETTINGS_PATH
       ? [process.env.AXONWALL_MCP_SETTINGS_PATH]
       : [
           settingsPath,
-          '/var/lib/axonwall/etc-axonwall/mcp-settings.json',
-          '/etc/axonwall/mcp-settings.json',
+          path.join(PERSIST_CONFIG_DIR, 'mcp-settings.json'),
+          path.join(ETC_CONFIG_DIR, 'mcp-settings.json'),
         ];
     for (const target of Array.from(new Set(targets))) {
       writeConfigFileSafe(target, serialized, 0o660);
-    }
-
-    // If disabled, automatically flush active kernel leases for safety
-    if (!enabled) {
-      await callAgentApi<any>('/v1/mcp/flush', 'POST', {
-        reason: 'Master MCP Server switch disabled by administrator',
-      }).catch(() => {});
     }
 
     return {
@@ -6320,11 +6564,13 @@ export interface RosenpassLiveStatus {
   publicKeyUpdatedAt?: string;
   peerKeys: RosenpassLivePeerKey[];
   wireguardPeers: RosenpassLiveWgPeerTelemetry[];
+  daemonDown?: boolean;
 }
 
 export async function getRosenpassStatusAction(wgDevice = 'wg0'): Promise<RosenpassLiveStatus> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('rosenpass');
 
   const safeDev = /^[a-zA-Z0-9_.-]{1,15}$/.test(wgDevice) ? wgDevice : 'wg0';
   const res = await callAgentApi<RosenpassLiveStatus>(
@@ -6345,6 +6591,7 @@ export async function getRosenpassStatusAction(wgDevice = 'wg0'): Promise<Rosenp
       publicKeyUpdatedAt: res.publicKeyUpdatedAt,
       peerKeys: Array.isArray(res.peerKeys) ? res.peerKeys : [],
       wireguardPeers: Array.isArray(res.wireguardPeers) ? res.wireguardPeers : [],
+      daemonDown: false,
     };
   }
 
@@ -6358,6 +6605,7 @@ export async function getRosenpassStatusAction(wgDevice = 'wg0'): Promise<Rosenp
     publicKeySha256: '',
     peerKeys: [],
     wireguardPeers: [],
+    daemonDown: true,
   };
 }
 
@@ -6366,8 +6614,9 @@ export async function generateRosenpassKeypairAction(
 ): Promise<{ success: boolean; publicKeyPath?: string; sizeBytes?: number; sha256?: string; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('rosenpass');
 
-  const res = await callAgentApi<any>('/v1/vpn/rosenpass/keygen', 'POST', { force: Boolean(force) }, 15000);
+  const res = await callAgentApiResponse<any>('/v1/vpn/rosenpass/keygen', 'POST', { force: Boolean(force) }, 30000);
   if (res && res.success) {
     return {
       success: true,
@@ -6376,8 +6625,20 @@ export async function generateRosenpassKeypairAction(
       sha256: res.sha256 || '',
     };
   }
+  if (res) {
+    return {
+      success: false,
+      error: res.error || res.message || 'Daemon failed to generate Rosenpass PQ keypair.',
+    };
+  }
+  if (!isDevModeRuntime()) {
+    return {
+      success: false,
+      error: 'Daemon unavailable: failed to generate Rosenpass PQ keypair.',
+    };
+  }
 
-  // Fallback deterministic SHA-256 fingerprint when daemon socket is offline in dev preview
+  // Dev preview fallback
   const randomSeed = crypto.randomBytes(64);
   const sha = crypto.createHash('sha256').update(randomSeed).digest('hex');
   return {
@@ -6397,8 +6658,9 @@ export async function exportRosenpassPublicKeyAction(): Promise<{
 }> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('rosenpass');
 
-  const res = await callAgentApi<any>('/v1/vpn/rosenpass/pubkey', 'GET', undefined, 10000);
+  const res = await callAgentApiResponse<any>('/v1/vpn/rosenpass/pubkey', 'GET', undefined, 10000);
   if (res && res.success && res.publicKeyBase64) {
     return {
       success: true,
@@ -6419,6 +6681,7 @@ export async function uploadRosenpassPeerPublicKeyAction(
 ): Promise<{ success: boolean; path?: string; sha256?: string; sizeBytes?: number; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('rosenpass');
 
   const cleanName = peerName.trim();
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanName)) {
@@ -6434,11 +6697,11 @@ export async function uploadRosenpassPeerPublicKeyAction(
     };
   }
 
-  const res = await callAgentApi<any>(
+  const res = await callAgentApiResponse<any>(
     '/v1/vpn/rosenpass/peer-pubkey',
     'POST',
     { peerName: cleanName, publicKeyBase64 },
-    15000,
+    30000,
   );
   if (res && res.success) {
     return {
@@ -6446,6 +6709,18 @@ export async function uploadRosenpassPeerPublicKeyAction(
       path: res.path,
       sha256: res.sha256,
       sizeBytes: Number(res.sizeBytes || 0),
+    };
+  }
+  if (res) {
+    return {
+      success: false,
+      error: res.error || res.message || 'Daemon refused Rosenpass peer public key.',
+    };
+  }
+  if (!isDevModeRuntime()) {
+    return {
+      success: false,
+      error: 'Daemon unavailable: failed to upload Rosenpass peer public key.',
     };
   }
 
@@ -6543,6 +6818,7 @@ export interface HostRootkitAuditApiResponse {
 export async function getHostRootkitAuditStatus(): Promise<HostRootkitAuditApiResponse | null> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('host-malware-rootkit');
   await enforceRateLimit(30, 60000, 'rootkit-status');
   return callAgentApi<HostRootkitAuditApiResponse>('/v1/security/rootkit/status', 'GET', undefined, 10000);
 }
@@ -6550,6 +6826,7 @@ export async function getHostRootkitAuditStatus(): Promise<HostRootkitAuditApiRe
 export async function runHostRootkitScan(): Promise<HostRootkitAuditApiResponse | null> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('host-malware-rootkit');
   await enforceRateLimit(10, 60000, 'rootkit-scan');
   return callAgentApi<HostRootkitAuditApiResponse>('/v1/security/rootkit/scan', 'POST', {}, 30000);
 }
@@ -6558,197 +6835,87 @@ export async function runHostRootkitScan(): Promise<HostRootkitAuditApiResponse 
 // Ring-0 eBPF Dataplane, Linux 6.9+ BPF_TOKEN_CREATE & Cross-Duty Telemetry
 // ============================================================================
 
-export interface BpfTokenProfileStatus {
-  name: string;
-  mountPath: string;
-  preset: 'networking-safe' | 'cgroup-observability' | 'firewall-xdp-tc' | 'custom';
-  delegateCmds: string;
-  delegateProgs: string;
-  delegateMaps: string;
-  delegateAttachs: string;
-  mounted: boolean;
-  mountOptions?: string;
-  ring0IsolationVerified: boolean;
-  workloadTarget?: string;
-}
+export type {
+  BpfTokenProfileStatus,
+  BpfTokenCapabilityReport,
+  XdpVerdictStats,
+  XdpPerCpuStat,
+  XdpFlowEntry,
+  XdpProtocolSummary,
+  XdpPortSummary,
+  XdpVlanSummary,
+  XdpSynMeterEntry,
+  XdpBlockedEntry,
+  BpfLsmAllowlistEntry,
+  BpfLsmEventEntry,
+  BpfProgramInventoryItem,
+  BpfMapInventoryItem,
+  BpfTypeAggregate,
+  KernelBpfInventory,
+  KernelRcaTelemetry,
+  NetdevTrafficStat,
+  VirtWorkloadSummary,
+  NasPoolIoStat,
+  ThreatHarvesterOverviewSummary,
+  ZfsDeepTelemetry,
+  VirtDutyTelemetry,
+  K3sDutyTelemetry,
+  EbpfOverviewTelemetry,
+};
 
-export interface BpfTokenCapabilityReport {
-  kernelRelease: string;
-  major: number;
-  minor: number;
-  patch: number;
-  supportsBpfToken: boolean;
-  supportsUserNsBpf: boolean;
-  bpffsRootMounted: boolean;
-  unprivilegedBpfSysctl: string;
-  bpfLsmActive: boolean;
-  forbiddenRing0ProgTypes: string[];
-  activeProfiles: BpfTokenProfileStatus[];
-  presets: Record<
-    string,
-    {
-      delegateCmds: string;
-      delegateProgs: string;
-      delegateMaps: string;
-      delegateAttachs: string;
-    }
-  >;
-}
+type CanonicalBpfTokenPreset =
+  | 'socket-observability'
+  | 'network-dataplane'
+  | 'cgroup-microsegmentation';
 
-export interface XdpVerdictStats {
-  rxPackets: number;
-  rxBytes: number;
-  ipv4Packets: number;
-  ipv6Packets: number;
-  vlanTaggedPackets: number;
-  xdpDropPackets: number;
-  xdpDropBytes: number;
-  xdpPassPackets: number;
-  tcpSynPackets: number;
-}
+type BpfTokenPresetInput =
+  | CanonicalBpfTokenPreset
+  | 'networking-safe'
+  | 'cgroup-observability'
+  | 'firewall-xdp-tc';
 
-export interface XdpBlockedEntry {
-  ip: string;
-  family: 'ipv4' | 'ipv6';
-  isCidr?: boolean;
-  expiresInSeconds: number;
-  droppedPackets: number;
-  droppedBytes: number;
-}
-
-export interface ZfsDeepTelemetry {
-  timestamp: string;
-  zfsModuleLoaded: boolean;
-  arc: {
-    sizeBytes: number;
-    maxSizeBytes: number;
-    minSizeBytes: number;
-    hits: number;
-    misses: number;
-    hitRatioPct: number;
-    demandDataHits: number;
-    demandDataMisses: number;
-    l2Hits: number;
-    l2Misses: number;
-    l2SizeBytes: number;
-    memoryThrottleCount: number;
-  };
-  zil: {
-    zilCommitCount: number;
-    zilCommitWriterCount: number;
-    itxCount: number;
-    itxIndirectBytes: number;
-    itxCopiedBytes: number;
-    itxNeedcopyBytes: number;
-  };
-  pools: Array<{
-    pool: string;
-    state: string;
-    nreadBytes: number;
-    nwrittenBytes: number;
-    reads: number;
-    writes: number;
-    wtimeNs: number;
-    rtimeNs: number;
-    syncqReadActive: number;
-    syncqWriteActive: number;
-    asyncqReadActive: number;
-    asyncqWriteActive: number;
-    scrubqReadActive: number;
-  }>;
-}
-
-export interface VirtDutyTelemetry {
-  timestamp: string;
-  kvmAvailable: boolean;
-  iommuGroupsCount: number;
-  lxcInstalled: boolean;
-  qemuInstalled: boolean;
-  vnetInterfaces: Array<{
-    name: string;
-    kind: string;
-    operState: string;
-    mtu: number;
-    rxBytes: number;
-    txBytes: number;
-    rxPackets: number;
-    txPackets: number;
-    rxDropped: number;
-    txDropped: number;
-    xdpAttached: boolean;
-  }>;
-  runningQemuCount: number;
-  runningLxcCount: number;
-  unprivilegedLxcTokenMounts: string[];
-}
-
-export interface K3sDutyTelemetry {
-  timestamp: string;
-  serviceActive: boolean;
-  binaryPresent: boolean;
-  userNamespacesSupported: boolean;
-  cniInterfaces: Array<{
-    name: string;
-    kind: string;
-    operState: string;
-    mtu: number;
-    rxBytes: number;
-    txBytes: number;
-    rxPackets: number;
-    txPackets: number;
-    rxDropped: number;
-    txDropped: number;
-    xdpAttached: boolean;
-  }>;
-  kubepodsCgroupV2: boolean;
-  bpfTokenReady: boolean;
-  openEbsDatasets: string[];
-}
-
-export interface EbpfOverviewTelemetry {
-  daemonDown?: boolean;
-  dataplane: {
-    attachedInterfaces: string[];
-    dualStackEnabled: boolean;
-    vlanPeelingEnabled: boolean;
-    xdpStats: XdpVerdictStats;
-    blockedIps: XdpBlockedEntry[];
-    topFlowsCount: number;
-  };
-  bpfLsm: {
-    attached: boolean;
-    attachedHooks: string[];
-    denialEventsCount: number;
-  };
-  bpfTokens: BpfTokenCapabilityReport;
-  virt: VirtDutyTelemetry;
-  k3s: K3sDutyTelemetry;
-  nas: ZfsDeepTelemetry;
+function mapBpfTokenPreset(preset?: string): CanonicalBpfTokenPreset {
+  switch (preset) {
+    case 'socket-observability':
+      return 'socket-observability';
+    case 'cgroup-observability':
+    case 'cgroup-microsegmentation':
+      return 'cgroup-microsegmentation';
+    case 'networking-safe':
+    case 'firewall-xdp-tc':
+    case 'network-dataplane':
+    default:
+      return 'network-dataplane';
+  }
 }
 
 export async function getEbpfOverviewTelemetry(): Promise<EbpfOverviewTelemetry> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('coroot-ebpf-apm');
   await enforceRateLimit(60, 60000, 'ebpf-overview');
 
-  const res = await callAgentApi<EbpfOverviewTelemetry>('/v1/ebpf/overview?limit=50', 'GET', undefined, 8000);
-  if (res && res.bpfTokens) {
-    return res;
+  const res = await callAgentApi<any>('/v1/ebpf/overview?limit=100', 'GET', undefined, 8000);
+  if (res && (res.bpfTokens || res.dataplane)) {
+    return normalizeEbpfOverviewResponse(res);
   }
 
-  const rel = os.release() || '6.12.11+deb13-amd64';
+  const rel = os.release() || '6.12.0';
   const m = rel.match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
   const major = m ? parseInt(m[1], 10) : 6;
   const minor = m ? parseInt(m[2], 10) : 12;
   const patch = m && m[3] ? parseInt(m[3], 10) : 0;
   const supportsBpfToken = major > 6 || (major === 6 && minor >= 9);
 
+  // Daemon-down fallback: report unknown, never assert capabilities the
+  // daemon never reported (C-M1). The page renders these as unknown.
   return {
     daemonDown: true,
     dataplane: {
+      running: false,
       attachedInterfaces: [],
-      dualStackEnabled: true,
-      vlanPeelingEnabled: true,
+      dualStackEnabled: false,
+      vlanPeelingEnabled: false,
       xdpStats: {
         rxPackets: 0,
         rxBytes: 0,
@@ -6759,20 +6926,27 @@ export async function getEbpfOverviewTelemetry(): Promise<EbpfOverviewTelemetry>
         xdpDropBytes: 0,
         xdpPassPackets: 0,
         tcpSynPackets: 0,
+        lpmCidrDrops: 0,
+        synFloodDrops: 0,
       },
+      perCpuStats: [],
+      totalFlowCount: 0,
+      totalFlowCountV4: 0,
+      totalFlowCountV6: 0,
+      protocolBreakdown: [],
+      topPorts: [],
+      vlanBreakdown: [],
+      synRateMeters: [],
+      topFlows: [],
       blockedIps: [],
       topFlowsCount: 0,
     },
     bpfLsm: {
       attached: false,
-      attachedHooks: [
-        'lsm/socket_bind',
-        'lsm/bpf',
-        'lsm/uring_sqpoll',
-        'lsm/bpf_token_create',
-        'lsm/bpf_token_cmd',
-      ],
+      attachedHooks: [],
       denialEventsCount: 0,
+      allowlist: [],
+      recentEvents: [],
     },
     bpfTokens: {
       kernelRelease: rel,
@@ -6782,42 +6956,35 @@ export async function getEbpfOverviewTelemetry(): Promise<EbpfOverviewTelemetry>
       supportsBpfToken,
       supportsUserNsBpf: supportsBpfToken,
       bpffsRootMounted: fs.existsSync('/sys/fs/bpf'),
-      unprivilegedBpfSysctl: '2',
-      bpfLsmActive: true,
-      forbiddenRing0ProgTypes: [
-        'kprobe',
-        'tracepoint',
-        'perf_event',
-        'raw_tracepoint',
-        'raw_tracepoint_writable',
-        'tracing',
-        'lsm',
-        'struct_ops',
-        'ext',
-        'syscall',
-      ],
+      unprivilegedBpfSysctl: '',
+      bpfLsmActive: false,
+      forbiddenRing0ProgTypes: FORBIDDEN_RING0_PROG_TYPES,
       activeProfiles: [],
       presets: {
-        'networking-safe': {
-          delegateCmds: 'prog_load:map_create:map_lookup_elem:map_update_elem:map_delete_elem:link_create',
-          delegateProgs: 'socket_filter:sched_cls:sched_act:xdp:cgroup_skb:sk_skb:sk_msg:sock_ops',
-          delegateMaps: 'hash:array:percpu_hash:percpu_array:lru_hash:lru_percpu_hash:ringbuf:lpm_trie',
-          delegateAttachs: 'xdp:cgroup_inet_ingress:cgroup_inet_egress:sk_skb_stream_parser:sk_skb_stream_verdict',
+        'network-dataplane': {
+          delegateCmds: 'prog_load:map_create:btf_load:link_create:link_update:link_detach:obj_pin:obj_get:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key',
+          delegateProgs: 'xdp:sched_cls:sched_act:socket_filter:cgroup_skb:cgroup_sock_addr:sk_skb:sk_msg',
+          delegateMaps: 'array:percpu_array:hash:percpu_hash:lru_hash:lru_percpu_hash:lpm_trie:ringbuf:devmap:sockmap:sockhash',
+          delegateAttachs: 'xdp:tcx_ingress:tcx_egress:cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet4_connect:cgroup_inet6_connect:sk_skb_stream_verdict:sk_msg_verdict',
         },
-        'cgroup-observability': {
-          delegateCmds: 'prog_load:map_create:map_lookup_elem:link_create',
-          delegateProgs: 'cgroup_skb:cgroup_sock:cgroup_device:sock_ops',
-          delegateMaps: 'hash:array:percpu_array:ringbuf',
-          delegateAttachs: 'cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet_sock_create:cgroup_sock_ops',
+        'socket-observability': {
+          delegateCmds: 'prog_load:map_create:btf_load:map_lookup_elem:map_update_elem:map_delete_elem:map_get_next_key',
+          delegateProgs: 'socket_filter:cgroup_skb',
+          delegateMaps: 'array:hash:lru_hash:percpu_array:ringbuf',
+          delegateAttachs: 'cgroup_inet_ingress:cgroup_inet_egress',
         },
-        'firewall-xdp-tc': {
-          delegateCmds: 'prog_load:map_create:map_lookup_elem:map_update_elem:map_delete_elem:link_create',
-          delegateProgs: 'xdp:sched_cls:sched_act',
-          delegateMaps: 'hash:array:lru_hash:lpm_trie:ringbuf:devmap',
-          delegateAttachs: 'xdp:tcx_ingress:tcx_egress',
+        'cgroup-microsegmentation': {
+          delegateCmds: 'prog_load:map_create:btf_load:link_create:map_lookup_elem:map_update_elem:map_delete_elem',
+          delegateProgs: 'cgroup_skb:cgroup_sock:cgroup_sock_addr',
+          delegateMaps: 'array:hash:lru_hash:lpm_trie:ringbuf',
+          delegateAttachs: 'cgroup_inet_ingress:cgroup_inet_egress:cgroup_inet4_bind:cgroup_inet6_bind:cgroup_inet4_connect:cgroup_inet6_connect',
         },
       },
     },
+    bpfInventory: createEmptyKernelBpfInventory(),
+    kernelRca: createEmptyKernelRca(),
+    softnet: createEmptySoftnetTelemetry(),
+    sockets: createEmptyKernelSocketTelemetry(),
     virt: {
       timestamp: new Date().toISOString(),
       kvmAvailable: fs.existsSync('/dev/kvm'),
@@ -6825,6 +6992,8 @@ export async function getEbpfOverviewTelemetry(): Promise<EbpfOverviewTelemetry>
       lxcInstalled: false,
       qemuInstalled: false,
       vnetInterfaces: [],
+      workloads: [],
+      bridgeStats: [],
       runningQemuCount: 0,
       runningLxcCount: 0,
       unprivilegedLxcTokenMounts: [],
@@ -6865,6 +7034,7 @@ export async function getEbpfOverviewTelemetry(): Promise<EbpfOverviewTelemetry>
         itxNeedcopyBytes: 0,
       },
       pools: [],
+      poolIoStats: [],
     },
   };
 }
@@ -6872,20 +7042,21 @@ export async function getEbpfOverviewTelemetry(): Promise<EbpfOverviewTelemetry>
 export async function manageBpfTokenProfileAction(input: {
   action: 'create' | 'delete';
   name: string;
-  preset?: 'networking-safe' | 'cgroup-observability' | 'firewall-xdp-tc';
+  preset?: BpfTokenPresetInput;
   workloadTarget?: string;
 }): Promise<{ success: boolean; profile?: BpfTokenProfileStatus; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('coroot-ebpf-apm');
   await enforceRateLimit(20, 60000, 'ebpf-token-manage');
 
-  const cleanName = (input.name || '').trim();
-  if (!/^[a-zA-Z0-9_-]{2,48}$/.test(cleanName)) {
-    return { success: false, error: 'Profile name must be 2–48 alphanumeric, dash, or underscore characters.' };
+  const cleanName = (input.name || '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{1,62}$/.test(cleanName)) {
+    return { success: false, error: 'Profile ID must match ^[a-z0-9][a-z0-9._-]{1,62}$.' };
   }
 
   if (input.action === 'delete') {
-    const res = await callAgentApi<any>(`/v1/ebpf/tokens?name=${encodeURIComponent(cleanName)}`, 'DELETE', undefined, 10000);
+    const res = await callAgentApiResponse<any>(`/v1/ebpf/tokens?id=${encodeURIComponent(cleanName)}`, 'DELETE', undefined, 10000);
     if (!res) {
       return { success: false, error: 'Daemon unavailable — cannot unmount bpffs delegation profile.' };
     }
@@ -6895,13 +7066,23 @@ export async function manageBpfTokenProfileAction(input: {
     return { success: true };
   }
 
-  const res = await callAgentApi<any>(
+  const targetRef = (input.workloadTarget || 'k3s-userns').trim();
+  const targetKind = targetRef.startsWith('ct-') || targetRef.startsWith('lxc:')
+    ? 'lxc'
+    : targetRef.includes('k3s') || targetRef.includes('/')
+      ? 'k3s-pod'
+      : 'standalone';
+
+  const res = await callAgentApiResponse<any>(
     '/v1/ebpf/tokens',
     'POST',
     {
-      name: cleanName,
-      preset: input.preset || 'networking-safe',
-      workloadTarget: input.workloadTarget || 'k3s-userns',
+      id: cleanName,
+      targetKind,
+      targetRef,
+      preset: mapBpfTokenPreset(input.preset),
+      enabled: true,
+      auditViaBpfLsm: true,
     },
     10000
   );
@@ -6921,6 +7102,7 @@ export async function manageXdpFastDropAction(input: {
 }): Promise<{ success: boolean; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('coroot-ebpf-apm');
   await enforceRateLimit(30, 60000, 'ebpf-xdp-block');
 
   const cleanIp = (input.ip || '').trim();
@@ -6929,7 +7111,7 @@ export async function manageXdpFastDropAction(input: {
   }
 
   if (input.action === 'unblock') {
-    const res = await callAgentApi<any>(`/v1/ebpf/xdp/block?ip=${encodeURIComponent(cleanIp)}`, 'DELETE', undefined, 8000);
+    const res = await callAgentApiResponse<any>(`/v1/ebpf/xdp/block?ip=${encodeURIComponent(cleanIp)}`, 'DELETE', undefined, 8000);
     if (!res) {
       return { success: false, error: 'Daemon unavailable — XDP blocklist map was not modified.' };
     }
@@ -6940,7 +7122,7 @@ export async function manageXdpFastDropAction(input: {
   }
 
   const ttl = Math.max(10, Math.min(604800, Number(input.ttlSeconds) || 3600));
-  const res = await callAgentApi<any>('/v1/ebpf/xdp/block', 'POST', { ip: cleanIp, ttlSeconds: ttl }, 8000);
+  const res = await callAgentApiResponse<any>('/v1/ebpf/xdp/block', 'POST', { ip: cleanIp, ttlSeconds: ttl }, 8000);
   if (!res) {
     return { success: false, error: 'Daemon unavailable — XDP blocklist map was not updated.' };
   }
@@ -6950,11 +7132,15 @@ export async function manageXdpFastDropAction(input: {
   return { success: true };
 }
 
-export async function getXdpSynLimitAction(): Promise<{ maxSynPps: number }> {
+export async function getXdpSynLimitAction(): Promise<{ maxSynPps: number; daemonDown: boolean }> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('coroot-ebpf-apm');
   const res = await callAgentApi<{ maxSynPps?: number }>('/v1/ebpf/xdp/syn-limit', 'GET', undefined, 5000);
-  return { maxSynPps: Number(res?.maxSynPps ?? 0) };
+  if (!res) {
+    return { maxSynPps: 0, daemonDown: true };
+  }
+  return { maxSynPps: Number(res.maxSynPps ?? 0), daemonDown: false };
 }
 
 export async function setXdpSynLimitAction(
@@ -6962,6 +7148,7 @@ export async function setXdpSynLimitAction(
 ): Promise<{ success: boolean; maxSynPps: number; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('coroot-ebpf-apm');
   await enforceRateLimit(20, 60000, 'ebpf-xdp-syn-limit');
 
   const val = Math.floor(Number(maxSynPps));
@@ -6972,7 +7159,7 @@ export async function setXdpSynLimitAction(
       error: 'SYN flood rate limit must be 0 (disabled) or between 20 and 10,000,000 PPS.',
     };
   }
-  const res = await callAgentApi<any>('/v1/ebpf/xdp/syn-limit', 'POST', { maxSynPps: val }, 8000);
+  const res = await callAgentApiResponse<any>('/v1/ebpf/xdp/syn-limit', 'POST', { maxSynPps: val }, 8000);
   if (!res) {
     return { success: false, maxSynPps: 0, error: 'Daemon unavailable — XDP SYN rate limit was not updated.' };
   }
@@ -6982,35 +7169,74 @@ export async function setXdpSynLimitAction(
   return { success: true, maxSynPps: Number(res.maxSynPps ?? val) };
 }
 
+export async function toggleKernelBpfStatsAction(
+  enabled: boolean
+): Promise<{ success: boolean; statsEnabled: boolean; error?: string }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('coroot-ebpf-apm');
+  await enforceRateLimit(20, 60000, 'ebpf-bpf-stats');
+
+  const res = await callAgentApiResponse<any>(
+    '/v1/ebpf/bpf-stats',
+    'POST',
+    { enabled: Boolean(enabled) },
+    8000
+  );
+  if (!res) {
+    return {
+      success: false,
+      statsEnabled: !enabled,
+      error: 'Daemon unavailable — kernel.bpf_stats_enabled sysctl was not modified.',
+    };
+  }
+  if (!res.success) {
+    return {
+      success: false,
+      statsEnabled: !enabled,
+      error: res.error || 'Failed to toggle kernel.bpf_stats_enabled sysctl.',
+    };
+  }
+  return { success: true, statsEnabled: Boolean(res.statsEnabled ?? enabled) };
+}
+
 export async function renderK3sBpfTokenManifestAction(input: {
   name: string;
   namespace?: string;
   image?: string;
   profileName?: string;
-  preset?: 'networking-safe' | 'cgroup-observability' | 'firewall-xdp-tc';
+  preset?: BpfTokenPresetInput;
   kind?: 'Pod' | 'DaemonSet';
 }): Promise<{ success: boolean; manifestYaml: string; error?: string }> {
   const session = await getSession();
   assertActionPermitted(session);
+  await assertPluginEnabled('coroot-ebpf-apm');
   await enforceRateLimit(30, 60000, 'ebpf-render-k3s');
 
   const cleanName = /^[a-z0-9-]{2,48}$/.test((input.name || '').trim()) ? input.name.trim() : 'ebpf-packet-sensor';
   const cleanNs = /^[a-z0-9-]{1,48}$/.test((input.namespace || '').trim()) ? input.namespace!.trim() : 'default';
   const cleanImg = (input.image || 'ghcr.io/cilium/ebpf-sensor:latest').trim();
-  const profileName = /^[a-zA-Z0-9_-]{2,48}$/.test((input.profileName || '').trim())
-    ? input.profileName!.trim()
+  const profileName = /^[a-z0-9][a-z0-9._-]{1,62}$/.test((input.profileName || '').trim().toLowerCase())
+    ? input.profileName!.trim().toLowerCase()
     : 'k3s-net-safe';
   const kind = input.kind === 'DaemonSet' ? 'DaemonSet' : 'Pod';
+  const mappedPreset = mapBpfTokenPreset(input.preset);
 
   const res = await callAgentApi<any>(
     '/v1/ebpf/tokens/render-k3s',
     'POST',
     {
-      name: cleanName,
+      profileId: profileName,
+      profile: {
+        id: profileName,
+        preset: mappedPreset,
+        targetKind: 'k3s-pod',
+        targetRef: cleanName,
+        enabled: true,
+      },
+      workloadName: cleanName,
       namespace: cleanNs,
       image: cleanImg,
-      profileName,
-      preset: input.preset || 'networking-safe',
       kind,
     },
     5000
@@ -7019,73 +7245,876 @@ export async function renderK3sBpfTokenManifestAction(input: {
     return { success: true, manifestYaml: res.manifestYaml };
   }
 
-  const hostPath = `/run/axonwall/bpffs-tokens/${profileName}`;
-  const podSpecLines = [
-    `      hostUsers: false`,
-    `      securityContext:`,
-    `        seccompProfile:`,
-    `          type: RuntimeDefault`,
-    `      containers:`,
-    `        - name: ${cleanName}`,
-    `          image: ${cleanImg}`,
-    `          env:`,
-    `            - name: LIBBPF_BPF_TOKEN_PATH`,
-    `              value: /sys/fs/bpf`,
-    `          securityContext:`,
-    `            allowPrivilegeEscalation: false`,
-    `            capabilities:`,
-    `              drop: ["ALL"]`,
-    `              add: ["BPF", "NET_ADMIN"]`,
-    `          volumeMounts:`,
-    `            - name: delegated-bpffs`,
-    `              mountPath: /sys/fs/bpf`,
-    `              readOnly: false`,
-    `      volumes:`,
-    `        - name: delegated-bpffs`,
-    `          hostPath:`,
-    `            path: ${hostPath}`,
-    `            type: Directory`,
+  if (!res) {
+    return { success: false, manifestYaml: '', error: 'Daemon unavailable — K3s manifest was not rendered.' };
+  }
+  return {
+    success: false,
+    manifestYaml: '',
+    error: res.error || 'Failed to render K3s manifest on the daemon.',
+  };
+}
+
+// =============================================================================
+// Axonwall Blackbox: Extreme eBPF Threat-LLM Harvester
+// =============================================================================
+
+export interface ThreatEpisode {
+  id: string;
+  createdAt: string;
+  timestampUnixMs: number;
+  labelTier: 'gold_malicious' | 'silver_malicious' | 'benign_sampled' | 'unlabeled_anomaly' | string;
+  reviewStatus: 'pending' | 'approved_malicious' | 'marked_benign' | 'pinned_gold' | string;
+  pinned: boolean;
+  verdictScore: number;
+  oracleSources: string[];
+  mitreAttack: string[];
+  srcIp: string;
+  dstIp: string;
+  srcPort: number;
+  dstPort: number;
+  proto: number;
+  protoName: string;
+  pktCount: number;
+  byteCount: number;
+  durationMs: number;
+  dnsEntropy: number;
+  ja4t: string;
+  sni?: string;
+  cgroupId: number;
+  procComm?: string;
+  procPid?: number;
+  memfdExec: boolean;
+  redactionCount: number;
+  pktSizes: number[];
+  iatUs: number[];
+  scrubbedPayload?: string;
+  causalDsl: string;
+  reasoningTrace: string;
+  recommendedMcpTool?: string;
+  spoolBytes: number;
+}
+
+export interface ThreatHarvesterStats {
+  packetsSeen: number;
+  tier0Events: number;
+  tier1PayloadEvents: number;
+  ringbufDrops: number;
+  darkPortHits: number;
+  memfdAlerts: number;
+  tlsUprobeEvents: number;
+  totalEpisodes: number;
+  goldEpisodes: number;
+  silverEpisodes: number;
+  benignEpisodes: number;
+  pinnedEpisodes: number;
+  pendingReview: number;
+  redactedSecrets: number;
+  spoolUsedBytes: number;
+  spoolQuotaBytes: number;
+  zfsBacked: boolean;
+  backpressureTripped: boolean;
+}
+
+export interface ThreatHarvesterStatusSnapshot {
+  daemonDown?: boolean;
+  config: ThreatHarvesterConfig;
+  bpfAttached: boolean;
+  attachedInterfaces: string[];
+  activeHooks: string[];
+  excludedUprobeDaemons: string[];
+  bpfLoadError?: string;
+  stats: ThreatHarvesterStats;
+  timestamp: string;
+}
+
+export async function getThreatHarvesterStatus(): Promise<ThreatHarvesterStatusSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('ebpf-threat-harvester');
+  await enforceRateLimit(60, 60000, 'threat-harvester-status');
+
+  const res = await callAgentApi<ThreatHarvesterStatusSnapshot>(
+    '/v1/security/threat-harvester/status',
+    'GET',
+    undefined,
+    8000
+  );
+  if (res && res.config && res.stats) {
+    if (!isAdminSession(session)) {
+      const cloned: ThreatHarvesterStatusSnapshot = structuredClone(res);
+      if (cloned.config?.anonymizationSalt) {
+        cloned.config.anonymizationSalt = '********';
+      }
+      if (cloned.config?.teacherLlm?.apiKey) {
+        cloned.config.teacherLlm.apiKey = '********';
+      }
+      if (cloned.config?.fleetShipper?.accessKey) {
+        cloned.config.fleetShipper.accessKey = '********';
+      }
+      if (cloned.config?.fleetShipper?.secretKey) {
+        cloned.config.fleetShipper.secretKey = '********';
+      }
+      return cloned;
+    }
+    return res;
+  }
+
+  const state = await getCurrentDesiredState().catch(() => null);
+  const cfg = ThreatHarvesterConfigSchema.parse(state?.threatHarvester ?? {});
+  if (!isAdminSession(session)) {
+    if (cfg.anonymizationSalt) cfg.anonymizationSalt = '********';
+    if (cfg.teacherLlm?.apiKey) cfg.teacherLlm.apiKey = '********';
+    if (cfg.fleetShipper?.accessKey) cfg.fleetShipper.accessKey = '********';
+    if (cfg.fleetShipper?.secretKey) cfg.fleetShipper.secretKey = '********';
+  }
+  return {
+    daemonDown: true,
+    config: cfg,
+    bpfAttached: false,
+    attachedInterfaces: [],
+    activeHooks: [],
+    excludedUprobeDaemons: [
+      'axonwalld',
+      'sshd',
+      'eluvix',
+      'slapd',
+      'vault',
+      'minio',
+      'k3s',
+      'containerd',
+      'systemd',
+      'postgres',
+    ],
+    stats: {
+      packetsSeen: 0,
+      tier0Events: 0,
+      tier1PayloadEvents: 0,
+      ringbufDrops: 0,
+      darkPortHits: 0,
+      memfdAlerts: 0,
+      tlsUprobeEvents: 0,
+      totalEpisodes: 0,
+      goldEpisodes: 0,
+      silverEpisodes: 0,
+      benignEpisodes: 0,
+      pinnedEpisodes: 0,
+      pendingReview: 0,
+      redactedSecrets: 0,
+      spoolUsedBytes: 0,
+      spoolQuotaBytes: (cfg.maxSpoolGb || 10) * 1024 * 1024 * 1024,
+      zfsBacked: false,
+      backpressureTripped: false,
+    },
+    timestamp: new Date().toISOString(),
+  };
+}
+
+export async function listThreatHarvesterEpisodes(params?: {
+  tier?: string;
+  reviewStatus?: string;
+  limit?: number;
+}): Promise<{ episodes: ThreatEpisode[]; total: number; daemonDown?: boolean }> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('ebpf-threat-harvester');
+  await enforceRateLimit(60, 60000, 'threat-harvester-episodes');
+
+  const qs = new URLSearchParams();
+  if (params?.tier && params.tier !== 'all') qs.set('tier', params.tier);
+  if (params?.reviewStatus && params.reviewStatus !== 'all') qs.set('reviewStatus', params.reviewStatus);
+  qs.set('limit', String(params?.limit && params.limit > 0 ? params.limit : 100));
+
+  const res = await callAgentApi<{ episodes?: ThreatEpisode[]; total?: number }>(
+    `/v1/security/threat-harvester/episodes?${qs.toString()}`,
+    'GET',
+    undefined,
+    8000
+  );
+  if (!res || !Array.isArray(res.episodes)) {
+    return { episodes: [], total: 0, daemonDown: !res };
+  }
+  return {
+    episodes: res.episodes,
+    total: typeof res.total === 'number' ? res.total : res.episodes.length,
+    daemonDown: false,
+  };
+}
+
+export async function updateThreatHarvesterLiveConfigAction(
+  cfg: Partial<ThreatHarvesterConfig>
+): Promise<{ success: boolean; status?: ThreatHarvesterStatusSnapshot; error?: string }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('ebpf-threat-harvester');
+  await enforceRateLimit(20, 60000, 'threat-harvester-config');
+
+  const validated = ThreatHarvesterConfigSchema.parse(cfg);
+  const res = await callAgentApiResponse<{ success?: boolean; status?: ThreatHarvesterStatusSnapshot; error?: string; message?: string }>(
+    '/v1/security/threat-harvester/config',
+    'POST',
+    validated,
+    10000
+  );
+  if (!res) {
+    return { success: false, error: 'axonwalld threat-harvester config endpoint unreachable' };
+  }
+  if (res.success === false) {
+    return { success: false, error: res.error || res.message || 'Failed to update live harvester config' };
+  }
+  return { success: true, status: res.status };
+}
+
+export async function reviewThreatHarvesterEpisodeAction(input: {
+  id: string;
+  action: 'pinned_gold' | 'approved_malicious' | 'marked_benign' | 'delete';
+}): Promise<{ success: boolean; episode?: ThreatEpisode; error?: string }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('ebpf-threat-harvester');
+  await enforceRateLimit(60, 60000, 'threat-harvester-review');
+
+  const cleanId = String(input?.id || '').trim();
+  if (!cleanId) {
+    return { success: false, error: 'Episode ID is required' };
+  }
+
+  const res = await callAgentApiResponse<{ success?: boolean; episode?: ThreatEpisode; error?: string; message?: string }>(
+    '/v1/security/threat-harvester/episodes/review',
+    'POST',
+    { id: cleanId, action: input.action },
+    8000
+  );
+  if (!res) {
+    return { success: false, error: 'axonwalld threat-harvester review endpoint unreachable' };
+  }
+  if (res.success === false) {
+    return { success: false, error: res.error || res.message || 'Failed to review episode' };
+  }
+  return { success: true, episode: res.episode };
+}
+
+export async function annotateThreatHarvesterEpisodeAction(
+  id: string
+): Promise<{ success: boolean; episode?: ThreatEpisode; error?: string }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('ebpf-threat-harvester');
+  await enforceRateLimit(30, 60000, 'threat-harvester-annotate');
+
+  const cleanId = String(id || '').trim();
+  if (!cleanId) {
+    return { success: false, error: 'Episode ID is required' };
+  }
+
+  const res = await callAgentApiResponse<{ success?: boolean; episode?: ThreatEpisode; error?: string; message?: string }>(
+    '/v1/security/threat-harvester/episodes/annotate',
+    'POST',
+    { id: cleanId },
+    25000
+  );
+  if (!res) {
+    return { success: false, error: 'axonwalld threat-harvester annotate endpoint unreachable' };
+  }
+  if (res.success === false) {
+    return { success: false, error: res.error || res.message || 'Failed to annotate episode' };
+  }
+  return { success: true, episode: res.episode };
+}
+
+export async function simulateThreatHarvesterEpisodeAction(
+  scenario:
+    | 'honeypot_rce_memfd'
+    | 'dns_c2_exfil'
+    | 'credential_stuffing_redacted'
+    | 'benign_k3s_egress'
+): Promise<{ success: boolean; episode?: ThreatEpisode; error?: string }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('ebpf-threat-harvester');
+  await enforceRateLimit(30, 60000, 'threat-harvester-simulate');
+
+  const res = await callAgentApiResponse<{ success?: boolean; episode?: ThreatEpisode; error?: string; message?: string }>(
+    '/v1/security/threat-harvester/simulate',
+    'POST',
+    { scenario },
+    10000
+  );
+  if (!res) {
+    return { success: false, error: 'axonwalld threat-harvester simulate endpoint unreachable' };
+  }
+  if (res.success === false) {
+    return { success: false, error: res.error || res.message || 'Failed to simulate threat episode' };
+  }
+  return { success: true, episode: res.episode };
+}
+
+export async function shipThreatHarvesterCorpusAction(): Promise<{
+  success: boolean;
+  objectKey?: string;
+  error?: string;
+}> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('ebpf-threat-harvester');
+  await enforceRateLimit(10, 60000, 'threat-harvester-ship');
+
+  const res = await callAgentApiResponse<{ success?: boolean; objectKey?: string; error?: string; message?: string }>(
+    '/v1/security/threat-harvester/ship',
+    'POST',
+    {},
+    60_000
+  );
+  if (!res) {
+    return { success: false, error: 'axonwalld threat-harvester ship endpoint unreachable' };
+  }
+  if (res.success === false) {
+    return { success: false, error: res.error || res.message || 'Failed to ship corpus to S3' };
+  }
+  return { success: true, objectKey: res.objectKey };
+}
+
+// ============================================================================
+// Kubernetes (K3s) Browser K9s Explorer, Pulse, Topology & Operations Actions
+// ============================================================================
+
+function emptyK3sClusterPulse(error: string): K3sClusterPulse {
+  return {
+    available: false,
+    error,
+    timestamp: new Date().toISOString(),
+    metricsAvailable: false,
+    cniPlugin: 'flannel',
+    k3sVersion: '',
+    counts: {
+      nodesReady: 0,
+      nodesTotal: 0,
+      nodesCordoned: 0,
+      podsRunning: 0,
+      podsPending: 0,
+      podsFailed: 0,
+      podsSucceeded: 0,
+      podsUnknown: 0,
+      podsTotal: 0,
+      totalRestarts: 0,
+      deploymentsReady: 0,
+      deploymentsTotal: 0,
+      statefulSetsReady: 0,
+      statefulSetsTotal: 0,
+      daemonSetsReady: 0,
+      daemonSetsTotal: 0,
+      jobsActive: 0,
+      jobsSucceeded: 0,
+      jobsFailed: 0,
+      cronJobsTotal: 0,
+      servicesTotal: 0,
+      ingressesTotal: 0,
+      pvcsBound: 0,
+      pvcsTotal: 0,
+      pvsTotal: 0,
+      storageClassesTotal: 0,
+      namespacesTotal: 0,
+      configMapsTotal: 0,
+      secretsTotal: 0,
+      networkPoliciesTotal: 0,
+      hpasTotal: 0,
+      crdsTotal: 0,
+      warningEventsCount: 0,
+      normalEventsCount: 0,
+    },
+    podPhaseDistribution: [],
+    namespaceStats: [],
+    nodes: [],
+    storageByClass: [],
+    topRestartingPods: [],
+    topResourcePods: [],
+    recentEvents: [],
+    workloadsSummary: [],
+    servicesSummary: [],
+    ingressesSummary: [],
+    pvcsSummary: [],
+    topology: { nodes: [], edges: [] },
+    gitOpsEngines: [],
+  };
+}
+
+export async function getK3sClusterPulseAction(): Promise<K3sClusterPulse> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('core-k3s');
+
+  const res = await callAgentApiDetailed<K3sClusterPulse>('/v1/k3s/pulse', 'GET', undefined, 15_000);
+  if (res.kind === 'ok') {
+    return res.data;
+  }
+  if (res.kind === 'http_error') {
+    return emptyK3sClusterPulse(res.message || `Failed to load cluster pulse (HTTP ${res.status})`);
+  }
+  return emptyK3sClusterPulse(
+    res.kind === 'timeout'
+      ? 'Timed out waiting for K3s cluster pulse from axonwalld.'
+      : 'axonwalld daemon unreachable: cannot query live K3s cluster telemetry.'
+  );
+}
+
+export async function getK3sApiResourcesAction(): Promise<K3sAPIResource[]> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('core-k3s');
+
+  const res = await callAgentApiDetailed<{ resources?: K3sAPIResource[]; error?: string }>(
+    '/v1/k3s/api-resources',
+    'GET',
+    undefined,
+    15_000
+  );
+  if (res.kind === 'ok' && Array.isArray(res.data?.resources)) {
+    return res.data.resources;
+  }
+  return [];
+}
+
+export async function getK3sNamespacesAction(): Promise<K3sNamespaceSummary[]> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('core-k3s');
+
+  const res = await callAgentApiDetailed<{ namespaces?: K3sNamespaceSummary[]; error?: string }>(
+    '/v1/k3s/namespaces',
+    'GET',
+    undefined,
+    15_000
+  );
+  if (res.kind === 'ok' && Array.isArray(res.data?.namespaces)) {
+    return res.data.namespaces;
+  }
+  return [];
+}
+
+export async function listK3sResourcesAction(params: {
+  resource: string;
+  namespace?: string;
+  labelSelector?: string;
+}): Promise<K3sResourceListResponse> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('core-k3s');
+
+  const qs = new URLSearchParams();
+  qs.set('resource', (params.resource || 'pods').trim());
+  if (params.namespace) {
+    qs.set('namespace', params.namespace.trim());
+  }
+  if (params.labelSelector) {
+    qs.set('labelSelector', params.labelSelector.trim());
+  }
+
+  const res = await callAgentApiDetailed<K3sResourceListResponse>(
+    `/v1/k3s/resources?${qs.toString()}`,
+    'GET',
+    undefined,
+    15_000
+  );
+  if (res.kind === 'ok') {
+    return res.data;
+  }
+  const errMsg =
+    res.kind === 'http_error'
+      ? res.message
+      : res.kind === 'timeout'
+        ? 'Timed out listing Kubernetes resources.'
+        : 'axonwalld daemon unreachable: could not list Kubernetes resources.';
+  return {
+    resource: params.resource || 'pods',
+    namespace: params.namespace || '_all',
+    namespaced: true,
+    items: [],
+    count: 0,
+    error: errMsg,
+  };
+}
+
+export async function inspectK3sResourceAction(params: {
+  resource: string;
+  name: string;
+  namespace?: string;
+  decodeSecret?: boolean;
+}): Promise<K3sResourceInspectResponse> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('core-k3s');
+  if (params.decodeSecret) {
+    assertActionPermitted(session, 'admin');
+  }
+
+  const qs = new URLSearchParams();
+  qs.set('resource', params.resource.trim());
+  qs.set('name', params.name.trim());
+  if (params.namespace && params.namespace !== '_all') {
+    qs.set('namespace', params.namespace.trim());
+  }
+  if (params.decodeSecret) {
+    qs.set('decode', 'true');
+  }
+
+  const res = await callAgentApiDetailed<K3sResourceInspectResponse>(
+    `/v1/k3s/resource/inspect?${qs.toString()}`,
+    'GET',
+    undefined,
+    15_000
+  );
+  if (res.kind === 'ok') {
+    return res.data;
+  }
+  const errMsg =
+    res.kind === 'http_error'
+      ? res.message
+      : res.kind === 'timeout'
+        ? 'Timed out inspecting Kubernetes resource.'
+        : 'axonwalld daemon unreachable: could not inspect Kubernetes resource.';
+  return {
+    resource: params.resource,
+    kind: '',
+    apiVersion: '',
+    name: params.name,
+    namespace: params.namespace,
+    object: {},
+    yaml: '',
+    describe: '',
+    events: [],
+    related: [],
+    error: errMsg,
+  };
+}
+
+export async function getK3sPodLogsAction(params: {
+  namespace: string;
+  name: string;
+  resource?: string;
+  container?: string;
+  tail?: number;
+  previous?: boolean;
+  timestamps?: boolean;
+  sinceSeconds?: number;
+}): Promise<K3sLogsResponse> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('core-k3s');
+
+  const qs = new URLSearchParams();
+  qs.set('namespace', (params.namespace || 'default').trim());
+  qs.set('name', params.name.trim());
+  if (params.resource) qs.set('resource', params.resource.trim());
+  if (params.container) qs.set('container', params.container.trim());
+  if (params.tail) qs.set('tail', String(params.tail));
+  if (params.previous) qs.set('previous', 'true');
+  if (params.timestamps) qs.set('timestamps', 'true');
+  if (params.sinceSeconds) qs.set('sinceSeconds', String(params.sinceSeconds));
+
+  const res = await callAgentApiDetailed<K3sLogsResponse>(
+    `/v1/k3s/logs?${qs.toString()}`,
+    'GET',
+    undefined,
+    15_000
+  );
+  if (res.kind === 'ok') {
+    return res.data;
+  }
+  const errMsg =
+    res.kind === 'http_error'
+      ? res.message
+      : res.kind === 'timeout'
+        ? 'Timed out fetching pod logs.'
+        : 'axonwalld daemon unreachable: could not fetch pod logs.';
+  return {
+    logs: '',
+    linesCount: 0,
+    truncated: false,
+    container: params.container,
+    previous: Boolean(params.previous),
+    error: errMsg,
+  };
+}
+
+export async function executeK3sAction(payload: K3sActionRequest): Promise<K3sActionResponse> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('core-k3s');
+
+  const timeoutMs = payload.action === 'drain' ? 90_000 : 30_000;
+  const res = await callAgentApiDetailed<K3sActionResponse>('/v1/k3s/action', 'POST', payload, timeoutMs);
+  if (res.kind === 'ok') {
+    return res.data;
+  }
+  if (res.kind === 'http_error') {
+    const d = res.data as Partial<K3sActionResponse> | undefined;
+    return {
+      success: false,
+      message: d?.message || res.message,
+      output: d?.output || res.message,
+      exitCode: d?.exitCode ?? 1,
+      latencyMs: d?.latencyMs,
+    };
+  }
+  return {
+    success: false,
+    message:
+      res.kind === 'timeout'
+        ? `Timed out executing Kubernetes action '${payload.action}'.`
+        : `Daemon unavailable: could not execute '${payload.action}'.`,
+    exitCode: 1,
+  };
+}
+
+export interface NetBoxPodStatusSnapshot {
+  name: string;
+  phase: string;
+  ready: boolean;
+  image?: string;
+  node?: string;
+  reason?: string;
+}
+
+export interface NetBoxSyncCountsSnapshot {
+  created: number;
+  updated: number;
+  unchanged: number;
+}
+
+export interface NetBoxSyncResultSnapshot {
+  success: boolean;
+  dryRun: boolean;
+  timestamp: string;
+  endpoint: string;
+  devicesSynced: number;
+  vrfs: NetBoxSyncCountsSnapshot;
+  vlans: NetBoxSyncCountsSnapshot;
+  interfaces: NetBoxSyncCountsSnapshot;
+  prefixes: NetBoxSyncCountsSnapshot;
+  ipAddresses: NetBoxSyncCountsSnapshot;
+  virtualMachines: NetBoxSyncCountsSnapshot;
+  warnings?: string[];
+  error?: string;
+}
+
+export interface NetBoxStatusSnapshot {
+  daemonDown?: boolean;
+  enabled: boolean;
+  k3sDependencyMet: boolean;
+  k3sReady: boolean;
+  manifestPresent: boolean;
+  ldapBound: boolean;
+  apiReachable: boolean;
+  netboxVersion?: string;
+  namespace: string;
+  domain: string;
+  endpointUrl: string;
+  internalServiceUrl: string;
+  clusterIp?: string;
+  siteName: string;
+  siteSlug: string;
+  pods: NetBoxPodStatusSnapshot[];
+  podReadyCount: number;
+  podTotalCount: number;
+  lastSync?: NetBoxSyncResultSnapshot;
+  plannedSummary?: {
+    vrfsCount: number;
+    vlansCount: number;
+    interfacesCount: number;
+    prefixesCount: number;
+    ipAddressesCount: number;
+    virtualMachinesCount: number;
+    totalObjects: number;
+  };
+  statusError?: string;
+}
+
+export interface NetBoxCredentialsSnapshot {
+  configured: boolean;
+  superuserUsername: string;
+  superuserEmail: string;
+  endpointUrl: string;
+  internalServiceUrl: string;
+  tokenPreview?: string;
+  apiToken?: string;
+  superuserPassword?: string;
+}
+
+export async function getNetBoxStatusAction(): Promise<NetBoxStatusSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('netbox');
+
+  const res = await callAgentApiDetailed<NetBoxStatusSnapshot>('/v1/netbox/status', 'GET', undefined, 8_000);
+  if (res.kind === 'ok' && res.data) {
+    return {
+      ...res.data,
+      daemonDown: false,
+      pods: Array.isArray(res.data.pods) ? res.data.pods : [],
+    };
+  }
+
+  const state = await getCurrentDesiredState().catch(() => null);
+  const cfg = resolveNetBoxConfig(state);
+  const plan = state ? buildNetBoxSyncPlan(state) : undefined;
+  const proto = cfg.ingressTls ? 'https' : 'http';
+  const endpointUrl = cfg.externalUrl?.trim() || `${proto}://${cfg.domain}`;
+
+  return {
+    daemonDown: true,
+    enabled: cfg.enabled,
+    k3sDependencyMet: Boolean(state?.capabilities?.k3sEnabled ?? state?.k3s?.enabled),
+    k3sReady: false,
+    manifestPresent: false,
+    ldapBound: false,
+    apiReachable: false,
+    namespace: cfg.namespace,
+    domain: cfg.domain,
+    endpointUrl,
+    internalServiceUrl: `http://netbox.${cfg.namespace}.svc.cluster.local:${cfg.servicePort}`,
+    siteName: cfg.siteName,
+    siteSlug: cfg.siteSlug,
+    pods: [],
+    podReadyCount: 0,
+    podTotalCount: 0,
+    plannedSummary: plan?.summary,
+    statusError:
+      res.kind === 'http_error'
+        ? res.message
+        : res.kind === 'timeout'
+          ? 'Timed out querying NetBox status from axonwalld.'
+          : 'axonwalld daemon unreachable.',
+  };
+}
+
+async function validateServiceOverrideUrl(
+  rawOverride: string,
+  serviceLabel: string,
+  candidateUrls: Array<string | undefined>
+): Promise<string> {
+  const trimmed = rawOverride.trim();
+  const { url } = await assertSafeOutboundUrl(trimmed, {
+    allowHttp: true,
+    allowPrivate: true,
+  });
+  const allowedOrigins = new Set<string>();
+  for (const cand of candidateUrls) {
+    const clean = cand?.trim();
+    if (!clean) continue;
+    try {
+      allowedOrigins.add(new URL(clean).origin);
+    } catch {}
+  }
+  if (!allowedOrigins.has(url.origin)) {
+    throw new Error(
+      `Forbidden: ${serviceLabel} endpointOverride origin (${url.origin}) does not match configured service origin`
+    );
+  }
+  return trimmed;
+}
+
+function resolveNetBoxAllowedOrigins(state: DesiredState | null | undefined): Array<string | undefined> {
+  const cfg = resolveNetBoxConfig(state);
+  return [
+    cfg.externalUrl,
+    `https://${cfg.domain}`,
+    `http://${cfg.domain}`,
+    `http://netbox.${cfg.namespace}.svc.cluster.local:${cfg.servicePort}`,
   ];
+}
 
-  const manifestYaml =
-    kind === 'DaemonSet'
-      ? [
-          `# Linux 6.9+ Unprivileged UserNS BPF_TOKEN DaemonSet (K8s 1.33+ UserNamespacesSupport)`,
-          `# Ring-0 Guardrail: kprobe/tracepoint/lsm/bpf_probe_read_kernel blocked by Axonwall BPF-LSM`,
-          `apiVersion: apps/v1`,
-          `kind: DaemonSet`,
-          `metadata:`,
-          `  name: ${cleanName}`,
-          `  namespace: ${cleanNs}`,
-          `  labels:`,
-          `    axonwall.io/bpf-token-profile: ${profileName}`,
-          `spec:`,
-          `  selector:`,
-          `    matchLabels:`,
-          `      app: ${cleanName}`,
-          `  template:`,
-          `    metadata:`,
-          `      labels:`,
-          `        app: ${cleanName}`,
-          `        axonwall.io/bpf-token-profile: ${profileName}`,
-          `    spec:`,
-          ...podSpecLines,
-        ].join('\n')
-      : [
-          `# Linux 6.9+ Unprivileged UserNS BPF_TOKEN Pod (K8s 1.33+ UserNamespacesSupport)`,
-          `# Ring-0 Guardrail: kprobe/tracepoint/lsm/bpf_probe_read_kernel blocked by Axonwall BPF-LSM`,
-          `apiVersion: v1`,
-          `kind: Pod`,
-          `metadata:`,
-          `  name: ${cleanName}`,
-          `  namespace: ${cleanNs}`,
-          `  labels:`,
-          `    axonwall.io/bpf-token-profile: ${profileName}`,
-          `spec:`,
-          ...podSpecLines.map((l) => l.slice(4)),
-        ].join('\n');
+function resolveLibreNmsAllowedOrigins(state: DesiredState | null | undefined): Array<string | undefined> {
+  const cfg = resolveLibreNmsConfig(state);
+  return [
+    cfg.externalUrl,
+    `https://${cfg.domain}`,
+    `http://${cfg.domain}`,
+    `http://librenms.${cfg.namespace}.svc.cluster.local:${cfg.servicePort}`,
+  ];
+}
 
-  return { success: true, manifestYaml };
+export async function triggerNetBoxSyncAction(options?: {
+  dryRun?: boolean;
+  endpointOverride?: string;
+}): Promise<NetBoxSyncResultSnapshot> {
+  const session = await getSession();
+  await enforceRateLimit(10, 60000);
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('netbox');
+
+  let validatedOverride: string | undefined;
+  if (options?.endpointOverride?.trim()) {
+    const state = await getDesiredStateInternal().catch(() => null);
+    validatedOverride = await validateServiceOverrideUrl(
+      options.endpointOverride,
+      'NetBox',
+      resolveNetBoxAllowedOrigins(state)
+    );
+  }
+
+  const payload = {
+    dryRun: Boolean(options?.dryRun),
+    ...(validatedOverride ? { endpointOverride: validatedOverride } : {}),
+  };
+  const res = await callAgentApiDetailed<NetBoxSyncResultSnapshot | { error?: string; result?: NetBoxSyncResultSnapshot }>(
+    '/v1/netbox/sync',
+    'POST',
+    payload,
+    45_000,
+  );
+  if (res.kind === 'ok' && res.data) {
+    return res.data as NetBoxSyncResultSnapshot;
+  }
+  const errData = (res.kind === 'http_error' ? res.data : undefined) as
+    | { error?: string; result?: NetBoxSyncResultSnapshot }
+    | undefined;
+  if (errData?.result) {
+    return errData.result;
+  }
+  return {
+    success: false,
+    dryRun: Boolean(options?.dryRun),
+    timestamp: new Date().toISOString(),
+    endpoint: options?.endpointOverride?.trim() || '',
+    devicesSynced: 0,
+    vrfs: { created: 0, updated: 0, unchanged: 0 },
+    vlans: { created: 0, updated: 0, unchanged: 0 },
+    interfaces: { created: 0, updated: 0, unchanged: 0 },
+    prefixes: { created: 0, updated: 0, unchanged: 0 },
+    ipAddresses: { created: 0, updated: 0, unchanged: 0 },
+    virtualMachines: { created: 0, updated: 0, unchanged: 0 },
+    error:
+      errData?.error ||
+      (res.kind === 'http_error'
+        ? res.message
+        : res.kind === 'timeout'
+          ? 'Timed out waiting for NetBox inventory sync.'
+          : 'axonwalld daemon unreachable: could not sync inventory to NetBox.'),
+  };
+}
+
+export async function getNetBoxCredentialsAction(reveal = false): Promise<NetBoxCredentialsSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('netbox');
+
+  const suffix = reveal ? '?reveal=true' : '';
+  const res = await callAgentApiDetailed<NetBoxCredentialsSnapshot>(
+    `/v1/netbox/credentials${suffix}`,
+    'GET',
+    undefined,
+    5_000,
+  );
+  if (res.kind === 'ok' && res.data) {
+    return res.data;
+  }
+  return {
+    configured: false,
+    superuserUsername: 'admin',
+    superuserEmail: 'admin@axonwall.local',
+    endpointUrl: 'https://netbox.axonwall.local',
+    internalServiceUrl: 'http://netbox.netbox.svc.cluster.local:8080',
+  };
 }
 
 
@@ -7096,3 +8125,1457 @@ export async function renderK3sBpfTokenManifestAction(input: {
 
 
 
+
+
+export interface LibreNmsStatusSnapshot {
+  daemonDown?: boolean;
+  enabled: boolean;
+  mode: 'k3s' | 'external';
+  k3sDependencyMet: boolean;
+  k3sReady: boolean;
+  manifestPresent: boolean;
+  ldapBound: boolean;
+  apiReachable: boolean;
+  librenmsVersion?: string;
+  namespace: string;
+  domain: string;
+  endpointUrl: string;
+  internalServiceUrl: string;
+  clusterIp?: string;
+  deviceCount: number;
+  portCount: number;
+  linkCount: number;
+  activeAlertCount: number;
+  webhookAlertCount: number;
+  pods: NetBoxPodStatusSnapshot[];
+  podReadyCount: number;
+  podTotalCount: number;
+  lastSync?: LibreNmsSyncResultSnapshot;
+  enrollmentPlan?: {
+    snmpEnabledOnLocal: boolean;
+    targets: Array<{
+      id: string;
+      hostname: string;
+      displayName: string;
+      source: string;
+      snmpVersion: string;
+      port: number;
+      sysRole: string;
+    }>;
+    discoverySubnets: Array<{ cidr: string; label: string }>;
+    summary: { targetsCount: number; subnetsCount: number };
+  };
+  statusError?: string;
+}
+
+export interface LibreNmsSyncResultSnapshot {
+  success: boolean;
+  dryRun: boolean;
+  timestamp: string;
+  endpoint: string;
+  enrolled: number;
+  existing: number;
+  failed: number;
+  subnets: number;
+  warnings?: string[];
+  error?: string;
+}
+
+export interface LibreNmsCredentialsSnapshot {
+  configured: boolean;
+  adminUsername: string;
+  adminEmail: string;
+  endpointUrl: string;
+  internalServiceUrl: string;
+  webhookPath: string;
+  tokenPreview?: string;
+  apiToken?: string;
+  adminPassword?: string;
+  webhookSecret?: string;
+}
+
+export interface LibreNmsTopologySnapshot {
+  available: boolean;
+  endpoint?: string;
+  timestamp: string;
+  devices: Array<{
+    deviceId: number;
+    hostname: string;
+    sysName?: string;
+    ip?: string;
+    os?: string;
+    hardware?: string;
+    version?: string;
+    serial?: string;
+    status: boolean;
+    disabled: boolean;
+    location?: string;
+    purpose?: string;
+    uptime?: number;
+  }>;
+  ports: Array<{
+    portId: number;
+    deviceId: number;
+    deviceHost?: string;
+    ifName: string;
+    ifDescr?: string;
+    ifAlias?: string;
+    ifOperStatus: string;
+    ifAdminStatus: string;
+    ifSpeedBps?: number;
+    inRateBps?: number;
+    outRateBps?: number;
+    inErrors?: number;
+    outErrors?: number;
+    ifVlan?: string;
+    ifMtu?: number;
+    ifPhysAddress?: string;
+    ifType?: string;
+  }>;
+  links: Array<{
+    id: number;
+    localDeviceId: number;
+    localDevice?: string;
+    localPortId: number;
+    localPort: string;
+    remoteDeviceId?: number;
+    remoteDevice: string;
+    remotePortId?: number;
+    remotePort: string;
+    protocol: string;
+    active: boolean;
+  }>;
+  fdb: Array<{ deviceId: number; portId: number; vlanId?: number; macAddress: string }>;
+  arp: Array<{ deviceId: number; portId?: number; macAddress: string; ipAddress: string }>;
+  healthSensors: Array<{
+    deviceId: number;
+    class: string;
+    descr: string;
+    current: number;
+    highLimit?: number;
+    lowLimit?: number;
+    alerted: boolean;
+  }>;
+  alerts: Array<{
+    id: string;
+    deviceId?: number;
+    deviceHostname: string;
+    deviceIp?: string;
+    rule: string;
+    severity: string;
+    state: number;
+    timestamp: string;
+    portName?: string;
+    message: string;
+    source: string;
+  }>;
+  webhookAlerts: Array<{
+    id: string;
+    deviceId?: number;
+    deviceHostname: string;
+    deviceIp?: string;
+    rule: string;
+    severity: string;
+    state: number;
+    timestamp: string;
+    portName?: string;
+    message: string;
+    source: string;
+  }>;
+  error?: string;
+}
+
+export interface LibreNmsNetBoxSyncResultSnapshot {
+  success: boolean;
+  action: 'preview' | 'push' | 'pull';
+  dryRun: boolean;
+  timestamp: string;
+  librenmsEndpoint?: string;
+  netboxEndpoint?: string;
+  devicesQueued: number;
+  cablesQueued: number;
+  netboxResult?: {
+    success: boolean;
+    dryRun: boolean;
+    timestamp: string;
+    endpoint: string;
+    devices: { created: number; updated: number; unchanged: number };
+    interfaces: { created: number; updated: number; unchanged: number };
+    cables: { created: number; updated: number; unchanged: number };
+    conflicts: Array<{ key: string; field: string; axonwallVal: string; netboxVal: string; resolution?: string }>;
+    warnings?: string[];
+    error?: string;
+  };
+  pullResult?: LibreNmsSyncResultSnapshot;
+  warnings?: string[];
+  error?: string;
+}
+
+export async function getLibreNmsStatusAction(): Promise<LibreNmsStatusSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('librenms');
+
+  const res = await callAgentApiDetailed<LibreNmsStatusSnapshot>('/v1/librenms/status', 'GET', undefined, 8_000);
+  if (res.kind === 'ok' && res.data) {
+    return {
+      ...res.data,
+      daemonDown: false,
+      pods: Array.isArray(res.data.pods) ? res.data.pods : [],
+    };
+  }
+
+  const state = await getCurrentDesiredState().catch(() => null);
+  const cfg = resolveLibreNmsConfig(state);
+  const plan = buildLibreNmsEnrollmentPlan(state);
+  const proto = cfg.ingressTls ? 'https' : 'http';
+  const endpointUrl = cfg.externalUrl?.trim() || `${proto}://${cfg.domain}`;
+
+  return {
+    daemonDown: true,
+    enabled: cfg.enabled,
+    mode: cfg.mode,
+    k3sDependencyMet:
+      cfg.mode === 'external' || Boolean(state?.capabilities?.k3sEnabled ?? state?.k3s?.enabled),
+    k3sReady: false,
+    manifestPresent: false,
+    ldapBound: false,
+    apiReachable: false,
+    namespace: cfg.namespace,
+    domain: cfg.domain,
+    endpointUrl,
+    internalServiceUrl: `http://librenms.${cfg.namespace}.svc.cluster.local:${cfg.servicePort}`,
+    deviceCount: 0,
+    portCount: 0,
+    linkCount: 0,
+    activeAlertCount: 0,
+    webhookAlertCount: 0,
+    pods: [],
+    podReadyCount: 0,
+    podTotalCount: 0,
+    enrollmentPlan: plan,
+    statusError:
+      res.kind === 'http_error'
+        ? res.message
+        : res.kind === 'timeout'
+          ? 'Timed out querying LibreNMS status from axonwalld.'
+          : 'axonwalld daemon unreachable.',
+  };
+}
+
+export async function triggerLibreNmsSyncAction(options?: {
+  dryRun?: boolean;
+  endpointOverride?: string;
+}): Promise<LibreNmsSyncResultSnapshot> {
+  const session = await getSession();
+  await enforceRateLimit(10, 60000);
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('librenms');
+
+  let validatedOverride: string | undefined;
+  if (options?.endpointOverride?.trim()) {
+    const state = await getDesiredStateInternal().catch(() => null);
+    validatedOverride = await validateServiceOverrideUrl(
+      options.endpointOverride,
+      'LibreNMS',
+      resolveLibreNmsAllowedOrigins(state)
+    );
+  }
+
+  const payload = {
+    dryRun: Boolean(options?.dryRun),
+    ...(validatedOverride ? { endpointOverride: validatedOverride } : {}),
+  };
+  const res = await callAgentApiDetailed<
+    LibreNmsSyncResultSnapshot | { error?: string; result?: LibreNmsSyncResultSnapshot }
+  >('/v1/librenms/sync', 'POST', payload, 45_000);
+  if (res.kind === 'ok' && res.data) {
+    return res.data as LibreNmsSyncResultSnapshot;
+  }
+  const errData = (res.kind === 'http_error' ? res.data : undefined) as
+    | { error?: string; result?: LibreNmsSyncResultSnapshot }
+    | undefined;
+  if (errData?.result) {
+    return errData.result;
+  }
+  return {
+    success: false,
+    dryRun: Boolean(options?.dryRun),
+    timestamp: new Date().toISOString(),
+    endpoint: options?.endpointOverride?.trim() || '',
+    enrolled: 0,
+    existing: 0,
+    failed: 0,
+    subnets: 0,
+    error:
+      errData?.error ||
+      (res.kind === 'http_error'
+        ? res.message
+        : res.kind === 'timeout'
+          ? 'Timed out waiting for LibreNMS device enrollment.'
+          : 'axonwalld daemon unreachable: could not sync devices to LibreNMS.'),
+  };
+}
+
+export async function getLibreNmsCredentialsAction(reveal = false): Promise<LibreNmsCredentialsSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('librenms');
+
+  const suffix = reveal ? '?reveal=true' : '';
+  const res = await callAgentApiDetailed<LibreNmsCredentialsSnapshot>(
+    `/v1/librenms/credentials${suffix}`,
+    'GET',
+    undefined,
+    5_000,
+  );
+  if (res.kind === 'ok' && res.data) {
+    return res.data;
+  }
+  return {
+    configured: false,
+    adminUsername: 'admin',
+    adminEmail: 'admin@axonwall.local',
+    endpointUrl: 'https://librenms.axonwall.local',
+    internalServiceUrl: 'http://librenms.librenms.svc.cluster.local:8000',
+    webhookPath: '/api/v1/services/librenms/webhook',
+  };
+}
+
+export async function getLibreNmsTopologyAction(endpointOverride?: string): Promise<LibreNmsTopologySnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('librenms');
+  if (endpointOverride && endpointOverride.trim()) {
+    throw new Error('Forbidden: Custom endpoint overrides are not permitted on LibreNMS topology reads');
+  }
+
+  const res = await callAgentApiDetailed<LibreNmsTopologySnapshot>(
+    '/v1/librenms/topology',
+    'GET',
+    undefined,
+    10_000,
+  );
+  if (res.kind === 'ok' && res.data) {
+    return {
+      ...res.data,
+      devices: Array.isArray(res.data.devices) ? res.data.devices : [],
+      ports: Array.isArray(res.data.ports) ? res.data.ports : [],
+      links: Array.isArray(res.data.links) ? res.data.links : [],
+      fdb: Array.isArray(res.data.fdb) ? res.data.fdb : [],
+      arp: Array.isArray(res.data.arp) ? res.data.arp : [],
+      healthSensors: Array.isArray(res.data.healthSensors) ? res.data.healthSensors : [],
+      alerts: Array.isArray(res.data.alerts) ? res.data.alerts : [],
+      webhookAlerts: Array.isArray(res.data.webhookAlerts) ? res.data.webhookAlerts : [],
+    };
+  }
+  return {
+    available: false,
+    timestamp: new Date().toISOString(),
+    devices: [],
+    ports: [],
+    links: [],
+    fdb: [],
+    arp: [],
+    healthSensors: [],
+    alerts: [],
+    webhookAlerts: [],
+    error: res.kind === 'http_error' ? res.message : 'axonwalld daemon unreachable.',
+  };
+}
+
+export async function triggerLibreNmsNetBoxSyncAction(options?: {
+  action?: 'preview' | 'push' | 'pull';
+  dryRun?: boolean;
+  overwriteLabels?: boolean;
+  endpointOverride?: string;
+  netboxOverride?: string;
+}): Promise<LibreNmsNetBoxSyncResultSnapshot> {
+  const session = await getSession();
+  await enforceRateLimit(10, 60000);
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('librenms');
+
+  let validatedLibreOverride: string | undefined;
+  let validatedNetboxOverride: string | undefined;
+  if (options?.endpointOverride?.trim() || options?.netboxOverride?.trim()) {
+    const state = await getDesiredStateInternal().catch(() => null);
+    if (options?.endpointOverride?.trim()) {
+      validatedLibreOverride = await validateServiceOverrideUrl(
+        options.endpointOverride,
+        'LibreNMS',
+        resolveLibreNmsAllowedOrigins(state)
+      );
+    }
+    if (options?.netboxOverride?.trim()) {
+      validatedNetboxOverride = await validateServiceOverrideUrl(
+        options.netboxOverride,
+        'NetBox',
+        resolveNetBoxAllowedOrigins(state)
+      );
+    }
+  }
+
+  const action = options?.action || 'preview';
+  const payload = {
+    action,
+    dryRun: options?.dryRun ?? action === 'preview',
+    overwriteLabels: Boolean(options?.overwriteLabels),
+    ...(validatedLibreOverride ? { endpointOverride: validatedLibreOverride } : {}),
+    ...(validatedNetboxOverride ? { netboxOverride: validatedNetboxOverride } : {}),
+  };
+  const res = await callAgentApiDetailed<
+    LibreNmsNetBoxSyncResultSnapshot | { error?: string; result?: LibreNmsNetBoxSyncResultSnapshot }
+  >('/v1/librenms/netbox-sync', 'POST', payload, 45_000);
+  if (res.kind === 'ok' && res.data) {
+    return res.data as LibreNmsNetBoxSyncResultSnapshot;
+  }
+  const errData = (res.kind === 'http_error' ? res.data : undefined) as
+    | { error?: string; result?: LibreNmsNetBoxSyncResultSnapshot }
+    | undefined;
+  if (errData?.result) {
+    return errData.result;
+  }
+  return {
+    success: false,
+    action,
+    dryRun: payload.dryRun,
+    timestamp: new Date().toISOString(),
+    devicesQueued: 0,
+    cablesQueued: 0,
+    error: errData?.error || (res.kind === 'http_error' ? res.message : 'axonwalld daemon unreachable.'),
+  };
+}
+
+export interface TopologyLocalProbeSnapshot {
+  // R5-E-L2: set when the daemon could not be reached at all — the
+  // snapshot's arrays are then empty because nothing was measured, not
+  // because the host has no NICs/VMs. Consumers must not render this as
+  // a healthy empty node. Mirrors TopologyFabricSnapshot.daemonDown.
+  daemonDown?: boolean;
+  error?: string;
+  timestamp: string;
+  localHostId: string;
+  nics: Array<{
+    hostId: string;
+    device: string;
+    name?: string;
+    role?: string;
+    adminUp: boolean;
+    carrierUp: boolean;
+    speedMbps?: number;
+    mtu?: number;
+    mac?: string;
+    ipv4Addresses?: string[];
+    domAlarm?: boolean;
+    rxErrors?: number;
+    txErrors?: number;
+    lldpNeighbors?: Array<{ chassisName: string; portId: string; portDescr?: string }>;
+  }>;
+  tunnels: Array<{
+    hostId: string;
+    name: string;
+    kind: 'wireguard' | 'ipsec' | 'headscale';
+    up: boolean;
+    handshakeAgeSec?: number;
+    peerEndpoint?: string;
+  }>;
+  transceivers: Array<{
+    interface: string;
+    vendor: string;
+    partNumber: string;
+    temperature: number;
+    voltage: number;
+    txPowerDbm: number;
+    rxPowerDbm: number;
+    biasCurrentMa: number;
+    status: string;
+  }>;
+  vms: Array<{ vmid: number; name: string; status: string; cores?: number; memoryMb?: number }>;
+  containers: Array<{ ctid: number; name: string; status: string; ipAddress?: string }>;
+  k3s?: {
+    available: boolean;
+    nodes: Array<{ name: string; status: string; roles?: string; internalIp?: string; unschedulable?: boolean }>;
+    ingresses: Array<{
+      name: string;
+      namespace: string;
+      hosts?: string[];
+      backendServices: Array<{ name: string; port?: number }>;
+      tlsSecretNames?: string[];
+      kind: 'Ingress' | 'IngressRoute' | 'HTTPRoute';
+    }>;
+    services: Array<{
+      name: string;
+      namespace: string;
+      type?: string;
+      clusterIp?: string;
+      ports?: number[];
+      readyEndpoints: number;
+      selector?: Record<string, string>;
+    }>;
+    workloads: Array<{
+      kind: 'Deployment' | 'StatefulSet' | 'DaemonSet';
+      name: string;
+      namespace: string;
+      readyReplicas: number;
+      desiredReplicas: number;
+      selector?: Record<string, string>;
+    }>;
+    pvcs: Array<{
+      name: string;
+      namespace: string;
+      storageClass?: string;
+      capacity?: string;
+      bound: boolean;
+    }>;
+    networkPolicies: Array<{
+      kind: 'NetworkPolicy' | 'CiliumNetworkPolicy';
+      name: string;
+      namespace: string;
+    }>;
+  };
+}
+
+export interface TopologyFabricSnapshot {
+  daemonDown?: boolean;
+  timestamp: string;
+  local: TopologyLocalProbeSnapshot | null;
+  peers: Array<{
+    peerId: string;
+    name: string;
+    role: string;
+    reachable: boolean;
+    authError?: string;
+    error?: string;
+    nics: TopologyLocalProbeSnapshot['nics'];
+    tunnels: TopologyLocalProbeSnapshot['tunnels'];
+  }>;
+  librenms?: LibreNmsTopologySnapshot;
+  netbox?: {
+    available: boolean;
+    endpoint?: string;
+    timestamp: string;
+    sites: string[];
+    racks: Array<{ id: number; name: string; site?: string; uHeight?: number }>;
+    devices: Array<{ id: number; name: string; role?: string; deviceType?: string; site?: string; rack?: string; primaryIp?: string; status?: string; comments?: string }>;
+    interfaces: Array<{ id: number; deviceId: number; deviceName: string; name: string; type?: string; enabled: boolean; mtu?: number; macAddress?: string; description?: string }>;
+    cables: Array<{ id: number; aDevice: string; aInterface: string; bDevice: string; bInterface: string; type?: string; status?: string; label?: string; color?: string; length?: number; lengthUnit?: string; comments?: string }>;
+    prefixes: string[];
+    vlans: number[];
+    error?: string;
+  };
+  netflow?: NetFlowTopologyOverlaySnapshot;
+  error?: string;
+}
+
+export interface TopologyApplyTargetResultSnapshot {
+  phase: number;
+  targetType: 'k3s' | 'peer' | 'local';
+  targetId: string;
+  success: boolean;
+  rolledBack?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface TopologyApplyPlanResultSnapshot {
+  success: boolean;
+  dryRun: boolean;
+  timestamp: string;
+  confirmTimeoutSeconds: number;
+  rolledBackAny: boolean;
+  results: TopologyApplyTargetResultSnapshot[];
+  error?: string;
+}
+
+export async function getLocalTopologyProbeAction(): Promise<TopologyLocalProbeSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('topology-studio');
+
+  const res = await callAgentApiDetailed<TopologyLocalProbeSnapshot>('/v1/topology/probe', 'GET', undefined, 8_000);
+  if (res.kind === 'ok' && res.data) {
+    return {
+      ...res.data,
+      daemonDown: false,
+      nics: Array.isArray(res.data.nics) ? res.data.nics : [],
+      tunnels: Array.isArray(res.data.tunnels) ? res.data.tunnels : [],
+      transceivers: Array.isArray(res.data.transceivers) ? res.data.transceivers : [],
+      vms: Array.isArray(res.data.vms) ? res.data.vms : [],
+      containers: Array.isArray(res.data.containers) ? res.data.containers : [],
+    };
+  }
+  // R5-E-L2: daemon-down used to collapse to a synthetic empty snapshot
+  // with a fresh timestamp — indistinguishable from a healthy host with
+  // nothing attached. Return the daemonDown flag + error instead, like
+  // the sibling getFabricTopologyAction does; the arrays stay empty
+  // because nothing was measured, not because the host is empty.
+  return {
+    daemonDown: true,
+    timestamp: new Date().toISOString(),
+    localHostId: 'axonwall-local',
+    nics: [],
+    tunnels: [],
+    transceivers: [],
+    vms: [],
+    containers: [],
+    error:
+      res.kind === 'http_error'
+        ? res.message
+        : res.kind === 'timeout'
+          ? 'Timed out probing local topology.'
+          : 'axonwalld daemon unreachable.',
+  };
+}
+
+export async function getFabricTopologyAction(): Promise<TopologyFabricSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('topology-studio');
+
+  const res = await callAgentApiDetailed<TopologyFabricSnapshot>('/v1/topology/fabric', 'GET', undefined, 12_000);
+  if (res.kind === 'ok' && res.data) {
+    return {
+      ...res.data,
+      daemonDown: false,
+      peers: Array.isArray(res.data.peers) ? res.data.peers : [],
+    };
+  }
+  return {
+    daemonDown: true,
+    timestamp: new Date().toISOString(),
+    local: null,
+    peers: [],
+    error:
+      res.kind === 'http_error'
+        ? res.message
+        : res.kind === 'timeout'
+          ? 'Timed out aggregating fabric topology probe.'
+          : 'axonwalld daemon unreachable.',
+  };
+}
+
+export async function applyFabricPlanAction(input: {
+  dryRun?: boolean;
+  confirmTimeoutSeconds?: number;
+  k3sEdits?: Array<{
+    kind: string;
+    name: string;
+    namespace?: string;
+    manifestYaml?: string;
+    scaleReplicas?: number;
+    nodeRoles?: string[];
+  }>;
+  peerEdits?: Array<{
+    peerId: string;
+    name?: string;
+    state: DesiredState;
+  }>;
+  localState?: DesiredState;
+}): Promise<TopologyApplyPlanResultSnapshot> {
+  const session = await getSession();
+  await enforceRateLimit(10, 60000);
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('topology-studio');
+
+  const timeout = Math.max(10, Math.min(3600, Math.round(input.confirmTimeoutSeconds ?? 120)));
+  const dryRun = Boolean(input.dryRun);
+  const k3sEdits = input.k3sEdits ?? [];
+  const peerEdits = input.peerEdits ?? [];
+
+  if (input.localState) {
+    DesiredStateSchema.parse(input.localState);
+  }
+
+  let baseResult: TopologyApplyPlanResultSnapshot = {
+    success: true,
+    dryRun,
+    timestamp: new Date().toISOString(),
+    confirmTimeoutSeconds: timeout,
+    rolledBackAny: false,
+    results: [],
+  };
+
+  if (dryRun || k3sEdits.length > 0 || peerEdits.length > 0) {
+    const res = await callAgentApiDetailed<
+      TopologyApplyPlanResultSnapshot | { error?: string; result?: TopologyApplyPlanResultSnapshot }
+    >(
+      '/v1/topology/apply',
+      'POST',
+      {
+        dryRun,
+        confirmTimeoutSeconds: timeout,
+        k3sEdits,
+        peerEdits,
+        hasLocalChanges: Boolean(input.localState),
+      },
+      45_000,
+    );
+    if (res.kind === 'ok' && res.data) {
+      baseResult = res.data as TopologyApplyPlanResultSnapshot;
+    } else {
+      const errData = (res.kind === 'http_error' ? res.data : undefined) as
+        | { error?: string; result?: TopologyApplyPlanResultSnapshot }
+        | undefined;
+      if (errData?.result) return errData.result;
+      return {
+        ...baseResult,
+        success: false,
+        error: errData?.error || (res.kind === 'http_error' ? res.message : 'axonwalld daemon unreachable.'),
+      };
+    }
+  }
+
+  if (!dryRun && input.localState && baseResult.success) {
+    try {
+      const localRes = await applyDesiredState(input.localState, timeout);
+      baseResult.results = [
+        ...(baseResult.results ?? []),
+        {
+          phase: 3,
+          targetType: 'local',
+          targetId: 'local-appliance',
+          success: localRes.success,
+          message: localRes.message,
+        },
+      ];
+      if (!localRes.success) {
+        baseResult.success = false;
+        baseResult.error = localRes.message;
+      }
+    } catch (err) {
+      baseResult.success = false;
+      baseResult.error = err instanceof Error ? err.message : 'Local apply failed';
+      baseResult.results = [
+        ...(baseResult.results ?? []),
+        {
+          phase: 3,
+          targetType: 'local',
+          targetId: 'local-appliance',
+          success: false,
+          error: baseResult.error,
+        },
+      ];
+    }
+  }
+
+  return baseResult;
+}
+
+export async function syncTopologyNetBoxAction(options: {
+  action: 'preview' | 'push' | 'pull';
+  dryRun?: boolean;
+  overwriteLabels?: boolean;
+  devices?: Array<{ name: string; role?: string; model?: string; mfg?: string; primaryIp?: string; status?: string; comments?: string }>;
+  cables?: Array<{ aDevice: string; aInterface: string; bDevice: string; bInterface: string; type?: string; status?: string; label?: string; color?: string; length?: number; lengthUnit?: string; comments?: string }>;
+}): Promise<Record<string, unknown>> {
+  const session = await getSession();
+  await enforceRateLimit(10, 60000);
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('topology-studio');
+
+  const res = await callAgentApiDetailed<Record<string, unknown>>(
+    '/v1/topology/sync/netbox',
+    'POST',
+    options,
+    45_000,
+  );
+  if (res.kind === 'ok' && res.data) {
+    return res.data;
+  }
+  const errData = (res.kind === 'http_error' ? res.data : undefined) as Record<string, unknown> | undefined;
+  return (
+    (errData?.result as Record<string, unknown> | undefined) ?? {
+      success: false,
+      error: (errData?.error as string) || (res.kind === 'http_error' ? res.message : 'axonwalld unreachable'),
+    }
+  );
+}
+
+export async function syncTopologyLibreNmsAction(options: {
+  action: 'preview' | 'push' | 'pull' | 'enroll';
+  dryRun?: boolean;
+  overwriteLabels?: boolean;
+}): Promise<Record<string, unknown>> {
+  const session = await getSession();
+  await enforceRateLimit(10, 60000);
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('topology-studio');
+
+  const res = await callAgentApiDetailed<Record<string, unknown>>(
+    '/v1/topology/sync/librenms',
+    'POST',
+    options,
+    45_000,
+  );
+  if (res.kind === 'ok' && res.data) {
+    return res.data;
+  }
+  const errData = (res.kind === 'http_error' ? res.data : undefined) as Record<string, unknown> | undefined;
+  return (
+    (errData?.result as Record<string, unknown> | undefined) ?? {
+      success: false,
+      error: (errData?.error as string) || (res.kind === 'http_error' ? res.message : 'axonwalld unreachable'),
+    }
+  );
+}
+
+// =========================================================================
+// NetFlow / IPFIX / sFlow Collector & Analytics Actions
+// =========================================================================
+
+export interface NetFlowTopologyOverlaySnapshot {
+  available: boolean;
+  timestamp: string;
+  windowSec: number;
+  totalBps: number;
+  totalFlows: number;
+  interfaces: Array<{
+    exporterIp: string;
+    device: string;
+    rxBps: number;
+    txBps: number;
+    flows: number;
+  }>;
+}
+
+export interface NetFlowListenerStatusSnapshot {
+  id: string;
+  name: string;
+  protocol: string;
+  transport: string;
+  address: string;
+  listening: boolean;
+  packetsReceived: number;
+  decodeErrors: number;
+  droppedUnknownTemplates: number;
+  lastError?: string;
+}
+
+export interface NetFlowStatusSnapshot {
+  daemonDown?: boolean;
+  enabled: boolean;
+  running: boolean;
+  timestamp: string;
+  listeners: NetFlowListenerStatusSnapshot[];
+  packetsReceived: number;
+  flowsIngested: number;
+  bytesIngested: number;
+  replicatedPackets: number;
+  selfExportedFlows: number;
+  decodeErrors: number;
+  hotRingCount: number;
+  hotRingCapacity: number;
+  diskChunksCount: number;
+  diskUsageMb: number;
+  storageMode: string;
+  clickHouseConnected: boolean;
+  exportersCount: number;
+  templatesCount: number;
+  activeAlertsCount: number;
+  geoipCityLoaded?: boolean;
+  geoipAsnLoaded?: boolean;
+  geoipUpdatedAt?: string;
+  baselineEntities?: number;
+  bgpPrefixes?: number;
+  k3sWorkloads?: number;
+  lastError?: string;
+}
+
+export interface NetFlowQueryRecordSnapshot {
+  id: string;
+  timestamp: string;
+  flowStartMs?: number;
+  flowEndMs?: number;
+  version: 'netflow5' | 'netflow9' | 'ipfix' | 'sflow5';
+  exporterIp: string;
+  exporterName?: string;
+  srcIp: string;
+  dstIp: string;
+  srcPort: number;
+  dstPort: number;
+  protocol: number;
+  protocolName: string;
+  appName?: string;
+  srcHost?: string;
+  dstHost?: string;
+  srcAsn?: number;
+  srcOrg?: string;
+  dstAsn?: number;
+  dstOrg?: string;
+  srcCountry?: string;
+  dstCountry?: string;
+  srcCity?: string;
+  dstCity?: string;
+  srcLat?: number;
+  srcLon?: number;
+  dstLat?: number;
+  dstLon?: number;
+  peerAs?: number;
+  asPath?: number[];
+  bgpNextHop?: string;
+  direction?: 'internal' | 'ingress' | 'egress' | 'transit';
+  inIfIndex?: number;
+  outIfIndex?: number;
+  inIfName?: string;
+  outIfName?: string;
+  vlanId?: number;
+  bytes: number;
+  packets: number;
+  bps: number;
+  pps?: number;
+  tcpFlags?: number;
+  tcpFlagsStr?: string;
+  tos?: number;
+  dscp?: number;
+  postNatSrcIp?: string;
+  postNatDstIp?: string;
+  postNatSrcPort?: number;
+  postNatDstPort?: number;
+  srcMac?: string;
+  dstMac?: string;
+  k3sNamespace?: string;
+  k3sWorkload?: string;
+  k3sPodName?: string;
+  k3sServiceName?: string;
+  rttMs?: number;
+  retransmits?: number;
+  hostId?: string;
+  hostName?: string;
+  threatMatch?: string;
+  samplingRate?: number;
+}
+
+export interface NetFlowSessionRecordSnapshot {
+  id: string;
+  initiatorIp: string;
+  initiatorHost?: string;
+  responderIp: string;
+  responderHost?: string;
+  initiatorPort: number;
+  responderPort: number;
+  protocol: number;
+  protocolName: string;
+  appName?: string;
+  direction?: string;
+  firstSeenMs: number;
+  lastSeenMs: number;
+  durationMs: number;
+  bytesFwd: number;
+  bytesRev: number;
+  packetsFwd: number;
+  packetsRev: number;
+  flowsCount: number;
+  asymmetryRatio: number;
+  unansweredSyn?: boolean;
+  avgRttMs?: number;
+  totalRetransmits?: number;
+  threatMatch?: string;
+}
+
+export interface NetFlowHeatmapMatrixSnapshot {
+  rowLabels: string[];
+  colLabels: string[];
+  values: number[][];
+  maxValue: number;
+}
+
+export interface NetFlowGeoArcSnapshot {
+  srcCountry: string;
+  dstCountry: string;
+  srcCity?: string;
+  dstCity?: string;
+  srcLat: number;
+  srcLon: number;
+  dstLat: number;
+  dstLon: number;
+  bytes: number;
+  flows: number;
+  threat?: boolean;
+}
+
+export interface NetFlowFleetPeerErrorSnapshot {
+  peerId: string;
+  peerName: string;
+  error: string;
+}
+
+export interface NetFlowTopEntrySnapshot {
+  key: string;
+  label?: string;
+  meta?: string;
+  bytes: number;
+  packets: number;
+  flows: number;
+  bps: number;
+}
+
+export interface NetFlowQueryResponseSnapshot {
+  daemonDown?: boolean;
+  timestamp: string;
+  engine?: string;
+  fqlError?: string;
+  totalMatchedFlows: number;
+  totalBytes: number;
+  totalPackets: number;
+  avgBps: number;
+  uniqueSources: number;
+  uniqueDestinations: number;
+  seriesKeys: string[];
+  timeseries: Array<{
+    timestampMs: number;
+    timeLabel: string;
+    totalBytes: number;
+    totalPackets: number;
+    flowsCount: number;
+    bps: number;
+    pps: number;
+    series: Record<string, number>;
+  }>;
+  topSources: NetFlowTopEntrySnapshot[];
+  topDestinations: NetFlowTopEntrySnapshot[];
+  topApps: NetFlowTopEntrySnapshot[];
+  topProtocols: NetFlowTopEntrySnapshot[];
+  topCountries: NetFlowTopEntrySnapshot[];
+  topAsns: NetFlowTopEntrySnapshot[];
+  topExporters: NetFlowTopEntrySnapshot[];
+  topInterfaces: NetFlowTopEntrySnapshot[];
+  topVlans: NetFlowTopEntrySnapshot[];
+  topConversations: Array<{
+    srcIp: string;
+    srcHost?: string;
+    dstIp: string;
+    dstHost?: string;
+    dstPort: number;
+    protocolName: string;
+    appName?: string;
+    direction?: string;
+    bytes: number;
+    packets: number;
+    flows: number;
+    bps: number;
+    threatMatch?: string;
+  }>;
+  sankeyLinks: Array<{
+    source: string;
+    target: string;
+    bytes: number;
+    stage: 'src-to-app' | 'app-to-dst';
+  }>;
+  flows: NetFlowQueryRecordSnapshot[];
+  sessions?: NetFlowSessionRecordSnapshot[];
+  hostHeatmap?: NetFlowHeatmapMatrixSnapshot;
+  portTimeHeatmap?: NetFlowHeatmapMatrixSnapshot;
+  geoArcs?: NetFlowGeoArcSnapshot[];
+  peerErrors?: NetFlowFleetPeerErrorSnapshot[];
+}
+
+export interface NetFlowPercentileRowSnapshot {
+  groupKey: string;
+  p95Bps: number;
+  p99Bps: number;
+  peakBps: number;
+  avgBps: number;
+  totalBytes: number;
+  totalFlows: number;
+  sampleCount: number;
+}
+
+export interface NetFlowReportResponseSnapshot {
+  daemonDown?: boolean;
+  generatedAt: string;
+  rangeDays: number;
+  startMs: number;
+  endMs: number;
+  groupBy: string;
+  bucketSeconds: number;
+  rows: NetFlowPercentileRowSnapshot[];
+  savedSnapshots?: string[];
+  rendered?: string;
+}
+
+export interface NetFlowBaselineSummarySnapshot {
+  entity: string;
+  dayOfWeek: number;
+  hourOfDay: number;
+  samples: number;
+  ewmaBps: number;
+  stddevBps: number;
+  ewmaPps: number;
+  stddevPps: number;
+  lastSeenSec: number;
+}
+
+export interface NetFlowExporterSnapshot {
+  exporterIp: string;
+  name: string;
+  vendor: string;
+  site?: string;
+  lastSeen: string;
+  lastSeenUnixMs: number;
+  status: 'green' | 'yellow' | 'red';
+  versions: string[];
+  packetsReceived: number;
+  flowsReceived: number;
+  bytesAccounted: number;
+  samplingRate: number;
+  templatesCount: number;
+  fpsEstimate: number;
+  bpsEstimate: number;
+  interfaces?: Array<{
+    exporterIp: string;
+    ifIndex: number;
+    ifName?: string;
+    inOctets: number;
+    outOctets: number;
+    inErrors: number;
+    outErrors: number;
+    updatedAt: string;
+  }>;
+}
+
+export interface NetFlowTemplateSnapshot {
+  exporterIp: string;
+  sourceId: number;
+  version: string;
+  templateId: number;
+  isOptions: boolean;
+  scopeCount?: number;
+  fieldCount: number;
+  totalBytes: number;
+  updatedAt: string;
+  lastUsedAt: string;
+  packetsUsing: number;
+  fields: Array<{
+    enterpriseId?: number;
+    fieldType: number;
+    fieldName: string;
+    length: number;
+    isScope?: boolean;
+  }>;
+}
+
+export interface NetFlowAlertSnapshot {
+  id: string;
+  timestamp: string;
+  ruleId: string;
+  ruleName: string;
+  kind: string;
+  severity: string;
+  culpritIp: string;
+  exporterIp?: string;
+  metricValue: number;
+  threshold: number;
+  summary: string;
+  actionsTaken: string[];
+  acknowledged: boolean;
+}
+
+export async function getNetFlowStatusAction(): Promise<NetFlowStatusSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('netflow-collector');
+
+  const res = await callAgentApiDetailed<NetFlowStatusSnapshot>('/v1/netflow/status', 'GET', undefined, 5_000);
+  if (res.kind === 'ok' && res.data) {
+    return {
+      ...res.data,
+      daemonDown: false,
+      listeners: Array.isArray(res.data.listeners) ? res.data.listeners : [],
+    };
+  }
+  return {
+    daemonDown: true,
+    enabled: false,
+    running: false,
+    timestamp: new Date().toISOString(),
+    listeners: [],
+    packetsReceived: 0,
+    flowsIngested: 0,
+    bytesIngested: 0,
+    replicatedPackets: 0,
+    selfExportedFlows: 0,
+    decodeErrors: 0,
+    hotRingCount: 0,
+    hotRingCapacity: 50000,
+    diskChunksCount: 0,
+    diskUsageMb: 0,
+    storageMode: 'local',
+    clickHouseConnected: false,
+    exportersCount: 0,
+    templatesCount: 0,
+    activeAlertsCount: 0,
+    lastError: res.kind === 'http_error' ? res.message : 'axonwalld daemon unreachable.',
+  };
+}
+
+export async function queryNetFlowAction(options?: {
+  rangeMinutes?: number;
+  startMs?: number;
+  endMs?: number;
+  fql?: string;
+  groupBy?: string;
+  limit?: number;
+  offset?: number;
+  sortBy?: string;
+  biflow?: boolean;
+  scope?: 'local' | 'fleet';
+  peerIds?: string[];
+}): Promise<NetFlowQueryResponseSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('netflow-collector');
+
+  const res = await callAgentApiDetailed<NetFlowQueryResponseSnapshot>(
+    '/v1/netflow/query',
+    'POST',
+    {
+      rangeMinutes: options?.rangeMinutes ?? 60,
+      startMs: options?.startMs,
+      endMs: options?.endMs,
+      fql: options?.fql ?? '',
+      groupBy: options?.groupBy ?? 'protocol',
+      limit: options?.limit ?? 200,
+      offset: options?.offset ?? 0,
+      sortBy: options?.sortBy ?? 'time',
+      biflow: options?.biflow ?? false,
+      scope: options?.scope ?? 'local',
+      peerIds: options?.peerIds,
+    },
+    10_000,
+  );
+  if (res.kind === 'ok' && res.data) {
+    return {
+      ...res.data,
+      daemonDown: false,
+      seriesKeys: Array.isArray(res.data.seriesKeys) ? res.data.seriesKeys : [],
+      timeseries: Array.isArray(res.data.timeseries) ? res.data.timeseries : [],
+      topSources: Array.isArray(res.data.topSources) ? res.data.topSources : [],
+      topDestinations: Array.isArray(res.data.topDestinations) ? res.data.topDestinations : [],
+      topApps: Array.isArray(res.data.topApps) ? res.data.topApps : [],
+      topProtocols: Array.isArray(res.data.topProtocols) ? res.data.topProtocols : [],
+      topCountries: Array.isArray(res.data.topCountries) ? res.data.topCountries : [],
+      topAsns: Array.isArray(res.data.topAsns) ? res.data.topAsns : [],
+      topExporters: Array.isArray(res.data.topExporters) ? res.data.topExporters : [],
+      topInterfaces: Array.isArray(res.data.topInterfaces) ? res.data.topInterfaces : [],
+      topVlans: Array.isArray(res.data.topVlans) ? res.data.topVlans : [],
+      topConversations: Array.isArray(res.data.topConversations) ? res.data.topConversations : [],
+      sankeyLinks: Array.isArray(res.data.sankeyLinks) ? res.data.sankeyLinks : [],
+      flows: Array.isArray(res.data.flows) ? res.data.flows : [],
+    };
+  }
+  return {
+    daemonDown: true,
+    timestamp: new Date().toISOString(),
+    totalMatchedFlows: 0,
+    totalBytes: 0,
+    totalPackets: 0,
+    avgBps: 0,
+    uniqueSources: 0,
+    uniqueDestinations: 0,
+    seriesKeys: [],
+    timeseries: [],
+    topSources: [],
+    topDestinations: [],
+    topApps: [],
+    topProtocols: [],
+    topCountries: [],
+    topAsns: [],
+    topExporters: [],
+    topInterfaces: [],
+    topVlans: [],
+    topConversations: [],
+    sankeyLinks: [],
+    flows: [],
+    fqlError: res.kind === 'http_error' ? res.message : 'axonwalld daemon unreachable.',
+  };
+}
+
+export async function getNetFlowExportersAction(): Promise<NetFlowExporterSnapshot[]> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{ exporters?: NetFlowExporterSnapshot[] }>('/v1/netflow/exporters', 'GET', undefined, 5_000);
+  if (res.kind === 'ok' && Array.isArray(res.data?.exporters)) {
+    return res.data.exporters;
+  }
+  return [];
+}
+
+export async function getNetFlowTemplatesAction(): Promise<NetFlowTemplateSnapshot[]> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{ templates?: NetFlowTemplateSnapshot[] }>('/v1/netflow/templates', 'GET', undefined, 5_000);
+  if (res.kind === 'ok' && Array.isArray(res.data?.templates)) {
+    return res.data.templates;
+  }
+  return [];
+}
+
+export async function getNetFlowAlertsAction(): Promise<NetFlowAlertSnapshot[]> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{ alerts?: NetFlowAlertSnapshot[] }>('/v1/netflow/alerts', 'GET', undefined, 5_000);
+  if (res.kind === 'ok' && Array.isArray(res.data?.alerts)) {
+    return res.data.alerts;
+  }
+  return [];
+}
+
+export async function ackNetFlowAlertAction(id: string): Promise<{ success: boolean }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{ success?: boolean }>('/v1/netflow/alerts/ack', 'POST', { id }, 5_000);
+  return { success: res.kind === 'ok' && Boolean(res.data?.success) };
+}
+
+export async function injectNetFlowTestBurstAction(protocol = 'ipfix', count = 12): Promise<{ success: boolean; injected: number; error?: string }> {
+  const session = await getSession();
+  await enforceRateLimit(15, 60000);
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{ success?: boolean; injected?: number }>('/v1/netflow/test-inject', 'POST', { protocol, count }, 8_000);
+  if (res.kind === 'ok' && res.data) {
+    return { success: Boolean(res.data.success), injected: res.data.injected ?? 0 };
+  }
+  return {
+    success: false,
+    injected: 0,
+    error: res.kind === 'http_error' ? res.message : 'axonwalld daemon unreachable.',
+  };
+}
+
+export async function getNetFlowReportAction(options?: {
+  rangeDays?: number;
+  groupBy?: string;
+  format?: 'json' | 'csv' | 'markdown';
+}): Promise<NetFlowReportResponseSnapshot> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('netflow-collector');
+  const qs = new URLSearchParams({
+    rangeDays: String(options?.rangeDays ?? 7),
+    groupBy: options?.groupBy ?? 'interface',
+    format: options?.format ?? 'json',
+  });
+  const res = await callAgentApiDetailed<NetFlowReportResponseSnapshot>(`/v1/netflow/reports?${qs.toString()}`, 'GET', undefined, 8_000);
+  if (res.kind === 'ok' && res.data) {
+    return {
+      ...res.data,
+      daemonDown: false,
+      rows: Array.isArray(res.data.rows) ? res.data.rows : [],
+    };
+  }
+  return {
+    daemonDown: true,
+    generatedAt: new Date().toISOString(),
+    rangeDays: options?.rangeDays ?? 7,
+    startMs: 0,
+    endMs: 0,
+    groupBy: options?.groupBy ?? 'interface',
+    bucketSeconds: 300,
+    rows: [],
+  };
+}
+
+export async function generateNetFlowReportAction(options?: {
+  rangeDays?: number;
+  groupBy?: string;
+  format?: 'json' | 'csv' | 'markdown';
+}): Promise<{ success: boolean; savedPath?: string; report?: NetFlowReportResponseSnapshot }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{ success?: boolean; savedPath?: string; report?: NetFlowReportResponseSnapshot }>(
+    '/v1/netflow/reports/generate',
+    'POST',
+    {
+      rangeDays: options?.rangeDays ?? 7,
+      groupBy: options?.groupBy ?? 'interface',
+      format: options?.format ?? 'markdown',
+    },
+    10_000,
+  );
+  if (res.kind === 'ok' && res.data) {
+    return {
+      success: Boolean(res.data.success),
+      savedPath: res.data.savedPath,
+      report: res.data.report,
+    };
+  }
+  return { success: false };
+}
+
+export async function getNetFlowBaselinesAction(limit = 50): Promise<NetFlowBaselineSummarySnapshot[]> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{ entries?: NetFlowBaselineSummarySnapshot[] }>(
+    `/v1/netflow/baselines?limit=${Math.max(1, limit)}`,
+    'GET',
+    undefined,
+    5_000,
+  );
+  if (res.kind === 'ok' && Array.isArray(res.data?.entries)) {
+    return res.data.entries;
+  }
+  return [];
+}
+
+export async function resetNetFlowBaselinesAction(): Promise<{ success: boolean }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{ success?: boolean }>('/v1/netflow/baselines', 'DELETE', undefined, 5_000);
+  return { success: res.kind === 'ok' && Boolean(res.data?.success) };
+}
+
+export async function triggerNetFlowGeoIPUpdateAction(): Promise<{ success: boolean; error?: string }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{ success?: boolean; error?: string }>('/v1/netflow/geoip/update', 'POST', undefined, 50_000);
+  if (res.kind === 'ok') {
+    return { success: Boolean(res.data?.success), error: res.data?.error };
+  }
+  return {
+    success: false,
+    error: res.kind === 'http_error' ? res.message : 'axonwalld daemon unreachable.',
+  };
+}
+
+export async function getObservabilityStatusAction(): Promise<{
+  daemonDown: boolean;
+  daemon?: Record<string, unknown> | null;
+  error?: string;
+}> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  const res = await callAgentApiDetailed<Record<string, unknown>>('/v1/observability/status', 'GET', undefined, 5_000);
+  if (res.kind === 'ok') {
+    return { daemonDown: false, daemon: res.data };
+  }
+  return {
+    daemonDown: res.kind !== 'http_error',
+    daemon: null,
+    error: res.kind === 'http_error' ? res.message : 'axonwalld daemon unreachable.',
+  };
+}
+
+export async function getNetFlowNodesAction(): Promise<
+  Array<{ nodeId: string; nodeName: string; exporterIp: string; flowsCount: number; lastSeenMs: number }>
+> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('netflow-collector');
+  const res = await callAgentApiDetailed<{
+    nodes?: Array<{ nodeId: string; nodeName: string; exporterIp: string; flowsCount: number; lastSeenMs: number }>;
+  }>('/v1/netflow/nodes', 'GET', undefined, 5_000);
+  if (res.kind === 'ok' && Array.isArray(res.data?.nodes)) {
+    return res.data.nodes;
+  }
+  return [];
+}

@@ -13,7 +13,9 @@ export type AxonwallYamlDomainFile =
   | 'storage.yaml'
   | 'k3s.yaml'
   | 'virt.yaml'
-  | 'vigilante.yaml';
+  | 'vigilante.yaml'
+  | 'topology.yaml'
+  | 'netflow.yaml';
 
 export interface DomainYamlDefinition {
   filename: AxonwallYamlDomainFile;
@@ -53,10 +55,10 @@ export const AXONWALL_YAML_DOMAINS: DomainYamlDefinition[] = [
   },
   {
     filename: 'services.yaml',
-    title: 'Axonwall Core Network Services (DHCPv4/v6, DNS, mDNS, UPnP, DDNS, Captive Portal, HAProxy, RADIUS)',
+    title: 'Axonwall Core Network Services (DHCPv4/v6, DNS, mDNS, UPnP, DDNS, Captive Portal, HAProxy, RADIUS, NetBox, LibreNMS)',
     description:
-      'Controls DHCPv4/DHCPv6 + SLAAC RA pools & reservations, Unbound DNS resolver & DNSBL blocklists, mDNS reflector, hardened UPnP/NAT-PMP, Dynamic DNS, Captive Portal zones, HAProxy load balancer, and FreeRADIUS.',
-    keys: ['dhcp', 'dns', 'mdnsReflector', 'upnp', 'ddns', 'captivePortal', 'haproxy', 'freeradius'],
+      'Controls DHCPv4/DHCPv6 + SLAAC RA pools & reservations, Unbound DNS resolver & DNSBL blocklists, mDNS reflector, hardened UPnP/NAT-PMP, Dynamic DNS, Captive Portal zones, HAProxy load balancer, FreeRADIUS, NetBox DCIM/IPAM, and LibreNMS SNMP/LLDP monitoring.',
+    keys: ['dhcp', 'dns', 'mdnsReflector', 'upnp', 'ddns', 'captivePortal', 'haproxy', 'freeradius', 'netbox', 'librenms'],
   },
   {
     filename: 'vpn.yaml',
@@ -70,7 +72,7 @@ export const AXONWALL_YAML_DOMAINS: DomainYamlDefinition[] = [
     title: 'Axonwall Threat Defense & Zero-Trust Security',
     description:
       'Controls Suricata IDS/IPS, CrowdSec Threat Intelligence, GeoIP filtering, Zero-Trust Identity-Aware Proxy (IAP), Enterprise SSO (OIDC/SAML/LDAP), TLS Decryption, and Host Malware / Rootkit / Ghost-in-the-Ring Kernel Defense.',
-    keys: ['suricata', 'crowdsec', 'geoip', 'zeroTrust', 'sso', 'tlsDecryption', 'hostDefense'],
+    keys: ['suricata', 'crowdsec', 'geoip', 'zeroTrust', 'sso', 'tlsDecryption', 'hostDefense', 'threatHarvester'],
   },
   {
     filename: 'ha.yaml',
@@ -106,6 +108,20 @@ export const AXONWALL_YAML_DOMAINS: DomainYamlDefinition[] = [
     description:
       'Controls autonomous cyber defense operations, SOAR active containment, honeynet deception mesh, embedded security data lake, PCAP forensics, and 12 modular security packages.',
     keys: ['vigilante'],
+  },
+  {
+    filename: 'topology.yaml',
+    title: 'Axonwall Topology Studio Fabric, Physical Cables & Peer Hosts',
+    description:
+      'Controls visual fabric node layout, planned and installed physical cables, remote peer Axonwall hosts (Vault/Storage/Edge), opt-in non-WAN LLDP neighbor discovery, and What-If scenarios.',
+    keys: ['topology'],
+  },
+  {
+    filename: 'netflow.yaml',
+    title: 'Axonwall NetFlow / IPFIX / sFlow Collector & Analytics Studio',
+    description:
+      'Controls multi-protocol flow listeners (NetFlow v5/v9, IPFIX, sFlow v5), native kernel/eBPF self-exporter, UDP fan-out replicator, compressed chunk & ClickHouse storage, multi-source enrichment, anomaly detection, and XDP auto-mitigation.',
+    keys: ['netflow'],
   },
 ];
 
@@ -195,6 +211,32 @@ export interface YamlValidationResult {
   errors: YamlValidationIssue[];
 }
 
+const FORBIDDEN_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function deepMergeConfig(target: Record<string, unknown>, source: Record<string, unknown>): void {
+  for (const [k, v] of Object.entries(source)) {
+    if (v === undefined || FORBIDDEN_MERGE_KEYS.has(k)) continue;
+    const existing = target[k];
+    if (isPlainObject(v) && isPlainObject(existing)) {
+      const clone: Record<string, unknown> = { ...existing };
+      deepMergeConfig(clone, v);
+      target[k] = clone;
+    } else if (isPlainObject(v)) {
+      const clone: Record<string, unknown> = {};
+      deepMergeConfig(clone, v);
+      target[k] = clone;
+    } else {
+      target[k] = v;
+    }
+  }
+}
+
 /**
  * Parses and merges a map of YAML filename -> YAML content into a validated DesiredState.
  * Supports both the 10 modular domain files and optional conf.d/*.yaml or axonwall.yaml overrides.
@@ -203,7 +245,7 @@ export function validateYamlConfigFiles(
   files: Record<string, string>,
   fallbackState?: Partial<DesiredState>
 ): YamlValidationResult {
-  const mergedRaw: Record<string, unknown> = fallbackState ? { ...fallbackState } : {};
+  const mergedRaw: Record<string, unknown> = fallbackState ? structuredClone(fallbackState) : {};
   const errors: YamlValidationIssue[] = [];
   const keyToSourceFile = new Map<string, string>();
 
@@ -222,9 +264,10 @@ export function validateYamlConfigFiles(
     try {
       const parsed = parseYaml(content);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          if (v !== undefined) {
-            mergedRaw[k] = v;
+        const rec = parsed as Record<string, unknown>;
+        deepMergeConfig(mergedRaw, rec);
+        for (const [k, v] of Object.entries(rec)) {
+          if (v !== undefined && !FORBIDDEN_MERGE_KEYS.has(k)) {
             keyToSourceFile.set(k, filename);
           }
         }

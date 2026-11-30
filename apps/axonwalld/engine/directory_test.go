@@ -1,10 +1,19 @@
 package engine
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDeriveBaseDN(t *testing.T) {
@@ -87,8 +96,9 @@ loginShell: /usr/local/bin/axonwall-opshell
 }
 
 func TestDefaultShellForRole(t *testing.T) {
-	if DefaultShellForRole("admin") != "/usr/bin/zsh" {
-		t.Errorf("expected /usr/bin/zsh for admin")
+	wantAdmin := defaultInteractiveAdminShell()
+	if DefaultShellForRole("admin") != wantAdmin {
+		t.Errorf("expected %q for admin, got %q", wantAdmin, DefaultShellForRole("admin"))
 	}
 	if DefaultShellForRole("operator") != "/usr/local/bin/axonwall-opshell" {
 		t.Errorf("expected /usr/local/bin/axonwall-opshell for operator")
@@ -96,8 +106,14 @@ func TestDefaultShellForRole(t *testing.T) {
 	if DefaultShellForRole("readonly") != "/usr/sbin/nologin" {
 		t.Errorf("expected /usr/sbin/nologin for readonly")
 	}
-	if DefaultShellForRole("os_only") != "/usr/bin/zsh" {
-		t.Errorf("expected /usr/bin/zsh for os_only")
+	if DefaultShellForRole("os_only") != wantAdmin {
+		t.Errorf("expected %q for os_only, got %q", wantAdmin, DefaultShellForRole("os_only"))
+	}
+
+	// Verify Lean Core / Minimal fallback when zsh binaries are absent
+	gotNoZsh := defaultInteractiveAdminShellWithStat(func(p string) bool { return p == "/bin/bash" })
+	if gotNoZsh != "/bin/bash" {
+		t.Errorf("expected /bin/bash fallback when zsh absent, got %q", gotNoZsh)
 	}
 }
 
@@ -375,5 +391,258 @@ func TestCoreVigilantePluginLDAPIntegrationSpec(t *testing.T) {
 		if wantGID, ok := wantGroups[g.CN]; !ok || g.GIDNumber != wantGID {
 			t.Errorf("unexpected LDAP group %+v", g)
 		}
+	}
+}
+
+func TestDeriveSSSDBindPassword(t *testing.T) {
+	repl := "deadbeef0123456789abcdef0123456789abcdef01234567"
+	p1 := DeriveSSSDBindPassword(repl)
+	p2 := DeriveSSSDBindPassword("  " + repl + "\n")
+	if p1 != p2 {
+		t.Fatalf("expected deterministic password across whitespace trim, got %q != %q", p1, p2)
+	}
+	if len(p1) != 64 {
+		t.Fatalf("expected 64-char hex password, got len=%d (%q)", len(p1), p1)
+	}
+	for i := 0; i < len(p1); i++ {
+		c := p1[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			t.Fatalf("expected lowercase hex character at index %d, got %q", i, c)
+		}
+	}
+	if p1 == repl {
+		t.Fatalf("derived SSSD bind password must differ from replication secret")
+	}
+}
+
+func TestBuildSSSDConfigWithBind(t *testing.T) {
+	withBind, err := BuildSSSDConfigWithBind("dc=axonwall,dc=local", "", "cn=svc-sssd,ou=services,dc=axonwall,dc=local", "secret123")
+	if err != nil {
+		t.Fatalf("loopback-only BuildSSSDConfigWithBind should not fail: %v", err)
+	}
+	for _, want := range []string{
+		"shell_fallback = /bin/bash",
+		"ldap_default_bind_dn = cn=svc-sssd,ou=services,dc=axonwall,dc=local",
+		"ldap_default_authtok_type = password",
+		"ldap_default_authtok = secret123",
+	} {
+		if !strings.Contains(withBind, want) {
+			t.Fatalf("expected %q in SSSD config:\n%s", want, withBind)
+		}
+	}
+
+	withoutBind, err := BuildSSSDConfigWithBind("dc=axonwall,dc=local", "", "", "")
+	if err != nil {
+		t.Fatalf("loopback-only bindless BuildSSSDConfigWithBind should not fail: %v", err)
+	}
+	for _, unwanted := range []string{
+		"ldap_default_bind_dn",
+		"ldap_default_authtok_type",
+		"ldap_default_authtok",
+	} {
+		if strings.Contains(withoutBind, unwanted) {
+			t.Fatalf("unexpected %q in bindless SSSD config:\n%s", unwanted, withoutBind)
+		}
+	}
+}
+
+func TestBuildSlapdBootstrapConfigLDIF_ACLs(t *testing.T) {
+	ldif := BuildSlapdBootstrapConfigLDIF("dc=axonwall,dc=local", 1, "{SSHA}dummy")
+	for _, want := range []string{
+		`olcAccess: {0}to attrs=userPassword,shadowLastChange by self write by dn.regex=".*uidNumber=0,cn=peercred,cn=external,cn=auth$" manage by dn.exact="cn=replicator,dc=axonwall,dc=local" read by anonymous auth by * none`,
+		`olcAccess: {1}to dn.subtree="ou=users,dc=axonwall,dc=local" attrs=entry,objectClass,ou,uid,sshPublicKey by dn.regex=".*uidNumber=0,cn=peercred,cn=external,cn=auth$" manage by dn.exact="cn=replicator,dc=axonwall,dc=local" read by users read by peername.ip="127.0.0.1" read by sockurl.regex="^ldapi://" read by * none`,
+		`olcAccess: {2}to * by dn.regex=".*uidNumber=0,cn=peercred,cn=external,cn=auth$" manage by dn.exact="cn=replicator,dc=axonwall,dc=local" read by users read by * none`,
+	} {
+		if !strings.Contains(ldif, want) {
+			t.Fatalf("missing expected ACL rule %q in LDIF:\n%s", want, ldif)
+		}
+	}
+}
+
+// R4-A-M1: an expired HA node leaf cert must be regenerated (normal
+// path), and an expired CSR-enrolled leaf must fail loudly telling
+// the operator to re-enroll (this node holds no CA key, so it cannot
+// reissue). The old code only checked CA expiry, so a leaf past
+// NotAfter was kept forever and mTLS broke permanently.
+func TestHAPKIExpiredNodeCertRegenerated(t *testing.T) {
+	setup := func(t *testing.T) (dir, caPath, caKeyPath, nodeCertPath, nodeKeyPath string) {
+		t.Helper()
+		dir = t.TempDir()
+		caPath = filepath.Join(dir, "ca.crt")
+		caKeyPath = filepath.Join(dir, "ca.key")
+		nodeCertPath = filepath.Join(dir, "node.crt")
+		nodeKeyPath = filepath.Join(dir, "node.key")
+		if err := EnsureHAPKICertsInDir(dir, caPath, caKeyPath, nodeCertPath, nodeKeyPath, "fw-01", "10.80.0.113", "10.80.0.114"); err != nil {
+			t.Fatalf("setup EnsureHAPKICertsInDir failed: %v", err)
+		}
+		return dir, caPath, caKeyPath, nodeCertPath, nodeKeyPath
+	}
+	// Replace the node cert with an expired leaf signed by the same CA.
+	expireNodeCert := func(t *testing.T, caPath, caKeyPath, nodeCertPath, nodeKeyPath string) {
+		t.Helper()
+		caCertBytes, err := os.ReadFile(caPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caBlock, _ := pem.Decode(caCertBytes)
+		caCert, err := x509.ParseCertificate(caBlock.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caKeyBytes, err := os.ReadFile(caKeyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		caKeyBlock, _ := pem.Decode(caKeyBytes)
+		caKey, err := x509.ParseECPrivateKey(caKeyBlock.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodeKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+		tmpl := &x509.Certificate{
+			SerialNumber: serial,
+			Subject:      pkix.Name{CommonName: "fw-01"},
+			NotBefore:    time.Now().Add(-2 * time.Hour),
+			NotAfter:     time.Now().Add(-1 * time.Hour),
+			DNSNames:     []string{"fw-01"},
+			IPAddresses:  []net.IP{net.ParseIP("10.80.0.113"), net.ParseIP("10.80.0.114")},
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &nodeKey.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nodeCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644); err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(nodeKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nodeKeyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parseNodeCert := func(t *testing.T, nodeCertPath string) *x509.Certificate {
+		t.Helper()
+		b, err := os.ReadFile(nodeCertPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, _ := pem.Decode(b)
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert
+	}
+
+	t.Run("normal path regenerates expired leaf", func(t *testing.T) {
+		dir, caPath, caKeyPath, nodeCertPath, nodeKeyPath := setup(t)
+		expireNodeCert(t, caPath, caKeyPath, nodeCertPath, nodeKeyPath)
+		if got := parseNodeCert(t, nodeCertPath); !time.Now().After(got.NotAfter) {
+			t.Fatalf("test setup: node cert should be expired, NotAfter=%s", got.NotAfter)
+		}
+		if err := EnsureHAPKICertsInDir(dir, caPath, caKeyPath, nodeCertPath, nodeKeyPath, "fw-01", "10.80.0.113", "10.80.0.114"); err != nil {
+			t.Fatalf("EnsureHAPKICertsInDir with expired leaf failed: %v", err)
+		}
+		if got := parseNodeCert(t, nodeCertPath); time.Now().After(got.NotAfter) {
+			t.Fatalf("expired node cert was not regenerated, NotAfter=%s", got.NotAfter)
+		}
+	})
+
+	t.Run("CSR-enrolled expired leaf fails loudly", func(t *testing.T) {
+		dir, caPath, caKeyPath, nodeCertPath, nodeKeyPath := setup(t)
+		expireNodeCert(t, caPath, caKeyPath, nodeCertPath, nodeKeyPath)
+		// Simulate CSR enrollment: CA cert without the CA key.
+		if err := os.Remove(caKeyPath); err != nil {
+			t.Fatal(err)
+		}
+		err := EnsureHAPKICertsInDir(dir, caPath, caKeyPath, nodeCertPath, nodeKeyPath, "fw-01", "10.80.0.113", "10.80.0.114")
+		if err == nil {
+			t.Fatal("expected an error for an expired CSR-enrolled node cert, got nil")
+		}
+		if !strings.Contains(err.Error(), "re-enroll") {
+			t.Fatalf("expected the error to direct the operator to re-enroll, got: %v", err)
+		}
+	})
+}
+
+func TestDirectoryNSSMirrorBlocksPrivilegedAndLowGIDGroups(t *testing.T) {
+	tmp := t.TempDir()
+	prevPasswd, prevGroup, prevShadow, prevState := etcPasswdPath, etcGroupPath, etcShadowPath, mirroredNSSStatePath
+	etcPasswdPath = filepath.Join(tmp, "passwd")
+	etcGroupPath = filepath.Join(tmp, "group")
+	etcShadowPath = filepath.Join(tmp, "shadow")
+	mirroredNSSStatePath = filepath.Join(tmp, "mirrored-nss.json")
+	t.Cleanup(func() {
+		etcPasswdPath = prevPasswd
+		etcGroupPath = prevGroup
+		etcShadowPath = prevShadow
+		mirroredNSSStatePath = prevState
+	})
+
+	_ = os.WriteFile(etcPasswdPath, []byte("root:x:0:0:root:/root:/bin/bash\naxonwall-api:x:999:999::/var/lib/axonwall:/bin/false\n"), 0644)
+	_ = os.WriteFile(etcGroupPath, []byte(
+		"root:x:0:\n"+
+			"sudo:x:27:localadmin\n"+
+			"shadow:x:42:\n"+
+			"axonwall-api:x:999:\n"+
+			"lowgidlocal:x:500:\n",
+	), 0644)
+	_ = os.WriteFile(etcShadowPath, []byte("root:*:19723:0:99999:7:::\n"), 0640)
+
+	dm := &DirectoryManager{}
+	dm.applyLocalNSSMirror("",
+		[]LocalUser{
+			{Username: "mallory", UID: 10050, GID: 10050, Comment: "Mallory", HomeDir: "/home/mallory", Shell: "/bin/bash"},
+			{Username: "axonwall-api", UID: 10051, GID: 10051, Comment: "Spoof", HomeDir: "/tmp", Shell: "/bin/bash"},
+		},
+		[]LocalGroup{
+			{Name: "root", GID: 10050, Members: []string{"mallory"}},
+			{Name: "sudo", GID: 10051, Members: []string{"mallory"}},
+			{Name: "shadow", GID: 10052, Members: []string{"mallory"}},
+			{Name: "axonwall-api", GID: 10053, Members: []string{"mallory"}},
+			{Name: "lowgidlocal", GID: 10054, Members: []string{"mallory"}},
+			{Name: "wheel", GID: 10055, Members: []string{"mallory"}},
+			{Name: "evilpriv", GID: 501, Members: []string{"mallory"}},
+			{Name: "netops", GID: 10060, Members: []string{"mallory"}},
+		},
+	)
+
+	grBytes, err := os.ReadFile(etcGroupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gr := string(grBytes)
+	for _, protectedLine := range []string{
+		"root:x:0:",
+		"sudo:x:27:localadmin",
+		"shadow:x:42:",
+		"axonwall-api:x:999:",
+		"lowgidlocal:x:500:",
+	} {
+		if !strings.Contains(gr, protectedLine+"\n") {
+			t.Fatalf("expected protected local group line %q to remain unmodified:\n%s", protectedLine, gr)
+		}
+	}
+	if strings.Contains(gr, "wheel:") || strings.Contains(gr, "evilpriv:") {
+		t.Fatalf("expected privileged/low-GID LDAP groups not to be added:\n%s", gr)
+	}
+	if !strings.Contains(gr, "netops:x:10060:mallory\n") {
+		t.Fatalf("expected legitimate LDAP group netops to be mirrored:\n%s", gr)
+	}
+
+	pwBytes, err := os.ReadFile(etcPasswdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(pwBytes), "axonwall-api:x:999:999::/var/lib/axonwall:/bin/false") {
+		t.Fatalf("expected system user axonwall-api to remain unmodified:\n%s", string(pwBytes))
 	}
 }

@@ -1,10 +1,10 @@
 services:
   openldap:
-    image: osixia/openldap:1.5.0@sha256:18742e9c449c9c1afe129d3f2f3ee15fb34cc43e5f940a20f3399728f41d7c28
+    image: osixia/openldap:2.6.15@sha256:b804ae8b3f3e50be7315916e929ad7b21897a2f7eb3a482096967f509c61d264
     container_name: axonwall-ldap-dev
     environment:
       LDAP_ORGANISATION: "Axonwall"
-      LDAP_DOMAIN: "axonwall.local"
+      LDAP_DOMAIN: "axonwall.internal"
       LDAP_ADMIN_PASSWORD: "axonwalladmin"
       LDAP_CONFIG_PASSWORD: "axonwallconfig"
     ports:
@@ -15,7 +15,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+    image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
     container_name: axonwall-postgres-dev
     environment:
       POSTGRES_DB: postgres
@@ -28,7 +28,7 @@ services:
     restart: unless-stopped
 
   clickhouse:
-    image: clickhouse/clickhouse-server:latest@sha256:739e099abd1157390960a59e4532d21781d8fde57e6e4151cb920ea02c30b1ce
+    image: clickhouse/clickhouse-server:latest@sha256:4f491abc44d9f4a1747c033c35ddd5bc385521305d85ca8251ba0824ff597035
     container_name: axonwall-clickhouse-dev
     environment:
       CLICKHOUSE_DB: axonwall

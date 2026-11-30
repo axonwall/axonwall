@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
+import { PluginDisabledGate } from '@/components/PluginDisabledGate';
+import { PluginAwareLink } from '@/components/PluginAwareLink';
 import Link from 'next/link';
 import {
   Activity,
@@ -27,14 +29,10 @@ import {
   FileCode,
   Eye,
   Gauge,
-  Server,
   GitBranch,
   Flame,
-  Database,
-  Lock,
   Save,
   Sparkles,
-  ArrowRight,
   KeyRound,
   Trash2,
 } from 'lucide-react';
@@ -47,15 +45,47 @@ import {
   manageXdpFastDropAction,
   getXdpSynLimitAction,
   setXdpSynLimitAction,
+  toggleKernelBpfStatsAction,
   renderK3sBpfTokenManifestAction,
   getCurrentDesiredState,
-  applyDesiredState,
+  applyDesiredStateAction,
   type NetworkInsightTelemetry,
   type K3sRuntimeStatus,
   type HostRootkitAuditApiResponse,
   type EbpfOverviewTelemetry,
 } from '@/server/agent';
-import type { DesiredState } from '@axonwall/lib/schemas';
+import { ObservabilityConfigSchema, type DesiredState } from '@axonwall/lib/schemas';
+import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
+import {
+  computeBpfProgramRuntimeDeltas,
+  computeDataplaneRatePoint,
+  computeSoftnetDeltas,
+  type BpfProgramInventoryItem,
+  type BpfProgramRuntimeDelta,
+  type DataplaneRateSample,
+  type KernelSoftnetTelemetry,
+  type SoftnetCpuDelta,
+  type XdpVerdictStats,
+} from '@/lib/ebpf-telemetry';
+import { EbpfDataplaneCharts } from '@/components/ebpf/EbpfDataplaneCharts';
+import { EbpfFlowTopologyMap } from '@/components/ebpf/EbpfFlowTopologyMap';
+import { EbpfKernelGraphVisualizer } from '@/components/ebpf/EbpfKernelGraphVisualizer';
+import { EbpfKernelInventoryPanel } from '@/components/ebpf/EbpfKernelInventoryPanel';
+import { EbpfRuntimeProfilerVisualizer } from '@/components/ebpf/EbpfRuntimeProfilerVisualizer';
+import { EbpfSocketAndServiceVisualizer } from '@/components/ebpf/EbpfSocketAndServiceVisualizer';
+import { EbpfXdpPipelineVisualizer } from '@/components/ebpf/EbpfXdpPipelineVisualizer';
+import { EbpfCrossDutyVisualizer } from '@/components/ebpf/EbpfCrossDutyVisualizer';
+import { EbpfLsmAndTokenVisualizer } from '@/components/ebpf/EbpfSecurityVisualizer';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 
 interface StreamPacket {
   index: number;
@@ -214,273 +244,18 @@ const EBPF_PROBE_CATALOG: EbpfProbeSpec[] = [
   },
 ];
 
-interface L7ProtocolTelemetryRow {
-  protocol: string;
-  wireFormat: string;
-  hookSource: string;
-  reqPerSec: string;
-  errorRate: string;
-  p50Latency: string;
-  p99Latency: string;
-  tlsInspected: boolean;
-  sampleSummary: string;
-}
-
-const L7_PROTOCOL_TELEMETRY: L7ProtocolTelemetryRow[] = [
-  {
-    protocol: 'HTTP/1.1 & HTTP/2',
-    wireFormat: 'REST / JSON / SSE',
-    hookSource: 'sock_ops + uprobe/SSL_write',
-    reqPerSec: '342.4 req/s',
-    errorRate: '0.02% (5xx)',
-    p50Latency: '1.8 ms',
-    p99Latency: '14.2 ms',
-    tlsInspected: true,
-    sampleSummary: 'GET /api/v1/status -> 200 OK • POST /v1/chat/completions -> 200 OK',
-  },
-  {
-    protocol: 'gRPC (HTTP/2)',
-    wireFormat: 'Protobuf / h2c & mTLS',
-    hookSource: 'sys_enter_write + crypto/tls',
-    reqPerSec: '128.0 rpc/s',
-    errorRate: '0.00% (OK)',
-    p50Latency: '0.9 ms',
-    p99Latency: '4.6 ms',
-    tlsInspected: true,
-    sampleSummary: '/axonwall.agent.v1.AgentService/GetStatus -> grpc-status: 0 (OK)',
-  },
-  {
-    protocol: 'PostgreSQL (PGWire)',
-    wireFormat: 'Frontend/Backend v3.0',
-    hookSource: 'sys_enter_sendto (port 5432)',
-    reqPerSec: '89.5 qps',
-    errorRate: '0.00%',
-    p50Latency: '0.6 ms',
-    p99Latency: '3.1 ms',
-    tlsInspected: true,
-    sampleSummary: 'SELECT * FROM pg_stat_replication • COMMIT (Kubegres HA primary)',
-  },
-  {
-    protocol: 'Redis / Valkey (RESP)',
-    wireFormat: 'RESP2 / RESP3',
-    hookSource: 'sys_enter_write (port 6379)',
-    reqPerSec: '614.2 ops/s',
-    errorRate: '0.00%',
-    p50Latency: '0.18 ms',
-    p99Latency: '0.75 ms',
-    tlsInspected: false,
-    sampleSummary: 'HGETALL session:token • EVALSHA rate_limit_bucket',
-  },
-  {
-    protocol: 'ClickHouse Native / HTTP',
-    wireFormat: 'Columnar Block Stream',
-    hookSource: 'sys_enter_write (port 8123/9000)',
-    reqPerSec: '24.8 ins/s',
-    errorRate: '0.00%',
-    p50Latency: '2.4 ms',
-    p99Latency: '11.8 ms',
-    tlsInspected: false,
-    sampleSummary: 'INSERT INTO axonwall.otel_traces FORMAT Native (batch 4,096 rows)',
-  },
-  {
-    protocol: 'DNS (CoreDNS / Unbound)',
-    wireFormat: 'UDP/TCP 53 & DoT 853',
-    hookSource: 'cgroup_skb/egress',
-    reqPerSec: '215.0 qps',
-    errorRate: '0.14% (NXDOMAIN)',
-    p50Latency: '0.35 ms',
-    p99Latency: '1.9 ms',
-    tlsInspected: true,
-    sampleSummary: 'A vow.axonwall.lan -> NOERROR (0.3ms) • RPZ sinkhole block: 0.02%',
-  },
-  {
-    protocol: 'Kafka / NATS JetStream',
-    wireFormat: 'Binary Broker Framing',
-    hookSource: 'sys_enter_write (port 9092/4222)',
-    reqPerSec: '190.4 msg/s',
-    errorRate: '0.00%',
-    p50Latency: '0.8 ms',
-    p99Latency: '3.4 ms',
-    tlsInspected: false,
-    sampleSummary: 'ProduceRequest topic="vigilante-telemetry" partition=0 acks=1',
-  },
-];
 
 interface RcaInspectionCheck {
   id: string;
   category: 'SLO & Availability' | 'CPU & Cgroup' | 'Memory & GC' | 'Network & CNI' | 'Storage & ZFS' | 'Security & LSM';
   title: string;
   target: string;
-  status: 'OK' | 'WARNING' | 'CRITICAL';
+  status: 'OK' | 'WARNING' | 'CRITICAL' | 'UNKNOWN';
   metricReading: string;
   threshold: string;
   finding: string;
 }
 
-interface FlameFrame {
-  id: string;
-  label: string;
-  module: string;
-  pct: number;
-  samples: number;
-  color: string;
-  detail: string;
-}
-
-const FLAMEGRAPH_PROFILES: Record<'cpu' | 'io' | 'memory' | 'lock', FlameFrame[]> = {
-  cpu: [
-    {
-      id: 'cpu-root',
-      label: 'all_workloads_cpu_cycles (99 Hz perf_event • 10,000 samples)',
-      module: 'kernel + userspace',
-      pct: 100,
-      samples: 10000,
-      color: 'bg-emerald-600/80 border-emerald-400/50',
-      detail: 'Aggregate node CPU stack samples collected via BPF_MAP_TYPE_STACK_TRACE.',
-    },
-    {
-      id: 'cpu-netfilter',
-      label: 'nft_do_chain -> nf_conntrack_in -> xdp_flow_tracker',
-      module: 'vmlinux / eBPF JIT',
-      pct: 31.4,
-      samples: 3140,
-      color: 'bg-emerald-500/75 border-emerald-400/40',
-      detail: 'Line-rate packet forwarding, XDP 5-tuple hash lookup, and stateful conntrack inspection.',
-    },
-    {
-      id: 'cpu-k3s',
-      label: 'k3s-server -> etcdserver.(*RaftNode).run -> grpc.(*Server).serveStreams',
-      module: 'k3s (Go runtime)',
-      pct: 24.8,
-      samples: 2480,
-      color: 'bg-sky-500/75 border-sky-400/40',
-      detail: 'Kubernetes control-plane API server watch streams and embedded Raft consensus.',
-    },
-    {
-      id: 'cpu-zfs',
-      label: 'zio_execute -> lz4_compress_zfs -> arc_read',
-      module: 'zfs.ko',
-      pct: 19.2,
-      samples: 1920,
-      color: 'bg-purple-500/75 border-purple-400/40',
-      detail: 'OpenZFS LZ4 block compression and Adaptive Replacement Cache (ARC) lookups.',
-    },
-    {
-      id: 'cpu-axonwalld',
-      label: 'axonwalld -> engine.(*LsmGuardManager).readLoop -> ringbuf.(*Reader).Read',
-      module: 'axonwalld (Go)',
-      pct: 12.6,
-      samples: 1260,
-      color: 'bg-amber-500/75 border-amber-400/40',
-      detail: 'Privileged daemon telemetry polling, SSE packet dissector, and BPF-LSM ring-buffer reader.',
-    },
-  ],
-  io: [
-    {
-      id: 'io-root',
-      label: 'vfs_fsync & blk_mq_start_request latency stacks (100% I/O wait time)',
-      module: 'VFS / ZFS / NVMe',
-      pct: 100,
-      samples: 4200,
-      color: 'bg-sky-600/80 border-sky-400/50',
-      detail: 'Block & VFS latency attributed to originating process call stacks between request issue and completion.',
-    },
-    {
-      id: 'io-pg',
-      label: 'postgres -> XLogFlush -> pg_fsync -> vfs_fsync -> zil_commit',
-      module: 'kubegres-postgres (PVC)',
-      pct: 46.5,
-      samples: 1953,
-      color: 'bg-sky-500/75 border-sky-400/40',
-      detail: 'PostgreSQL WAL commit synchronous flush onto OpenEBS ZFS-LocalPV ZIL (p99: 1.4ms).',
-    },
-    {
-      id: 'io-etcd',
-      label: 'k3s-server -> wal.(*WAL).Save -> os.(*File).Sync -> vfs_fsync',
-      module: 'k3s etcd WAL',
-      pct: 32.0,
-      samples: 1344,
-      color: 'bg-emerald-500/75 border-emerald-400/40',
-      detail: 'Embedded K3s etcd raft log fsync commits (p99: 0.9ms).',
-    },
-    {
-      id: 'io-ch',
-      label: 'clickhouse-server -> DB::MergeTreeDataPartWriter -> vfs_write',
-      module: 'clickhouse',
-      pct: 21.5,
-      samples: 903,
-      color: 'bg-purple-500/75 border-purple-400/40',
-      detail: 'Background columnar part merges for OTel traces and flow analytics.',
-    },
-  ],
-  memory: [
-    {
-      id: 'mem-root',
-      label: 'in-use heap & page-cache allocations (uprobe/malloc + Go runtime.mallocgc)',
-      module: 'all containers',
-      pct: 100,
-      samples: 8192,
-      color: 'bg-purple-600/80 border-purple-400/50',
-      detail: 'Tracks unreleased heap allocations and page faults per container cgroup.',
-    },
-    {
-      id: 'mem-arc',
-      label: 'zfs_arc_meta + abd_alloc_pages (OpenZFS ARC Cache)',
-      module: 'zfs.ko',
-      pct: 48.0,
-      samples: 3932,
-      color: 'bg-purple-500/75 border-purple-400/40',
-      detail: 'Self-tuning ZFS ARC memory cache (automatically shrinks under K3s pod memory pressure).',
-    },
-    {
-      id: 'mem-vow',
-      label: 'opensearch -> org.opensearch.indices.breaker.HierarchyCircuitBreakerService',
-      module: 'JVM Heap',
-      pct: 31.0,
-      samples: 2539,
-      color: 'bg-amber-500/75 border-amber-400/40',
-      detail: 'Bounded JVM heap allocation inside VOW OpenSearch StatefulSet (zero OOMKills).',
-    },
-    {
-      id: 'mem-ctrl',
-      label: 'node (axonwall-controller) -> v8::internal::Heap::AllocateRaw',
-      module: 'Node.js V8',
-      pct: 21.0,
-      samples: 1721,
-      color: 'bg-emerald-500/75 border-emerald-400/40',
-      detail: 'Controller WebSocket hub, MCP server, and Prometheus metrics registry.',
-    },
-  ],
-  lock: [
-    {
-      id: 'lock-root',
-      label: 'off-cpu futex & kernel mutex contention wait time',
-      module: 'scheduler / futex',
-      pct: 100,
-      samples: 1250,
-      color: 'bg-amber-600/80 border-amber-400/50',
-      detail: 'Traces sched_switch events when threads block on futexes or kernel rw_semaphores.',
-    },
-    {
-      id: 'lock-runtime',
-      label: 'runtime.futex -> sync.(*Mutex).Lock (worker pool idle park)',
-      module: 'Go runtime',
-      pct: 74.2,
-      samples: 927,
-      color: 'bg-emerald-500/75 border-emerald-400/40',
-      detail: 'Normal goroutine park sleep awaiting epoll/ringbuf wakeup.',
-    },
-    {
-      id: 'lock-conntrack',
-      label: 'nf_conntrack_lock ->emps (per-CPU bucket lock contention)',
-      module: 'vmlinux netfilter',
-      pct: 25.8,
-      samples: 323,
-      color: 'bg-sky-500/75 border-sky-400/40',
-      detail: 'Sub-microsecond spinlock acquisition across multi-queue NIC RSS cores.',
-    },
-  ],
-};
 
 interface K8sTroubleshootingPlaybook {
   id: string;
@@ -491,7 +266,6 @@ interface K8sTroubleshootingPlaybook {
   traditionalBlindSpot: string;
   ebpfAdvantage: string;
   diagnosticCommand: string;
-  sampleOutput: string;
   remediation: string;
 }
 
@@ -509,10 +283,6 @@ const K8S_PLAYBOOKS: K8sTroubleshootingPlaybook[] = [
     diagnosticCommand: `# Trace K3s pod DNS queries, response codes, and kernel skb drop reasons via Hubble & bpftool
 hubble observe --protocol dns --verdict DROPPED,ERROR --last 25
 bpftool map dump name flow_map | grep -B1 -A4 "dst_port: 53"`,
-    sampleOutput: `TIMESTAMP             SOURCE                         DESTINATION                    TYPE          VERDICT     SUMMARY
-Nov 07 14:19:04.112   default/checkout-api-7c9f8     kube-system/coredns-6799fbcd   L7/DNS        FORWARDED   DNS Query api.payments.svc.cluster.local. AAAA
-Nov 07 14:19:04.113   kube-system/coredns-6799fbcd   default/checkout-api-7c9f8     L7/DNS        FORWARDED   DNS Answer RCode: NoError TTL: 30 (1.1ms)
-Nov 07 14:19:08.402   default/worker-job-49b21       169.254.20.10:53               L3/L4         DROPPED     UDP 53 (SKB_DROP_REASON_SOCKET_RCVBUFFULL)`,
     remediation:
       'Enable NodeLocal DNSCache or tune net.core.rmem_max via Axonwall System Tunables, and verify Cilium socket-level LB bypasses per-packet UDP conntrack races.',
   },
@@ -529,9 +299,6 @@ Nov 07 14:19:08.402   default/worker-job-49b21       169.254.20.10:53           
     diagnosticCommand: `# Inspect live TCP flows, retransmission counters, and XDP flow_map entries
 axonwallctl diag flows --proto tcp --sort retrans
 hubble observe --type trace:sock --protocol tcp --from-namespace vow-system`,
-    sampleOutput: `CGROUP_ID    POD_NAME                        SRC_IP:PORT         DST_IP:PORT         SRTT_US   CWND   RETRANS   STATE
-0x000018a4   vow-system/opensearch-0         10.42.0.19:48210    10.42.1.24:9300     412us     42     0         ESTABLISHED
-0x000019f2   vow-system/tekton-pipelines     10.42.0.31:51902    10.42.1.12:443      18420us   3      7         ESTABLISHED (PMTU=1420)`,
     remediation:
       'Ensure K3s flannel-wireguard or Cilium WireGuard MTU is clamped to 1420 bytes (or 1360 bytes when nested over Rosenpass PQ-KEM WAN links) via MSS clamping.',
   },
@@ -548,10 +315,6 @@ hubble observe --type trace:sock --protocol tcp --from-namespace vow-system`,
     diagnosticCommand: `# Attribute VFS write & fsync latency to K3s pods and OpenEBS ZFS-LocalPV datasets
 axonwallctl storage iolatency --by-cgroup --top 10
 zfs get sync,logbias,recordsize,compression tank/openebs`,
-    sampleOutput: `POD / CGROUP                       COMM         FS_OP       DEV (s_dev)   INO       LATENCY_P99   BYTES/S     TARGET_PATH
-vow-system/kubegres-postgres-1     postgres     vfs_fsync   0x0000002f    140928    3.8 ms        14.2 MB/s   /var/lib/postgresql/data/pg_wal/0000000100000002
-kube-system/k3s-server (etcd)      k3s-server   vfs_fsync   0x0000002b    88214     1.2 ms        2.1 MB/s    /var/lib/rancher/k3s/server/db/etcd/member/wal
-default/noisy-logger-84b9d         python3      vfs_write   0x0000002f    991042    0.4 ms        182.0 MB/s  /tmp/unbuffered-debug.log`,
     remediation:
       'Isolate high-churn temp logs onto emptyDir (tmpfs) or apply per-PVC ZFS dataset IOPS/bandwidth quotas in Storage > Datasets & Zvols.',
   },
@@ -568,16 +331,14 @@ default/noisy-logger-84b9d         python3      vfs_write   0x0000002f    991042
     diagnosticCommand: `# Stream real-time BPF-LSM ring-buffer denials and Tetragon process events
 axonwallctl security lsm-events --follow
 kubectl logs -n kube-system -l app.kubernetes.io/name=tetragon -c export-stdout --tail=20`,
-    sampleOutput: `[BPF-LSM DENIAL] hook=lsm/socket_bind pid=41892 uid=1000 comm="kworker-fake" dev=271581185 ino=948120 detail="af_alg:aead" verdict=-EPERM (CVE-2026-31431)
-[BPF-LSM DENIAL] hook=lsm/uring_sqpoll pid=41905 uid=0 comm="implant" dev=271581185 ino=948199 detail="io_uring_sqpoll" verdict=-EPERM (T1014)
-[BPF-LSM DENIAL] hook=lsm/bpf pid=41910 uid=0 comm="bpfloader" dev=271581185 ino=948210 detail="bpf_prog_load" verdict=-EPERM (T1562.001)`,
     remediation:
       'Enforce BPF-LSM guards in Threat Defense > Rootkit & Kernel Hunter and apply a Tetragon TracingPolicy to SIGKILL pods executing binaries outside immutable image layers.',
   },
 ];
 
-export default function EbpfObservabilityConsolePage() {
+function EbpfObservabilityConsolePageContent() {
   const [activeTab, setActiveTab] = useState<
+    | 'live-visuals'
     | 'pillars'
     | 'service-map-l7'
     | 'rca-inspections'
@@ -585,13 +346,12 @@ export default function EbpfObservabilityConsolePage() {
     | 'containers'
     | 'k8s-troubleshooting'
     | 'bpf-tokens-crossduty'
-  >('pillars');
+  >('live-visuals');
   const [domainFilter, setDomainFilter] = useState<
     'all' | 'network' | 'filesystem' | 'k8s-container' | 'lsm-security' | 'coroot-apm'
   >('all');
   const [probeSearch, setProbeSearch] = useState('');
   const [selectedPlaybook, setSelectedPlaybook] = useState<string>(K8S_PLAYBOOKS[0].id);
-  const [profileMode, setProfileMode] = useState<'cpu' | 'io' | 'memory' | 'lock'>('cpu');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // eBPF APM configuration toggles (backed by DesiredState.observability.ebpfApm)
@@ -607,7 +367,12 @@ export default function EbpfObservabilityConsolePage() {
     zfsArcZilTelemetryEnabled: true,
   });
   const [savingConfig, setSavingConfig] = useState(false);
-  const [saveBanner, setSaveBanner] = useState<string | null>(null);
+  // C-L5: typed banner — errors render red, not emerald. Main fixed the
+  // same finding with an { ok, text } banner; this file uses main's shape.
+  // The hook is kept for its fingerprint: the APM save below threads it
+  // through applyDesiredStateAction (C-M8) instead of the hook's applyState.
+  const [saveBanner, setSaveBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const { getFingerprint, refreshFingerprint } = useDesiredStateApply();
 
   // Live telemetry states
   const [insight, setInsight] = useState<NetworkInsightTelemetry | null>(null);
@@ -616,12 +381,22 @@ export default function EbpfObservabilityConsolePage() {
   const [ebpfOverview, setEbpfOverview] = useState<EbpfOverviewTelemetry | null>(null);
   const [desiredState, setDesiredState] = useState<DesiredState | null>(null);
   const [loading, setLoading] = useState(true);
+  const [rateHistory, setRateHistory] = useState<DataplaneRateSample[]>([]);
+  const [bpfProgramDeltas, setBpfProgramDeltas] = useState<BpfProgramRuntimeDelta[]>([]);
+  const [bpfRuntimeHistory, setBpfRuntimeHistory] = useState<Array<Record<string, number | string>>>([]);
+  const [topProgramSeries, setTopProgramSeries] = useState<Array<{ key: string; label: string; color: string }>>([]);
+  const [softnetDeltas, setSoftnetDeltas] = useState<SoftnetCpuDelta[]>([]);
+  const [togglingBpfStats, setTogglingBpfStats] = useState(false);
+  const prevStatsRef = useRef<XdpVerdictStats | null>(null);
+  const prevBpfProgsRef = useRef<BpfProgramInventoryItem[]>([]);
+  const prevSoftnetRef = useRef<KernelSoftnetTelemetry | null>(null);
+  const prevPollAtRef = useRef<number>(0);
 
   // Interactive Linux 6.9+ BPF_TOKEN, XDP Fast-Drop & K3s Manifest Workbench state
   const [tokenName, setTokenName] = useState('k3s-net-safe');
-  const [tokenPreset, setTokenPreset] = useState<'networking-safe' | 'cgroup-observability' | 'firewall-xdp-tc'>(
-    'networking-safe'
-  );
+  const [tokenPreset, setTokenPreset] = useState<
+    'network-dataplane' | 'socket-observability' | 'cgroup-microsegmentation'
+  >('network-dataplane');
   const [tokenTarget, setTokenTarget] = useState('k3s-userns');
   const [xdpDropIp, setXdpDropIp] = useState('');
   const [xdpDropTtl, setXdpDropTtl] = useState(3600);
@@ -655,7 +430,49 @@ export default function EbpfObservabilityConsolePage() {
       if (netData) setInsight(netData);
       if (k3sData) setK3sStatus(k3sData);
       if (rkData) setRootkitStatus(rkData);
-      if (ovData) setEbpfOverview(ovData);
+      if (ovData) {
+        setEbpfOverview(ovData);
+        if (!ovData.daemonDown) {
+          const nowMs = Date.now();
+          const timeLabel = new Date(nowMs).toLocaleTimeString();
+          const curStats = ovData.dataplane.xdpStats;
+          const curProgs = ovData.bpfInventory?.programs || [];
+          const curSoftnet = ovData.softnet || null;
+          const elapsedSec = prevPollAtRef.current > 0 ? (nowMs - prevPollAtRef.current) / 1000 : 0;
+
+          if (prevStatsRef.current && elapsedSec > 0) {
+            const point = computeDataplaneRatePoint(prevStatsRef.current, curStats, elapsedSec, timeLabel);
+            setRateHistory((prev) => [...prev.slice(-39), point]);
+          }
+
+          const progDeltas = computeBpfProgramRuntimeDeltas(prevBpfProgsRef.current, curProgs, elapsedSec);
+          setBpfProgramDeltas(progDeltas);
+
+          if (prevBpfProgsRef.current.length > 0 && elapsedSec > 0.1) {
+            const top5 = progDeltas.slice(0, 5);
+            const palette = ['#10b981', '#38bdf8', '#f59e0b', '#a855f7', '#f43f5e'];
+            const sampleRow: Record<string, number | string> = { time: timeLabel };
+            for (const d of progDeltas.slice(0, 8)) {
+              sampleRow[`prog_${d.id}`] = d.cpuUsPerSec;
+            }
+            setBpfRuntimeHistory((prev) => [...prev.slice(-39), sampleRow]);
+            setTopProgramSeries(
+              top5.map((d, i) => ({
+                key: `prog_${d.id}`,
+                label: `${d.name} (#${d.id})`,
+                color: palette[i % palette.length],
+              }))
+            );
+          }
+
+          setSoftnetDeltas(computeSoftnetDeltas(prevSoftnetRef.current, curSoftnet, elapsedSec));
+
+          prevStatsRef.current = curStats;
+          prevBpfProgsRef.current = curProgs;
+          prevSoftnetRef.current = curSoftnet;
+          prevPollAtRef.current = nowMs;
+        }
+      }
       if (synData && typeof synData.maxSynPps === 'number') setSynLimitPps(synData.maxSynPps);
       if (stateData) {
         setDesiredState(stateData);
@@ -698,6 +515,8 @@ export default function EbpfObservabilityConsolePage() {
         });
         await fetchAllTelemetry();
       }
+    } catch (err: any) {
+      setActionNotice({ type: 'err', text: err?.message || 'Failed to mount delegated bpffs token profile.' });
     } finally {
       setActionBusy(false);
     }
@@ -714,6 +533,8 @@ export default function EbpfObservabilityConsolePage() {
         setActionNotice({ type: 'ok', text: `Unmounted and removed bpffs token profile "${name}".` });
         await fetchAllTelemetry();
       }
+    } catch (err: any) {
+      setActionNotice({ type: 'err', text: err?.message || 'Failed to delete token profile.' });
     } finally {
       setActionBusy(false);
     }
@@ -740,6 +561,35 @@ export default function EbpfObservabilityConsolePage() {
         setXdpDropIp('');
         await fetchAllTelemetry();
       }
+    } catch (err: any) {
+      setActionNotice({ type: 'err', text: err?.message || 'Failed to program XDP_DROP entry.' });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleQuickXdpDrop = async (ip: string) => {
+    const clean = ip.trim();
+    if (!clean) return;
+    setActionBusy(true);
+    setActionNotice(null);
+    try {
+      const res = await manageXdpFastDropAction({
+        action: 'block',
+        ip: clean,
+        ttlSeconds: xdpDropTtl || 3600,
+      });
+      if (!res.success) {
+        setActionNotice({ type: 'err', text: res.error || `Failed to program XDP_DROP for ${clean}.` });
+      } else {
+        setActionNotice({
+          type: 'ok',
+          text: `Programmed line-rate XDP_DROP for ${clean} (TTL ${xdpDropTtl || 3600}s) into kernel blocklist map.`,
+        });
+        await fetchAllTelemetry();
+      }
+    } catch (err: any) {
+      setActionNotice({ type: 'err', text: err?.message || `Failed to program XDP_DROP for ${clean}.` });
     } finally {
       setActionBusy(false);
     }
@@ -763,6 +613,8 @@ export default function EbpfObservabilityConsolePage() {
               : `Configured XDP Ring-0 TCP SYN-flood shield at ${res.maxSynPps.toLocaleString()} PPS.`,
         });
       }
+    } catch (err: any) {
+      setActionNotice({ type: 'err', text: err?.message || 'Failed to update XDP SYN-flood rate limit.' });
     } finally {
       setActionBusy(false);
     }
@@ -779,20 +631,61 @@ export default function EbpfObservabilityConsolePage() {
         setActionNotice({ type: 'ok', text: `Removed ${ip} from XDP_DROP map.` });
         await fetchAllTelemetry();
       }
+    } catch (err: any) {
+      setActionNotice({ type: 'err', text: err?.message || 'Failed to remove XDP_DROP entry.' });
     } finally {
       setActionBusy(false);
     }
   };
 
+  const handleToggleBpfStats = async (enabled: boolean) => {
+    setTogglingBpfStats(true);
+    setActionNotice(null);
+    try {
+      const res = await toggleKernelBpfStatsAction(enabled);
+      if (!res.success) {
+        setActionNotice({
+          type: 'err',
+          text: res.error || 'Failed to toggle kernel.bpf_stats_enabled sysctl.',
+        });
+      } else {
+        setActionNotice({
+          type: 'ok',
+          text: res.statsEnabled
+            ? 'Enabled kernel.bpf_stats_enabled=1 — live BPF ns/run runtime counters active.'
+            : 'Disabled kernel.bpf_stats_enabled=0.',
+        });
+        await fetchAllTelemetry();
+      }
+    } catch (err: any) {
+      setActionNotice({
+        type: 'err',
+        text: err?.message || 'Failed to toggle kernel.bpf_stats_enabled sysctl.',
+      });
+    } finally {
+      setTogglingBpfStats(false);
+    }
+  };
+
   const handleRenderK3sYaml = async () => {
-    const res = await renderK3sBpfTokenManifestAction({
-      name: k3sPodName,
-      profileName: tokenName || 'k3s-net-safe',
-      preset: tokenPreset,
-      kind: k3sKind,
-    });
-    if (res.success) {
-      setRenderedK3sYaml(res.manifestYaml);
+    setActionNotice(null);
+    try {
+      const res = await renderK3sBpfTokenManifestAction({
+        name: k3sPodName,
+        profileName: tokenName || 'k3s-net-safe',
+        preset: tokenPreset,
+        kind: k3sKind,
+      });
+      if (res.success) {
+        setRenderedK3sYaml(res.manifestYaml);
+      } else {
+        // A failed render must not leave a stale manifest on screen.
+        setRenderedK3sYaml('');
+        setActionNotice({ type: 'err', text: res.error || 'Failed to render K3s BPF token manifest.' });
+      }
+    } catch (err: any) {
+      setRenderedK3sYaml('');
+      setActionNotice({ type: 'err', text: err?.message || 'Failed to render K3s BPF token manifest.' });
     }
   };
 
@@ -801,40 +694,41 @@ export default function EbpfObservabilityConsolePage() {
     setSavingConfig(true);
     setSaveBanner(null);
     try {
+      // Only the APM toggles are being saved: preserve every loaded
+      // observability sub-object exactly as loaded instead of inventing
+      // defaults for absent ones. When no observability section was loaded,
+      // the schema — the single source of truth for defaults — fills the
+      // rest on parse (the server applies the same schema on save).
       const nextState: DesiredState = {
         ...desiredState,
-        observability: {
-          metrics: desiredState.observability?.metrics ?? {
-            enabled: true,
-            port: 9090,
-            retentionDays: 30,
-            scrapeIntervalSeconds: 10,
-          },
-          flowExport: desiredState.observability?.flowExport ?? {
-            enabled: false,
-            version: 'ipfix',
-            collectorPort: 2055,
-            interfaces: [],
-          },
-          alerting: desiredState.observability?.alerting ?? {
-            enabled: false,
-            notifyOnFailover: true,
-            notifyOnThreshold: true,
-          },
-          clickhouse: desiredState.observability?.clickhouse ?? {
-            enabled: false,
-            url: 'http://127.0.0.1:8123',
-            database: 'axonwall',
-            username: 'admin',
-          },
-          ebpfApm: apmConfig,
-        },
+        observability: desiredState.observability
+          ? { ...desiredState.observability, ebpfApm: apmConfig }
+          : ObservabilityConfigSchema.parse({ ebpfApm: apmConfig }),
       };
-      const res = await applyDesiredState(nextState);
+      // C-M8: thread the fingerprint this page loaded with through the
+      // apply, so a concurrent save in another tab cannot be silently
+      // reverted by this save.
+      const fingerprint = getFingerprint();
+      const rpc = await applyDesiredStateAction(
+        nextState,
+        120,
+        fingerprint ? { expectedFingerprint: fingerprint } : undefined
+      );
+      if (!rpc.ok) {
+        setSaveBanner({ ok: false, text: rpc.error });
+        return;
+      }
       setDesiredState(nextState);
-      setSaveBanner(res.message || 'Saved Axonwall eBPF APM & probe configuration to DesiredState.');
+      setSaveBanner({
+        ok: true,
+        text: rpc.result.message || 'Saved Axonwall eBPF APM & probe configuration to DesiredState.',
+      });
+      // The save rewrote the on-disk config, so the fingerprint captured
+      // at mount is stale — refresh it for this page's next save.
+      await refreshFingerprint();
+      window.dispatchEvent(new Event('axonwall:status-refresh'));
     } catch (err: any) {
-      setSaveBanner(err?.message || 'Failed to save eBPF APM configuration.');
+      setSaveBanner({ ok: false, text: err?.message || 'Failed to save eBPF APM configuration.' });
     } finally {
       setSavingConfig(false);
     }
@@ -917,95 +811,167 @@ export default function EbpfObservabilityConsolePage() {
   );
 
   const activePlaybook = K8S_PLAYBOOKS.find((p) => p.id === selectedPlaybook) || K8S_PLAYBOOKS[0];
-  const lsmHooksCount = ebpfOverview?.bpfLsm?.attachedHooks?.length ?? rootkitStatus?.bpfLsmAttachedHooks?.length ?? 5;
+  const lsmHooksCount = ebpfOverview?.bpfLsm?.attachedHooks?.length ?? rootkitStatus?.bpfLsmAttachedHooks?.length;
   const lsmDenials = rootkitStatus?.bpfLsmDenialEvents ?? [];
+  const lsmEventDenials = (ebpfOverview?.bpfLsm?.recentEvents || []).filter((e) => e.blocked).length;
+  const effectiveLsmDenialsCount = Math.max(
+    lsmDenials.length,
+    ebpfOverview?.bpfLsm?.denialEventsCount ?? 0,
+    lsmEventDenials
+  );
   const flows = insight?.flows ?? [];
+  const kRca = ebpfOverview?.kernelRca;
+  const daemonOnline = Boolean(ebpfOverview && !ebpfOverview.daemonDown);
 
-  // Automated RCA Inspections derived from live host + K3s state
+  // Automated RCA Inspections derived from live host, kernel proc/cgroup & K3s telemetry
   const rcaChecks: RcaInspectionCheck[] = [
     {
       id: 'slo-availability',
       category: 'SLO & Availability',
       title: 'L7 Service Endpoint Error Budget (HTTP / gRPC 5xx)',
       target: 'All K3s & Appliance Services',
-      status: 'OK',
-      metricReading: '99.98% success (0.02% 5xx)',
+      status: 'UNKNOWN',
+      metricReading: 'No daemon telemetry',
       threshold: '< 1.0% error rate',
-      finding: 'Zero SLO burn-rate alerts across HTTP/1.1, HTTP/2, and gRPC socket dissectors.',
+      finding: 'No L7 error-rate telemetry is exposed by the daemon, so this check cannot be evaluated.',
     },
-    {
-      id: 'cpu-cgroup-throttle',
-      category: 'CPU & Cgroup',
-      title: 'Container Cgroup CFS Quota Throttling Audit',
-      target: k3sStatus?.enabled ? `K3s Pods (${k3sStatus.podsRunning} active)` : 'Host SystemdSlices',
-      status: 'OK',
-      metricReading: '0.12% throttled periods',
-      threshold: '< 5.0% nr_throttled',
-      finding: 'No container cgroups are mengalami artificial CFS quota starvation causing tail latency.',
-    },
-    {
-      id: 'mem-oom-gc',
-      category: 'Memory & GC',
-      title: 'Kernel OOMKiller & Go/JVM Allocation Pressure',
-      target: 'mm_vmscan / oom_kill_process',
-      status: 'OK',
-      metricReading: '0 OOMKills (24h)',
-      threshold: '0 OOM events',
-      finding: 'Zero out-of-memory kills or direct reclaim stalls observed via tracepoint/oom/mark_victim.',
-    },
-    {
-      id: 'net-retrans-dns',
-      category: 'Network & CNI',
-      title: 'TCP Retransmissions & CoreDNS/Unbound Lookup Latency',
-      target: 'tcp_retransmit_skb & UDP:53',
-      status: 'OK',
-      metricReading: 'p99 DNS 1.9ms • 0.04% retrans',
-      threshold: 'p99 < 25ms • retrans < 1%',
-      finding: 'WireGuard CNI and WAN/LAN socket handshakes are operating within sub-2ms RTT bounds.',
-    },
+    kRca?.cgroupCpu?.available && daemonOnline
+      ? {
+          id: 'cpu-cgroup-throttle',
+          category: 'CPU & Cgroup',
+          title: 'Container Cgroup CFS Quota Throttling Audit',
+          target: kRca.cgroupCpu.sourcePath || 'Host cgroup v2 cpu.stat',
+          status: kRca.cgroupCpu.throttleRatioPct < 5.0 ? 'OK' : 'WARNING',
+          metricReading: `${kRca.cgroupCpu.throttleRatioPct.toFixed(2)}% (${kRca.cgroupCpu.nrThrottled.toLocaleString()}/${kRca.cgroupCpu.nrPeriods.toLocaleString()})`,
+          threshold: '< 5.0% nr_throttled',
+          finding:
+            kRca.cgroupCpu.throttleRatioPct < 5.0
+              ? `Measured cgroup v2 CFS throttle ratio is within healthy bounds (${Math.round(kRca.cgroupCpu.throttledUsec / 1000).toLocaleString()} ms total throttled).`
+              : `Elevated cgroup CFS CPU throttling detected (${kRca.cgroupCpu.throttleRatioPct.toFixed(2)}% >= 5.0%); inspect pod CPU limits.`,
+        }
+      : {
+          id: 'cpu-cgroup-throttle',
+          category: 'CPU & Cgroup',
+          title: 'Container Cgroup CFS Quota Throttling Audit',
+          target: k3sStatus?.enabled ? `K3s Pods (${k3sStatus.podsRunning} active)` : 'Host SystemdSlices',
+          status: 'UNKNOWN',
+          metricReading: 'No daemon telemetry',
+          threshold: '< 5.0% nr_throttled',
+          finding: 'No cgroup throttling telemetry is exposed by the daemon, so this check cannot be evaluated.',
+        },
+    kRca?.memory?.available && daemonOnline
+      ? {
+          id: 'mem-oom-gc',
+          category: 'Memory & GC',
+          title: 'Kernel OOMKiller & VM/PSI Allocation Pressure',
+          target: '/proc/vmstat + /proc/pressure/memory',
+          status:
+            kRca.memory.oomKillCount > 0
+              ? 'CRITICAL'
+              : kRca.memory.psiAvailable && kRca.memory.psiFullAvg10 >= 10
+                ? 'WARNING'
+                : 'OK',
+          metricReading: `${kRca.memory.oomKillCount} OOM • ${kRca.memory.allocStalls.toLocaleString()} stalls${
+            kRca.memory.psiAvailable ? ` • PSI ${kRca.memory.psiSomeAvg10.toFixed(2)}%` : ''
+          }`,
+          threshold: '0 OOM events',
+          finding:
+            kRca.memory.oomKillCount > 0
+              ? `Kernel reported ${kRca.memory.oomKillCount} OOM kill(s) and ${kRca.memory.majorPageFaults.toLocaleString()} major page faults.`
+              : `Zero kernel OOM kills measured (${kRca.memory.majorPageFaults.toLocaleString()} major faults, ${kRca.memory.allocStalls.toLocaleString()} direct reclaim stalls).`,
+        }
+      : {
+          id: 'mem-oom-gc',
+          category: 'Memory & GC',
+          title: 'Kernel OOMKiller & Go/JVM Allocation Pressure',
+          target: 'mm_vmscan / oom_kill_process',
+          status: 'UNKNOWN',
+          metricReading: 'No daemon telemetry',
+          threshold: '0 OOM events',
+          finding: 'No OOM-kill telemetry is exposed by the daemon, so this check cannot be evaluated.',
+        },
+    kRca?.tcp?.available && daemonOnline
+      ? {
+          id: 'net-retrans-dns',
+          category: 'Network & CNI',
+          title: 'Kernel TCP Retransmissions & UDP Socket Errors',
+          target: '/proc/net/snmp (Tcp + Udp)',
+          status: kRca.tcp.retransmitRatioPct < 1.0 && kRca.udp.inErrors === 0 ? 'OK' : 'WARNING',
+          metricReading: `${kRca.tcp.retransmitRatioPct.toFixed(3)}% retrans (${kRca.tcp.retransSegs.toLocaleString()}) • ${kRca.udp.inErrors} UDP err`,
+          threshold: 'retrans < 1.0% • 0 UDP err',
+          finding:
+            kRca.tcp.retransmitRatioPct < 1.0 && kRca.udp.inErrors === 0
+              ? `Healthy TCP segment delivery across ${kRca.tcp.currEstab} established sockets (${kRca.tcp.outSegs.toLocaleString()} segments out).`
+              : `Network stress observed: ${kRca.tcp.retransmitRatioPct.toFixed(3)}% TCP retransmit rate and ${kRca.udp.inErrors} UDP receive error(s).`,
+        }
+      : {
+          id: 'net-retrans-dns',
+          category: 'Network & CNI',
+          title: 'TCP Retransmissions & CoreDNS/Unbound Lookup Latency',
+          target: 'tcp_retransmit_skb & UDP:53',
+          status: 'UNKNOWN',
+          metricReading: 'No daemon telemetry',
+          threshold: 'p99 < 25ms • retrans < 1%',
+          finding: 'No TCP retransmit or DNS latency telemetry is exposed by the daemon, so this check cannot be evaluated.',
+        },
     {
       id: 'storage-vfs-zfs',
       category: 'Storage & ZFS',
       title: 'VFS / OpenEBS ZFS-LocalPV fsync Tail Latency',
       target: 'fexit/vfs_fsync & zio_execute',
-      status: 'OK',
-      metricReading: 'p99 fsync 1.4ms',
+      status: 'UNKNOWN',
+      metricReading: 'No daemon telemetry',
       threshold: 'p99 < 15ms',
-      finding: 'ZFS Intent Log (ZIL) and NVMe block queues show zero synchronous commit bottlenecks.',
+      finding: 'No VFS fsync latency telemetry is exposed by the daemon, so this check cannot be evaluated.',
     },
     {
       id: 'sec-bpf-lsm',
       category: 'Security & LSM',
       title: 'Ring-0 BPF-LSM Mandatory Access & Copy Fail Guard',
       target: 'lsm/socket_bind, lsm/bpf, lsm/uring_sqpoll',
-      status: lsmDenials.length > 0 ? 'WARNING' : 'OK',
-      metricReading: `${lsmDenials.length} blocked attempt(s)`,
+      status: effectiveLsmDenialsCount > 0 ? 'WARNING' : 'OK',
+      metricReading: `${effectiveLsmDenialsCount} blocked attempt(s)`,
       threshold: '0 untrusted syscalls',
       finding:
-        lsmDenials.length > 0
-          ? `${lsmDenials.length} unauthorized syscall(s) blocked with -EPERM by CO-RE BPF-LSM guard.`
+        effectiveLsmDenialsCount > 0
+          ? `${effectiveLsmDenialsCount} unauthorized syscall(s) blocked with -EPERM by CO-RE BPF-LSM guard.`
           : 'All BPF_PROG_LOAD, io_uring, and AF_ALG socket binds match allowlisted (s_dev, i_ino) binaries.',
     },
   ];
+
+  const rcaMeasuredChecks = rcaChecks.filter((c) => c.status !== 'UNKNOWN');
+  const rcaPassedChecks = rcaMeasuredChecks.filter((c) => c.status === 'OK').length;
+  const rcaUnmeasuredCount = rcaChecks.length - rcaMeasuredChecks.length;
+
+  const rcaTelemetryChartData =
+    daemonOnline && kRca
+      ? [
+          ...(kRca.tcp.available
+            ? [{ check: 'TCP Retransmit %', value: Number(kRca.tcp.retransmitRatioPct.toFixed(3)), limit: 1.0 }]
+            : []),
+          ...(kRca.cgroupCpu.available
+            ? [{ check: 'Cgroup Throttle %', value: Number(kRca.cgroupCpu.throttleRatioPct.toFixed(2)), limit: 5.0 }]
+            : []),
+          ...(kRca.memory.available && kRca.memory.psiAvailable
+            ? [{ check: 'Memory PSI avg10 %', value: Number(kRca.memory.psiSomeAvg10.toFixed(2)), limit: 10.0 }]
+            : []),
+          { check: 'LSM Denials', value: effectiveLsmDenialsCount, limit: 1 },
+        ]
+      : [];
 
   return (
     <div className="space-y-6">
       {/* Top Header */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-800/80 pb-6">
         <div className="space-y-2">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-950/70 border border-emerald-500/30 text-emerald-400 text-xs font-semibold">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            Ring-0 CO-RE eBPF + Axonwall APM &amp; Automated RCA Engine
-          </div>
           <h1 className="text-3xl font-extrabold text-white tracking-tight flex items-center gap-3">
             <Cpu className="w-8 h-8 text-emerald-400" />
-            eBPF Observability, Axonwall APM &amp; K3s Diagnostics
+            eBPF Observability, Dataplane Topology &amp; K3s Diagnostics
           </h1>
           <p className="text-sm text-slate-400 max-w-3xl leading-relaxed">
-            Unified zero-instrumentation observability combining Axonwall&apos;s XDP/BPF-LSM kernel telemetry with{' '}
-            <span className="text-emerald-300 font-medium">Axonwall eBPF APM</span>: automatic Service Dependency Maps,
-            L7 protocol RED dissectors (HTTP, gRPC, Postgres, Redis, Kafka, ClickHouse, DNS), optional TLS uprobes, 99 Hz
-            continuous FlameGraph profiling, and 35+ deterministic Root-Cause Analysis (RCA) inspections.
+            Live Ring-0 XDP flow topology, per-CPU NIC queue load, kernel BPF program/map inventory, Linux 6.9+{' '}
+            <code className="text-sky-300 font-mono">BPF_TOKEN</code> isolation, cross-duty KVM/K3s/OpenZFS telemetry,
+            and deterministic kernel RCA checks.
           </p>
         </div>
 
@@ -1023,13 +989,14 @@ export default function EbpfObservabilityConsolePage() {
           >
             Plugin Store (<code className="text-emerald-400 font-mono">coroot-ebpf-apm</code>)
           </Link>
-          <Link
+          <PluginAwareLink
+            pluginId="docs-portal"
             href="/docs/observability"
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white shadow-lg shadow-emerald-950/50 transition"
           >
             Architecture Guide
             <ArrowUpRight className="w-3.5 h-3.5" />
-          </Link>
+          </PluginAwareLink>
         </div>
       </div>
 
@@ -1057,8 +1024,14 @@ export default function EbpfObservabilityConsolePage() {
         </div>
 
         {saveBanner && (
-          <div className="px-3 py-2 rounded-lg bg-emerald-950/50 border border-emerald-500/30 text-xs text-emerald-300">
-            {saveBanner}
+          <div
+            className={`px-3 py-2 rounded-lg border text-xs ${
+              saveBanner.ok
+                ? 'bg-emerald-950/50 border-emerald-500/30 text-emerald-300'
+                : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+            }`}
+          >
+            {saveBanner.text}
           </div>
         )}
 
@@ -1092,7 +1065,7 @@ export default function EbpfObservabilityConsolePage() {
           <label className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950/80 border border-slate-800 cursor-pointer">
             <div>
               <div className="text-xs font-semibold text-white">Automated RCA Audits</div>
-              <div className="text-[10px] text-slate-400">35+ SLO &amp; bottleneck checks</div>
+              <div className="text-[10px] text-slate-400">6 SLO &amp; bottleneck checks</div>
             </div>
             <input
               type="checkbox"
@@ -1160,15 +1133,15 @@ export default function EbpfObservabilityConsolePage() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-1.5">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>XDP &amp; L7 Tracked Sockets</span>
+            <span>XDP &amp; Conntrack Flows</span>
             <Network className="w-4 h-4 text-emerald-400" />
           </div>
-          <div className="text-2xl font-bold font-mono text-white">
-            {insight?.conntrackCount != null ? insight.conntrackCount.toLocaleString() : flows.length}
-            <span className="text-xs font-normal text-emerald-400 ml-2">active flows</span>
+          <div className="text-2xl font-bold font-mono tabular-nums text-white">
+            {(ebpfOverview?.dataplane.totalFlowCount ?? insight?.conntrackCount ?? flows.length).toLocaleString()}
+            <span className="text-xs font-normal text-emerald-400 ml-2">XDP flows</span>
           </div>
-          <p className="text-[11px] text-slate-500">
-            7 L7 protocols dissected (HTTP, gRPC, PG, Redis, ClickHouse, Kafka, DNS)
+          <p className="text-[11px] text-slate-400">
+            Conntrack: {insight?.conntrackCount != null ? insight.conntrackCount.toLocaleString() : '—'} • L7 HTTP/gRPC rates not measured
           </p>
         </div>
 
@@ -1177,12 +1150,14 @@ export default function EbpfObservabilityConsolePage() {
             <span>Axonwall Automated RCA Status</span>
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
           </div>
-          <div className="text-2xl font-bold font-mono text-white">
-            {rcaChecks.filter((c) => c.status === 'OK').length}/{rcaChecks.length} Passed
-            <span className="text-xs font-normal text-emerald-400 ml-2">SLO Healthy</span>
+          <div className="text-2xl font-bold font-mono tabular-nums text-white">
+            {rcaPassedChecks}/{rcaMeasuredChecks.length} measured checks passed
+            <span className="text-xs font-normal text-amber-400 ml-2">
+              {rcaUnmeasuredCount} not measured
+            </span>
           </div>
-          <p className="text-[11px] text-slate-500">
-            Auditing CPU throttling, OOMs, DNS RTT, TCP retransmits &amp; ZFS fsync
+          <p className="text-[11px] text-slate-400">
+            Measured from live BPF-LSM &amp; kernel SNMP/cgroup/vmstat telemetry
           </p>
         </div>
 
@@ -1191,36 +1166,54 @@ export default function EbpfObservabilityConsolePage() {
             <span>BPF-LSM Ring-Buffer Guard</span>
             <ShieldCheck className="w-4 h-4 text-sky-400" />
           </div>
-          <div className="text-2xl font-bold font-mono text-white">
-            {lsmHooksCount} Hooks
+          <div className="text-2xl font-bold font-mono tabular-nums text-white">
+            {lsmHooksCount ?? '—'} Hooks
             <span className="text-xs font-normal text-sky-400 ml-2">
-              {rootkitStatus?.bpfLsmGuardAttached ? 'Attached (CO-RE)' : 'Compiled (64 KB Ring)'}
+              {rootkitStatus?.bpfLsmGuardAttached || ebpfOverview?.bpfLsm?.attached
+                ? 'Attached (CO-RE)'
+                : ebpfOverview || rootkitStatus
+                  ? 'Not confirmed attached'
+                  : 'Unknown — no telemetry'}
             </span>
           </div>
-          <p className="text-[11px] text-slate-500">
+          <p className="text-[11px] text-slate-400">
             <code className="text-slate-300">socket_bind</code>, <code className="text-slate-300">bpf</code>,{' '}
             <code className="text-slate-300">uring_sqpoll</code>, <code className="text-slate-300">bpf_token_*</code> •{' '}
-            {lsmDenials.length} denials
+            {effectiveLsmDenialsCount} denials
           </p>
         </div>
 
         <div className="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-1.5">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Total eBPF Agent Footprint</span>
+            <span>Kernel BPF Footprint</span>
             <Gauge className="w-4 h-4 text-amber-400" />
           </div>
-          <div className="text-2xl font-bold font-mono text-emerald-400">
-            {ebpfRamMb} MB
-            <span className="text-xs font-normal text-slate-400 ml-2">0 Sidecars</span>
+          <div className="text-2xl font-bold font-mono tabular-nums text-emerald-400">
+            {ebpfOverview?.bpfInventory?.available
+              ? `${ebpfOverview.bpfInventory.totalPrograms} progs / ${ebpfOverview.bpfInventory.totalMaps} maps`
+              : `~${ebpfRamMb} MB (est.)`}
           </div>
-          <p className="text-[11px] text-slate-500">
-            Replaces ~{(sidecarRamMb / 1024).toFixed(1)} GB of per-pod Envoy/OTel sidecars across {clusterPodCount} pods
+          <p className="text-[11px] text-slate-400">
+            {ebpfOverview?.bpfInventory?.available
+              ? `${Math.round(((ebpfOverview.bpfInventory.totalProgMemlockBytes + ebpfOverview.bpfInventory.totalMapMemlockBytes) / (1024 * 1024)) * 10) / 10} MiB kernel memlock`
+              : `Sidecar savings estimate: ~${(sidecarRamMb / 1024).toFixed(1)} GB across ${clusterPodCount} pods`}
           </p>
         </div>
       </div>
 
       {/* Navigation Tabs */}
       <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
+        <button
+          onClick={() => setActiveTab('live-visuals')}
+          className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition ${
+            activeTab === 'live-visuals'
+              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/40'
+              : 'bg-slate-900/60 text-slate-400 hover:text-slate-200 border border-slate-800'
+          }`}
+        >
+          <Network className="w-4 h-4" />
+          Live Dataplane &amp; Topology
+        </button>
         <button
           onClick={() => setActiveTab('pillars')}
           className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition ${
@@ -1230,7 +1223,7 @@ export default function EbpfObservabilityConsolePage() {
           }`}
         >
           <Activity className="w-4 h-4" />
-          1. Metrics, Logs &amp; Traces
+          Metrics, Logs &amp; Traces
         </button>
         <button
           onClick={() => setActiveTab('service-map-l7')}
@@ -1241,7 +1234,7 @@ export default function EbpfObservabilityConsolePage() {
           }`}
         >
           <GitBranch className="w-4 h-4" />
-          2. Axonwall Service Map &amp; L7 RED Protocols
+          Service Map &amp; L7 RED
         </button>
         <button
           onClick={() => setActiveTab('rca-inspections')}
@@ -1252,7 +1245,7 @@ export default function EbpfObservabilityConsolePage() {
           }`}
         >
           <CheckCircle2 className="w-4 h-4" />
-          3. Automated RCA &amp; SLO Inspections
+          Automated RCA &amp; SLO
         </button>
         <button
           onClick={() => setActiveTab('profiling')}
@@ -1263,7 +1256,7 @@ export default function EbpfObservabilityConsolePage() {
           }`}
         >
           <Flame className="w-4 h-4" />
-          4. Continuous eBPF FlameGraph Profiler
+          Ring-0 Profiler &amp; SoftIRQ
         </button>
         <button
           onClick={() => setActiveTab('containers')}
@@ -1274,7 +1267,7 @@ export default function EbpfObservabilityConsolePage() {
           }`}
         >
           <Layers className="w-4 h-4" />
-          5. Kernel Probe Catalog ({EBPF_PROBE_CATALOG.length})
+          Kernel Inventory &amp; Probes ({EBPF_PROBE_CATALOG.length})
         </button>
         <button
           onClick={() => setActiveTab('k8s-troubleshooting')}
@@ -1285,7 +1278,7 @@ export default function EbpfObservabilityConsolePage() {
           }`}
         >
           <Boxes className="w-4 h-4" />
-          6. K3s Troubleshooting &amp; Bytecode
+          K3s Diagnostics &amp; Bytecode
         </button>
         <button
           onClick={() => setActiveTab('bpf-tokens-crossduty')}
@@ -1296,9 +1289,45 @@ export default function EbpfObservabilityConsolePage() {
           }`}
         >
           <KeyRound className="w-4 h-4" />
-          7. Linux 6.9+ BPF Tokens &amp; Cross-Duty Ring-0
+          BPF Tokens &amp; Cross-Duty
         </button>
       </div>
+
+      {/* TAB 0: LIVE XDP DATAPLANE CHARTS & INTERACTIVE FLOW TOPOLOGY */}
+      {activeTab === 'live-visuals' && (
+        <div className="space-y-6">
+          {actionNotice && (
+            <div
+              className={`p-4 rounded-xl border text-xs flex items-center justify-between ${
+                actionNotice.type === 'ok'
+                  ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-200'
+                  : 'bg-rose-950/40 border-rose-500/40 text-rose-200'
+              }`}
+            >
+              <span>{actionNotice.text}</span>
+              <button onClick={() => setActionNotice(null)} className="underline opacity-80">
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          <EbpfXdpPipelineVisualizer
+            overview={ebpfOverview}
+            latestRateSample={rateHistory[rateHistory.length - 1] ?? null}
+            synLimitPps={synLimitPps}
+          />
+
+          <EbpfDataplaneCharts overview={ebpfOverview} rateHistory={rateHistory} />
+
+          <EbpfFlowTopologyMap
+            flows={ebpfOverview?.dataplane.topFlows || []}
+            blockedIps={ebpfOverview?.dataplane.blockedIps || []}
+            ssePackets={packets}
+            daemonDown={Boolean(ebpfOverview?.daemonDown)}
+            onBlockIp={(ip) => void handleQuickXdpDrop(ip)}
+          />
+        </div>
+      )}
 
       {/* TAB 1: THREE PILLARS & OVERHEAD */}
       {activeTab === 'pillars' && (
@@ -1382,6 +1411,10 @@ export default function EbpfObservabilityConsolePage() {
                   Conventional Kubernetes observability injects proxy/logging sidecars into every pod and requires
                   per-language SDK instrumentation. Adjust the pod slider to compare cluster resource consumption.
                 </p>
+                <p className="text-xs text-amber-300/80 mt-1">
+                  All figures below are model estimates (assumed ~180 MB RAM and ~110 millicores per pod), not
+                  measurements from this host.
+                </p>
               </div>
               <div className="flex items-center gap-3 bg-slate-950/80 px-4 py-2.5 rounded-lg border border-slate-800">
                 <label htmlFor="pod-slider" className="text-xs font-semibold text-slate-300 whitespace-nowrap">
@@ -1410,16 +1443,16 @@ export default function EbpfObservabilityConsolePage() {
                 </div>
                 <div className="grid grid-cols-2 gap-3 pt-1">
                   <div className="p-3 rounded-lg bg-slate-950/60 border border-slate-800/80">
-                    <div className="text-[11px] text-slate-400">Memory Tax ({clusterPodCount} pods)</div>
+                    <div className="text-[11px] text-slate-400">Memory Tax — estimated ({clusterPodCount} pods)</div>
                     <div className="text-xl font-bold font-mono text-red-400">
-                      {(sidecarRamMb / 1024).toFixed(1)} GB RAM
+                      ~{(sidecarRamMb / 1024).toFixed(1)} GB RAM
                     </div>
                     <div className="text-[10px] text-slate-500">~180 MB per pod (proxy + agent)</div>
                   </div>
                   <div className="p-3 rounded-lg bg-slate-950/60 border border-slate-800/80">
-                    <div className="text-[11px] text-slate-400">CPU Serialization Tax</div>
+                    <div className="text-[11px] text-slate-400">CPU Serialization Tax (estimated)</div>
                     <div className="text-xl font-bold font-mono text-red-400">
-                      {(sidecarCpuMillicores / 1000).toFixed(1)} vCPU
+                      ~{(sidecarCpuMillicores / 1000).toFixed(1)} vCPU
                     </div>
                     <div className="text-[10px] text-slate-500">4x user/kernel context switches</div>
                   </div>
@@ -1437,19 +1470,19 @@ export default function EbpfObservabilityConsolePage() {
                     Axonwall CO-RE eBPF + Coroot Node Agent
                   </span>
                   <span className="text-xs font-mono text-emerald-300">
-                    Saves {((sidecarRamMb - ebpfRamMb) / 1024).toFixed(1)} GB RAM
+                    Estimated saving: {((sidecarRamMb - ebpfRamMb) / 1024).toFixed(1)} GB RAM
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-3 pt-1">
                   <div className="p-3 rounded-lg bg-slate-950/60 border border-slate-800/80">
-                    <div className="text-[11px] text-slate-400">Node BPF Map Footprint</div>
-                    <div className="text-xl font-bold font-mono text-emerald-400">{ebpfRamMb} MB RAM</div>
+                    <div className="text-[11px] text-slate-400">Estimated Node BPF Map Footprint</div>
+                    <div className="text-xl font-bold font-mono text-emerald-400">~{ebpfRamMb} MB RAM (estimated)</div>
                     <div className="text-[10px] text-slate-500">Shared per-node kernel maps &amp; ringbuf</div>
                   </div>
                   <div className="p-3 rounded-lg bg-slate-950/60 border border-slate-800/80">
-                    <div className="text-[11px] text-slate-400">In-Kernel JIT Execution</div>
+                    <div className="text-[11px] text-slate-400">In-Kernel JIT Execution (estimated)</div>
                     <div className="text-xl font-bold font-mono text-emerald-400">
-                      {(ebpfCpuMillicores / 1000).toFixed(2)} vCPU
+                      ~{(ebpfCpuMillicores / 1000).toFixed(2)} vCPU
                     </div>
                     <div className="text-[10px] text-slate-500">Zero context switches on fast path</div>
                   </div>
@@ -1593,207 +1626,48 @@ export default function EbpfObservabilityConsolePage() {
         </div>
       )}
 
-      {/* TAB 2: AXONWALL SERVICE DEPENDENCY MAP & L7 RED PROTOCOLS */}
+      {/* TAB 2: KERNEL SOCKETS, HEATMAP MATRIX & L7 RED NOTE */}
       {activeTab === 'service-map-l7' && (
         <div className="space-y-6">
-          {/* Auto-Discovered eBPF Service Topology Map */}
-          <div className="p-6 rounded-xl bg-slate-900/80 border border-slate-800 space-y-5">
-            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
-              <div>
-                <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                  <GitBranch className="w-5 h-5 text-emerald-400" />
-                  Axonwall Auto-Discovered eBPF Service Dependency Map
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Constructed automatically from <code className="text-emerald-300">tcp_v4_connect</code>,{' '}
-                  <code className="text-emerald-300">inet_csk_accept</code>, and container{' '}
-                  <code className="text-emerald-300">cgroup_id</code> socket telemetry—zero service-mesh sidecars required.
-                </p>
-              </div>
-              <span className="px-2.5 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-mono">
-                {apmConfig.tlsUprobesEnabled ? 'TLS Uprobes: ACTIVE (SSL_read/write + Go TLS)' : 'L4/L7 Socket Mode (Enable TLS Uprobes above for mTLS payload inspection)'}
+          {actionNotice && (
+            <div
+              className={`p-4 rounded-xl border text-xs flex items-center justify-between ${
+                actionNotice.type === 'ok'
+                  ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-200'
+                  : 'bg-rose-950/40 border-rose-500/40 text-rose-200'
+              }`}
+            >
+              <span>{actionNotice.text}</span>
+              <button onClick={() => setActionNotice(null)} className="underline opacity-80">
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          <EbpfSocketAndServiceVisualizer
+            sockets={ebpfOverview?.sockets}
+            flows={ebpfOverview?.dataplane.topFlows || []}
+            topPorts={ebpfOverview?.dataplane.topPorts || []}
+            blockedIps={ebpfOverview?.dataplane.blockedIps || []}
+            daemonDown={Boolean(ebpfOverview?.daemonDown)}
+            onBlockIp={(ip) => void handleQuickXdpDrop(ip)}
+          />
+
+          {/* Honest L7 RED protocol probe capability note */}
+          <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-bold text-white flex items-center gap-2">
+                <Layers className="w-4 h-4 text-emerald-400" />
+                In-Kernel Layer-7 Protocol Dissection &amp; RED Telemetry
+              </h3>
+              <span className="px-2.5 py-1 rounded-md bg-slate-950 border border-slate-800 text-slate-300 text-xs font-mono">
+                {apmConfig.tlsUprobesEnabled ? 'TLS Uprobes Config: Enabled' : 'L3/L4 Kernel & XDP Telemetry Active'}
               </span>
             </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-center">
-              {/* Tier 1: Ingress & Edge */}
-              <div className="space-y-3">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 px-1">
-                  Tier 1 • Perimeter &amp; Ingress
-                </div>
-                <div className="p-4 rounded-xl bg-slate-950 border border-emerald-500/40 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white">wan0 / nftables + XDP</span>
-                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-mono">
-                      HEALTHY
-                    </span>
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-400">
-                    SEC(&quot;xdp&quot;) -&gt; HAProxy / Caddy IAP (:443 / :2966)
-                  </div>
-                  <div className="text-[11px] text-emerald-400 flex items-center gap-1 pt-1">
-                    <span>342.4 req/s • p99 1.8ms</span>
-                    <ArrowRight className="w-3 h-3" />
-                  </div>
-                </div>
-
-                <div className="p-4 rounded-xl bg-slate-950 border border-sky-500/40 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white">WireGuard + Rosenpass PQ-KEM</span>
-                    <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[10px] font-mono">
-                      PQ-ACTIVE
-                    </span>
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-400">
-                    wg0 / flannel.1 CNI Mesh (MTU 1420)
-                  </div>
-                  <div className="text-[11px] text-sky-400 flex items-center gap-1 pt-1">
-                    <span>0.04% TCP retrans • RTT 0.4ms</span>
-                    <ArrowRight className="w-3 h-3" />
-                  </div>
-                </div>
-              </div>
-
-              {/* Tier 2: Control Plane, AI & K3s Workloads */}
-              <div className="space-y-3">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 px-1">
-                  Tier 2 • Control Plane &amp; K3s Services
-                </div>
-                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white">axonwall-controller &amp; axonwalld</span>
-                    <span className="text-[10px] font-mono text-emerald-400">gRPC / UDS</span>
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    128.0 rpc/s • 0.00% errors • p99 4.6ms
-                  </div>
-                </div>
-
-                <div className="p-4 rounded-xl bg-slate-950 border border-purple-500/40 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white">Eluvix Sovereign AI Router</span>
-                    <span className="text-[10px] font-mono text-purple-300">HTTP/2 + SSE</span>
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    Switchyard DLP -&gt; Ollama / vLLM / Frontier APIs
-                  </div>
-                </div>
-
-                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white">K3s VOW Workloads ({k3sStatus?.podsRunning ?? 8} pods)</span>
-                    <span className="text-[10px] font-mono text-sky-300">CoreDNS: 0.35ms</span>
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    Gitea • Tekton • Harbor • Keycloak • Vigilante SOC
-                  </div>
-                </div>
-              </div>
-
-              {/* Tier 3: Stateful Databases & ZFS Storage */}
-              <div className="space-y-3">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 px-1">
-                  Tier 3 • Databases &amp; OpenZFS Storage
-                </div>
-                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <Database className="w-3.5 h-3.5 text-emerald-400" /> PostgreSQL (Kubegres) &amp; Redis
-                    </span>
-                    <span className="text-[10px] font-mono text-emerald-400">p99 3.1ms</span>
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-400">
-                    PGWire: 89.5 qps • RESP: 614.2 ops/s (0 errors)
-                  </div>
-                </div>
-
-                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <Activity className="w-3.5 h-3.5 text-sky-400" /> VictoriaMetrics &amp; ClickHouse
-                    </span>
-                    <span className="text-[10px] font-mono text-sky-400">p99 11.8ms</span>
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-400">
-                    OTLP Traces, Axonwall Profiles &amp; Flow Time-Series
-                  </div>
-                </div>
-
-                <div className="p-4 rounded-xl bg-slate-950 border border-emerald-500/30 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <HardDrive className="w-3.5 h-3.5 text-emerald-400" /> OpenEBS ZFS-LocalPV / Mayastor
-                    </span>
-                    <span className="text-[10px] font-mono text-emerald-400">fsync 1.4ms</span>
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-400">
-                    fexit/vfs_fsync -&gt; ZFS ZIL + LZ4 ARC
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Axonwall L7 Protocol Dissector Table */}
-          <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <Layers className="w-4 h-4 text-emerald-400" />
-                  In-Kernel Layer-7 Protocol Dissection &amp; RED Metrics (`coroot-node-agent` Engine)
-                </h3>
-                <p className="text-xs text-slate-400">
-                  Parses wire protocols directly from socket syscalls and TLS uprobes to measure Rate, Error %, and
-                  Duration (p50/p99) per container without sidecar proxies.
-                </p>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="text-[11px] text-slate-400 uppercase border-b border-slate-800">
-                  <tr>
-                    <th className="py-2.5 pr-3">L7 Protocol</th>
-                    <th className="py-2.5 px-3">eBPF Hook / Uprobe</th>
-                    <th className="py-2.5 px-3">Throughput (Rate)</th>
-                    <th className="py-2.5 px-3">Errors</th>
-                    <th className="py-2.5 px-3">Duration (p50 / p99)</th>
-                    <th className="py-2.5 px-3">TLS Uprobe</th>
-                    <th className="py-2.5 pl-3">Dissected Wire Summary</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {L7_PROTOCOL_TELEMETRY.map((row) => (
-                    <tr key={row.protocol} className="hover:bg-slate-800/30">
-                      <td className="py-3 pr-3 font-bold text-white whitespace-nowrap">
-                        <div>{row.protocol}</div>
-                        <div className="text-[10px] text-slate-500 font-normal">{row.wireFormat}</div>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-[11px] text-emerald-400 whitespace-nowrap">
-                        {row.hookSource}
-                      </td>
-                      <td className="py-3 px-3 font-mono text-slate-200 whitespace-nowrap">{row.reqPerSec}</td>
-                      <td className="py-3 px-3 font-mono text-emerald-400 whitespace-nowrap">{row.errorRate}</td>
-                      <td className="py-3 px-3 font-mono text-sky-300 whitespace-nowrap">
-                        {row.p50Latency} / <span className="text-white font-semibold">{row.p99Latency}</span>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
-                        {row.tlsInspected ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-mono">
-                            <Lock className="w-2.5 h-2.5" /> SSL/Go TLS
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px] font-mono">
-                            Socket Raw
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 pl-3 font-mono text-[11px] text-slate-300">{row.sampleSummary}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Socket states and L3/L4 Source &times; Port flows above are measured live from{' '}
+              <code className="font-mono text-slate-300">/proc/net/{'{tcp,tcp6,udp,udp6}'}</code> and XDP maps. Per-request L7 protocol dissection (HTTP/gRPC/SQL/Redis p50/p99 RED) requires external L7 uprobe streams and is not emitted directly by <code className="font-mono text-slate-300">axonwalld</code>.
+            </p>
           </div>
         </div>
       )}
@@ -1809,18 +1683,54 @@ export default function EbpfObservabilityConsolePage() {
                   Axonwall Automated Root-Cause Analysis (RCA) &amp; SLO Audit Engine
                 </h2>
                 <p className="text-xs text-slate-400">
-                  Evaluates 35+ deterministic kernel and container telemetry rules across SLO availability, CPU CFS
-                  throttling, OOM/GC pressure, network retransmissions, ZFS storage latency, and Ring-0 BPF-LSM security.
+                  Evaluates 6 deterministic kernel and container telemetry checks across SLO availability, CPU CFS
+                  throttling, OOM/PSI pressure, TCP/UDP kernel SNMP retransmissions, ZFS storage latency, and Ring-0
+                  BPF-LSM security. Unmeasured checks stay honestly labeled <code className="font-mono">UNKNOWN</code>.
                 </p>
               </div>
-              <Link
+              <PluginAwareLink
+                pluginId="ai-copilot"
                 href="/ai"
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/30 text-xs font-semibold text-purple-300 transition"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 Escalate Findings to Eluvix AI Copilot
-              </Link>
+              </PluginAwareLink>
             </div>
+
+            {rcaTelemetryChartData.length > 0 && (
+              <div className="pt-2 border-t border-slate-800 space-y-2">
+                <div className="text-xs font-semibold text-slate-300">
+                  Live Measured Kernel Health Gauges (vs SLO Thresholds)
+                </div>
+                <div className="h-[175px]">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={rcaTelemetryChartData} layout="vertical" margin={{ left: 10, right: 16 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" horizontal={false} />
+                      <XAxis type="number" tick={{ fill: '#94a3b8', fontSize: 11 }} />
+                      <YAxis type="category" dataKey="check" width={145} tick={{ fill: '#e2e8f0', fontSize: 11 }} />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: '#0f172a',
+                          borderColor: '#334155',
+                          borderRadius: '0.5rem',
+                          fontSize: '12px',
+                          color: '#f1f5f9',
+                        }}
+                      />
+                      <Bar dataKey="value" name="Measured" radius={[0, 4, 4, 0]}>
+                        {rcaTelemetryChartData.map((item) => (
+                          <Cell
+                            key={item.check}
+                            fill={item.value >= item.limit ? '#f59e0b' : '#10b981'}
+                          />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {rcaChecks.map((chk) => (
@@ -1829,7 +1739,9 @@ export default function EbpfObservabilityConsolePage() {
                   className={`p-4 rounded-xl border space-y-2 ${
                     chk.status === 'OK'
                       ? 'bg-slate-950/70 border-slate-800'
-                      : 'bg-amber-950/20 border-amber-500/40'
+                      : chk.status === 'UNKNOWN'
+                        ? 'bg-slate-950/70 border-slate-700'
+                        : 'bg-amber-950/20 border-amber-500/40'
                   }`}
                 >
                   <div className="flex items-center justify-between">
@@ -1840,7 +1752,9 @@ export default function EbpfObservabilityConsolePage() {
                       className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono ${
                         chk.status === 'OK'
                           ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
-                          : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                          : chk.status === 'UNKNOWN'
+                            ? 'bg-slate-800 text-slate-400 border border-slate-700'
+                            : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                       }`}
                     >
                       {chk.status}
@@ -1848,7 +1762,10 @@ export default function EbpfObservabilityConsolePage() {
                   </div>
                   <div className="text-sm font-bold text-white">{chk.title}</div>
                   <div className="flex items-center justify-between text-xs font-mono bg-slate-900/90 px-3 py-1.5 rounded border border-slate-800">
-                    <span className="text-emerald-300">Measured: {chk.metricReading}</span>
+                    <span className={chk.status === 'UNKNOWN' ? 'text-slate-400' : 'text-emerald-300'}>
+                      {chk.status === 'UNKNOWN' ? 'Not measured: ' : 'Measured: '}
+                      {chk.metricReading}
+                    </span>
                     <span className="text-slate-400">SLO Target: {chk.threshold}</span>
                   </div>
                   <p className="text-xs text-slate-300 leading-relaxed">{chk.finding}</p>
@@ -1859,74 +1776,63 @@ export default function EbpfObservabilityConsolePage() {
         </div>
       )}
 
-      {/* TAB 4: CONTINUOUS EBPF FLAMEGRAPH PROFILER */}
+      {/* TAB 4: RING-0 BPF RUNTIME PROFILER & PER-CPU SOFTIRQ */}
       {activeTab === 'profiling' && (
         <div className="space-y-6">
-          <div className="p-6 rounded-xl bg-slate-900/80 border border-slate-800 space-y-5">
-            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-              <div>
-                <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                  <Flame className="w-5 h-5 text-amber-400" />
-                  Continuous eBPF Stack-Trace FlameGraph Profiler (`BPF_MAP_TYPE_STACK_TRACE`)
-                </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Samples kernel and user-space stack frames at {apmConfig.profilingSampleHz} Hz via{' '}
-                  <code className="text-emerald-300">SEC(&quot;perf_event&quot;)</code> and correlates symbol tables (
-                  <code className="text-slate-300">/proc/kallsyms</code>, Go <code className="text-slate-300">.gopclntab</code>,
-                  ELF DWARF, and JIT perf maps).
-                </p>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {(
-                  [
-                    { id: 'cpu', label: 'CPU Cycles (99 Hz)' },
-                    { id: 'io', label: 'Disk / ZFS I/O Wait' },
-                    { id: 'memory', label: 'Heap & ARC Memory' },
-                    { id: 'lock', label: 'Off-CPU Lock Wait' },
-                  ] as const
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    onClick={() => setProfileMode(m.id)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                      profileMode === m.id
-                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                        : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
+          {actionNotice && (
+            <div
+              className={`p-4 rounded-xl border text-xs flex items-center justify-between ${
+                actionNotice.type === 'ok'
+                  ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-200'
+                  : 'bg-rose-950/40 border-rose-500/40 text-rose-200'
+              }`}
+            >
+              <span>{actionNotice.text}</span>
+              <button onClick={() => setActionNotice(null)} className="underline opacity-80">
+                Dismiss
+              </button>
             </div>
+          )}
 
-            {/* FlameGraph Stack Visualization */}
-            <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
-              {FLAMEGRAPH_PROFILES[profileMode].map((frame) => (
-                <div key={frame.id} className="space-y-1">
-                  <div
-                    style={{ width: `${Math.max(frame.pct, 18)}%` }}
-                    className={`px-3 py-2 rounded border ${frame.color} text-xs font-mono text-white flex items-center justify-between transition-all`}
-                  >
-                    <span className="truncate font-semibold">{frame.label}</span>
-                    <span className="ml-2 shrink-0 text-[11px] bg-black/30 px-1.5 py-0.5 rounded">
-                      {frame.pct}% ({frame.samples.toLocaleString()} samples)
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 pl-1 flex items-center justify-between">
-                    <span>{frame.detail}</span>
-                    <span className="font-mono text-slate-500">{frame.module}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
+          <EbpfRuntimeProfilerVisualizer
+            inventory={ebpfOverview?.bpfInventory}
+            softnet={ebpfOverview?.softnet}
+            programDeltas={bpfProgramDeltas}
+            runtimeHistory={bpfRuntimeHistory}
+            topProgramSeries={topProgramSeries}
+            softnetDeltas={softnetDeltas}
+            daemonDown={Boolean(ebpfOverview?.daemonDown)}
+            togglingStats={togglingBpfStats}
+            onToggleBpfStats={(enabled) => void handleToggleBpfStats(enabled)}
+          />
+
+          <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
+            <h3 className="text-sm font-bold text-white flex items-center gap-2">
+              <Flame className="w-4 h-4 text-amber-400" />
+              User-Space Call-Stack FlameGraph (`BPF_MAP_TYPE_STACK_TRACE`)
+            </h3>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              In-kernel eBPF execution budgets and SoftIRQ pressure above are live from{' '}
+              <code className="font-mono text-slate-300">sys_bpf</code> and{' '}
+              <code className="font-mono text-slate-300">/proc/net/softnet_stat</code>. Continuous user-space DWARF/Go symbol stack sampling ({apmConfig.profilingSampleHz} Hz) is not streamed by <code className="font-mono text-slate-300">axonwalld</code> yet.
+            </p>
           </div>
         </div>
       )}
 
-      {/* TAB 5: CONTAINER NETWORK & FILESYSTEM PROBES */}
+      {/* TAB 5: KERNEL INVENTORY & CONTAINER NETWORK/FILESYSTEM PROBES */}
       {activeTab === 'containers' && (
         <div className="space-y-6">
+          <EbpfKernelInventoryPanel
+            inventory={ebpfOverview?.bpfInventory}
+            daemonDown={Boolean(ebpfOverview?.daemonDown)}
+          />
+
+          <EbpfKernelGraphVisualizer
+            inventory={ebpfOverview?.bpfInventory}
+            daemonDown={Boolean(ebpfOverview?.daemonDown)}
+          />
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
               <div className="flex items-center gap-2 text-emerald-400 font-bold text-sm">
@@ -2145,9 +2051,10 @@ export default function EbpfObservabilityConsolePage() {
                 <span className="text-xs font-bold text-slate-300 uppercase tracking-wider">
                   Captured eBPF Ring-Buffer / Hubble Output
                 </span>
-                <pre className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto leading-relaxed">
-                  {activePlaybook.sampleOutput}
-                </pre>
+                <p className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-400 leading-relaxed">
+                  No captured output is available — run the diagnostic command above to capture live
+                  ring-buffer / Hubble output for this scenario.
+                </p>
               </div>
 
               <div className="p-3.5 rounded-lg bg-sky-950/30 border border-sky-500/30 text-xs text-sky-200">
@@ -2186,11 +2093,15 @@ export default function EbpfObservabilityConsolePage() {
                     Linux 6.9+ BPF_TOKEN_CREATE
                   </span>
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                    Kernel: {ebpfOverview?.bpfTokens.kernelRelease || '6.12+'} (
-                    {ebpfOverview?.bpfTokens.supportsBpfToken !== false ? 'Supported' : 'Requires >= 6.9'})
+                    Kernel: {ebpfOverview?.bpfTokens.kernelRelease || 'Unknown'} (
+                    {ebpfOverview?.bpfTokens.supportsBpfToken === true
+                      ? 'Supported'
+                      : ebpfOverview?.bpfTokens.supportsBpfToken === false
+                        ? 'Requires >= 6.9'
+                        : 'Unknown'})
                   </span>
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-mono bg-purple-500/15 text-purple-300 border border-purple-500/30">
-                    BPF-LSM Ring-0 Veto: ENFORCED
+                    BPF-LSM Ring-0 Veto: {ebpfOverview?.bpfLsm.attached === true ? 'ENFORCED' : 'Not confirmed'}
                   </span>
                 </div>
                 <h2 className="text-lg font-bold text-white">
@@ -2428,9 +2339,9 @@ export default function EbpfObservabilityConsolePage() {
                     onChange={(e) => setTokenPreset(e.target.value as any)}
                     className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
                   >
-                    <option value="networking-safe">networking-safe</option>
-                    <option value="cgroup-observability">cgroup-observability</option>
-                    <option value="firewall-xdp-tc">firewall-xdp-tc</option>
+                    <option value="network-dataplane">network-dataplane (XDP + TC + L4)</option>
+                    <option value="socket-observability">socket-observability (Read-Only)</option>
+                    <option value="cgroup-microsegmentation">cgroup-microsegmentation</option>
                   </select>
                 </div>
                 <div className="flex gap-2">
@@ -2523,112 +2434,21 @@ export default function EbpfObservabilityConsolePage() {
             </div>
           </div>
 
-          {/* Cross-Duty Subsystem Ring-0 Telemetry (Virtualization, K3s, OpenZFS NAS) */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {/* Duty 1: KVM / QEMU & Unprivileged LXC */}
-            <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-purple-400">
-                  Virtualization • KVM &amp; LXC
-                </span>
-                <Server className="w-4 h-4 text-purple-400" />
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-[10px] text-slate-400">Hardware KVM / IOMMU</div>
-                  <div className="font-mono font-bold text-white mt-0.5">
-                    {ebpfOverview?.virt.kvmAvailable ? '/dev/kvm OK' : 'No /dev/kvm'} •{' '}
-                    {ebpfOverview?.virt.iommuGroupsCount ?? 0} grp
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-[10px] text-slate-400">Active Workloads</div>
-                  <div className="font-mono font-bold text-purple-300 mt-0.5">
-                    {ebpfOverview?.virt.runningQemuCount ?? 0} VM • {ebpfOverview?.virt.runningLxcCount ?? 0} LXC
-                  </div>
-                </div>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Unprivileged LXC containers (`lxc.idmap`) receive delegated `bpffs` mounts automatically when{' '}
-                <code className="text-purple-300 font-mono">bpfToken.enabled: true</code> is set in{' '}
-                <code className="text-slate-200 font-mono">/etc/axonwall/virt.yaml</code>.
-              </p>
-              <div className="text-[11px] font-mono text-slate-300">
-                vnet/TAP ports tracked: {ebpfOverview?.virt.vnetInterfaces.length ?? 0} • LXC token mounts:{' '}
-                {ebpfOverview?.virt.unprivilegedLxcTokenMounts.length ?? 0}
-              </div>
-            </div>
+          {/* BPF-LSM Security Timeline & Least-Privilege Token Boundary Matrix */}
+          <EbpfLsmAndTokenVisualizer overview={ebpfOverview} selectedPreset={tokenPreset} />
 
-            {/* Duty 2: K3s Kubernetes + OpenEBS */}
-            <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-sky-400">
-                  Kubernetes • K3s &amp; CNI
-                </span>
-                <Boxes className="w-4 h-4 text-sky-400" />
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-[10px] text-slate-400">UserNS + Cgroup v2</div>
-                  <div className="font-mono font-bold text-sky-300 mt-0.5">
-                    {ebpfOverview?.k3s.userNamespacesSupported !== false ? 'UserNS Ready' : 'Legacy'} •{' '}
-                    {ebpfOverview?.k3s.kubepodsCgroupV2 !== false ? 'cgroup2' : 'cgroup1'}
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-[10px] text-slate-400">CNI / OpenEBS</div>
-                  <div className="font-mono font-bold text-white mt-0.5">
-                    {ebpfOverview?.k3s.cniInterfaces.length ?? 0} CNI •{' '}
-                    {ebpfOverview?.k3s.openEbsDatasets.length ?? 0} ZFS PV
-                  </div>
-                </div>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Compiles <code className="text-sky-300 font-mono">UserNamespacesSupport=true</code> into{' '}
-                <code className="text-slate-200 font-mono">/etc/rancher/k3s/config.yaml</code> and observes Flannel
-                WireGuard / Cilium CNI overlays in Ring-0.
-              </p>
-              <div className="text-[11px] font-mono text-slate-300">
-                K3s service: {ebpfOverview?.k3s.serviceActive ? 'ACTIVE' : 'STANDBY'} • BPF_TOKEN ready:{' '}
-                {ebpfOverview?.k3s.bpfTokenReady !== false ? 'YES' : 'NO'}
-              </div>
-            </div>
-
-            {/* Duty 3: OpenZFS Enterprise NAS */}
-            <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-emerald-400">
-                  Enterprise NAS • OpenZFS Kstats
-                </span>
-                <HardDrive className="w-4 h-4 text-emerald-400" />
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-[10px] text-slate-400">ARC Cache Hit Ratio</div>
-                  <div className="font-mono font-bold text-emerald-400 mt-0.5">
-                    {(ebpfOverview?.nas.arc.hitRatioPct ?? 0).toFixed(2)}% (
-                    {Math.round((ebpfOverview?.nas.arc.sizeBytes ?? 0) / (1024 * 1024))} MB)
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                  <div className="text-[10px] text-slate-400">ZIL / SLOG Commits</div>
-                  <div className="font-mono font-bold text-white mt-0.5">
-                    {(ebpfOverview?.nas.zil.zilCommitCount ?? 0).toLocaleString()} syncs
-                  </div>
-                </div>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Streams `/proc/spl/kstat/zfs/arcstats`, `zil`, and per-pool `io` queue depths alongside VFS{' '}
-                <code className="text-emerald-300 font-mono">fexit/vfs_fsync</code> latency histograms.
-              </p>
-              <div className="text-[11px] font-mono text-slate-300">
-                ZFS module: {ebpfOverview?.nas.zfsModuleLoaded ? 'LOADED' : 'STANDBY'} • Tracked pools:{' '}
-                {ebpfOverview?.nas.pools.length ?? 0}
-              </div>
-            </div>
-          </div>
+          {/* Cross-Duty Interactive Ring-0 Telemetry (Virt TAP/veth, K3s CNI, OpenZFS ARC/ZIL & Pools) */}
+          <EbpfCrossDutyVisualizer overview={ebpfOverview} />
         </div>
       )}
     </div>
+  );
+}
+
+export default function EbpfObservabilityConsolePage() {
+  return (
+    <PluginDisabledGate pluginId="coroot-ebpf-apm">
+      <EbpfObservabilityConsolePageContent />
+    </PluginDisabledGate>
   );
 }

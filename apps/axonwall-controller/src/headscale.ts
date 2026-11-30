@@ -16,6 +16,21 @@ function assertSafeIdentifier(val: string | number, paramName: string): string {
   return str;
 }
 
+function assertSafeMachineKey(val: string): string {
+  const str = String(val).trim();
+  if (!str) {
+    throw new Error('Machine key is required');
+  }
+  if (str.startsWith('-')) {
+    throw new Error('Machine key cannot start with a hyphen');
+  }
+  // Legacy Headscale machine keys carry a `mkey:` or `nodekey:` prefix containing `:`.
+  if (!/^[a-zA-Z0-9_.:-]+$/.test(str)) {
+    throw new Error('Machine key contains invalid characters');
+  }
+  return str;
+}
+
 const HEADSCALE_SOCKET_PATH = process.env.HEADSCALE_SOCKET_PATH || '/run/headscale/headscale.sock';
 const HEADSCALE_CONFIG_PATH = process.env.HEADSCALE_CONFIG_PATH || '/etc/headscale/config.yaml';
 const HEADSCALE_BIN = process.env.HEADSCALE_BIN || '/usr/sbin/headscale';
@@ -109,7 +124,11 @@ export async function listUsers() {
   return data.map((u: any) => ({
     id: u.id,
     name: u.name,
-    createdAt: headscaleTimestamp(u, 'createdAt', 'created_at') ?? new Date().toISOString(),
+    // B-L5: a missing/unparsable timestamp used to fall back to
+    // "now", so a user created months ago showed up as just created.
+    // Leave it undefined instead of inventing a creation time (cf.
+    // listPreAuthKeys, which already does this).
+    createdAt: headscaleTimestamp(u, 'createdAt', 'created_at'),
   }));
 }
 
@@ -119,13 +138,35 @@ export async function createUser(name: string) {
   return {
     id: data?.id,
     name: data?.name || safeName,
-    createdAt: headscaleTimestamp(data, 'createdAt', 'created_at') ?? new Date().toISOString(),
+    // B-L5: as in listUsers — no invented creation time.
+    createdAt: headscaleTimestamp(data, 'createdAt', 'created_at'),
   };
 }
 
-export async function deleteUser(name: string) {
-  const safeName = assertSafeIdentifier(name, 'User name');
-  return runHeadscale(['users', 'destroy', safeName, '--force']);
+export async function deleteUser(nameOrId: string | number) {
+  const raw = String(nameOrId).trim();
+  if (!raw) throw new Error('User name or ID is required');
+  let targetId: string | number | undefined = /^\d+$/.test(raw) ? raw : undefined;
+  let safeName: string | undefined;
+  if (targetId === undefined) {
+    safeName = assertSafeIdentifier(raw, 'User name');
+    const users = await listUsers();
+    const found = users.find((u: any) => u.name === safeName);
+    if (found?.id !== undefined && found?.id !== null) {
+      targetId = found.id;
+    }
+  }
+  if (targetId !== undefined) {
+    try {
+      return await runHeadscale(['users', 'destroy', '-i', String(targetId), '--force']);
+    } catch (err: any) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (!safeName || (!msg.includes('unknown') && !msg.includes('shorthand') && !msg.includes('flag'))) {
+        throw err;
+      }
+    }
+  }
+  return runHeadscale(['users', 'destroy', safeName ?? assertSafeIdentifier(raw, 'User name'), '--force']);
 }
 
 // -----------------------------------------------------------------------------
@@ -159,8 +200,12 @@ export async function createPreAuthKey(user: string | number, reusable: boolean,
     if (ms <= 0) {
       throw new Error('Expiration timestamp must be in the future');
     }
-    const hours = Math.max(1, Math.round(ms / (1000 * 60 * 60)));
-    args.push('--expiration', `${hours}h`);
+    // B-L8: the expiry used to be rounded to whole hours (89 minutes
+    // became 1h — 29 minutes early; 30 minutes became 1h — 30 late).
+    // Headscale parses Go durations, so pass exact seconds (rounded
+    // up so the key never expires before the requested timestamp).
+    const seconds = Math.ceil(ms / 1000);
+    args.push('--expiration', `${seconds}s`);
   }
 
   const data = await runHeadscale(args);
@@ -194,8 +239,26 @@ export async function listPreAuthKeys(user?: string) {
   return keys;
 }
 
-export async function expirePreAuthKey(user: string, key: string) {
-  const safeKey = assertSafeIdentifier(key, 'Preauth key');
+export async function expirePreAuthKey(user: string, keyOrId: string | number, keyId?: string | number) {
+  const numericId =
+    keyId !== undefined && keyId !== '' && /^\d+$/.test(String(keyId).trim())
+      ? String(keyId).trim()
+      : /^\d+$/.test(String(keyOrId).trim())
+        ? String(keyOrId).trim()
+        : undefined;
+
+  if (numericId) {
+    try {
+      return await runHeadscale(['preauthkeys', 'expire', '--id', numericId]);
+    } catch (err: any) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (!msg.includes('unknown') && !msg.includes('flag')) {
+        throw err;
+      }
+    }
+  }
+
+  const safeKey = assertSafeIdentifier(keyOrId, 'Preauth key');
   const args = ['preauthkeys', 'expire', safeKey];
   if (user && String(user).trim()) {
     const safeUser = assertSafeIdentifier(user, 'User');
@@ -225,6 +288,19 @@ export async function listMachines(user?: string) {
     return nodes.filter((n: any) => n.user?.name === safeUser || String(n.user?.id) === safeUser);
   }
   return nodes;
+}
+
+export async function registerMachine(user: string, rawKeyOrCommand: string) {
+  const safeUser = assertSafeIdentifier(user, 'User name');
+  const trimmed = String(rawKeyOrCommand || '').trim();
+  const authMatch = trimmed.match(/--auth[-_]?id(?:=|\s+)([^\s"']+)/i) || trimmed.match(/\b(hskey-authreq-[a-zA-Z0-9_.:-]{4,})\b/);
+  const legacyMatch = trimmed.match(/(?:--key|-k)(?:=|\s+)([^\s"']+)/i) || trimmed.match(/\b((?:mkey|nodekey):[a-zA-Z0-9_.:-]{6,})\b/);
+  if (authMatch) {
+    const token = assertSafeIdentifier(authMatch[1], 'Auth ID');
+    return runHeadscale(['auth', 'register', '--user', safeUser, '--auth-id', token, '-o', 'json']);
+  }
+  const keyToken = assertSafeMachineKey(legacyMatch ? legacyMatch[1] : trimmed);
+  return runHeadscale(['nodes', 'register', '--user', safeUser, '--key', keyToken, '-o', 'json']);
 }
 
 export async function deleteMachine(machineId: string | number) {

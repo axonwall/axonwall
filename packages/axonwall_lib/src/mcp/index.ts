@@ -1,7 +1,11 @@
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { FirewallRuleSchema, FORBIDDEN_RING0_BPF_PROGS } from '../schemas/index.js';
+import { HOSTED_EDGE_VM_ID, HOSTED_EDGE_VMID, HOSTED_EDGE_VM_NAME } from '../compile/virt/index.js';
+import { isValidCIDR, isValidIPv4, isValidIPv6 } from '../util/index.js';
 
 // ============================================================================
 // 1. MCP Capability Scopes & Policy Limits
@@ -141,9 +145,11 @@ export const McpBlackholeRequestSchema = z.object({
 });
 export type McpBlackholeRequest = z.infer<typeof McpBlackholeRequestSchema>;
 
+const SAFE_MCP_IFACE_REGEX = /^[a-zA-Z0-9_.:-]+$/;
+
 export const McpShapeRequestSchema = z.object({
   target: z.string().min(3).max(64),
-  interface: z.string().max(32).default('wan'),
+  interface: z.string().min(1).max(32).regex(SAFE_MCP_IFACE_REGEX, 'Invalid interface name').default('wan'),
   direction: z.enum(['both', 'egress', 'ingress']).default('both'),
   rateKbps: z.number().int().min(8).max(10_000_000),
   ceilKbps: z.number().int().min(8).max(10_000_000).optional(),
@@ -184,9 +190,17 @@ export const McpDnsSinkholeRequestSchema = z.object({
 export type McpDnsSinkholeRequest = z.infer<typeof McpDnsSinkholeRequestSchema>;
 
 export const McpPcapSampleRequestSchema = z.object({
-  interface: z.string().min(1).max(32).default('wan'),
-  srcIp: z.string().max(64).optional(),
-  dstIp: z.string().max(64).optional(),
+  interface: z.string().min(1).max(32).regex(SAFE_MCP_IFACE_REGEX, 'Invalid interface name').default('wan'),
+  srcIp: z
+    .string()
+    .max(64)
+    .refine((v) => isValidIPv4(v) || isValidIPv6(v) || isValidCIDR(v), 'Invalid srcIp IP/CIDR')
+    .optional(),
+  dstIp: z
+    .string()
+    .max(64)
+    .refine((v) => isValidIPv4(v) || isValidIPv6(v) || isValidCIDR(v), 'Invalid dstIp IP/CIDR')
+    .optional(),
   protocol: z.enum(['any', 'tcp', 'udp', 'icmp', 'icmp6', 'arp']).default('any'),
   port: z.number().int().min(1).max(65535).optional(),
   maxPackets: z.number().int().min(1).max(100).default(25),
@@ -290,12 +304,15 @@ export const McpConfigureLxcBpfTokenRequestSchema = z.object({
 });
 export type McpConfigureLxcBpfTokenRequest = z.infer<typeof McpConfigureLxcBpfTokenRequestSchema>;
 
+const k8sDnsLabelRe = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+const containerImageRe = /^[A-Za-z0-9._/:@-]+$/;
+
 export const McpRenderK3sBpfTokenRequestSchema = z.object({
   profileId: z.string().min(2).max(63).regex(/^[a-z0-9][a-z0-9._-]*$/).default('k3s-net-dataplane'),
   preset: z.enum(['socket-observability', 'network-dataplane', 'cgroup-microsegmentation']).default('network-dataplane'),
-  workloadName: z.string().min(2).max(63).default('ebpf-packet-inspector'),
-  namespace: z.string().min(1).max(63).default('default'),
-  image: z.string().min(3).max(255).default('ghcr.io/cilium/cilium:v1.16.4'),
+  workloadName: z.string().min(1).max(63).regex(k8sDnsLabelRe).default('ebpf-packet-inspector'),
+  namespace: z.string().min(1).max(63).regex(k8sDnsLabelRe).default('default'),
+  image: z.string().min(3).max(255).regex(containerImageRe).default('ghcr.io/cilium/cilium:v1.16.4'),
   kind: z.enum(['Pod', 'DaemonSet']).default('Pod'),
 });
 export type McpRenderK3sBpfTokenRequest = z.infer<typeof McpRenderK3sBpfTokenRequestSchema>;
@@ -392,22 +409,44 @@ export function validateBpfTokenDelegationInput(input: {
 /**
  * Anti-lockout guard for KVM/LXC virtualization actions: refuses to stop, pause,
  * or force-kill Hosted Edge / management NGFW VMs over MCP.
+ *
+ * B-M5: the guard used to fail open in two ways. (1) An unresolvable workload
+ * name (not in local state and the daemon list lookup failed) returned valid,
+ * so a stop proceeded blind — for a destructive action an unknown target is
+ * now refused instead. (2) The check was name-only, so a hosted-edge VM whose
+ * name matches no pattern (e.g. 'fw-01') was unguarded. When hosted edge is
+ * enabled, the workload id/vmid is now also matched against the compiled
+ * hosted-edge VM identity (vmid 100, id 'edge') — pass the caller's id as
+ * `workloadId` for VMs; omit it for containers, which are never the edge VM.
  */
 export function validateVirtWorkloadSafety(
   workloadName: string | undefined,
   action: string,
   hostedEdgeEnabled?: boolean,
+  workloadId?: number | string,
 ): McpValidationResult {
-  const destructiveActions = new Set(['stop', 'pause']);
+  const destructiveActions = new Set(['stop', 'pause', 'reboot', 'restore', 'rollback', 'live_migrate']);
   if (!destructiveActions.has(action)) {
     return { valid: true };
   }
   const lower = (workloadName || '').trim().toLowerCase();
+  if (!lower) {
+    return {
+      valid: false,
+      reason: `Anti-lockout guard: refusing to ${action} a virtualization workload whose name could not be resolved (not in local state and the daemon list lookup failed); refusing blind rather than risking the Hosted Edge gateway VM`,
+    };
+  }
+  const idMatchesHostedEdge =
+    hostedEdgeEnabled === true &&
+    (workloadId === HOSTED_EDGE_VMID ||
+      (typeof workloadId === 'string' && workloadId.trim().toLowerCase() === HOSTED_EDGE_VM_ID));
   if (
     lower === 'edge' ||
     lower.startsWith('edge-') ||
     lower.includes('axonwall-edge') ||
-    (hostedEdgeEnabled && lower.includes('ngfw'))
+    lower === HOSTED_EDGE_VM_NAME ||
+    (hostedEdgeEnabled && lower.includes('ngfw')) ||
+    idMatchesHostedEdge
   ) {
     return {
       valid: false,
@@ -444,12 +483,16 @@ export interface ParsedIpOrCidr {
   isSingleHost: boolean;
 }
 
+function uint32ToIpv4(v: number): string {
+  return `${(v >>> 24) & 0xff}.${(v >>> 16) & 0xff}.${(v >>> 8) & 0xff}.${v & 0xff}`;
+}
+
 export function parseIpv4ToUint32(ip: string): number | null {
   const parts = ip.trim().split('.');
   if (parts.length !== 4) return null;
   let result = 0;
   for (const p of parts) {
-    if (!/^\d{1,3}$/.test(p)) return null;
+    if (!/^(0|[1-9]\d{0,2})$/.test(p)) return null;
     const n = Number(p);
     if (n < 0 || n > 255) return null;
     result = ((result << 8) | n) >>> 0;
@@ -506,11 +549,12 @@ export function parseIpOrCidr(input: string): ParsedIpOrCidr | null {
       if (rawPrefix < 0 || rawPrefix > 128) return null;
       v4Prefix = rawPrefix >= 96 ? rawPrefix - 96 : rawPrefix <= 32 ? rawPrefix : 0;
     }
+    const canonicalV4 = uint32ToIpv4(v4Val);
     return {
       family: 4,
-      address: v4Addr,
+      address: canonicalV4,
       prefixLen: v4Prefix,
-      normalizedCidr: `${v4Addr}/${v4Prefix}`,
+      normalizedCidr: `${canonicalV4}/${v4Prefix}`,
       isSingleHost: v4Prefix === 32,
     };
   }
@@ -550,15 +594,16 @@ export function parseIpOrCidr(input: string): ParsedIpOrCidr | null {
   if (v4Val === null) return null;
   let prefixLen = 32;
   if (prefixPart !== null) {
-    if (!/^\d{1,2}$/.test(prefixPart)) return null;
+    if (!/^(0|[1-9]\d?)$/.test(prefixPart)) return null;
     prefixLen = Number(prefixPart);
     if (prefixLen < 0 || prefixLen > 32) return null;
   }
+  const canonicalV4 = uint32ToIpv4(v4Val);
   return {
     family: 4,
-    address: addrPart,
+    address: canonicalV4,
     prefixLen,
-    normalizedCidr: `${addrPart}/${prefixLen}`,
+    normalizedCidr: `${canonicalV4}/${prefixLen}`,
     isSingleHost: prefixLen === 32,
   };
 }
@@ -614,7 +659,8 @@ export function cidrOverlaps(cidrA: string, cidrB: string): boolean {
 }
 
 export function isIpInCidr(ip: string, cidr: string): boolean {
-  const cleanIp = ip.replace(/^::ffff:/i, '').trim();
+  const parsed = parseIpOrCidr(ip);
+  const cleanIp = parsed ? parsed.address : ip.replace(/^::ffff:/i, '').trim();
   return cidrOverlaps(cleanIp, cidr);
 }
 
@@ -727,7 +773,8 @@ export function validateMcpTarget(
 
   // 5. Check MCP client's own remote IP (self-lockout protection)
   if (ctx.callerIp) {
-    const cleanCaller = ctx.callerIp.replace(/^::ffff:/i, '').trim();
+    const parsedCaller = parseIpOrCidr(ctx.callerIp);
+    const cleanCaller = parsedCaller ? parsedCaller.address : ctx.callerIp.replace(/^::ffff:/i, '').trim();
     if (cleanCaller && cleanCaller !== '127.0.0.1' && cleanCaller !== '::1') {
       if (cidrOverlaps(parsed.normalizedCidr, cleanCaller)) {
         return {
@@ -873,28 +920,281 @@ export function validateRedirectTargetAllowlist(
 // 7. Master Kill-Switch / Disable Management
 // ============================================================================
 
+// R4-B-L5: dev-mode path resolution must not depend on the
+// process working directory. The anchor is the module's own file:
+// walk up from it looking for pnpm-workspace.yaml. The cwd walk
+// stays only as a fallback (e.g. a test harness loading the module
+// from a copied location). When the two disagree, the module
+// anchor wins and a loud warning names both roots, so two processes
+// started from different directories never silently use different
+// state roots. Warned once per process.
+let warnedDevRootMismatch = false;
+
+function findWorkspaceRootFromModule(): string | null {
+  let cur = path.dirname(fileURLToPath(import.meta.url));
+  for (;;) {
+    if (fs.existsSync(path.join(cur, 'pnpm-workspace.yaml'))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return null;
+    }
+    cur = parent;
+  }
+}
+
+function findWorkspaceRootFromCwd(): string | null {
+  let cur = process.cwd();
+  for (;;) {
+    if (fs.existsSync(path.join(cur, 'pnpm-workspace.yaml'))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return null;
+    }
+    cur = parent;
+  }
+}
+
+function findMcpDevWorkspaceRoot(): string | null {
+  const fromModule = findWorkspaceRootFromModule();
+  const fromCwd = findWorkspaceRootFromCwd();
+  if (fromModule && fromCwd && fromModule !== fromCwd && !warnedDevRootMismatch) {
+    warnedDevRootMismatch = true;
+    console.warn(
+      `[MCP Dev] Working directory resolves to a different workspace root (${fromCwd}) than this module's own location (${fromModule}). ` +
+        `Using the module-anchored root so every controller process shares one dev state root regardless of where it was started.`
+    );
+  }
+  return fromModule ?? fromCwd;
+}
+
+function isMcpDevFallback(): boolean {
+  try {
+    if (fs.existsSync('/etc/axonwall/.axonwall-os')) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  if (process.env.NODE_ENV === 'test') {
+    return false;
+  }
+  if (
+    Boolean(process.env.AXONWALL_DEV_DIR) ||
+    process.env.AXONWALL_DEV === '1' ||
+    process.env.AXONWALL_DEV_MODE === '1'
+  ) {
+    return true;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    return false;
+  }
+  const wsRoot = findMcpDevWorkspaceRoot();
+  if (!wsRoot) {
+    return false;
+  }
+  return fs.existsSync(path.join(wsRoot, '.axonwall-dev')) || !fs.existsSync('/etc/axonwall');
+}
+
+function resolveMcpStateDirs(): { stateDir: string; persistDir: string; etcDir: string } {
+  const devFallback = isMcpDevFallback();
+  let devRoot = '';
+  if (devFallback) {
+    if (process.env.AXONWALL_DEV_DIR?.trim()) {
+      devRoot = path.resolve(process.env.AXONWALL_DEV_DIR.trim());
+    } else {
+      const wsRoot = findMcpDevWorkspaceRoot();
+      devRoot = wsRoot ? path.join(wsRoot, '.axonwall-dev') : path.resolve('.axonwall-dev');
+    }
+  }
+  const stateDir =
+    process.env.AXONWALL_STATE_DIR?.trim() || (devFallback ? path.join(devRoot, 'var') : '/var/lib/axonwall');
+  const persistDir =
+    process.env.AXONWALL_PERSIST_YAML_DIR?.trim() || path.join(stateDir, 'etc-axonwall');
+  const etcDir =
+    process.env.AXONWALL_CONFIG_DIR?.trim() ||
+    process.env.AXONWALL_ETC_DIR?.trim() ||
+    (devFallback ? path.join(devRoot, 'etc') : '/etc/axonwall');
+  return { stateDir, persistDir, etcDir };
+}
+
+// R4-B-M1: the canonical mcp-settings.json path. There is exactly
+// one: the env override when set, otherwise
+// <stateDir>/mcp-settings.json. The old resolver returned a mirror
+// copy (persistDir / etcDir) whenever the primary was unreadable,
+// and getMcpServerStatus took the first candidate that parsed — so
+// a stale `enabled: true` mirror could defeat an MCP disable. Reads
+// and writes now go through this path only. This lib stays
+// self-contained (it cannot import the controller's atomic-config
+// helper), so the canonical read/write below mirrors that helper's
+// semantics: atomic write, loud failure, newest-mirror adoption
+// only when the canonical file is missing entirely — and, since
+// R5-B-S1, never adoption of a mirror that would re-enable MCP.
 export function resolveMcpSettingsPath(): string {
   if (process.env.AXONWALL_MCP_SETTINGS_PATH) {
     return process.env.AXONWALL_MCP_SETTINGS_PATH;
   }
-  const primaryDir = '/var/lib/axonwall';
-  const primaryFile = path.join(primaryDir, 'mcp-settings.json');
+  const { stateDir } = resolveMcpStateDirs();
+  return path.join(stateDir, 'mcp-settings.json');
+}
+
+/** Mirror copies, written best-effort after the canonical write. Never read. */
+export function mcpSettingsMirrorPaths(): string[] {
+  if (process.env.AXONWALL_MCP_SETTINGS_PATH) return [];
+  const { stateDir, persistDir, etcDir } = resolveMcpStateDirs();
+  return Array.from(
+    new Set([
+      path.join(stateDir, 'mcp-settings.json'),
+      path.join(persistDir, 'mcp-settings.json'),
+      path.join(etcDir, 'mcp-settings.json'),
+    ])
+  ).filter((p) => p !== resolveMcpSettingsPath());
+}
+
+function writeFileAtomicSync(filePath: string, data: string, mode = 0o660): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o775 });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomUUID()}`;
   try {
-    if (fs.existsSync(primaryFile)) {
-      fs.accessSync(primaryFile, fs.constants.R_OK);
-      return primaryFile;
-    }
-    fs.mkdirSync(primaryDir, { recursive: true, mode: 0o775 });
-    fs.accessSync(primaryDir, fs.constants.W_OK);
-    return primaryFile;
-  } catch {
-    for (const candidate of ['/var/lib/axonwall/etc-axonwall/mcp-settings.json', '/etc/axonwall/mcp-settings.json']) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    }
-    return primaryFile;
+    fs.writeFileSync(tmpPath, data, { mode });
+    try {
+      fs.chmodSync(tmpPath, mode);
+    } catch {}
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
   }
+}
+
+function parseMcpSettingsFile(raw: string): McpSettings | null {
+  try {
+    const validated = McpSettingsSchema.safeParse(JSON.parse(raw));
+    return validated.success ? validated.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read the settings from the canonical path only. When the canonical
+ * file is missing, adopt the newest parseable mirror into it (loud
+ * warning) — but never a mirror that would re-enable MCP (R5-B-S1):
+ * a disable whose mirror writes failed leaves stale `enabled: true`
+ * mirrors behind, and adopting one after the canonical file is
+ * lost would silently undo the kill-switch. An enabled mirror is
+ * therefore refused and the read fails closed to disabled, exactly
+ * like a corrupt-but-present canonical file. When it exists but is
+ * unusable, fail closed (null) — never fall back to a mirror.
+ */
+function readCanonicalMcpSettings(): McpSettings | null {
+  const canonicalPath = resolveMcpSettingsPath();
+  if (fs.existsSync(canonicalPath)) {
+    try {
+      const parsed = parseMcpSettingsFile(fs.readFileSync(canonicalPath, 'utf8'));
+      if (parsed !== null) return parsed;
+      console.error(
+        `[MCP Settings] Canonical file ${canonicalPath} is present but unusable; refusing to fall back to a mirror (a stale mirror must never defeat an MCP disable).`
+      );
+      return null;
+    } catch (err: any) {
+      console.error(
+        `[MCP Settings] Cannot read canonical file ${canonicalPath} (${err?.message || err}); refusing to fall back to a mirror.`
+      );
+      return null;
+    }
+  }
+  let newest: { raw: string; mtimeMs: number; source: string } | null = null;
+  for (const mirror of mcpSettingsMirrorPaths()) {
+    try {
+      if (!fs.existsSync(mirror)) continue;
+      const raw = fs.readFileSync(mirror, 'utf8');
+      if (parseMcpSettingsFile(raw) === null) continue;
+      const mtimeMs = fs.statSync(mirror).mtimeMs;
+      if (!newest || mtimeMs > newest.mtimeMs) newest = { raw, mtimeMs, source: mirror };
+    } catch {}
+  }
+  if (!newest) return null;
+  const newestParsed = parseMcpSettingsFile(newest.raw);
+  if (newestParsed !== null && newestParsed.enabled) {
+    // R5-B-S1: the newest mirror says enabled, but the canonical
+    // file is gone — that is exactly the stale-mirror shape left
+    // behind by a disable whose mirror writes failed. Adopting it
+    // would resurrect a disabled kill-switch, so refuse it and
+    // fail closed to disabled. The mirror is left in place for
+    // operator inspection; nothing is written to the canonical path.
+    console.error(
+      `[MCP Settings] Canonical file ${canonicalPath} is missing and the newest mirror (${newest.source}) says enabled:true; refusing to adopt it (a stale mirror must never re-enable MCP). Failing closed to disabled.`
+    );
+    return null;
+  }
+  console.warn(
+    `[MCP Settings] Canonical file ${canonicalPath} is missing; adopting the newest mirror copy (${newest.source}) as the canonical file. ` +
+      `Mirror copies are migration-only from here on.`
+  );
+  try {
+    writeFileAtomicSync(canonicalPath, newest.raw, 0o660);
+  } catch (err: any) {
+    console.error(
+      `[MCP Settings] Could not adopt mirror ${newest.source} into canonical path ${canonicalPath} (${err?.message || err}); using the mirror content for this read only.`
+    );
+  }
+  return parseMcpSettingsFile(newest.raw);
+}
+
+export interface SaveMcpSettingsResult {
+  ok: boolean;
+  error?: string;
+  failedMirrors?: string[];
+}
+
+/**
+ * Persist MCP master-switch settings through the canonical path
+ * (atomic write), then best-effort to the mirrors. Returns ok:false
+ * (never throws) when the canonical write fails or when a re-read
+ * of the canonical file does not show the requested state, so a
+ * disable that did not land is reported as a failure, not a success.
+ */
+export function saveMcpSettings(settings: McpSettings): SaveMcpSettingsResult {
+  const parsed = McpSettingsSchema.safeParse(settings);
+  if (!parsed.success) {
+    return { ok: false, error: `Invalid MCP settings: ${parsed.error.message}` };
+  }
+  const canonicalPath = resolveMcpSettingsPath();
+  const serialized = JSON.stringify(parsed.data, null, 2);
+  try {
+    writeFileAtomicSync(canonicalPath, serialized, 0o660);
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: `Failed to persist mcp-settings.json to canonical path ${canonicalPath}: ${err?.message || err}. The change did NOT land.`,
+    };
+  }
+  const failedMirrors: string[] = [];
+  for (const mirror of mcpSettingsMirrorPaths()) {
+    try {
+      writeFileAtomicSync(mirror, serialized, 0o660);
+    } catch (err: any) {
+      failedMirrors.push(mirror);
+      console.warn(
+        `[MCP Settings] Mirror write to ${mirror} failed (${err?.message || err}) after the canonical write succeeded. The canonical file is authoritative; repair or remove the stale mirror.`
+      );
+    }
+  }
+  // Verify the change landed: re-read the canonical file and confirm.
+  const reloaded = readCanonicalMcpSettings();
+  if (!reloaded || reloaded.enabled !== parsed.data.enabled) {
+    return {
+      ok: false,
+      error: `mcp-settings.json write did not land on re-read of the canonical file (${canonicalPath}): enabled is ${reloaded?.enabled ?? 'unknown'}, expected ${parsed.data.enabled}. Treat the change as NOT applied.`,
+      failedMirrors,
+    };
+  }
+  return { ok: true, failedMirrors };
 }
 
 export interface McpServerStatus {
@@ -934,42 +1234,35 @@ export function getMcpServerStatus(settingsPath?: string): McpServerStatus {
     }
   }
 
-  // 2. Check persistent configuration file(s)
-  const candidatePaths = settingsPath
-    ? [settingsPath]
-    : Array.from(
-        new Set([
-          resolveMcpSettingsPath(),
-          '/var/lib/axonwall/mcp-settings.json',
-          '/var/lib/axonwall/etc-axonwall/mcp-settings.json',
-          '/etc/axonwall/mcp-settings.json',
-        ]),
-      );
-
-  for (const filePath of candidatePaths) {
-    if (!fs.existsSync(filePath)) continue;
-    try {
-      const raw = fs.readFileSync(filePath, 'utf8');
-      const parsed = JSON.parse(raw);
-      const validated = McpSettingsSchema.safeParse(parsed);
-      if (validated.success) {
-        if (!validated.data.enabled) {
-          return {
-            enabled: false,
-            disabledReason: validated.data.disabledReason || 'Disabled by administrator policy',
-            disabledAt: validated.data.disabledAt,
-            disabledBy: validated.data.disabledBy,
-            source: 'settings_file',
-          };
+  // 2. Check the persistent configuration file. An explicit path
+  // reads that path only; otherwise the canonical path only (R4-B-M1:
+  // first-existing-wins across mirror copies let a stale mirror
+  // defeat a disable, and a corrupt canonical must fail closed to
+  // "disabled by default" rather than fall back to a mirror).
+  const settings = settingsPath
+    ? (() => {
+        try {
+          if (!fs.existsSync(settingsPath)) return null;
+          return parseMcpSettingsFile(fs.readFileSync(settingsPath, 'utf8'));
+        } catch {
+          return null;
         }
-        return {
-          enabled: true,
-          source: 'settings_file',
-        };
-      }
-    } catch {
-      // In case of read/parse failure, try next candidate
+      })()
+    : readCanonicalMcpSettings();
+  if (settings) {
+    if (!settings.enabled) {
+      return {
+        enabled: false,
+        disabledReason: settings.disabledReason || 'Disabled by administrator policy',
+        disabledAt: settings.disabledAt,
+        disabledBy: settings.disabledBy,
+        source: 'settings_file',
+      };
     }
+    return {
+      enabled: true,
+      source: 'settings_file',
+    };
   }
 
   return {

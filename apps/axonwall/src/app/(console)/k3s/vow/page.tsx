@@ -19,9 +19,15 @@ import {
   Boxes,
   KeyRound,
 } from 'lucide-react';
-import { getCurrentDesiredState } from '@/server/agent';
+import { getCurrentDesiredState, getK3sClusterPulseAction } from '@/server/agent';
+import { executePluginAction } from '@/server/plugins';
 import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
+import { safeHttpHref } from '@/lib/safe-href';
+import { isValidHostname } from '@/lib/shell-quote';
+import { resolveVowLiveState } from '@/lib/vow-live';
 import { VowConfigSchema, type DesiredState, type VowConfig, type VowCdRunner } from '@axonwall/lib/schemas';
+import type { K3sClusterPulse } from '@/components/k3s/types';
+import { K3sVowVisuals } from '@/components/k3s/K3sVowVisuals';
 import {
   isPluginEnabled,
   enablePluginWithDependencies,
@@ -55,6 +61,11 @@ export default function VigilantOctoWafflePage() {
   const [state, setState] = useState<DesiredState | null>(null);
   const [saving, setSaving] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  // R4-C-M1: live K3s cluster pulse (measured liveness). null while the
+  // check is still in flight; a pulse with available:false (or a failed
+  // load) means liveness is UNKNOWN — never "ACTIVE PLATFORM".
+  const [pulse, setPulse] = useState<K3sClusterPulse | null>(null);
+  const [pulseFailed, setPulseFailed] = useState(false);
 
   const [activeTab, setActiveTab] = useState<'catalog' | 'blueprints' | 'manifests' | 'authz'>('catalog');
   const [selectedCategory, setSelectedCategory] = useState<'All' | VowAppCategory>('All');
@@ -64,6 +75,9 @@ export default function VigilantOctoWafflePage() {
     getCurrentDesiredState()
       .then((s) => setState(s))
       .catch(() => {});
+    getK3sClusterPulseAction()
+      .then((p) => setPulse(p))
+      .catch(() => setPulseFailed(true));
   }, []);
 
   const vowConfig: VowConfig = useMemo(() => {
@@ -73,6 +87,22 @@ export default function VigilantOctoWafflePage() {
   const k3sEnabled = useMemo(() => isPluginEnabled('core-k3s', state), [state]);
   const vowEnabled = useMemo(() => isPluginEnabled('vigilant-octo-waffle', state), [state]);
   const depCheck = useMemo(() => arePluginDependenciesMet('vigilant-octo-waffle', state), [state]);
+
+  // R4-C-M1: the badge reflects measured liveness, not the config flag
+  // alone — and not the K3s pulse alone either. The flag only says the
+  // platform is *configured*; 'live' additionally requires every
+  // GitOps engine the user enabled (ArgoCD/FluxCD) to be ready per the
+  // daemon's dedicated probe (see @/lib/vow-live).
+  const { state: vowLiveState, gitOpsIssues } = useMemo(
+    () =>
+      resolveVowLiveState({
+        vowEnabled,
+        pulse,
+        pulseFailed,
+        enabledApps: vowConfig.enabledApps ?? [],
+      }),
+    [vowEnabled, pulse, pulseFailed, vowConfig.enabledApps],
+  );
 
   const { resolvedApps, autoAddedDependencies } = useMemo(
     () => resolveVowAppDependencies(vowConfig.enabledApps ?? []),
@@ -137,7 +167,18 @@ export default function VigilantOctoWafflePage() {
     setSaving(true);
     setBanner(null);
     try {
+      const k3sWasDisabled = !isPluginEnabled('core-k3s', state);
       const { state: next, autoEnabledDependencies } = enablePluginWithDependencies('vigilant-octo-waffle', state);
+      if (k3sWasDisabled || autoEnabledDependencies.includes('core-k3s')) {
+        const k3sInstall = await executePluginAction('core-k3s', 'install');
+        if (!k3sInstall.success) {
+          setBanner({
+            type: 'error',
+            text: `Failed to install required core-k3s dependency: ${k3sInstall.message}`,
+          });
+          return;
+        }
+      }
       const res = await applyState(next);
       setState(next);
       if (typeof window !== 'undefined') {
@@ -223,18 +264,44 @@ export default function VigilantOctoWafflePage() {
                 Requires: core-k3s
               </span>
               <span
+                title={
+                  vowLiveState === 'live'
+                    ? 'K3s cluster pulse is live and every enabled GitOps engine (ArgoCD/FluxCD) is ready.'
+                    : vowLiveState === 'unknown'
+                      ? gitOpsIssues.length > 0
+                        ? `${gitOpsIssues.join('; ')} — the platform may not be running.`
+                        : `K3s cluster liveness could not be verified (${pulse?.error || 'no live pulse'}) — the platform may not be running.`
+                      : vowLiveState === 'checking'
+                        ? 'Checking live K3s cluster status…'
+                        : 'Vigilant Octo Waffle is not enabled.'
+                }
                 className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
-                  vowEnabled
+                  vowLiveState === 'live'
                     ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                    : 'bg-slate-800 border-slate-700 text-slate-400'
+                    : vowLiveState === 'unknown'
+                      ? 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                      : 'bg-slate-800 border-slate-700 text-slate-400'
                 }`}
               >
-                {vowEnabled ? 'ACTIVE PLATFORM' : 'STANDBY'}
+                {vowLiveState === 'live'
+                  ? 'ACTIVE PLATFORM'
+                  : vowLiveState === 'unknown'
+                    ? 'STATUS UNKNOWN'
+                    : vowLiveState === 'checking'
+                      ? 'CHECKING…'
+                      : 'STANDBY'}
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
               Cloud-Native Kubernetes GitOps & App Platform • Dual ArgoCD + FluxCD Engine • 37+ Curated Operators • Local mkcert TLS + Unbound DNS Auto-Zones
             </p>
+            {vowLiveState === 'unknown' && (
+              <p className="text-xs text-amber-300 mt-1">
+                {gitOpsIssues.length > 0
+                  ? `${gitOpsIssues.join('; ')} — the platform is configured but its GitOps engine is not ready.`
+                  : `K3s cluster liveness could not be verified${pulse?.error ? `: ${pulse.error}` : pulseFailed ? ': live K3s status check failed' : ''} — the platform is configured but may not be running.`}
+              </p>
+            )}
           </div>
         </div>
 
@@ -332,9 +399,21 @@ export default function VigilantOctoWafflePage() {
                 prev ? { ...prev, vow: { ...(prev.vow ?? vowConfig), domain: val } } : prev
               );
             }}
-            onBlur={() =>
-              saveVowConfig((cfg) => ({ ...cfg, domain: vowConfig.domain || 'vow.axonwall.local' }))
-            }
+            onBlur={() => {
+              const trimmed = vowConfig.domain.trim();
+              if (!trimmed) {
+                saveVowConfig((cfg) => ({ ...cfg, domain: 'vow.axonwall.local' }));
+                return;
+              }
+              if (!isValidHostname(trimmed)) {
+                setBanner({
+                  type: 'error',
+                  text: 'Platform Ingress Domain must be a valid RFC hostname (no @, spaces, or URL schemes).',
+                });
+                return;
+              }
+              saveVowConfig((cfg) => ({ ...cfg, domain: trimmed.toLowerCase() }));
+            }}
             className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white focus:border-emerald-500 focus:outline-none"
           />
         </div>
@@ -402,6 +481,15 @@ export default function VigilantOctoWafflePage() {
           </button>
         </div>
       </div>
+
+      {/* VOW RAM Headroom & Dependency Graph Visualizations */}
+      <K3sVowVisuals
+        enabledAppIds={vowConfig.enabledApps ?? []}
+        resolvedAppIds={resolvedApps}
+        autoDeps={autoAddedDependencies}
+        catalog={VOW_APP_CATALOG}
+        pulse={pulse}
+      />
 
       {/* Navigation Tabs */}
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3">
@@ -477,7 +565,15 @@ export default function VigilantOctoWafflePage() {
               const isExplicit = (vowConfig.enabledApps ?? []).includes(app.id);
               const isAutoDep = autoAddedDependencies.includes(app.id);
               const isActive = isExplicit || isAutoDep;
-              const fqdn = app.subdomain ? `https://${app.subdomain}.${vowConfig.domain}` : null;
+              const cleanDomain = vowConfig.domain.trim();
+              const domainValid = isValidHostname(cleanDomain);
+              const candidateHost =
+                app.subdomain && domainValid ? `${app.subdomain}.${cleanDomain}` : '';
+              const fqdn =
+                candidateHost && isValidHostname(candidateHost)
+                  ? safeHttpHref(`https://${candidateHost}`, '#')
+                  : '#';
+              const safeFqdn = fqdn !== '#' ? fqdn : null;
 
               return (
                 <div
@@ -526,18 +622,18 @@ export default function VigilantOctoWafflePage() {
 
                   <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2">
                     <div className="truncate text-[11px] font-mono text-slate-400">
-                      {fqdn ? (
+                      {safeFqdn ? (
                         <a
-                          href={fqdn}
+                          href={safeFqdn}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="hover:text-emerald-400 flex items-center gap-1 truncate"
                         >
                           <ExternalLink className="w-3 h-3 shrink-0" />
-                          {app.subdomain}.{vowConfig.domain}
+                          {app.subdomain}.{cleanDomain}
                         </a>
                       ) : (
-                        <span>cluster-internal</span>
+                        <span>{app.subdomain ? 'invalid domain' : 'cluster-internal'}</span>
                       )}
                     </div>
 
@@ -726,10 +822,10 @@ export default function VigilantOctoWafflePage() {
           </div>
 
           <div className="space-y-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-purple-400">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-sky-400">
               Compiled VOW Environment (.env.enabler)
             </h3>
-            <pre className="p-4 rounded-2xl bg-slate-950 border border-slate-800 text-[11px] font-mono text-purple-300 overflow-x-auto max-h-80">
+            <pre className="p-4 rounded-2xl bg-slate-950 border border-slate-800 text-[11px] font-mono text-sky-300 overflow-x-auto max-h-80">
               {compiledBundle.enablerEnv}
             </pre>
           </div>

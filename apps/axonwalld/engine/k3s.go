@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,14 +51,33 @@ type K3sEtcdSnapshotInfo struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+type K3sNodeTaint struct {
+	Key    string `json:"key"`
+	Value  string `json:"value,omitempty"`
+	Effect string `json:"effect"`
+}
+
+type K3sNodeUpdateRequest struct {
+	NodeName      string            `json:"nodeName"`
+	Roles         []string          `json:"roles"`        // adjustable roles: "edge", "worker", "storage"
+	CustomLabels  map[string]string `json:"customLabels"` // optional user/addon labels
+	RemoveLabels  []string          `json:"removeLabels"` // optional user/addon label keys to delete
+	Taints        []K3sNodeTaint    `json:"taints"`       // desired operator-managed taints
+	RemoveTaints  []K3sNodeTaint    `json:"removeTaints,omitempty"`
+	Unschedulable *bool             `json:"unschedulable,omitempty"`
+}
+
 type K3sNodeInfo struct {
-	Name       string `json:"name"`
-	Role       string `json:"role"`
-	Roles      string `json:"roles"`
-	Status     string `json:"status"`
-	Version    string `json:"version"`
-	IpAddress  string `json:"ipAddress"`
-	InternalIp string `json:"internalIp"`
+	Name          string            `json:"name"`
+	Role          string            `json:"role"`
+	Roles         string            `json:"roles"`
+	Status        string            `json:"status"`
+	Version       string            `json:"version"`
+	IpAddress     string            `json:"ipAddress"`
+	InternalIp    string            `json:"internalIp"`
+	Unschedulable bool              `json:"unschedulable,omitempty"`
+	Labels        map[string]string `json:"labels,omitempty"`
+	Taints        []K3sNodeTaint    `json:"taints,omitempty"`
 }
 
 type OpenEbsVolumeInfo struct {
@@ -113,6 +135,112 @@ var (
 	}
 )
 
+// coreK3sBinDir is the core-k3s plugin's bin directory, derived
+// from k3sStateDir — the same state root the PluginManager uses as
+// baseDataDir (/var/lib/axonwall in production, redirectable in
+// tests via SetK3sPathsForTest). No second constant: the plugin
+// path is always <stateDir>/core-k3s/bin, so a test that redirects
+// the state dir redirects the plugin lookup with it.
+func coreK3sBinDir() string {
+	return filepath.Join(k3sStateDir, "core-k3s", "bin")
+}
+
+// coreK3sBinaryPath is the bundled k3s binary:
+// /var/lib/axonwall/core-k3s/bin/k3s in production.
+func coreK3sBinaryPath() string {
+	return filepath.Join(coreK3sBinDir(), "k3s")
+}
+
+// resolveK3sBinary returns the bundled core-k3s binary when it is
+// staged and executable, else falls back to a PATH lookup (a
+// pre-migration /usr/local/bin install, or a dev machine). The
+// daemon's own PATH never contains the plugin bin dir, so a plain
+// LookPath would miss the bundled binary entirely after the move.
+// R5-A-M3: a staged binary is returned only after it verifies
+// against bundled.json and the manifest pin (verifyBundledBinaryFile);
+// a tampered binary, a stale record, or a missing record refuses the
+// staged copy outright — the PATH fallback is a different,
+// system-provided binary, never these bytes.
+func resolveK3sBinary() (string, error) {
+	if p := coreK3sBinaryPath(); isExecutableFile(p) {
+		if err := verifyBundledBinaryFile(filepath.Dir(filepath.Dir(p)), "core-k3s", "k3s", filepath.Join("bin", "k3s")); err != nil {
+			return "", fmt.Errorf("bundled k3s binary failed verification: %w", err)
+		}
+		return p, nil
+	}
+	return exec.LookPath("k3s")
+}
+
+// resolveCoreK3sKubectl returns the bundled core-k3s kubectl
+// (the <plugindir>/bin/kubectl symlink onto k3s) when staged, else
+// falls back to a PATH lookup. Same plugin-first order as
+// resolveK3sBinary: the bundled binary shadows a same-named system
+// one, matching CommandForPlugin. (Named core-K3s-... because the
+// K9s explorer already owns resolveKubectlBinary in
+// k3s_explorer.go, with a different signature.)
+// R5-A-M3: the symlink's target (k3s) is verified against
+// bundled.json and the manifest pin before the path is returned,
+// exactly like resolveK3sBinary.
+func resolveCoreK3sKubectl() (string, error) {
+	if p := filepath.Join(coreK3sBinDir(), "kubectl"); isExecutableFile(p) {
+		if err := verifyBundledBinaryFile(filepath.Dir(coreK3sBinDir()), "core-k3s", "k3s", filepath.Join("bin", "kubectl")); err != nil {
+			return "", fmt.Errorf("bundled kubectl failed verification: %w", err)
+		}
+		return p, nil
+	}
+	return exec.LookPath("kubectl")
+}
+
+// k3sJoinedMarkerPath is the durable proof that a secondary node
+// completed a join. It is written only after k3s restarts
+// successfully with a peer token in place (A-H2, round 3), so a
+// daemon restart can tell a completed join apart from a token file
+// that was written before a join was ever attempted. The token file
+// alone is NOT proof: it is written before the join runs.
+func k3sJoinedMarkerPath() string {
+	return filepath.Join(k3sStateDir, "k3s-joined")
+}
+
+// writeK3sJoinedMarker records a completed join durably. A failure
+// is logged, not fatal: the in-memory latch still reflects the join
+// that just happened, but it will not survive a daemon restart.
+func writeK3sJoinedMarker() {
+	if err := os.WriteFile(k3sJoinedMarkerPath(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0600); err != nil {
+		slog.Warn("Failed to persist K3s HA join marker; join will not survive a daemon restart", "error", err)
+	}
+}
+
+// recordHaJoinedLocked latches the join (caller holds m.mu) and
+// persists the marker. It must only be called AFTER k3s has
+// restarted successfully with the token in place.
+func (m *K3sManager) recordHaJoinedLocked(peerIp string) {
+	m.haAutoJoined = true
+	m.lastMessage = fmt.Sprintf("Auto-joined primary K3s cluster at https://%s with OpenEBS replication", net.JoinHostPort(peerIp, "6443"))
+	writeK3sJoinedMarker()
+}
+
+// clearHaJoinedLocked drops the latch and the marker (caller holds
+// m.mu), e.g. when k3s is disabled or the node stops being a
+// secondary.
+func (m *K3sManager) clearHaJoinedLocked() {
+	m.haAutoJoined = false
+	_ = os.Remove(k3sJoinedMarkerPath())
+}
+
+// RestartK3sAfterTokenFetch reload-or-restarts the k3s unit the
+// manager is configured for. The HA backup poller uses it to restart
+// AFTER fetching a join token, so the join latch is only set once
+// the restart succeeds (A-H2, round 3).
+func (m *K3sManager) RestartK3sAfterTokenFetch() error {
+	m.mu.Lock()
+	unit := resolveK3sSystemdUnit(m.cfg.K3sConfigYaml)
+	m.mu.Unlock()
+	if out, err := engineRunServiceAction("reload-or-restart", unit); err != nil {
+		return fmt.Errorf("failed to reload-or-restart %s after retrieving K3s join token: %v (%s)", unit, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 // SetK3sPathsForTest redirects K3s and VOW filesystem roots for testing.
 // Returns a cleanup function that restores the prior values.
 func SetK3sPathsForTest(etcDir, manifestDir, stateDir, vowDir string) func() {
@@ -147,22 +275,79 @@ func (m *K3sManager) GetClusterNodeToken() (string, error) {
 	return "", fmt.Errorf("k3s node-token not yet generated")
 }
 
+var (
+	k3sPeerHTTPMu    sync.Mutex
+	k3sPeerHTTPTr    *http.Transport
+	k3sPeerHTTPSCli  *http.Client
+	k3sPeerHTTPKey   string
+	k3sPeerPlainCli  = &http.Client{Timeout: 8 * time.Second}
+)
+
+func anyHAPKIFileExists() bool {
+	for _, p := range []string{HAPKICACertPath, HAPKINodeCertPath, HAPKINodeKeyPath} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func haPKIStatKey() string {
+	var b strings.Builder
+	for _, p := range []string{HAPKICACertPath, HAPKINodeCertPath, HAPKINodeKeyPath} {
+		if st, err := os.Stat(p); err == nil {
+			b.WriteString(p)
+			b.WriteByte(':')
+			b.WriteString(strconv.FormatInt(st.ModTime().UnixNano(), 10))
+			b.WriteByte(';')
+		}
+	}
+	return b.String()
+}
+
+func getCachedK3sPeerHTTPSClient(tlsCfg *tls.Config) *http.Client {
+	key := haPKIStatKey()
+	k3sPeerHTTPMu.Lock()
+	if k3sPeerHTTPSCli != nil && k3sPeerHTTPKey == key && key != "" {
+		cli := k3sPeerHTTPSCli
+		k3sPeerHTTPMu.Unlock()
+		return cli
+	}
+	oldTr := k3sPeerHTTPTr
+	tr := &http.Transport{
+		TLSClientConfig: tlsCfg,
+		MaxIdleConns:    4,
+		IdleConnTimeout: 60 * time.Second,
+	}
+	cli := &http.Client{
+		Timeout:   8 * time.Second,
+		Transport: tr,
+	}
+	k3sPeerHTTPTr = tr
+	k3sPeerHTTPSCli = cli
+	k3sPeerHTTPKey = key
+	k3sPeerHTTPMu.Unlock()
+	if oldTr != nil {
+		oldTr.CloseIdleConnections()
+	}
+	return cli
+}
+
 // FetchPeerClusterToken contacts the primary HA node's sync endpoint to retrieve the K3s join token.
 func FetchPeerClusterToken(peerIp string, syncPort int, authToken string) (string, error) {
 	cleanPeer := strings.TrimSpace(peerIp)
 	if parsed := net.ParseIP(cleanPeer); parsed == nil || parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsLinkLocalMulticast() || parsed.IsUnspecified() {
 		return "", fmt.Errorf("invalid or disallowed HA peer IP: %s", peerIp)
 	}
-	if HasHAPKI() {
-		if tlsCfg, err := LoadHAPKITLSConfig(); err == nil {
-			client := &http.Client{
-				Timeout:   8 * time.Second,
-				Transport: &http.Transport{TLSClientConfig: tlsCfg},
-			}
-			return FetchPeerClusterTokenWithClient(cleanPeer, syncPort, authToken, client, "https")
-		}
+	tlsCfg, tlsErr := LoadHAPKITLSConfig()
+	if tlsErr == nil {
+		client := getCachedK3sPeerHTTPSClient(tlsCfg)
+		return FetchPeerClusterTokenWithClient(cleanPeer, syncPort, authToken, client, "https")
 	}
-	return FetchPeerClusterTokenWithClient(cleanPeer, syncPort, authToken, &http.Client{Timeout: 8 * time.Second}, "http")
+	if anyHAPKIFileExists() || !errors.Is(tlsErr, os.ErrNotExist) {
+		return "", fmt.Errorf("failed to load HA PKI TLS config for K3s token fetch (refusing plaintext fallback): %w", tlsErr)
+	}
+	return FetchPeerClusterTokenWithClient(cleanPeer, syncPort, authToken, k3sPeerPlainCli, "http")
 }
 
 // FetchPeerClusterTokenWithClient is FetchPeerClusterToken over a
@@ -221,7 +406,7 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 		bundle.AuthToken = bundle.HaSharedSecret
 	}
 	if bundle.SyncPort <= 0 {
-		bundle.SyncPort = 8443
+		bundle.SyncPort = 9876
 	}
 
 	// Validate free-text config before it can reach privileged paths
@@ -252,17 +437,21 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 		}
 	}
 
-	m.mu.Lock()
-	m.cfg = bundle
-	m.mu.Unlock()
-
 	if !bundle.Enabled {
 		slog.Info("K3s plugin is disabled; stopping k3s service")
 		_ = removeFileIfExists(filepath.Join(k3sEtcDir, "config.yaml"))
-		_ = exec.Command("systemctl", "stop", "k3s").Run()
+		_, _ = engineRunServiceAction("stop", "k3s")
 		if hasK3sAgentServiceUnit() || isK3sEditionAgent() {
-			_ = exec.Command("systemctl", "stop", "k3s-agent").Run()
+			_, _ = engineRunServiceAction("stop", "k3s-agent")
 		}
+		// A-H2 (round 3): a disabled cluster must not keep
+		// reporting ClusterJoined. The latch used to survive the
+		// disable path untouched.
+		m.mu.Lock()
+		m.cfg = bundle
+		m.clearHaJoinedLocked()
+		m.lastMessage = "K3s plugin is disabled"
+		m.mu.Unlock()
 		return nil
 	}
 
@@ -292,21 +481,25 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 	}
 
 	// If this node is the HA secondary/backup and autoJoinHaPeer is enabled, fetch the join token from the primary node
+	// A-H2 (round 3): fetching (or reusing a cached) token only
+	// stages the join. The latch is set at the end of this function,
+	// AFTER the k3s reload-or-restart below succeeds — a token in
+	// hand is not a completed join, and a stale cached token from a
+	// previous failed join must not re-latch "joined" while the peer
+	// is unreachable.
+	tokenFetched := false
 	if (bundle.Role == "backup" || bundle.Role == "secondary") && bundle.AutoJoinHaPeer && bundle.PeerIp != "" {
 		tok, err := FetchPeerClusterToken(bundle.PeerIp, bundle.SyncPort, bundle.AuthToken)
 		if err == nil && tok != "" {
-			_ = os.WriteFile(filepath.Join(k3sStateDir, "k3s-join.token"), []byte(tok+"\n"), 0600)
-			m.mu.Lock()
-			m.haAutoJoined = true
-			m.lastMessage = fmt.Sprintf("Auto-joined primary K3s cluster at https://%s with OpenEBS replication", net.JoinHostPort(bundle.PeerIp, "6443"))
-			m.mu.Unlock()
+			if wErr := os.WriteFile(filepath.Join(k3sStateDir, "k3s-join.token"), []byte(tok+"\n"), 0600); wErr != nil {
+				slog.Warn("Fetched K3s join token from HA primary peer but failed to persist it", "peerIp", bundle.PeerIp, "error", wErr)
+			} else {
+				tokenFetched = true
+			}
 			slog.Info("Fetched K3s join token from HA primary peer", "peerIp", bundle.PeerIp)
 		} else {
 			if existingTok, rErr := os.ReadFile(filepath.Join(k3sStateDir, "k3s-join.token")); rErr == nil && strings.TrimSpace(string(existingTok)) != "" {
-				m.mu.Lock()
-				m.haAutoJoined = true
-				m.lastMessage = fmt.Sprintf("Using cached K3s join token for HA primary https://%s", net.JoinHostPort(bundle.PeerIp, "6443"))
-				m.mu.Unlock()
+				slog.Warn("Could not fetch K3s join token from HA peer; a cached token exists and will be used for the restart, but the node is not latched as joined until that restart succeeds", "peerIp", bundle.PeerIp, "error", err)
 			} else {
 				slog.Warn("Could not fetch K3s join token from HA peer yet; will retry on HA sync cycle", "peerIp", bundle.PeerIp, "error", err)
 			}
@@ -348,6 +541,8 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 			content: bundle.WorkloadsManifestYaml,
 			perm:    0644,
 		})
+	} else {
+		_ = removeFileIfExists(filepath.Join(k3sServerManifestDir, "axonwall-workloads.yaml"))
 	}
 	if bundle.CiliumManifestYaml != "" {
 		writes = append(writes, atomicFileWrite{
@@ -374,9 +569,23 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 	// A-M15: a failed k3s restart fails the apply instead of being
 	// discarded while the bundle reports success and the cluster runs
 	// the old manifests or no k3s at all.
-	if out, err := exec.Command("systemctl", "reload-or-restart", k3sServiceUnit).CombinedOutput(); err != nil {
+	if out, err := engineRunServiceAction("reload-or-restart", k3sServiceUnit); err != nil {
 		return fmt.Errorf("failed to reload-or-restart %s: %v (%s)", k3sServiceUnit, err, strings.TrimSpace(string(out)))
 	}
+
+	m.mu.Lock()
+	m.cfg = bundle
+	if (bundle.Role == "backup" || bundle.Role == "secondary") && bundle.AutoJoinHaPeer {
+		if tok, rErr := os.ReadFile(filepath.Join(k3sStateDir, "k3s-join.token")); rErr == nil && strings.TrimSpace(string(tok)) != "" {
+			m.recordHaJoinedLocked(bundle.PeerIp)
+		} else if tokenFetched {
+			// Defensive: the token was fetched but its file vanished
+			// between fetch and restart; do not latch on a token
+			// that is no longer on disk.
+			slog.Warn("K3s join token fetched this apply is no longer on disk after restart; not latching as joined", "peerIp", bundle.PeerIp)
+		}
+	}
+	m.mu.Unlock()
 
 	// Ensure /etc/rancher/k3s/k3s.yaml is accessible by admin operators in group axonwall-api
 	ensureKubeconfigPermissions()
@@ -484,13 +693,16 @@ func (m *K3sManager) TriggerAutoJoin(peerIp string, syncPort int, authToken stri
 	curConfigYaml := m.cfg.K3sConfigYaml
 	m.mu.Unlock()
 	k3sUnit := resolveK3sSystemdUnit(curConfigYaml)
-	if out, err := exec.Command("systemctl", "reload-or-restart", k3sUnit).CombinedOutput(); err != nil {
+	if out, err := engineRunServiceAction("reload-or-restart", k3sUnit); err != nil {
 		return fmt.Errorf("failed to reload-or-restart %s after auto-join: %v (%s)", k3sUnit, err, strings.TrimSpace(string(out)))
 	}
 	m.mu.Lock()
 	m.haAutoJoined = true
 	m.lastMessage = fmt.Sprintf("Joined K3s HA cluster via https://%s", net.JoinHostPort(peerIp, "6443"))
 	m.mu.Unlock()
+	// A-H2 (round 3): persist the completed join so a daemon restart
+	// can restore the latch from proof, not from token possession.
+	writeK3sJoinedMarker()
 	return nil
 }
 
@@ -601,9 +813,13 @@ func (m *K3sManager) GetStatus() K3sClusterStatus {
 		}
 	}
 
-	// ClusterJoined is the latched join only: a peer IP in config never
-	// proves a join (the token fetch may have failed, and ApplyConfig
-	// only warns about that).
+	// ClusterJoined is the latched join only, and the latch is now
+	// set exclusively after a k3s restart with the token in place
+	// succeeds (ApplyConfig / TriggerAutoJoin / HA poller) or
+	// restored from the durable join marker at startup
+	// (LoadSavedConfig). A peer IP in config, a token file on disk,
+	// or a fetched-but-unrestarted token never proves a join
+	// (A-H2, round 3).
 	role := "primary-server"
 	if joined {
 		role = "secondary-ha-server"
@@ -618,6 +834,16 @@ func (m *K3sManager) GetStatus() K3sClusterStatus {
 		haTopo = "embedded-etcd"
 	}
 
+	// A-L4 (round 3; also fixed on main by fc576368): GetStatus
+	// hardcoded the ZFS local PV pool to "tank" even though the
+	// bundle carries a configurable ZfsLocalPvPool. Report the
+	// configured value; "tank" remains only the default when
+	// nothing is configured. Main's version (with TrimSpace) is
+	// kept as the dedupe.
+	zfsPool := strings.TrimSpace(cfg.ZfsLocalPvPool)
+	if zfsPool == "" {
+		zfsPool = "tank"
+	}
 	return K3sClusterStatus{
 		Enabled:         cfg.Enabled,
 		Running:         running,
@@ -629,7 +855,7 @@ func (m *K3sManager) GetStatus() K3sClusterStatus {
 		HaAutoJoined:    joined,
 		OpenEbsReady:    openEbsReady,
 		OpenEbsHealthy:  openEbsHealthy,
-		ZfsLocalPvPool:  "tank",
+		ZfsLocalPvPool:  zfsPool,
 		Nodes:           nodes,
 		Volumes:         volumes,
 		LastSyncMessage: lastMsg,
@@ -678,7 +904,7 @@ func (m *K3sManager) SaveEtcdSnapshot(name string) (string, error) {
 	if strings.HasPrefix(safeName, "-") || strings.HasPrefix(safeName, ".") {
 		return "", fmt.Errorf("invalid etcd snapshot name %q", name)
 	}
-	k3sBin, err := exec.LookPath("k3s")
+	k3sBin, err := resolveK3sBinary()
 	if err != nil {
 		return "", fmt.Errorf("k3s binary not found on system")
 	}
@@ -702,25 +928,43 @@ func (m *K3sManager) RestoreEtcdSnapshot(snapshotName string) error {
 	if err != nil || info.IsDir() || (info.Mode()&os.ModeSymlink) != 0 {
 		return fmt.Errorf("etcd snapshot %q not found or invalid", base)
 	}
-	k3sBin, err := exec.LookPath("k3s")
+	k3sBin, err := resolveK3sBinary()
 	if err != nil {
 		return fmt.Errorf("k3s binary not found on system")
 	}
-	_ = exec.Command("systemctl", "stop", "k3s").Run()
+	// A-M9: the stop used to be discarded (`_ =`), so the cluster
+	// reset ran against a possibly still-running etcd when the stop
+	// failed (stuck/masked unit, systemctl error). Fail before the
+	// reset instead. The unit is resolved the same way as the rest
+	// of this file, so k3s-agent editions stop the right unit.
+	// Main's --no-ask-password flag (a648c351) is kept on the stop.
+	m.mu.Lock()
+	configYaml := m.cfg.K3sConfigYaml
+	m.mu.Unlock()
+	k3sUnit := resolveK3sSystemdUnit(configYaml)
+	if out, err := engineRunServiceAction("stop", k3sUnit); err != nil {
+		return fmt.Errorf("failed to stop %s before etcd cluster reset: %s (%w)", k3sUnit, strings.TrimSpace(string(out)), err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, k3sBin, "server", "--cluster-reset", "--cluster-reset-restore-path="+fullPath).CombinedOutput()
 	if err != nil {
-		_ = exec.Command("systemctl", "start", "k3s").Run()
+		_, _ = engineRunServiceAction("start", k3sUnit)
 		return fmt.Errorf("k3s cluster-reset restore failed: %s (%w)", strings.TrimSpace(string(out)), err)
 	}
-	if startOut, startErr := exec.Command("systemctl", "start", "k3s").CombinedOutput(); startErr != nil {
+	if startOut, startErr := engineRunServiceAction("start", k3sUnit); startErr != nil {
 		return fmt.Errorf("etcd restored, but failed to restart k3s: %s (%w)", strings.TrimSpace(string(startOut)), startErr)
 	}
 	return nil
 }
 
-const defaultK3sServiceUnit = `[Unit]
+// defaultK3sServiceUnit is the fallback k3s.service unit written
+// by ensureK3sServiceUnit when no packaged unit exists. ExecStart
+// points at the bundled core-k3s binary, derived from k3sStateDir
+// via coreK3sBinaryPath — the same computation the daemon's binary
+// resolution uses — never a second hardcoded copy of the path.
+func defaultK3sServiceUnit() string {
+	return `[Unit]
 Description=Lightweight Kubernetes (Axonwall In-House K3s Engine)
 Documentation=https://k3s.io
 Wants=network-online.target
@@ -747,8 +991,9 @@ Restart=always
 RestartSec=5s
 ExecStartPre=-/usr/sbin/modprobe br_netfilter
 ExecStartPre=-/usr/sbin/modprobe overlay
-ExecStart=/usr/local/bin/k3s server --prefer-bundled-bin
+ExecStart=` + coreK3sBinaryPath() + ` server --prefer-bundled-bin
 `
+}
 
 func ensureK3sServiceUnit() {
 	if _, err := os.Stat("/etc/systemd/system/k3s.service"); err == nil {
@@ -757,12 +1002,12 @@ func ensureK3sServiceUnit() {
 	if _, err := os.Stat("/lib/systemd/system/k3s.service"); err == nil {
 		return
 	}
-	if err := os.WriteFile("/etc/systemd/system/k3s.service", []byte(defaultK3sServiceUnit), 0644); err != nil {
+	if err := os.WriteFile("/etc/systemd/system/k3s.service", []byte(defaultK3sServiceUnit()), 0644); err != nil {
 		slog.Warn("Could not write /etc/systemd/system/k3s.service", "error", err)
 		return
 	}
-	_ = exec.Command("systemctl", "daemon-reload").Run()
-	_ = exec.Command("systemctl", "enable", "k3s.service").Run()
+	_ = exec.Command("systemctl", "--no-ask-password", "daemon-reload").Run()
+	_ = exec.Command("systemctl", "--no-ask-password", "enable", "k3s.service").Run()
 }
 
 func ensureOpenEbsZfsDataset(replicatedPool string) {
@@ -801,7 +1046,11 @@ func (m *K3sManager) LoadSavedConfig(rawJSON []byte) {
 	m.mu.Lock()
 	m.cfg = bundle
 	if (bundle.Role == "backup" || bundle.Role == "secondary") && bundle.AutoJoinHaPeer {
-		if existingTok, err := os.ReadFile(filepath.Join(k3sStateDir, "k3s-join.token")); err == nil && strings.TrimSpace(string(existingTok)) != "" {
+		// A-H2 (round 3): a token file on disk is not proof of a
+		// join — it is written BEFORE the join is attempted. Only
+		// the marker, written after a successful k3s restart with
+		// the token in place, restores the latch across a restart.
+		if _, err := os.Stat(k3sJoinedMarkerPath()); err == nil {
 			m.haAutoJoined = true
 			m.lastMessage = fmt.Sprintf("Auto-joined primary K3s cluster at https://%s with OpenEBS replication", net.JoinHostPort(bundle.PeerIp, "6443"))
 		}
@@ -817,63 +1066,181 @@ func (m *K3sManager) IsEnabled() bool {
 }
 
 // MarkHaAutoJoined records that the HA backup poller retrieved the peer token and joined the cluster.
+// Callers must only invoke it AFTER the k3s reload-or-restart that
+// follows the token fetch succeeds (see RestartK3sAfterTokenFetch):
+// calling it on token possession alone reintroduces the A-H2 latch
+// lie. It persists the join marker so the latch survives a restart.
 func (m *K3sManager) MarkHaAutoJoined(peerIp string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.haAutoJoined = true
-	m.lastMessage = fmt.Sprintf("Auto-joined primary K3s cluster at https://%s with OpenEBS replication", net.JoinHostPort(peerIp, "6443"))
+	m.recordHaJoinedLocked(peerIp)
 }
 
 // isSystemdServiceActive reports whether a systemd unit is active.
 // A missing systemctl binary or any error means "not active".
+func resolveOpenRCServiceNameForEngine(unit string) string {
+	switch strings.TrimSuffix(strings.TrimSpace(unit), ".service") {
+	case "smbd", "nmbd", "smb":
+		return "samba"
+	case "nfs-server", "nfs-kernel-server":
+		return "nfs"
+	default:
+		return strings.TrimSuffix(strings.TrimSpace(unit), ".service")
+	}
+}
+
+func engineHasSystemdOrFake() bool {
+	p, err := exec.LookPath("systemctl")
+	if err != nil {
+		return false
+	}
+	if IsSystemdRunning() {
+		return true
+	}
+	clean := filepath.Clean(p)
+	return clean != "/usr/bin/systemctl" && clean != "/bin/systemctl"
+}
+
 func isSystemdServiceActive(unit string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", unit).Run() == nil
+	if engineHasSystemdOrFake() {
+		return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", unit).Run() == nil
+	}
+	if rcBin, err := exec.LookPath("rc-service"); err == nil {
+		return exec.CommandContext(ctx, rcBin, resolveOpenRCServiceNameForEngine(unit), "status").Run() == nil
+	}
+	return false
 }
 
-// runKubectlJSON runs `kubectl get <args...> -o json`, preferring plain
-// kubectl (with the k3s kubeconfig when present) and falling back to
-// `k3s kubectl`, which finds its own config.
+func engineRunServiceAction(action string, units ...string) ([]byte, error) {
+	if len(units) == 0 {
+		return nil, nil
+	}
+	if engineHasSystemdOrFake() {
+		args := append([]string{"--no-ask-password", action}, units...)
+		return exec.Command("systemctl", args...).CombinedOutput()
+	}
+	rcBin, rcErr := exec.LookPath("rc-service")
+	if rcErr != nil {
+		return nil, fmt.Errorf("neither systemctl nor rc-service available for %s %v", action, units)
+	}
+	rcAction := action
+	switch action {
+	case "reload-or-restart":
+		rcAction = "restart"
+	}
+	var lastOut []byte
+	for _, u := range units {
+		out, err := exec.Command(rcBin, resolveOpenRCServiceNameForEngine(u), rcAction).CombinedOutput()
+		lastOut = out
+		if err != nil {
+			return out, err
+		}
+	}
+	return lastOut, nil
+}
+
+// runKubectlJSON runs `kubectl get <args...> -o json`, preferring bundled
+// core-k3s kubectl, then plain PATH kubectl (with k3s kubeconfig when present),
+// and falling back to bundled/PATH `k3s kubectl`.
 func runKubectlJSON(ctx context.Context, args ...string) ([]byte, error) {
 	fullArgs := append([]string{"get"}, args...)
 	fullArgs = append(fullArgs, "-o", "json")
-	if out, err := runKubectlCmd(ctx, "kubectl", fullArgs); err == nil {
-		return out, nil
+	kubeconfigPath := filepath.Join(k3sEtcDir, "k3s.yaml")
+	if kubectlBin, err := resolveCoreK3sKubectl(); err == nil {
+		if out, runErr := runKubectlCmdWithKubeconfig(ctx, kubectlBin, kubeconfigPath, fullArgs); runErr == nil {
+			return out, nil
+		}
 	}
-	return runKubectlCmd(ctx, "k3s", append([]string{"kubectl"}, fullArgs...))
+	if k3sBin, err := resolveK3sBinary(); err == nil {
+		return runKubectlCmdWithKubeconfig(ctx, k3sBin, kubeconfigPath, append([]string{"kubectl"}, fullArgs...))
+	}
+	return runKubectlCmdWithKubeconfig(ctx, "k3s", kubeconfigPath, append([]string{"kubectl"}, fullArgs...))
 }
 
-func runKubectlCmd(ctx context.Context, name string, args []string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	if name == "kubectl" {
-		if _, err := os.Stat("/etc/rancher/k3s/k3s.yaml"); err == nil {
-			cmd.Env = append(os.Environ(), "KUBECONFIG=/etc/rancher/k3s/k3s.yaml")
-		}
+func runKubectlCmdWithKubeconfig(ctx context.Context, bin, kubeconfigPath string, args []string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if _, err := os.Stat(kubeconfigPath); err == nil {
+		cmd.Env = append(os.Environ(), "KUBECONFIG="+kubeconfigPath)
 	}
 	return cmd.Output()
 }
 
+type kubectlNodeItem struct {
+	Metadata struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Spec struct {
+		Unschedulable bool           `json:"unschedulable"`
+		Taints        []K3sNodeTaint `json:"taints"`
+	} `json:"spec"`
+	Status struct {
+		Conditions []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
+		NodeInfo struct {
+			KubeletVersion string `json:"kubeletVersion"`
+		} `json:"nodeInfo"`
+		Addresses []struct {
+			Type    string `json:"type"`
+			Address string `json:"address"`
+		} `json:"addresses"`
+	} `json:"status"`
+}
+
 type kubectlNodeList struct {
-	Items []struct {
-		Metadata struct {
-			Name   string            `json:"name"`
-			Labels map[string]string `json:"labels"`
-		} `json:"metadata"`
-		Status struct {
-			Conditions []struct {
-				Type   string `json:"type"`
-				Status string `json:"status"`
-			} `json:"conditions"`
-			NodeInfo struct {
-				KubeletVersion string `json:"kubeletVersion"`
-			} `json:"nodeInfo"`
-			Addresses []struct {
-				Type    string `json:"type"`
-				Address string `json:"address"`
-			} `json:"addresses"`
-		} `json:"status"`
-	} `json:"items"`
+	Items []kubectlNodeItem `json:"items"`
+}
+
+func parseK3sNodeItem(item kubectlNodeItem) K3sNodeInfo {
+	status := "NotReady"
+	for _, c := range item.Status.Conditions {
+		if c.Type == "Ready" && c.Status == "True" {
+			status = "Ready"
+		}
+	}
+	var roles []string
+	for label := range item.Metadata.Labels {
+		if strings.HasPrefix(label, "node-role.kubernetes.io/") {
+			roles = append(roles, strings.TrimPrefix(label, "node-role.kubernetes.io/"))
+		}
+	}
+	role := "worker"
+	if len(roles) > 0 {
+		sort.Strings(roles)
+		role = strings.Join(roles, ",")
+	}
+	var internalIP string
+	for _, a := range item.Status.Addresses {
+		if a.Type == "InternalIP" {
+			internalIP = a.Address
+		}
+	}
+	var labelsCopy map[string]string
+	if len(item.Metadata.Labels) > 0 {
+		labelsCopy = make(map[string]string, len(item.Metadata.Labels))
+		for k, v := range item.Metadata.Labels {
+			labelsCopy[k] = v
+		}
+	}
+	taintsCopy := make([]K3sNodeTaint, len(item.Spec.Taints))
+	copy(taintsCopy, item.Spec.Taints)
+
+	return K3sNodeInfo{
+		Name:          item.Metadata.Name,
+		Role:          role,
+		Roles:         role,
+		Status:        status,
+		Version:       item.Status.NodeInfo.KubeletVersion,
+		IpAddress:     internalIP,
+		InternalIp:    internalIP,
+		Unschedulable: item.Spec.Unschedulable,
+		Labels:        labelsCopy,
+		Taints:        taintsCopy,
+	}
 }
 
 // probeK3sNodes returns the nodes the Kubernetes API actually reports.
@@ -888,40 +1255,310 @@ func probeK3sNodes(ctx context.Context) ([]K3sNodeInfo, error) {
 	}
 	nodes := make([]K3sNodeInfo, 0, len(list.Items))
 	for _, item := range list.Items {
-		status := "NotReady"
-		for _, c := range item.Status.Conditions {
-			if c.Type == "Ready" && c.Status == "True" {
-				status = "Ready"
-			}
-		}
-		var roles []string
-		for label := range item.Metadata.Labels {
-			if strings.HasPrefix(label, "node-role.kubernetes.io/") {
-				roles = append(roles, strings.TrimPrefix(label, "node-role.kubernetes.io/"))
-			}
-		}
-		role := "worker"
-		if len(roles) > 0 {
-			sort.Strings(roles)
-			role = strings.Join(roles, ",")
-		}
-		var internalIP string
-		for _, a := range item.Status.Addresses {
-			if a.Type == "InternalIP" {
-				internalIP = a.Address
-			}
-		}
-		nodes = append(nodes, K3sNodeInfo{
-			Name:       item.Metadata.Name,
-			Role:       role,
-			Roles:      role,
-			Status:     status,
-			Version:    item.Status.NodeInfo.KubeletVersion,
-			IpAddress:  internalIP,
-			InternalIp: internalIP,
-		})
+		nodes = append(nodes, parseK3sNodeItem(item))
 	}
 	return nodes, nil
+}
+
+var (
+	k8sSubdomainRegex  = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
+	k8sLabelNameRegex  = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
+	k8sLabelValueRegex = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$`)
+)
+
+func validK8sNodeName(name string) bool {
+	return len(name) > 0 && len(name) <= 253 && k8sSubdomainRegex.MatchString(name)
+}
+
+func validK8sLabelOrTaintKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	parts := strings.Split(key, "/")
+	if len(parts) > 2 {
+		return false
+	}
+	if len(parts) == 2 {
+		prefix, name := parts[0], parts[1]
+		if len(prefix) == 0 || len(prefix) > 253 || !k8sSubdomainRegex.MatchString(prefix) {
+			return false
+		}
+		return k8sLabelNameRegex.MatchString(name)
+	}
+	return k8sLabelNameRegex.MatchString(parts[0])
+}
+
+func validK8sLabelOrTaintValue(val string) bool {
+	return k8sLabelValueRegex.MatchString(val)
+}
+
+func validK8sTaintEffect(eff string) bool {
+	return eff == "NoSchedule" || eff == "PreferNoSchedule" || eff == "NoExecute"
+}
+
+func isSystemManagedConditionTaintKey(key string) bool {
+	switch key {
+	case "node.kubernetes.io/not-ready",
+		"node.kubernetes.io/unreachable",
+		"node.kubernetes.io/disk-pressure",
+		"node.kubernetes.io/memory-pressure",
+		"node.kubernetes.io/pid-pressure",
+		"node.kubernetes.io/network-unavailable",
+		"node.kubernetes.io/unschedulable",
+		"node.cloudprovider.kubernetes.io/uninitialized":
+		return true
+	default:
+		return false
+	}
+}
+
+func isProtectedSystemLabelKey(key string) bool {
+	if strings.HasPrefix(key, "kubernetes.io/") ||
+		strings.HasPrefix(key, "beta.kubernetes.io/") ||
+		strings.HasPrefix(key, "node.kubernetes.io/") ||
+		strings.HasPrefix(key, "k3s.io/") {
+		return true
+	}
+	switch key {
+	case "node-role.kubernetes.io/control-plane",
+		"node-role.kubernetes.io/master",
+		"node-role.kubernetes.io/etcd",
+		"node-role.kubernetes.io/edge",
+		"node-role.kubernetes.io/worker",
+		"node-role.kubernetes.io/storage",
+		"axonwall.io/role":
+		return true
+	}
+	return false
+}
+
+func buildNodeSchedulingMergePatch(existingLabels map[string]string, existingTaints []K3sNodeTaint, req K3sNodeUpdateRequest) ([]byte, error) {
+	if !validK8sNodeName(req.NodeName) {
+		return nil, fmt.Errorf("invalid kubernetes node name %q", req.NodeName)
+	}
+
+	selectedRoles := make(map[string]bool)
+	for _, r := range req.Roles {
+		norm := strings.ToLower(strings.TrimSpace(r))
+		if norm == "" {
+			continue
+		}
+		if norm != "edge" && norm != "worker" && norm != "storage" {
+			return nil, fmt.Errorf("unsupported adjustable role %q: expected edge, worker, or storage", r)
+		}
+		selectedRoles[norm] = true
+	}
+
+	labelsPatch := make(map[string]any)
+	if selectedRoles["edge"] {
+		labelsPatch["node-role.kubernetes.io/edge"] = "true"
+		labelsPatch["axonwall.io/role"] = "edge"
+	} else {
+		labelsPatch["node-role.kubernetes.io/edge"] = nil
+		if existingLabels["axonwall.io/role"] == "edge" && !selectedRoles["storage"] {
+			labelsPatch["axonwall.io/role"] = nil
+		}
+	}
+
+	if selectedRoles["worker"] {
+		labelsPatch["node-role.kubernetes.io/worker"] = "worker"
+	} else {
+		labelsPatch["node-role.kubernetes.io/worker"] = nil
+	}
+
+	if selectedRoles["storage"] {
+		labelsPatch["node-role.kubernetes.io/storage"] = "storage"
+		if !selectedRoles["edge"] {
+			labelsPatch["axonwall.io/role"] = "k3s-storage"
+		}
+	} else {
+		labelsPatch["node-role.kubernetes.io/storage"] = nil
+		if existingLabels["axonwall.io/role"] == "k3s-storage" && !selectedRoles["edge"] {
+			labelsPatch["axonwall.io/role"] = nil
+		}
+	}
+
+	for _, rk := range req.RemoveLabels {
+		if !validK8sLabelOrTaintKey(rk) {
+			return nil, fmt.Errorf("invalid label key to remove %q", rk)
+		}
+		if isProtectedSystemLabelKey(rk) {
+			return nil, fmt.Errorf("cannot remove protected system label %q", rk)
+		}
+		labelsPatch[rk] = nil
+	}
+
+	for k, v := range req.CustomLabels {
+		if !validK8sLabelOrTaintKey(k) {
+			return nil, fmt.Errorf("invalid custom label key %q", k)
+		}
+		if isProtectedSystemLabelKey(k) {
+			return nil, fmt.Errorf("cannot modify protected system label %q", k)
+		}
+		if !validK8sLabelOrTaintValue(v) {
+			return nil, fmt.Errorf("invalid label value %q for key %q", v, k)
+		}
+		labelsPatch[k] = v
+	}
+
+	// R4-A-L2: merge, don't replace. The old code built spec.taints
+	// from system-managed taints + req.Taints only, silently dropping
+	// every custom taint the request did not mention (e.g. a taint
+	// added by kubectl or another controller). Now: start from the
+	// node's current taints (system-managed as before, custom ones
+	// preserved), apply RemoveTaints as exact key+effect+value
+	// deletions, then upsert req.Taints by key+effect (the request
+	// wins on a value change — Kubernetes requires unique
+	// key/effect, so keeping both the old and new value would make
+	// the API server reject the patch). Dedupe is on the exact
+	// triple, not key+effect alone.
+	taintTriple := func(t K3sNodeTaint) string {
+		return t.Key + "\x00" + t.Value + "\x00" + t.Effect
+	}
+	mergedTaints := make([]K3sNodeTaint, 0, len(existingTaints)+len(req.Taints))
+	seenTaints := make(map[string]bool)
+	for _, t := range existingTaints {
+		if t.Key == "node.kubernetes.io/unschedulable" && req.Unschedulable != nil && !*req.Unschedulable {
+			continue
+		}
+		if seenTaints[taintTriple(t)] {
+			continue
+		}
+		seenTaints[taintTriple(t)] = true
+		mergedTaints = append(mergedTaints, t)
+	}
+
+	for _, t := range req.RemoveTaints {
+		if isSystemManagedConditionTaintKey(t.Key) {
+			continue
+		}
+		if !validK8sLabelOrTaintKey(t.Key) {
+			return nil, fmt.Errorf("invalid taint key to remove %q", t.Key)
+		}
+		if !validK8sLabelOrTaintValue(t.Value) {
+			return nil, fmt.Errorf("invalid taint value to remove %q for key %q", t.Value, t.Key)
+		}
+		if !validK8sTaintEffect(t.Effect) {
+			return nil, fmt.Errorf("invalid taint effect to remove %q for key %q", t.Effect, t.Key)
+		}
+		for i := 0; i < len(mergedTaints); i++ {
+			if mergedTaints[i].Key == t.Key && mergedTaints[i].Value == t.Value && mergedTaints[i].Effect == t.Effect {
+				delete(seenTaints, taintTriple(mergedTaints[i]))
+				mergedTaints = append(mergedTaints[:i], mergedTaints[i+1:]...)
+				break
+			}
+		}
+	}
+
+	for _, t := range req.Taints {
+		if isSystemManagedConditionTaintKey(t.Key) {
+			continue
+		}
+		if !validK8sLabelOrTaintKey(t.Key) {
+			return nil, fmt.Errorf("invalid taint key %q", t.Key)
+		}
+		if !validK8sLabelOrTaintValue(t.Value) {
+			return nil, fmt.Errorf("invalid taint value %q for key %q", t.Value, t.Key)
+		}
+		if !validK8sTaintEffect(t.Effect) {
+			return nil, fmt.Errorf("invalid taint effect %q for key %q", t.Effect, t.Key)
+		}
+		upserted := false
+		for i := range mergedTaints {
+			if mergedTaints[i].Key == t.Key && mergedTaints[i].Effect == t.Effect {
+				delete(seenTaints, taintTriple(mergedTaints[i]))
+				mergedTaints[i].Value = t.Value
+				seenTaints[taintTriple(mergedTaints[i])] = true
+				upserted = true
+				break
+			}
+		}
+		if !upserted {
+			if seenTaints[taintTriple(t)] {
+				continue
+			}
+			seenTaints[taintTriple(t)] = true
+			mergedTaints = append(mergedTaints, K3sNodeTaint{
+				Key:    t.Key,
+				Value:  t.Value,
+				Effect: t.Effect,
+			})
+		}
+	}
+
+	specPatch := map[string]any{
+		"taints": mergedTaints,
+	}
+	if req.Unschedulable != nil {
+		specPatch["unschedulable"] = *req.Unschedulable
+	}
+
+	return json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"labels": labelsPatch,
+		},
+		"spec": specPatch,
+	})
+}
+
+func runKubectlPatch(ctx context.Context, nodeName, patchJSON string) ([]byte, error) {
+	// Bundled plugin kubectl first, then a system kubectl, then
+	// `k3s kubectl` via the bundled k3s — the same fallback order
+	// as before, with the plugin paths added ahead of PATH because
+	// the daemon's PATH never contains the plugin bin dir.
+	if kubectlBin, err := resolveCoreK3sKubectl(); err == nil {
+		kubeconfigPath := filepath.Join(k3sEtcDir, "k3s.yaml")
+		cmd := exec.CommandContext(ctx, kubectlBin, "patch", "node", nodeName, "--type=merge", "-p", patchJSON)
+		if _, statErr := os.Stat(kubeconfigPath); statErr == nil {
+			cmd.Env = append(os.Environ(), "KUBECONFIG="+kubeconfigPath)
+		}
+		if out, runErr := cmd.CombinedOutput(); runErr == nil {
+			return out, nil
+		}
+	}
+	if k3sBin, err := resolveK3sBinary(); err == nil {
+		return exec.CommandContext(ctx, k3sBin, "kubectl", "patch", "node", nodeName, "--type=merge", "-p", patchJSON).CombinedOutput()
+	}
+	return exec.CommandContext(ctx, "k3s", "kubectl", "patch", "node", nodeName, "--type=merge", "-p", patchJSON).CombinedOutput()
+}
+
+// UpdateNodeScheduling atomically applies adjustable roles, labels, taints, and cordon state to a K3s node.
+func (m *K3sManager) UpdateNodeScheduling(req K3sNodeUpdateRequest) (*K3sNodeInfo, error) {
+	if !validK8sNodeName(req.NodeName) {
+		return nil, fmt.Errorf("invalid kubernetes node name %q", req.NodeName)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	rawNode, err := runKubectlJSON(ctx, "node", req.NodeName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect node %q: %w", req.NodeName, err)
+	}
+	var current kubectlNodeItem
+	if err := json.Unmarshal(rawNode, &current); err != nil {
+		return nil, fmt.Errorf("failed to parse node %q JSON: %w", req.NodeName, err)
+	}
+
+	patchBytes, err := buildNodeSchedulingMergePatch(current.Metadata.Labels, current.Spec.Taints, req)
+	if err != nil {
+		return nil, err
+	}
+
+	if out, err := runKubectlPatch(ctx, req.NodeName, string(patchBytes)); err != nil {
+		return nil, fmt.Errorf("kubectl patch node %q failed: %s (%w)", req.NodeName, strings.TrimSpace(string(out)), err)
+	}
+
+	updatedRaw, err := runKubectlJSON(ctx, "node", req.NodeName)
+	if err != nil {
+		return nil, fmt.Errorf("node %q patched, but re-read failed: %w", req.NodeName, err)
+	}
+	var updated kubectlNodeItem
+	if err := json.Unmarshal(updatedRaw, &updated); err != nil {
+		return nil, fmt.Errorf("failed to parse updated node %q JSON: %w", req.NodeName, err)
+	}
+	info := parseK3sNodeItem(updated)
+	return &info, nil
 }
 
 type kubectlPVCList struct {

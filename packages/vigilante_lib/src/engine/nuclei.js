@@ -1,16 +1,62 @@
 import { execa } from 'execa';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import {
   getVigilanteNucleiDir,
   ensureVigilanteConfig,
-  getHostEvidenceDir
+  getHostEvidenceDir,
+  assertCliTarget,
+  isValidHostname
 } from './config.js';
 import { autoSignIfConfigured } from './gpg.js';
 import { saveEvidenceFile } from './evidence.js';
 import { calculateNistIncidentScore, generateNistIncidentRecord } from './nist.js';
+import { assertSafeOutboundTarget } from './ssrf.js';
 import { logger } from '../utils/logger.js';
+
+function assertNucleiTarget(target) {
+  const clean = assertCliTarget(target, 'nuclei target');
+  if (clean.includes('://')) {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Invalid nuclei target scheme '${parsed.protocol}'`);
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    if (!isValidHostname(host) && !net.isIP(host)) {
+      throw new Error(`Invalid nuclei target hostname '${parsed.hostname}'`);
+    }
+  }
+  return clean;
+}
+
+function assertBoundedPositiveInt(value, label, max) {
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 1 || num > max) {
+    throw new Error(`Invalid ${label} '${value}': expected integer between 1 and ${max}`);
+  }
+  return String(num);
+}
+
+function buildValidatedNucleiArgs(target, baseFlags, opts = {}) {
+  const cleanTarget = assertNucleiTarget(target);
+  const a = ['-u', cleanTarget, ...baseFlags, '-dr', '-jsonl'];
+  if (opts.severity) {
+    const sev = String(opts.severity).trim();
+    if (!/^[a-z,]+$/i.test(sev)) {
+      throw new Error(`Invalid nuclei severity '${opts.severity}'`);
+    }
+    a.push('-s', sev);
+  }
+  if (opts.concurrency !== undefined && opts.concurrency !== null && opts.concurrency !== '') {
+    a.push('-c', assertBoundedPositiveInt(opts.concurrency, 'concurrency', 1000));
+  }
+  if (opts.rateLimit !== undefined && opts.rateLimit !== null && opts.rateLimit !== '') {
+    a.push('-rl', assertBoundedPositiveInt(opts.rateLimit, 'rateLimit', 100000));
+  }
+  return a;
+}
 
 export const NUCLEI_PROFILES = [
   {
@@ -19,13 +65,7 @@ export const NUCLEI_PROFILES = [
     description: 'Scan targets for known published CVEs using community templates (-tags cve)',
     tags: ['cve'],
     severities: ['critical', 'high', 'medium'],
-    buildArgs: (target, opts = {}) => {
-      const a = ['-u', target, '-tags', 'cve', '-jsonl'];
-      if (opts.severity) a.push('-s', opts.severity);
-      if (opts.concurrency) a.push('-c', String(opts.concurrency));
-      if (opts.rateLimit) a.push('-rl', String(opts.rateLimit));
-      return a;
-    }
+    buildArgs: (target, opts = {}) => buildValidatedNucleiArgs(target, ['-tags', 'cve'], opts)
   },
   {
     id: 'critical-high',
@@ -34,8 +74,11 @@ export const NUCLEI_PROFILES = [
     tags: [],
     severities: ['critical', 'high'],
     buildArgs: (target, opts = {}) => {
-      const a = ['-u', target, '-s', 'critical,high', '-jsonl'];
-      if (opts.concurrency) a.push('-c', String(opts.concurrency));
+      const cleanTarget = assertNucleiTarget(target);
+      const a = ['-u', cleanTarget, '-s', 'critical,high', '-dr', '-jsonl'];
+      if (opts.concurrency !== undefined && opts.concurrency !== null && opts.concurrency !== '') {
+        a.push('-c', assertBoundedPositiveInt(opts.concurrency, 'concurrency', 1000));
+      }
       return a;
     }
   },
@@ -45,10 +88,7 @@ export const NUCLEI_PROFILES = [
     description: 'Detect exposed panels, cloud credentials, debug endpoints, and configuration leaks',
     tags: ['misconfig', 'exposure', 'panel'],
     severities: ['critical', 'high', 'medium', 'low'],
-    buildArgs: (target, opts = {}) => {
-      const a = ['-u', target, '-tags', 'misconfig,exposure,panel', '-jsonl'];
-      return a;
-    }
+    buildArgs: (target, opts = {}) => buildValidatedNucleiArgs(target, ['-tags', 'misconfig,exposure,panel'], opts)
   },
   {
     id: 'default-logins',
@@ -56,10 +96,7 @@ export const NUCLEI_PROFILES = [
     description: 'Audit services for default administrator passwords and unauthenticated portals',
     tags: ['default-login'],
     severities: ['critical', 'high', 'medium'],
-    buildArgs: (target, opts = {}) => {
-      const a = ['-u', target, '-tags', 'default-login', '-jsonl'];
-      return a;
-    }
+    buildArgs: (target, opts = {}) => buildValidatedNucleiArgs(target, ['-tags', 'default-login'], opts)
   },
   {
     id: 'ssl',
@@ -67,10 +104,7 @@ export const NUCLEI_PROFILES = [
     description: 'Analyze SSL/TLS certificate configurations, cipher suites, and expiry',
     tags: ['ssl', 'tls'],
     severities: ['medium', 'low', 'info'],
-    buildArgs: (target, opts = {}) => {
-      const a = ['-u', target, '-tags', 'ssl,tls', '-jsonl'];
-      return a;
-    }
+    buildArgs: (target, opts = {}) => buildValidatedNucleiArgs(target, ['-tags', 'ssl,tls'], opts)
   }
 ];
 
@@ -145,18 +179,29 @@ export function parseNucleiOutput(rawOutput) {
  * @returns {Promise<{ id: string, target: string, profile: string, timestamp: string, findings: Array, stats: object, filePath: string }>}
  */
 export async function runNucleiScan(target, profileId = 'cves', opts = {}) {
+  const cleanTarget = assertNucleiTarget(target);
+  const { hostname: safeHost } = await assertSafeOutboundTarget(cleanTarget, {
+    label: 'nuclei target',
+    allowBareHost: true,
+    allowPrivate: opts.allowPrivate,
+    allowLoopback: opts.allowLoopback,
+    allowMetadata: false,
+    dnsLookup: opts.dnsLookup,
+    failOnDnsError: opts.failOnDnsError
+  });
   await ensureVigilanteConfig();
   const nucleiDir = getVigilanteNucleiDir();
   const profile = NUCLEI_PROFILES.find((p) => p.id === profileId) || NUCLEI_PROFILES[0];
+  const validatedArgs = profile.buildArgs(cleanTarget, opts);
   const tool = await checkNucleiInstalled();
 
   const timestamp = new Date().toISOString();
-  const scanId = `nuclei_${target.replace(/[^a-zA-Z0-9_.-]/g, '_')}_${Date.now()}`;
+  const scanId = `nuclei_${cleanTarget.replace(/[^a-zA-Z0-9_.-]/g, '_')}_${Date.now()}`;
   let rawOutput = '';
   let findings = [];
 
   if (tool.runner === 'host') {
-    const args = profile.buildArgs(target, opts);
+    const args = validatedArgs;
     try {
       const res = await execa('nuclei', args);
       rawOutput = res.stdout;
@@ -167,7 +212,7 @@ export async function runNucleiScan(target, profileId = 'cves', opts = {}) {
       findings = parseNucleiOutput(rawOutput);
     }
   } else if (tool.runner === 'docker') {
-    const args = ['run', '--rm', 'projectdiscovery/nuclei:latest', ...profile.buildArgs(target, opts)];
+    const args = ['run', '--rm', 'projectdiscovery/nuclei:latest', ...validatedArgs];
     try {
       const res = await execa('docker', args);
       rawOutput = res.stdout;
@@ -178,15 +223,15 @@ export async function runNucleiScan(target, profileId = 'cves', opts = {}) {
     }
   } else {
     // Synthetic emulation when Nuclei is not installed locally
-    logger.info('NUCLEI', `Nuclei not installed on host. Running baseline synthetic inspection for ${target}`);
+    logger.info('NUCLEI', `Nuclei not installed on host. Running baseline synthetic inspection for ${cleanTarget}`);
     findings = [
       {
         templateId: 'service-detection',
-        name: `Service banner probe on ${target}`,
+        name: `Service banner probe on ${cleanTarget}`,
         severity: 'info',
         description: 'Target detected during Vigilante baseline probe',
-        host: target,
-        matchedAt: target,
+        host: cleanTarget,
+        matchedAt: cleanTarget,
         tags: ['discovery', 'probe'],
         timestamp
       }
@@ -209,7 +254,7 @@ export async function runNucleiScan(target, profileId = 'cves', opts = {}) {
   // GPG-signed, so it must carry that distinction for consumers.
   const record = {
     id: scanId,
-    target,
+    target: cleanTarget,
     profile: profile.id,
     timestamp,
     synthetic: tool.runner === 'none',
@@ -230,19 +275,21 @@ export async function runNucleiScan(target, profileId = 'cves', opts = {}) {
     try {
       const highestSeverity = stats.critical > 0 ? 'CRITICAL' : 'HIGH';
       const topFinding = findings.find((f) => f.severity === 'critical') || findings.find((f) => f.severity === 'high');
-      const cleanHost = target.replace(/^https?:\/\//, '').split(/[:/]/)[0] || '127.0.0.1';
+      const cleanHost = safeHost || '127.0.0.1';
 
       const incident = generateNistIncidentRecord({
         incidentId: `NIST-INC-NUCLEI-${Date.now().toString(36).toUpperCase()}`,
-        networkCidr: '0.0.0.0/0',
-        hostIp: cleanHost,
-        primaryVector: 'Web Application / External Attack Surface',
+        network: '0.0.0.0_0',
+        host: cleanHost,
+        attackVector: 'WEB_EXPLOIT',
         phase: 'containment_eradication_recovery',
-        findings: [
+        rootCause: `Active scanning against ${cleanTarget} detected ${stats.critical} critical and ${stats.high} high severity findings.`,
+        artifacts: [
           {
+            filename: `${scanId}.json`,
             title: `Nuclei Vulnerability Detected: ${topFinding ? topFinding.name : 'High Risk Exploit'}`,
             severity: highestSeverity,
-            description: `Active scanning against ${target} detected ${stats.critical} critical and ${stats.high} high severity findings.`
+            description: `Active scanning against ${cleanTarget} detected ${stats.critical} critical and ${stats.high} high severity findings.`
           }
         ]
       });
@@ -256,7 +303,7 @@ export async function runNucleiScan(target, profileId = 'cves', opts = {}) {
 
   // Also save as formal evidence artifact
   try {
-    const cleanHost = target.replace(/^https?:\/\//, '').split(/[:/]/)[0] || 'target';
+    const cleanHost = safeHost || 'target';
     await saveEvidenceFile('scans', cleanHost, `${scanId}.json`, record);
   } catch (err) {
     logger.warn('NUCLEI', `Could not save evidence file: ${err.message}`);

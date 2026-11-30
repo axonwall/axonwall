@@ -38,8 +38,12 @@ import {
   type IsoItem,
 } from '@/server/virt';
 import type { VirtualMachine, VmDiskBus } from '@axonwall/lib/schemas';
+import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
 
 export default function VirtualMachinesPage() {
+  // C-M8: the save/delete actions take the fingerprint this page loaded
+  // with, so a concurrent save in another tab cannot be silently
+  // reverted by this page's apply.
   const [vms, setVms] = useState<VMStatusItem[]>([]);
   const [isos, setIsos] = useState<IsoItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -82,7 +86,7 @@ export default function VirtualMachinesPage() {
   const [ciSshKey, setCiSshKey] = useState('');
   const [ciIpConfig, setCiIpConfig] = useState('dhcp');
 
-  const loadData = async () => {
+  const loadData = React.useCallback(async () => {
     try {
       setLoading(true);
       const [vmList, isoList, virtConf] = await Promise.all([
@@ -107,13 +111,19 @@ export default function VirtualMachinesPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  const { getFingerprint, refreshFingerprint } = useDesiredStateApply({
+    onConfigChanged: () => {
+      void loadData();
+    },
+  });
 
   useEffect(() => {
-    loadData();
-    const interval = setInterval(loadData, 5000);
+    void loadData();
+    const interval = setInterval(() => void loadData(), 5000);
     return () => clearInterval(interval);
-  }, []);
+  }, [loadData]);
 
   const handlePower = async (targetVmid: number, action: 'start' | 'stop' | 'reset' | 'pause' | 'resume', force = false) => {
     setActionLoading(targetVmid);
@@ -203,9 +213,16 @@ export default function VirtualMachinesPage() {
     if (!confirm(`Are you sure you want to delete VM ${targetVmid}? This cannot be undone.`)) return;
     setStatusBanner(null);
     try {
-      const res = await deleteVmAction(targetVmid);
-      setStatusBanner({ type: 'success', message: res.message });
-      await loadData();
+      const fingerprint = getFingerprint();
+      const res = await deleteVmAction(targetVmid, fingerprint ? { expectedFingerprint: fingerprint } : undefined);
+      setStatusBanner({ type: res.success ? 'success' : 'error', message: res.message });
+      if (res.success) {
+        await refreshFingerprint();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('axonwall:status-refresh'));
+        }
+        await loadData();
+      }
     } catch (err: any) {
       setStatusBanner({ type: 'error', message: err?.message || 'Failed to delete VM' });
     }
@@ -293,7 +310,8 @@ export default function VirtualMachinesPage() {
     };
 
     try {
-      const res = await saveVmAction(newVm);
+      const fingerprint = getFingerprint();
+      const res = await saveVmAction(newVm, fingerprint ? { expectedFingerprint: fingerprint } : undefined);
       if (!res.success) {
         setStatusBanner({ type: 'error', message: res.message });
         return;
@@ -301,6 +319,10 @@ export default function VirtualMachinesPage() {
       setStatusBanner({ type: 'success', message: res.message });
       setShowCreateModal(false);
       setName('');
+      await refreshFingerprint();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('axonwall:status-refresh'));
+      }
       await loadData();
     } catch (err: any) {
       setStatusBanner({ type: 'error', message: err?.message || 'Failed to create VM' });
@@ -517,6 +539,7 @@ export default function VirtualMachinesPage() {
                         <Link
                           href={`/compute/console/${vm.vmid}?kind=vm&type=serial`}
                           target="_blank"
+                          rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 border border-cyan-500/30 rounded text-xs transition-colors"
                         >
                           <Terminal className="w-3.5 h-3.5" /> Console

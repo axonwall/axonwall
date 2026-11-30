@@ -6,10 +6,23 @@ services:
     container_name: axonwalld
     network_mode: host
     restart: unless-stopped
+    command: ["--socket", "/run/axonwalld/agent.sock", "--boot-apply"]
+    environment:
+      - AXONWALL_SOCKET_GROUP=1001
+      - AXONWALL_AGENT_TOKEN=${AXONWALL_AGENT_TOKEN:?AXONWALL_AGENT_TOKEN must be set}
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
       - NET_RAW
-      - SYS_ADMIN
+      - BPF
+      - PERFMON
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
     volumes:
       - /run/axonwalld:/run/axonwalld
       - /var/lib/axonwall:/var/lib/axonwall
@@ -22,59 +35,141 @@ services:
     container_name: axonwall-ui
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
     environment:
       - NODE_ENV=production
       # Required: the UI refuses to sign/verify sessions without a real
       # secret (there is no fallback). Generate one per deployment:
       #   JWT_SECRET=$(openssl rand -hex 32)
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set (see comment above)}
-      - SUPABASE_URL=http://supabase-db:54321
-      - SUPABASE_ANON_KEY=local-dev-anon-key
-      - LDAP_URL=ldap://openldap:389
+      - AXONWALL_AGENT_TOKEN=${AXONWALL_AGENT_TOKEN:?AXONWALL_AGENT_TOKEN must be set}
+      - LOCAL_ADMIN_USER=${LOCAL_ADMIN_USER:-admin}
+      - LOCAL_ADMIN_PASSWORD=${LOCAL_ADMIN_PASSWORD:?LOCAL_ADMIN_PASSWORD must be set}
+      - AGENT_SOCKET=/run/axonwalld/agent.sock
+      - AGENT_API_SOCKET=/run/axonwalld/agent-api.sock
+      - LDAP_URL=ldaps://openldap:636
+      - LDAP_BASE_DN=dc=axonwall,dc=internal
       - LDAP_BIND_DN=cn=admin,dc=axonwall,dc=internal
-      - LDAP_BIND_PASSWORD=adminpassword
-      - AXONWALLD_SOCKET=/run/axonwalld/axonwalld.sock
+      - LDAP_BIND_PASSWORD=${LDAP_ADMIN_PASSWORD:?LDAP_ADMIN_PASSWORD must be set}
+      - CLICKHOUSE_URL=http://clickhouse:8123
+      - CLICKHOUSE_USER=admin
+      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD must be set}
+      - CLICKHOUSE_DB=axonwall
+      - VICTORIAMETRICS_URL=http://victoriametrics:8428
+      - VICTORIALOGS_URL=http://victorialogs:9428
+      - CONTROLLER_URL=https://axonwall-controller:2966
+      - NODE_EXTRA_CA_CERTS=/etc/axonwall/certs/ca.crt
     volumes:
-      - /run/axonwalld:/run/axonwalld:ro
+      - /run/axonwalld:/run/axonwalld
+      - axonwall_certs:/etc/axonwall/certs:ro
     depends_on:
       - openldap
       - supabase-db
+      - clickhouse
+      - victoriametrics
+      - victorialogs
+      - axonwall-controller
 
-  openldap:
-    image: osixia/openldap:1.5.0@sha256:18742e9c449c9c1afe129d3f2f3ee15fb34cc43e5f940a20f3399728f41d7c28
-    container_name: axonwall-ldap
+  axonwall-controller:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.controller
+    container_name: axonwall-controller
     restart: unless-stopped
     ports:
-      - "127.0.0.1:389:389"
+      - "2966:2966"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
+    environment:
+      - NODE_ENV=production
+      - CONTROLLER_PORT=2966
+      - AXONWALL_FLEET_ENABLED=1
+      - AXONWALL_AGENT_TOKEN=${AXONWALL_AGENT_TOKEN:?AXONWALL_AGENT_TOKEN must be set}
+      - AXONWALL_AGENT_API_SOCK=/run/axonwalld/agent-api.sock
+      - AXONWALL_VM_IMPORT_URL=http://victoriametrics:8428/api/v1/import/prometheus
+      - AXONWALL_VL_INSERT_URL=http://victorialogs:9428/insert/jsonline
+      - AXONWALL_ZTP_TOKEN=${AXONWALL_ZTP_TOKEN:?AXONWALL_ZTP_TOKEN must be set}
+    volumes:
+      - /run/axonwalld:/run/axonwalld
+      - axonwall_certs:/etc/axonwall/certs
+    depends_on:
+      - victoriametrics
+      - victorialogs
+
+  openldap:
+    image: osixia/openldap:2.6.15@sha256:b804ae8b3f3e50be7315916e929ad7b21897a2f7eb3a482096967f509c61d264
+    container_name: axonwall-ldap
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:636:636"
     environment:
       - LDAP_ORGANISATION=Axonwall
       - LDAP_DOMAIN=axonwall.internal
-      - LDAP_ADMIN_PASSWORD=adminpassword
+      - LDAP_TLS=true
+      - LDAP_ADMIN_PASSWORD=${LDAP_ADMIN_PASSWORD:?LDAP_ADMIN_PASSWORD must be set}
     volumes:
+      - ../ldap/bootstrap.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-bootstrap.ldif:ro
       - openldap_data:/var/lib/ldap
       - openldap_config:/etc/ldap/slapd.d
 
   supabase-db:
-    image: supabase/postgres:17.11.0.007@sha256:b0463b9ab930a3535478d529b915d37def49d5a8fb0cb1927929e96af992b519
+    image: supabase/postgres:17.12.0.002@sha256:0b64586fb84124b9070525a6528616594a1aa84a75d84cd4c3d43acc8de3ba92
     container_name: axonwall-supabase
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:5432:5432"
     environment:
-      - POSTGRES_PASSWORD=postgrespassword
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       - POSTGRES_DB=postgres
     volumes:
       - supabase_data:/var/lib/postgresql/data
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.7-alpine@sha256:6bbe0bff74fb1456b8113c30371aea860c5a8c7a84116b5b5508999ff838c474
+    container_name: axonwall-clickhouse
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8123:8123"
+    environment:
+      - CLICKHOUSE_DB=axonwall
+      - CLICKHOUSE_USER=admin
+      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD must be set}
+      - CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+
   victoriametrics:
-    image: victoriametrics/victoria-metrics:v1.155.0@sha256:f60dc268b54ecf87f6e09d740c2b732838aa9193090cc741417c9f6386a130df
+    image: victoriametrics/victoria-metrics:v1.157.0@sha256:322a7a92fdcc269280e9c38af94c83bc76827a31b792acbc60e44394e7f29c20
     container_name: axonwall-vm
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:8428:8428"
     command:
-      - "-retentionPeriod=30d"
+      - "-retentionPeriod=90d"
       - "-storageDataPath=/vm-data"
     volumes:
       - vm_data:/vm-data
@@ -83,17 +178,23 @@ services:
     image: victoriametrics/victoria-logs:v1.24.0-victorialogs@sha256:1ec31ddccc39dc9ead2607cddbf2829be1eb5ad39890e72bba26b359be20801d
     container_name: axonwall-vl
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:9428:9428"
     command:
-      - "-retentionPeriod=14d"
+      - "-retentionPeriod=30d"
       - "-storageDataPath=/vl-data"
     volumes:
       - vl_data:/vl-data
 
 volumes:
+  axonwall_certs:
   openldap_data:
   openldap_config:
   supabase_data:
+  clickhouse_data:
   vm_data:
   vl_data:

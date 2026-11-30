@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -24,9 +26,11 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/skip2/go-qrcode"
 	"golang.org/x/crypto/scrypt"
+	"gopkg.in/yaml.v3"
 )
 
 var currentSessionUser = "admin"
@@ -68,7 +72,7 @@ func getSystemInfo() (hostname, osName, kernel, uptime, loadAvg, memStr string) 
 		}
 	}
 	if osName == "" {
-		osName = "Debian GNU/Linux 13 (Trixie)"
+		osName = "Linux"
 	}
 
 	// Kernel version
@@ -79,7 +83,7 @@ func getSystemInfo() (hostname, osName, kernel, uptime, loadAvg, memStr string) 
 		}
 	}
 	if kernel == "" {
-		kernel = "Linux 6.12"
+		kernel = "Linux"
 	}
 
 	// Uptime
@@ -276,14 +280,22 @@ func getInterfaceAssignments() (wan, lan, opt1, opt2 string) {
 	return
 }
 
-func triggerDhcpClient(dev string) {
+func triggerDhcpClient(dev string, roles ...string) {
 	dev = normalizeAssignedDevice(dev)
 	if dev == "" {
 		return
 	}
+	role := "wan"
+	if len(roles) > 0 && strings.TrimSpace(roles[0]) != "" {
+		role = strings.ToLower(strings.TrimSpace(roles[0]))
+	}
 	_ = exec.Command("ip", "link", "set", dev, "up").Run()
 	if dhcpcdPath, err := exec.LookPath("dhcpcd"); err == nil {
-		_ = exec.Command(dhcpcdPath, "-4", dev).Run()
+		if role != "wan" {
+			_ = exec.Command(dhcpcdPath, "-4", "-G", "-C", "resolv.conf", dev).Run()
+		} else {
+			_ = exec.Command(dhcpcdPath, "-4", dev).Run()
+		}
 		return
 	}
 	if udhcpcPath, err := exec.LookPath("udhcpc"); err == nil {
@@ -483,18 +495,22 @@ type NetworkConfig struct {
 }
 
 func readCurrentNetworkConfig() NetworkConfig {
+	return readCurrentNetworkConfigForEdition(detectInstalledEdition(), "/etc/axonwall/interfaces.conf")
+}
+
+func readCurrentNetworkConfigForEdition(edition, confPath string) NetworkConfig {
 	cfg := NetworkConfig{
 		WanDevice: "eth0",
 		WanMode:   "dhcp",
 		LanDevice: "eth1",
 		LanMode:   "static",
 		LanIP:     "192.168.1.1/24",
-		LanDHCP:   true,
+		LanDHCP:   edition != "minimal",
 		WanDNS1:   "1.1.1.1",
 		WanDNS2:   "8.8.8.8",
 	}
 
-	if data, err := os.ReadFile("/etc/axonwall/interfaces.conf"); err == nil {
+	if data, err := os.ReadFile(confPath); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			line = strings.TrimSpace(line)
 			if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
@@ -558,16 +574,299 @@ func readCurrentNetworkConfig() NetworkConfig {
 // resolveIfaceMtu implements the C27 rule for updateStateJSON's
 // setIface closure: an existing entry keeps its MTU (whatever JSON
 // decoded it as), and only a brand-new entry defaults to 1500.
-func resolveIfaceMtu(entry map[string]interface{}) interface{} {
+func parseValidIfaceMtu(raw interface{}) (int, bool) {
+	var val int
+	switch v := raw.(type) {
+	case int:
+		val = v
+	case int64:
+		val = int(v)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v != math.Trunc(v) {
+			return 0, false
+		}
+		val = int(v)
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return 0, false
+		}
+		val = int(n)
+	default:
+		return 0, false
+	}
+	if val < 576 || val > 65535 {
+		return 0, false
+	}
+	return val, true
+}
+
+func resolveIfaceMtuInt(entry map[string]interface{}) int {
 	if entry != nil {
 		if mtu, ok := entry["mtu"]; ok && mtu != nil {
-			return mtu
+			if parsed, valid := parseValidIfaceMtu(mtu); valid {
+				return parsed
+			}
 		}
 	}
 	return 1500
 }
 
+func resolveIfaceMtu(entry map[string]interface{}) interface{} {
+	return resolveIfaceMtuInt(entry)
+}
+
+var validExtraIfaceNameRoleRe = regexp.MustCompile(`^[a-z0-9_-]{1,15}$`)
+
+type validatedExtraIface struct {
+	Name        string
+	Role        string
+	Device      string
+	YamlDevice  string
+	Type        string
+	Enabled     bool
+	DHCPServer  bool
+	IPv4Address string
+	IPv4IP      string
+	IPv4Netmask string
+	IPv4Gateway string
+	MTU         int
+	Description string
+}
+
+func hasControlOrWhitespace(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func rawExtraIfaceNameForLog(entry map[string]interface{}) string {
+	if entry == nil {
+		return "<nil>"
+	}
+	name, ok := entry["name"].(string)
+	if !ok {
+		return "<non-string>"
+	}
+	if len(name) > 64 {
+		return name[:64] + "..."
+	}
+	return name
+}
+
+func validateExtraInterface(entry map[string]interface{}) (validatedExtraIface, string, bool) {
+	if entry == nil {
+		return validatedExtraIface{}, "nil interface entry", false
+	}
+
+	name, ok := entry["name"].(string)
+	if !ok || !validExtraIfaceNameRoleRe.MatchString(name) {
+		return validatedExtraIface{}, "invalid interface name", false
+	}
+
+	var roleStr string
+	if rawRole, hasRole := entry["role"]; hasRole && rawRole != nil {
+		rs, ok := rawRole.(string)
+		if !ok || !validExtraIfaceNameRoleRe.MatchString(rs) {
+			return validatedExtraIface{}, "invalid interface role", false
+		}
+		roleStr = rs
+	} else if strings.HasPrefix(name, "wan") {
+		roleStr = "wan"
+	} else {
+		roleStr = "lan"
+	}
+
+	typeStr := "dhcp"
+	if rawType, hasType := entry["type"]; hasType && rawType != nil {
+		ts, ok := rawType.(string)
+		if !ok || (ts != "dhcp" && ts != "static") {
+			return validatedExtraIface{}, "invalid interface type (must be dhcp or static)", false
+		}
+		typeStr = ts
+	}
+
+	devStr := ""
+	if rawDev, hasDev := entry["device"]; hasDev && rawDev != nil {
+		ds, ok := rawDev.(string)
+		if !ok {
+			return validatedExtraIface{}, "device must be a string", false
+		}
+		if hasControlOrWhitespace(ds) {
+			return validatedExtraIface{}, "device contains whitespace or control characters", false
+		}
+		if ds != "" && !strings.EqualFold(ds, "none") {
+			if !validIfNameRe.MatchString(ds) || ds == "." || ds == ".." || strings.Contains(ds, "..") {
+				return validatedExtraIface{}, "invalid device identifier", false
+			}
+			devStr = ds
+		}
+	}
+	yamlDev := devStr
+	if yamlDev == "" {
+		yamlDev = "none"
+	}
+
+	enabled := devStr != ""
+	if rawEn, hasEn := entry["enabled"]; hasEn && rawEn != nil {
+		en, ok := rawEn.(bool)
+		if !ok {
+			return validatedExtraIface{}, "enabled must be a boolean", false
+		}
+		enabled = en && devStr != ""
+	}
+
+	dhcpSrv := false
+	if rawDhcp, hasDhcp := entry["dhcpServer"]; hasDhcp && rawDhcp != nil {
+		b, ok := rawDhcp.(bool)
+		if !ok {
+			return validatedExtraIface{}, "dhcpServer must be a boolean", false
+		}
+		dhcpSrv = b
+	}
+
+	var ipStr, ipAddr, netmask string
+	if rawIP, hasIP := entry["ipv4Address"]; hasIP && rawIP != nil {
+		s, ok := rawIP.(string)
+		if !ok {
+			return validatedExtraIface{}, "ipv4Address must be a string", false
+		}
+		if s != "" {
+			if hasControlOrWhitespace(s) || strings.Contains(s, ":") {
+				return validatedExtraIface{}, "invalid ipv4Address characters", false
+			}
+			ip, ipNet, err := net.ParseCIDR(s)
+			if err != nil || ip == nil || ipNet == nil {
+				return validatedExtraIface{}, "invalid ipv4Address CIDR", false
+			}
+			ip4 := ip.To4()
+			ones, bits := ipNet.Mask.Size()
+			if ip4 == nil || bits != 32 {
+				return validatedExtraIface{}, "ipv4Address must be IPv4 CIDR", false
+			}
+			ipAddr = ip4.String()
+			netmask = cidrToNetmask(ones)
+			ipStr = fmt.Sprintf("%s/%d", ipAddr, ones)
+		}
+	}
+
+	var gwStr string
+	if rawGW, hasGW := entry["ipv4Gateway"]; hasGW && rawGW != nil {
+		s, ok := rawGW.(string)
+		if !ok {
+			return validatedExtraIface{}, "ipv4Gateway must be a string", false
+		}
+		if s != "" {
+			if hasControlOrWhitespace(s) || strings.Contains(s, ":") {
+				return validatedExtraIface{}, "invalid ipv4Gateway characters", false
+			}
+			gw := net.ParseIP(s)
+			if gw == nil || gw.To4() == nil {
+				return validatedExtraIface{}, "invalid ipv4Gateway IP", false
+			}
+			gwStr = gw.To4().String()
+		}
+	}
+
+	mtu := 1500
+	if rawMtu, hasMtu := entry["mtu"]; hasMtu && rawMtu != nil {
+		parsedMtu, valid := parseValidIfaceMtu(rawMtu)
+		if !valid {
+			return validatedExtraIface{}, "invalid mtu", false
+		}
+		mtu = parsedMtu
+	}
+
+	desc := ""
+	if rawDesc, hasDesc := entry["description"]; hasDesc && rawDesc != nil {
+		s, ok := rawDesc.(string)
+		if !ok {
+			return validatedExtraIface{}, "description must be a string", false
+		}
+		if len(s) > 255 || strings.ContainsRune(s, '\x00') {
+			return validatedExtraIface{}, "invalid description", false
+		}
+		desc = s
+	}
+	if desc == "" {
+		desc = strings.ToUpper(name) + " Network"
+	}
+
+	return validatedExtraIface{
+		Name:        name,
+		Role:        roleStr,
+		Device:      devStr,
+		YamlDevice:  yamlDev,
+		Type:        typeStr,
+		Enabled:     enabled,
+		DHCPServer:  dhcpSrv,
+		IPv4Address: ipStr,
+		IPv4IP:      ipAddr,
+		IPv4Netmask: netmask,
+		IPv4Gateway: gwStr,
+		MTU:         mtu,
+		Description: desc,
+	}, "", true
+}
+
+func consoleDesiredStateLockPath(etcDir, varDir string) string {
+	if p := strings.TrimSpace(os.Getenv("AXONWALL_DESIRED_STATE_LOCK_PATH")); p != "" {
+		return p
+	}
+	if _, err := os.Stat(etcDir); err == nil {
+		return filepath.Join(etcDir, "state.json.lock")
+	}
+	return filepath.Join(varDir, "state.json.lock")
+}
+
+func acquireConsoleLockFile(lockPath string, timeout time.Duration) (func(), error) {
+	_ = os.MkdirAll(filepath.Dir(lockPath), 0775)
+	deadline := time.Now().Add(timeout)
+	pidPayload := []byte(fmt.Sprintf(`{"pid":%d,"createdAt":%d}`, os.Getpid(), time.Now().UnixMilli()))
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0660)
+		if err == nil {
+			_, _ = f.Write(pidPayload)
+			_ = f.Close()
+			return func() {
+				_ = os.Remove(lockPath)
+			}, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if fi, statErr := os.Stat(lockPath); statErr == nil {
+			raw, _ := os.ReadFile(lockPath)
+			var meta struct {
+				PID int `json:"pid"`
+			}
+			_ = json.Unmarshal(raw, &meta)
+			deadPid := false
+			if meta.PID > 0 && meta.PID != os.Getpid() {
+				if kerr := syscall.Kill(meta.PID, 0); kerr == syscall.ESRCH {
+					deadPid = true
+				}
+			}
+			if deadPid || (meta.PID <= 0 && time.Since(fi.ModTime()) > 10*time.Second) {
+				_ = os.Remove(lockPath)
+				continue
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for lock %s", lockPath)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func updateStateJSON(cfg NetworkConfig) []map[string]interface{} {
+	return updateStateJSONWithPaths(cfg, "/etc/axonwall", "/var/lib/axonwall", consoleDesiredStateLockPath("/etc/axonwall", "/var/lib/axonwall"))
+}
+
+func updateStateJSONWithPaths(cfg NetworkConfig, etcDir, varDir, lockPath string) []map[string]interface{} {
 	cfg.WanDevice = normalizeAssignedDevice(cfg.WanDevice)
 	cfg.LanDevice = normalizeAssignedDevice(cfg.LanDevice)
 	cfg.Opt1Device = normalizeAssignedDevice(cfg.Opt1Device)
@@ -585,15 +884,24 @@ func updateStateJSON(cfg NetworkConfig) []map[string]interface{} {
 		cfg.Opt2Mode = "dhcp"
 	}
 
-	statePath := "/etc/axonwall/state.json"
-	_ = os.MkdirAll("/etc/axonwall", 0775)
-	_ = os.MkdirAll("/var/lib/axonwall", 0775)
+	canonicalStatePath := filepath.Join(varDir, "state.json")
+	etcStatePath := filepath.Join(etcDir, "state.json")
+	_ = os.MkdirAll(etcDir, 0775)
+	_ = os.MkdirAll(varDir, 0775)
+
+	var releaseLock func()
+	if rel, err := acquireConsoleLockFile(lockPath, 10*time.Second); err == nil {
+		releaseLock = rel
+	}
+	if releaseLock != nil {
+		defer releaseLock()
+	}
 
 	var state map[string]interface{}
-	if data, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(data, &state)
-	} else if dataVar, errVar := os.ReadFile("/var/lib/axonwall/state.json"); errVar == nil {
+	if dataVar, errVar := os.ReadFile(canonicalStatePath); errVar == nil {
 		_ = json.Unmarshal(dataVar, &state)
+	} else if data, err := os.ReadFile(etcStatePath); err == nil {
+		_ = json.Unmarshal(data, &state)
 	}
 	if state == nil {
 		state = make(map[string]interface{})
@@ -610,6 +918,8 @@ func updateStateJSON(cfg NetworkConfig) []map[string]interface{} {
 			if name, ok := ifaceMap["name"].(string); ok {
 				ifacesMap[name] = ifaceMap
 				originalOrder = append(originalOrder, name)
+			} else {
+				log.Printf("[!] Warning: dropping extra interface entry with non-string name")
 			}
 		}
 	}
@@ -679,18 +989,41 @@ func updateStateJSON(cfg NetworkConfig) []map[string]interface{} {
 	var updatedList []interface{}
 	var extraIfaces []map[string]interface{}
 	seen := make(map[string]bool)
+	assignedCoreDevs := make(map[string]bool)
 	for _, name := range []string{"wan", "lan", "opt1", "opt2"} {
 		if entry, ok := ifacesMap[name]; ok {
 			updatedList = append(updatedList, entry)
 			seen[name] = true
+			if devStr, _ := entry["device"].(string); devStr != "" {
+				normDev := strings.ToLower(strings.TrimSpace(devStr))
+				if normDev != "" && normDev != "none" {
+					assignedCoreDevs[normDev] = true
+				}
+			}
 		}
 	}
+	var validExtras []validatedExtraIface
 	for _, name := range originalOrder {
 		if !seen[name] {
+			seen[name] = true
 			if entry, ok := ifacesMap[name]; ok {
+				if devStr, _ := entry["device"].(string); devStr != "" {
+					normDev := strings.ToLower(strings.TrimSpace(devStr))
+					if assignedCoreDevs[normDev] {
+						// Drop stale extra interface (e.g. opt3..opt6) whose physical device
+						// was reassigned to wan/lan/opt1/opt2 so two logical interfaces never
+						// contend on one NIC.
+						continue
+					}
+				}
+				validated, reason, valid := validateExtraInterface(entry)
+				if !valid {
+					log.Printf("[!] Warning: dropping invalid extra interface %q from state.json: %s", rawExtraIfaceNameForLog(entry), reason)
+					continue
+				}
 				updatedList = append(updatedList, entry)
 				extraIfaces = append(extraIfaces, entry)
-				seen[name] = true
+				validExtras = append(validExtras, validated)
 			}
 		}
 	}
@@ -700,7 +1033,7 @@ func updateStateJSON(cfg NetworkConfig) []map[string]interface{} {
 	dhcpMap, _ := state["dhcp"].(map[string]interface{})
 	if dhcpMap == nil {
 		dhcpMap = map[string]interface{}{
-			"enabled": true,
+			"enabled": cfg.LanDHCP || cfg.Opt1DHCP || cfg.Opt2DHCP,
 			"subnets": []interface{}{},
 		}
 	}
@@ -769,23 +1102,32 @@ func updateStateJSON(cfg NetworkConfig) []map[string]interface{} {
 	if rawSubnets == nil {
 		rawSubnets = []interface{}{}
 	}
+	// When any interface has Authoritative DHCP enabled, ensure state.dhcp.enabled is true
+	// even if an existing state.json previously had dhcp.enabled=false (e.g. Minimal edition).
+	for _, dhcpSpec := range []bool{
+		cfg.LanDevice != "" && cfg.LanMode == "static" && cfg.LanDHCP,
+		cfg.Opt1Device != "" && cfg.Opt1Mode == "static" && cfg.Opt1DHCP,
+		cfg.Opt2Device != "" && cfg.Opt2Mode == "static" && cfg.Opt2DHCP,
+	} {
+		if dhcpSpec {
+			dhcpMap["enabled"] = true
+			break
+		}
+	}
 	dhcpMap["subnets"] = rawSubnets
 	state["dhcp"] = dhcpMap
 
-	// Ensure antiLockout includes all LAN interfaces
-	allowedIfaces := []string{"lan"}
+	// Preserve existing system.antiLockout.interfaces / ports / enabled while pruning removed or WAN interfaces.
+	validInternal := map[string]bool{"lan": true}
 	if cfg.Opt1Device != "" {
-		allowedIfaces = append(allowedIfaces, "opt1")
+		validInternal["opt1"] = true
 	}
 	if cfg.Opt2Device != "" {
-		allowedIfaces = append(allowedIfaces, "opt2")
+		validInternal["opt2"] = true
 	}
-	for _, entry := range extraIfaces {
-		name, _ := entry["name"].(string)
-		roleStr, _ := entry["role"].(string)
-		en, _ := entry["enabled"].(bool)
-		if en && roleStr != "wan" && !strings.HasPrefix(name, "wan") {
-			allowedIfaces = append(allowedIfaces, name)
+	for _, v := range validExtras {
+		if v.Enabled && v.Role != "wan" && v.Role != "wan-delegated" && !strings.HasPrefix(v.Name, "wan") {
+			validInternal[strings.ToLower(v.Name)] = true
 		}
 	}
 	sysMap, _ := state["system"].(map[string]interface{})
@@ -796,70 +1138,107 @@ func updateStateJSON(cfg NetworkConfig) []map[string]interface{} {
 	if alMap == nil {
 		alMap = make(map[string]interface{})
 	}
-	alMap["enabled"] = true
-	alMap["interface"] = "lan"
-	var alIfaceList []interface{}
+	alEnabled, allowedIfaces, alPorts := extractAntiLockoutSettings(alMap, validInternal)
+	alMap["enabled"] = alEnabled
+	if len(allowedIfaces) > 0 {
+		alMap["interface"] = allowedIfaces[0]
+	} else {
+		alMap["interface"] = "lan"
+	}
+	alIfaceList := make([]interface{}, 0, len(allowedIfaces))
 	for _, it := range allowedIfaces {
 		alIfaceList = append(alIfaceList, it)
 	}
 	alMap["interfaces"] = alIfaceList
-	alMap["ports"] = []interface{}{22, 80, 443, 2966, 3000}
+	alPortList := make([]interface{}, 0, len(alPorts))
+	for _, p := range alPorts {
+		alPortList = append(alPortList, p)
+	}
+	alMap["ports"] = alPortList
 	sysMap["antiLockout"] = alMap
 	state["system"] = sysMap
 
 	if out, err := json.MarshalIndent(state, "", "  "); err == nil {
-		writeSharedConfigFile("/etc/axonwall/state.json", out, 0660)
-		writeSharedConfigFile("/var/lib/axonwall/state.json", out, 0660)
-		writeSharedConfigFile("/var/lib/axonwall/etc-axonwall/state.json", out, 0660)
+		writeSharedConfigFile(canonicalStatePath, out, 0660)
+		writeSharedConfigFile(etcStatePath, out, 0660)
+		writeSharedConfigFile(filepath.Join(varDir, "etc-axonwall", "state.json"), out, 0660)
 	}
 
-	writeSystemYamlAntiLockout(allowedIfaces)
-
-	// Also write /etc/axonwall/interfaces.yaml and /var/lib/axonwall/etc-axonwall/interfaces.yaml
-	var yamlBuilder strings.Builder
-	yamlBuilder.WriteString("# ============================================================================\n")
-	yamlBuilder.WriteString("# Axonwall Firewall Configuration — /etc/axonwall/interfaces.yaml\n")
-	yamlBuilder.WriteString("# Physical & Logical Interfaces, VLANs, Bridges, and LACP Bonds\n")
-	yamlBuilder.WriteString("# ============================================================================\n\n")
-	yamlBuilder.WriteString("interfaces:\n")
-
-	writeYamlIface := func(name, role, device, ifType string, dhcpSrv bool, ipAddr, gw, desc string, mtu interface{}) {
-		if ifType == "" {
-			ifType = "dhcp"
-		}
-		if mtu == nil {
-			mtu = 1500
-		}
-		enabled := device != "" && device != "none"
-		storedDev := device
-		if storedDev == "" {
-			storedDev = "none"
-		}
-		yamlBuilder.WriteString(fmt.Sprintf("  - name: %s\n", name))
-		yamlBuilder.WriteString(fmt.Sprintf("    role: %s\n", role))
-		yamlBuilder.WriteString(fmt.Sprintf("    device: %s\n", storedDev))
-		yamlBuilder.WriteString(fmt.Sprintf("    type: %s\n", ifType))
-		yamlBuilder.WriteString(fmt.Sprintf("    enabled: %t\n", enabled))
-		yamlBuilder.WriteString(fmt.Sprintf("    dhcpServer: %t\n", dhcpSrv))
-		if ifType == "static" && ipAddr != "" {
-			yamlBuilder.WriteString(fmt.Sprintf("    ipv4Address: %s\n", ipAddr))
-		}
-		if ifType == "static" && gw != "" {
-			yamlBuilder.WriteString(fmt.Sprintf("    ipv4Gateway: %s\n", gw))
-		}
-		yamlBuilder.WriteString(fmt.Sprintf("    mtu: %v\n", mtu))
-		yamlBuilder.WriteString(fmt.Sprintf("    description: %q\n", desc))
+	if etcDir == "/etc/axonwall" && varDir == "/var/lib/axonwall" {
+		writeSystemYamlAntiLockoutWithOptions(allowedIfaces, alPorts, alEnabled)
 	}
 
-	writeYamlIface("wan", "wan", cfg.WanDevice, cfg.WanMode, false, cfg.WanIP, cfg.WanGateway, "WAN Gateway", resolveIfaceMtu(ifacesMap["wan"]))
-	writeYamlIface("lan", "lan", cfg.LanDevice, cfg.LanMode, cfg.LanMode == "static" && cfg.LanDHCP, cfg.LanIP, "", "LAN Network", resolveIfaceMtu(ifacesMap["lan"]))
+	yamlEntries := buildInterfacesYamlEntries(cfg, validExtras, ifacesMap)
+	yamlPaths := []string{
+		filepath.Join(etcDir, "interfaces.yaml"),
+		filepath.Join(varDir, "etc-axonwall", "interfaces.yaml"),
+	}
+	writeInterfacesYamlToPaths(yamlPaths, yamlEntries)
+
+	return extraIfaces
+}
+
+const interfacesYamlHeader = "# ============================================================================\n" +
+	"# Axonwall Firewall Configuration — /etc/axonwall/interfaces.yaml\n" +
+	"# Physical & Logical Interfaces, VLANs, Bridges, and LACP Bonds\n" +
+	"# ============================================================================\n\n"
+
+type yamlInterfaceConfigEntry struct {
+	Name        string `yaml:"name"`
+	Role        string `yaml:"role"`
+	Device      string `yaml:"device"`
+	Type        string `yaml:"type"`
+	Enabled     bool   `yaml:"enabled"`
+	DHCPServer  bool   `yaml:"dhcpServer"`
+	IPv4Address string `yaml:"ipv4Address,omitempty"`
+	IPv4Gateway string `yaml:"ipv4Gateway,omitempty"`
+	MTU         int    `yaml:"mtu"`
+	Description string `yaml:"description"`
+}
+
+func makeCoreYamlIfaceEntry(name, role, device, ifType string, dhcpSrv bool, ipAddr, gw, desc string, mtu int) yamlInterfaceConfigEntry {
+	if ifType == "" {
+		ifType = "dhcp"
+	}
+	if mtu < 576 || mtu > 65535 {
+		mtu = 1500
+	}
+	enabled := device != "" && device != "none"
+	storedDev := device
+	if storedDev == "" {
+		storedDev = "none"
+	}
+	entry := yamlInterfaceConfigEntry{
+		Name:        name,
+		Role:        role,
+		Device:      storedDev,
+		Type:        ifType,
+		Enabled:     enabled,
+		DHCPServer:  dhcpSrv,
+		MTU:         mtu,
+		Description: desc,
+	}
+	if ifType == "static" && ipAddr != "" {
+		entry.IPv4Address = ipAddr
+	}
+	if ifType == "static" && gw != "" {
+		entry.IPv4Gateway = gw
+	}
+	return entry
+}
+
+func buildInterfacesYamlEntries(cfg NetworkConfig, validExtras []validatedExtraIface, ifacesMap map[string]map[string]interface{}) []yamlInterfaceConfigEntry {
+	entries := []yamlInterfaceConfigEntry{
+		makeCoreYamlIfaceEntry("wan", "wan", cfg.WanDevice, cfg.WanMode, false, cfg.WanIP, cfg.WanGateway, "WAN Gateway", resolveIfaceMtuInt(ifacesMap["wan"])),
+		makeCoreYamlIfaceEntry("lan", "lan", cfg.LanDevice, cfg.LanMode, cfg.LanMode == "static" && cfg.LanDHCP, cfg.LanIP, "", "LAN Network", resolveIfaceMtuInt(ifacesMap["lan"])),
+	}
 	if cfg.Opt1Device != "" {
 		opt1Dhcp := cfg.Opt1Mode == "static" && cfg.Opt1DHCP
 		opt1Desc := "OPT1 (Joined Network / Non-authoritative)"
 		if opt1Dhcp {
 			opt1Desc = "OPT1 (Authoritative Network)"
 		}
-		writeYamlIface("opt1", "lan", cfg.Opt1Device, cfg.Opt1Mode, opt1Dhcp, cfg.Opt1IP, "", opt1Desc, resolveIfaceMtu(ifacesMap["opt1"]))
+		entries = append(entries, makeCoreYamlIfaceEntry("opt1", "lan", cfg.Opt1Device, cfg.Opt1Mode, opt1Dhcp, cfg.Opt1IP, "", opt1Desc, resolveIfaceMtuInt(ifacesMap["opt1"])))
 	}
 	if cfg.Opt2Device != "" {
 		opt2Dhcp := cfg.Opt2Mode == "static" && cfg.Opt2DHCP
@@ -867,90 +1246,155 @@ func updateStateJSON(cfg NetworkConfig) []map[string]interface{} {
 		if opt2Dhcp {
 			opt2Desc = "OPT2 (Authoritative Network)"
 		}
-		writeYamlIface("opt2", "lan", cfg.Opt2Device, cfg.Opt2Mode, opt2Dhcp, cfg.Opt2IP, "", opt2Desc, resolveIfaceMtu(ifacesMap["opt2"]))
+		entries = append(entries, makeCoreYamlIfaceEntry("opt2", "lan", cfg.Opt2Device, cfg.Opt2Mode, opt2Dhcp, cfg.Opt2IP, "", opt2Desc, resolveIfaceMtuInt(ifacesMap["opt2"])))
 	}
-	for _, entry := range extraIfaces {
-		name, _ := entry["name"].(string)
-		devStr, _ := entry["device"].(string)
-		roleStr, _ := entry["role"].(string)
-		if roleStr == "" {
-			if strings.HasPrefix(name, "wan") {
-				roleStr = "wan"
-			} else {
-				roleStr = "lan"
-			}
+	for _, v := range validExtras {
+		entry := yamlInterfaceConfigEntry{
+			Name:        v.Name,
+			Role:        v.Role,
+			Device:      v.YamlDevice,
+			Type:        v.Type,
+			Enabled:     v.Enabled,
+			DHCPServer:  v.DHCPServer,
+			MTU:         v.MTU,
+			Description: v.Description,
 		}
-		typeStr, _ := entry["type"].(string)
-		if typeStr == "" {
-			typeStr = "dhcp"
+		if v.Type == "static" && v.IPv4Address != "" {
+			entry.IPv4Address = v.IPv4Address
 		}
-		dhcpSrv, _ := entry["dhcpServer"].(bool)
-		ipStr, _ := entry["ipv4Address"].(string)
-		gwStr, _ := entry["ipv4Gateway"].(string)
-		descStr, _ := entry["description"].(string)
-		if descStr == "" {
-			descStr = strings.ToUpper(name) + " Network"
+		if v.Type == "static" && v.IPv4Gateway != "" {
+			entry.IPv4Gateway = v.IPv4Gateway
 		}
-		writeYamlIface(name, roleStr, devStr, typeStr, dhcpSrv, ipStr, gwStr, descStr, resolveIfaceMtu(entry))
+		entries = append(entries, entry)
 	}
-
-	// Preserve existing VLANs, bridges, bonds/laggs, and VRFs from existing file
-	existingYaml, _ := os.ReadFile("/etc/axonwall/interfaces.yaml")
-	if len(existingYaml) == 0 {
-		existingYaml, _ = os.ReadFile("/var/lib/axonwall/etc-axonwall/interfaces.yaml")
-	}
-	extraSections := ""
-	if len(existingYaml) > 0 {
-		str := string(existingYaml)
-		minIdx := -1
-		for _, sec := range []string{"\nvlans:", "\nbridges:", "\nbonds:", "\nlaggs:", "\nvirtualIps:", "\nvrfs:"} {
-			idx := strings.Index(str, sec)
-			if idx != -1 && (minIdx == -1 || idx < minIdx) {
-				minIdx = idx
-			}
-		}
-		if minIdx != -1 {
-			extraSections = strings.TrimSpace(str[minIdx+1:])
-		}
-	}
-	if extraSections != "" {
-		yamlBuilder.WriteString(extraSections)
-		yamlBuilder.WriteString("\n")
-	} else {
-		yamlBuilder.WriteString("vlans: []\n")
-		yamlBuilder.WriteString("bridges: []\n")
-		yamlBuilder.WriteString("laggs: []\n")
-	}
-
-	yamlBytes := []byte(yamlBuilder.String())
-	writeSharedConfigFile("/etc/axonwall/interfaces.yaml", yamlBytes, 0660)
-	writeSharedConfigFile("/var/lib/axonwall/etc-axonwall/interfaces.yaml", yamlBytes, 0660)
-
-	return extraIfaces
+	return entries
 }
 
-func writeSharedConfigFile(path string, data []byte, mode os.FileMode) {
+func marshalInterfacesYaml(entries []yamlInterfaceConfigEntry, existingYaml []byte) ([]byte, error) {
+	var ifacesNode yaml.Node
+	if err := ifacesNode.Encode(entries); err != nil {
+		return nil, err
+	}
+	ifacesPtr := &ifacesNode
+	if ifacesNode.Kind == yaml.DocumentNode && len(ifacesNode.Content) > 0 {
+		ifacesPtr = ifacesNode.Content[0]
+	}
+
+	var doc yaml.Node
+	hasExistingHeader := false
+	parsedExisting := false
+	if len(bytes.TrimSpace(existingYaml)) > 0 {
+		if err := yaml.Unmarshal(existingYaml, &doc); err == nil && doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {
+			parsedExisting = true
+			rootMap := doc.Content[0]
+			if findYamlMappingVal(rootMap, "interfaces") != nil {
+				setYamlMappingKey(rootMap, "interfaces", ifacesPtr)
+			} else {
+				rootMap.Content = append([]*yaml.Node{buildYamlScalar("!!str", "interfaces"), ifacesPtr}, rootMap.Content...)
+			}
+			hasExistingHeader = strings.HasPrefix(strings.TrimSpace(string(existingYaml)), "#")
+		}
+	}
+
+	if !parsedExisting {
+		doc = yaml.Node{
+			Kind: yaml.DocumentNode,
+			Content: []*yaml.Node{
+				{
+					Kind: yaml.MappingNode,
+					Tag:  "!!map",
+					Content: []*yaml.Node{
+						buildYamlScalar("!!str", "interfaces"), ifacesPtr,
+						buildYamlScalar("!!str", "vlans"), {Kind: yaml.SequenceNode, Tag: "!!seq", Style: yaml.FlowStyle},
+						buildYamlScalar("!!str", "bridges"), {Kind: yaml.SequenceNode, Tag: "!!seq", Style: yaml.FlowStyle},
+						buildYamlScalar("!!str", "laggs"), {Kind: yaml.SequenceNode, Tag: "!!seq", Style: yaml.FlowStyle},
+					},
+				},
+			},
+		}
+	}
+
+	var buf bytes.Buffer
+	if !hasExistingHeader {
+		buf.WriteString(interfacesYamlHeader)
+	}
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		_ = enc.Close()
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeInterfacesYamlToPaths(yamlPaths []string, entries []yamlInterfaceConfigEntry) {
+	var existingYaml []byte
+	for _, p := range yamlPaths {
+		if data, err := os.ReadFile(p); err == nil && len(bytes.TrimSpace(data)) > 0 {
+			existingYaml = data
+			break
+		}
+	}
+	yamlBytes, err := marshalInterfacesYaml(entries, existingYaml)
+	if err != nil {
+		log.Printf("[!] Warning: failed to marshal interfaces.yaml: %v", err)
+		return
+	}
+	for _, p := range yamlPaths {
+		writeSharedConfigFile(p, yamlBytes, 0660)
+	}
+}
+
+func writeAtomicFile(path string, data []byte, dirMode, fileMode os.FileMode, groupName string) {
 	dir := filepath.Dir(path)
 	if dfi, err := os.Lstat(dir); err == nil && (dfi.Mode()&os.ModeSymlink) != 0 {
 		return
 	}
-	_ = os.MkdirAll(dir, 0775)
+	_ = os.MkdirAll(dir, dirMode)
 	if fi, err := os.Lstat(path); err == nil && (fi.Mode()&os.ModeSymlink) != 0 {
 		return
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return
 	}
-	_, _ = f.Write(data)
-	_ = f.Chmod(mode)
-	_ = f.Close()
-	if grp, err := user.LookupGroup("axonwall-api"); err == nil {
-		if gid, err := strconv.Atoi(grp.Gid); err == nil {
-			_ = os.Lchown(dir, -1, gid)
-			_ = os.Lchown(path, -1, gid)
+	tmpPath := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	_ = tmp.Sync()
+	_ = tmp.Chmod(fileMode)
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if groupName != "" {
+		if grp, err := user.LookupGroup(groupName); err == nil {
+			if gid, err := strconv.Atoi(grp.Gid); err == nil {
+				_ = os.Lchown(dir, -1, gid)
+				_ = os.Lchown(tmpPath, -1, gid)
+			}
 		}
 	}
+	if fi, err := os.Lstat(path); err == nil && (fi.Mode()&os.ModeSymlink) != 0 {
+		return
+	}
+	if err := os.Rename(tmpPath, path); err == nil {
+		renamed = true
+	}
+}
+
+func writeSharedConfigFile(path string, data []byte, mode os.FileMode) {
+	writeAtomicFile(path, data, 0775, mode, "axonwall-api")
 }
 
 func sanitizeConfKey(name string) string {
@@ -965,7 +1409,27 @@ func sanitizeConfKey(name string) string {
 	return b.String()
 }
 
-func persistNetworkInterfaces(cfg NetworkConfig) {
+type networkPersistPaths struct {
+	etcDir                string
+	varDir                string
+	lockPath              string
+	networkInterfacesPath string
+	legacyIfacesDropin    string
+	lockdownNftPath       string
+}
+
+func defaultNetworkPersistPaths() networkPersistPaths {
+	return networkPersistPaths{
+		etcDir:                "/etc/axonwall",
+		varDir:                "/var/lib/axonwall",
+		lockPath:              consoleDesiredStateLockPath("/etc/axonwall", "/var/lib/axonwall"),
+		networkInterfacesPath: "/etc/network/interfaces",
+		legacyIfacesDropin:    "/etc/network/interfaces.d/axonwall",
+		lockdownNftPath:       "/usr/share/axonwall/lockdown.nft",
+	}
+}
+
+func normalizeNetworkConfig(cfg NetworkConfig) NetworkConfig {
 	cfg.WanDevice = normalizeAssignedDevice(cfg.WanDevice)
 	cfg.LanDevice = normalizeAssignedDevice(cfg.LanDevice)
 	cfg.Opt1Device = normalizeAssignedDevice(cfg.Opt1Device)
@@ -982,11 +1446,42 @@ func persistNetworkInterfaces(cfg NetworkConfig) {
 	if cfg.Opt2Device != "" && cfg.Opt2Mode == "" {
 		cfg.Opt2Mode = "dhcp"
 	}
+	return cfg
+}
+
+func filterAndValidateExtraInterfaces(entries []map[string]interface{}) ([]validatedExtraIface, []map[string]interface{}) {
+	var valid []validatedExtraIface
+	var kept []map[string]interface{}
+	for _, entry := range entries {
+		v, reason, ok := validateExtraInterface(entry)
+		if !ok {
+			log.Printf("[!] Warning: dropping invalid extra interface %q: %s", rawExtraIfaceNameForLog(entry), reason)
+			continue
+		}
+		valid = append(valid, v)
+		kept = append(kept, entry)
+	}
+	return valid, kept
+}
+
+func persistNetworkInterfaces(cfg NetworkConfig) {
+	persistNetworkInterfacesWithPaths(cfg, defaultNetworkPersistPaths())
+}
+
+func persistNetworkInterfacesWithPaths(cfg NetworkConfig, paths networkPersistPaths) {
+	cfg = normalizeNetworkConfig(cfg)
 
 	// 1. Update Web UI state first so we also retrieve any 5th+ interfaces from state.json
-	extraIfaces := updateStateJSON(cfg)
+	extraIfaces := updateStateJSONWithPaths(cfg, paths.etcDir, paths.varDir, paths.lockPath)
 
-	// 2. Write /etc/axonwall/interfaces.conf and /var/lib/axonwall/etc-axonwall/interfaces.conf
+	writePersistedNetworkFiles(cfg, extraIfaces, paths)
+}
+
+func writePersistedNetworkFiles(cfg NetworkConfig, extraIfaces []map[string]interface{}, paths networkPersistPaths) {
+	cfg = normalizeNetworkConfig(cfg)
+	validExtras, keptRawExtras := filterAndValidateExtraInterfaces(extraIfaces)
+
+	// 2. Write interfaces.conf to both /etc/axonwall and /var/lib/axonwall/etc-axonwall
 	var conf strings.Builder
 	conf.WriteString(fmt.Sprintf("WAN_INTERFACE=%s\n", cfg.WanDevice))
 	conf.WriteString(fmt.Sprintf("WAN_MODE=%s\n", cfg.WanMode))
@@ -1026,39 +1521,19 @@ func persistNetworkInterfaces(cfg NetworkConfig) {
 	writeIfaceConf("lan", "lan", cfg.LanDevice, cfg.LanMode, cfg.LanIP, "", cfg.LanMode == "static" && cfg.LanDHCP)
 	writeIfaceConf("opt1", "lan", cfg.Opt1Device, cfg.Opt1Mode, cfg.Opt1IP, "", cfg.Opt1Mode == "static" && cfg.Opt1DHCP)
 	writeIfaceConf("opt2", "lan", cfg.Opt2Device, cfg.Opt2Mode, cfg.Opt2IP, "", cfg.Opt2Mode == "static" && cfg.Opt2DHCP)
-	for _, entry := range extraIfaces {
-		en, hasEn := entry["enabled"].(bool)
-		if hasEn && !en {
+	for _, v := range validExtras {
+		if !v.Enabled || v.Device == "" {
 			continue
 		}
-		name, _ := entry["name"].(string)
-		devStr := normalizeAssignedDevice(fmt.Sprintf("%v", entry["device"]))
-		if name == "" || devStr == "" {
-			continue
-		}
-		roleStr, _ := entry["role"].(string)
-		if roleStr == "" {
-			if strings.HasPrefix(name, "wan") {
-				roleStr = "wan"
-			} else {
-				roleStr = "lan"
-			}
-		}
-		modeStr, _ := entry["type"].(string)
-		if modeStr == "" {
-			modeStr = "dhcp"
-		}
-		ipStr, _ := entry["ipv4Address"].(string)
-		gwStr, _ := entry["ipv4Gateway"].(string)
-		dhcpSrv, _ := entry["dhcpServer"].(bool)
-		writeIfaceConf(name, roleStr, devStr, modeStr, ipStr, gwStr, dhcpSrv)
+		writeIfaceConf(v.Name, v.Role, v.Device, v.Type, v.IPv4Address, v.IPv4Gateway, v.DHCPServer)
 	}
 	conf.WriteString(fmt.Sprintf("AXONWALL_INTERFACES=%s\n", strings.Join(allNames, ",")))
 
-	writeSharedConfigFile("/etc/axonwall/interfaces.conf", []byte(conf.String()), 0664)
-	writeSharedConfigFile("/var/lib/axonwall/etc-axonwall/interfaces.conf", []byte(conf.String()), 0664)
-	writeSharedConfigFile("/etc/axonwall/.interfaces_configured", []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0664)
-	writeSharedConfigFile("/var/lib/axonwall/etc-axonwall/.interfaces_configured", []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0664)
+	writeSharedConfigFile(filepath.Join(paths.etcDir, "interfaces.conf"), []byte(conf.String()), 0664)
+	writeSharedConfigFile(filepath.Join(paths.varDir, "etc-axonwall", "interfaces.conf"), []byte(conf.String()), 0664)
+	configuredStamp := []byte(time.Now().UTC().Format(time.RFC3339) + "\n")
+	writeSharedConfigFile(filepath.Join(paths.etcDir, ".interfaces_configured"), configuredStamp, 0664)
+	writeSharedConfigFile(filepath.Join(paths.varDir, "etc-axonwall", ".interfaces_configured"), configuredStamp, 0664)
 
 	// 3. Write /etc/network/interfaces
 	var ifaces strings.Builder
@@ -1174,100 +1649,436 @@ func persistNetworkInterfaces(cfg NetworkConfig) {
 	}
 
 	// 5th+ interfaces from state.json
-	for _, entry := range extraIfaces {
-		en, hasEn := entry["enabled"].(bool)
-		if hasEn && !en {
+	for _, v := range validExtras {
+		if !v.Enabled || v.Device == "" || writtenDevs[v.Device] {
 			continue
 		}
-		name, _ := entry["name"].(string)
-		devStr := normalizeAssignedDevice(fmt.Sprintf("%v", entry["device"]))
-		if devStr == "" || writtenDevs[devStr] {
-			continue
-		}
-		writtenDevs[devStr] = true
-		modeStr, _ := entry["type"].(string)
-		ipStr, _ := entry["ipv4Address"].(string)
-		gwStr, _ := entry["ipv4Gateway"].(string)
-		ifaces.WriteString(fmt.Sprintf("# %s Interface\nauto %s\n", strings.ToUpper(name), devStr))
-		if modeStr == "static" && ipStr != "" {
-			ipParts := strings.Split(ipStr, "/")
-			ipAddr := ipParts[0]
-			netmask := "255.255.255.0"
-			if len(ipParts) > 1 {
-				if c, err := strconv.Atoi(ipParts[1]); err == nil {
-					netmask = cidrToNetmask(c)
-				}
-			}
-			ifaces.WriteString(fmt.Sprintf("iface %s inet static\n", devStr))
-			ifaces.WriteString(fmt.Sprintf("    address %s\n", ipAddr))
-			ifaces.WriteString(fmt.Sprintf("    netmask %s\n", netmask))
-			if gwStr != "" {
-				ifaces.WriteString(fmt.Sprintf("    gateway %s\n", gwStr))
+		writtenDevs[v.Device] = true
+		ifaces.WriteString(fmt.Sprintf("# %s Interface\nauto %s\n", strings.ToUpper(v.Name), v.Device))
+		if v.Type == "static" && v.IPv4Address != "" {
+			ifaces.WriteString(fmt.Sprintf("iface %s inet static\n", v.Device))
+			ifaces.WriteString(fmt.Sprintf("    address %s\n", v.IPv4IP))
+			ifaces.WriteString(fmt.Sprintf("    netmask %s\n", v.IPv4Netmask))
+			if v.IPv4Gateway != "" {
+				ifaces.WriteString(fmt.Sprintf("    gateway %s\n", v.IPv4Gateway))
 			}
 		} else {
-			ifaces.WriteString(fmt.Sprintf("iface %s inet dhcp\n", devStr))
+			ifaces.WriteString(fmt.Sprintf("iface %s inet dhcp\n", v.Device))
 		}
 		ifaces.WriteString("\n")
 	}
 
-	_ = os.MkdirAll("/etc/network", 0755)
-	_ = os.WriteFile("/etc/network/interfaces", []byte(ifaces.String()), 0644)
-	_ = os.Remove("/etc/network/interfaces.d/axonwall")
+	writeAtomicFile(paths.networkInterfacesPath, []byte(ifaces.String()), 0755, 0644, "")
+	if paths.legacyIfacesDropin != "" {
+		_ = os.Remove(paths.legacyIfacesDropin)
+	}
 
 	// 4. Sync /usr/share/axonwall/lockdown.nft and live nftables anti-lockout rules so configured LAN/OPT interfaces are immediately reachable
-	reconcileConsoleAntiLockoutNft(cfg, extraIfaces)
+	alEnabled, allowedIfaces, alPorts := readAntiLockoutFromStatePaths(paths.etcDir, paths.varDir)
+	reconcileConsoleAntiLockoutNftWithPaths(cfg, keptRawExtras, allowedIfaces, alPorts, alEnabled, paths.lockdownNftPath)
+}
+
+func extractAntiLockoutSettings(alMap map[string]interface{}, validInternal map[string]bool) (bool, []string, []int) {
+	enabled := true
+	if alMap != nil {
+		if b, ok := alMap["enabled"].(bool); ok {
+			enabled = b
+		}
+	}
+
+	var ifaces []string
+	seen := make(map[string]bool)
+	addIface := func(raw string) {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		if norm == "" || seen[norm] {
+			return
+		}
+		if validInternal != nil && !validInternal[norm] {
+			return
+		}
+		seen[norm] = true
+		ifaces = append(ifaces, norm)
+	}
+	if alMap != nil {
+		if rawList, ok := alMap["interfaces"].([]interface{}); ok {
+			for _, item := range rawList {
+				if s, ok := item.(string); ok {
+					addIface(s)
+				}
+			}
+		} else if rawStrList, ok := alMap["interfaces"].([]string); ok {
+			for _, s := range rawStrList {
+				addIface(s)
+			}
+		}
+		if len(ifaces) == 0 {
+			if single, ok := alMap["interface"].(string); ok {
+				addIface(single)
+			}
+		}
+	}
+	if len(ifaces) == 0 {
+		ifaces = []string{"lan"}
+	}
+
+	var ports []int
+	seenPort := make(map[int]bool)
+	addPort := func(p int) {
+		if p >= 1 && p <= 65535 && !seenPort[p] {
+			seenPort[p] = true
+			ports = append(ports, p)
+		}
+	}
+	if alMap != nil {
+		switch rawPorts := alMap["ports"].(type) {
+		case []interface{}:
+			for _, item := range rawPorts {
+				switch v := item.(type) {
+				case float64:
+					addPort(int(v))
+				case int:
+					addPort(v)
+				case int64:
+					addPort(int(v))
+				}
+			}
+		case []int:
+			for _, p := range rawPorts {
+				addPort(p)
+			}
+		}
+	}
+	if len(ports) == 0 {
+		ports = []int{22, 80, 443, 2966, 3000}
+	}
+	return enabled, ifaces, ports
+}
+
+func readAntiLockoutFromStatePaths(etcDir, varDir string) (bool, []string, []int) {
+	var state map[string]interface{}
+	if dataVar, errVar := os.ReadFile(filepath.Join(varDir, "state.json")); errVar == nil {
+		_ = json.Unmarshal(dataVar, &state)
+	} else if data, err := os.ReadFile(filepath.Join(etcDir, "state.json")); err == nil {
+		_ = json.Unmarshal(data, &state)
+	}
+	if state != nil {
+		if sysMap, ok := state["system"].(map[string]interface{}); ok {
+			if alMap, ok := sysMap["antiLockout"].(map[string]interface{}); ok {
+				return extractAntiLockoutSettings(alMap, nil)
+			}
+		}
+	}
+	return extractAntiLockoutSettings(nil, nil)
 }
 
 func writeSystemYamlAntiLockout(allowedIfaces []string) {
+	writeSystemYamlAntiLockoutWithOptions(allowedIfaces, []int{22, 80, 443, 2966, 3000}, true)
+}
+
+func writeSystemYamlAntiLockoutWithOptions(allowedIfaces []string, ports []int, enabled bool) {
+	writeSystemYamlAntiLockoutToPaths(
+		[]string{"/etc/axonwall/system.yaml", "/var/lib/axonwall/etc-axonwall/system.yaml"},
+		allowedIfaces,
+		ports,
+		enabled,
+	)
+}
+
+func buildYamlScalar(tag, val string) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: val}
+}
+
+func setYamlMappingKey(m *yaml.Node, key string, val *yaml.Node) {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content[i+1] = val
+			return
+		}
+	}
+	m.Content = append(m.Content, buildYamlScalar("!!str", key), val)
+}
+
+func findYamlMappingVal(m *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func buildAntiLockoutYamlNode(enabled bool, allowedIfaces []string, ports []int) *yaml.Node {
 	if len(allowedIfaces) == 0 {
 		allowedIfaces = []string{"lan"}
 	}
-	var yList []string
-	for _, item := range allowedIfaces {
-		yList = append(yList, fmt.Sprintf("      - %s", item))
+	if len(ports) == 0 {
+		ports = []int{22, 80, 443, 2966, 3000}
 	}
-	newAntiLockoutBlock := fmt.Sprintf("  antiLockout:\n    enabled: true\n    interface: %s\n    interfaces:\n%s\n    ports:\n      - 22\n      - 80\n      - 443\n      - 2966\n      - 3000", allowedIfaces[0], strings.Join(yList, "\n"))
-
-	for _, yamlPath := range []string{"/etc/axonwall/system.yaml", "/var/lib/axonwall/etc-axonwall/system.yaml"} {
-		_ = os.MkdirAll(filepath.Dir(yamlPath), 0755)
-		if yamlData, err := os.ReadFile(yamlPath); err == nil && len(strings.TrimSpace(string(yamlData))) > 0 {
-			content := string(yamlData)
-			if idx := strings.Index(content, "  antiLockout:"); idx != -1 {
-				prefix := strings.TrimRight(content[:idx], "\n")
-				rest := content[idx+len("  antiLockout:"):]
-				var trailingLines []string
-				inAntiLockout := true
-				for _, line := range strings.Split(rest, "\n")[1:] {
-					trimmed := strings.TrimSpace(line)
-					if inAntiLockout {
-						if trimmed != "" && !strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(line, "    ") {
-							inAntiLockout = false
-							trailingLines = append(trailingLines, line)
-						}
-					} else {
-						trailingLines = append(trailingLines, line)
-					}
-				}
-				suffix := strings.TrimRight(strings.Join(trailingLines, "\n"), "\n")
-				updated := prefix + "\n" + newAntiLockoutBlock + "\n"
-				if suffix != "" {
-					updated += suffix + "\n"
-				}
-				writeSharedConfigFile(yamlPath, []byte(updated), 0660)
-				continue
-			}
-		}
-		hostname, _ := os.Hostname()
-		if hostname == "" {
-			hostname = "axonwall"
-		}
-		defaultYaml := fmt.Sprintf("# ============================================================================\n# Axonwall Firewall Configuration — /etc/axonwall/system.yaml\n# ============================================================================\n\nsystem:\n  hostname: %s\n  domain: local\n  timezone: UTC\n  flowtableOffload: true\n  dnsServers:\n    - 1.1.1.1\n    - 8.8.8.8\n%s\n", hostname, newAntiLockoutBlock)
-		writeSharedConfigFile(yamlPath, []byte(defaultYaml), 0660)
+	enabledVal := "false"
+	if enabled {
+		enabledVal = "true"
+	}
+	ifacesSeq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	for _, it := range allowedIfaces {
+		ifacesSeq.Content = append(ifacesSeq.Content, buildYamlScalar("!!str", it))
+	}
+	portsSeq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	for _, p := range ports {
+		portsSeq.Content = append(portsSeq.Content, buildYamlScalar("!!int", strconv.Itoa(p)))
+	}
+	return &yaml.Node{
+		Kind: yaml.MappingNode,
+		Tag:  "!!map",
+		Content: []*yaml.Node{
+			buildYamlScalar("!!str", "enabled"), buildYamlScalar("!!bool", enabledVal),
+			buildYamlScalar("!!str", "interface"), buildYamlScalar("!!str", allowedIfaces[0]),
+			buildYamlScalar("!!str", "interfaces"), ifacesSeq,
+			buildYamlScalar("!!str", "ports"), portsSeq,
+		},
 	}
 }
 
+func writeSystemYamlAntiLockoutToPaths(paths []string, allowedIfaces []string, ports []int, enabled bool) {
+	if len(allowedIfaces) == 0 {
+		allowedIfaces = []string{"lan"}
+	}
+	if len(ports) == 0 {
+		ports = []int{22, 80, 443, 2966, 3000}
+	}
+
+	for _, yamlPath := range paths {
+		_ = os.MkdirAll(filepath.Dir(yamlPath), 0755)
+		yamlData, readErr := os.ReadFile(yamlPath)
+		var doc yaml.Node
+		if readErr == nil && len(strings.TrimSpace(string(yamlData))) > 0 {
+			if unmarshalErr := yaml.Unmarshal(yamlData, &doc); unmarshalErr != nil {
+				// Never wipe an existing system.yaml if it fails to parse; leave user file intact.
+				continue
+			}
+		} else {
+			hostname, _ := os.Hostname()
+			if hostname == "" {
+				hostname = "axonwall"
+			}
+			defaultSeed := fmt.Sprintf("# ============================================================================\n# Axonwall Firewall Configuration — /etc/axonwall/system.yaml\n# ============================================================================\n\nsystem:\n  hostname: %s\n  domain: local\n  timezone: UTC\n  flowtableOffload: true\n  dnsServers:\n    - 1.1.1.1\n    - 8.8.8.8\n", hostname)
+			_ = yaml.Unmarshal([]byte(defaultSeed), &doc)
+		}
+
+		if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+			doc = yaml.Node{
+				Kind: yaml.DocumentNode,
+				Content: []*yaml.Node{
+					{Kind: yaml.MappingNode, Tag: "!!map"},
+				},
+			}
+		}
+		rootMap := doc.Content[0]
+		sysNode := findYamlMappingVal(rootMap, "system")
+		if sysNode == nil || sysNode.Kind != yaml.MappingNode {
+			sysNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			setYamlMappingKey(rootMap, "system", sysNode)
+		}
+		setYamlMappingKey(sysNode, "antiLockout", buildAntiLockoutYamlNode(enabled, allowedIfaces, ports))
+
+		var buf bytes.Buffer
+		enc := yaml.NewEncoder(&buf)
+		enc.SetIndent(2)
+		if encErr := enc.Encode(&doc); encErr != nil {
+			_ = enc.Close()
+			continue
+		}
+		_ = enc.Close()
+		writeSharedConfigFile(yamlPath, buf.Bytes(), 0660)
+	}
+}
+
+func formatNftPortSet(ports []int) string {
+	if len(ports) == 0 {
+		ports = []int{22, 80, 443, 2966, 3000}
+	}
+	parts := make([]string, 0, len(ports))
+	for _, p := range ports {
+		if p >= 1 && p <= 65535 {
+			parts = append(parts, strconv.Itoa(p))
+		}
+	}
+	if len(parts) == 0 {
+		return "{ 22, 80, 443, 2966, 3000 }"
+	}
+	return "{ " + strings.Join(parts, ", ") + " }"
+}
+
+func isNftIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func skipNftSpaceAndComments(s string, i int) int {
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		case '#':
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func skipNftString(s string, i int) int {
+	i++
+	for i < len(s) {
+		if s[i] == '\\' && i+1 < len(s) {
+			i += 2
+			continue
+		}
+		if s[i] == '"' {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+func findNftMatchingBrace(s string, openIdx int) int {
+	depth := 1
+	i := openIdx + 1
+	for i < len(s) {
+		switch s[i] {
+		case '#':
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+		case '"':
+			i = skipNftString(s, i)
+		case '{':
+			depth++
+			i++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return -1
+}
+
+// updateLockdownWanInterfaces updates ONLY the `set wan_interfaces` block in
+// lockdown.nft, leaving all other sets/chains and their `elements = { ... }`
+// declarations completely untouched.
+func updateLockdownWanInterfaces(content string, elems []string) (string, bool) {
+	blockStart, blockEnd := -1, -1
+	for i := 0; i < len(content); {
+		switch content[i] {
+		case '#':
+			for i < len(content) && content[i] != '\n' {
+				i++
+			}
+			continue
+		case '"':
+			i = skipNftString(content, i)
+			continue
+		}
+		if strings.HasPrefix(content[i:], "set") &&
+			(i == 0 || !isNftIdentChar(content[i-1])) &&
+			i+3 < len(content) && !isNftIdentChar(content[i+3]) {
+			p := skipNftSpaceAndComments(content, i+3)
+			if p > i+3 && strings.HasPrefix(content[p:], "wan_interfaces") &&
+				(p+len("wan_interfaces") == len(content) || !isNftIdentChar(content[p+len("wan_interfaces")])) {
+				openPos := skipNftSpaceAndComments(content, p+len("wan_interfaces"))
+				if openPos < len(content) && content[openPos] == '{' {
+					closePos := findNftMatchingBrace(content, openPos)
+					if closePos != -1 {
+						blockStart = openPos + 1
+						blockEnd = closePos
+						break
+					}
+				}
+			}
+		}
+		i++
+	}
+	if blockStart == -1 || blockEnd == -1 {
+		return content, false
+	}
+
+	body := content[blockStart:blockEnd]
+	newElements := fmt.Sprintf("elements = { %s }", strings.Join(elems, ", "))
+	for j := 0; j < len(body); {
+		switch body[j] {
+		case '#':
+			for j < len(body) && body[j] != '\n' {
+				j++
+			}
+			continue
+		case '"':
+			j = skipNftString(body, j)
+			continue
+		}
+		if strings.HasPrefix(body[j:], "elements") &&
+			(j == 0 || !isNftIdentChar(body[j-1])) &&
+			(j+8 == len(body) || !isNftIdentChar(body[j+8])) {
+			k := skipNftSpaceAndComments(body, j+8)
+			if k < len(body) && body[k] == '=' {
+				k = skipNftSpaceAndComments(body, k+1)
+				if k < len(body) && body[k] == '{' {
+					elemClose := findNftMatchingBrace(body, k)
+					if elemClose != -1 {
+						updatedBody := body[:j] + newElements + body[elemClose+1:]
+						return content[:blockStart] + updatedBody + content[blockEnd:], true
+					}
+				}
+			}
+		}
+		j++
+	}
+
+	if nlIdx := strings.LastIndexByte(body, '\n'); nlIdx != -1 {
+		indent := "        "
+		for _, line := range strings.Split(body, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+				indent = line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+				break
+			}
+		}
+		updatedBody := body[:nlIdx+1] + indent + newElements + "\n" + body[nlIdx+1:]
+		return content[:blockStart] + updatedBody + content[blockEnd:], true
+	}
+	trimmed := strings.TrimSpace(body)
+	var updatedBody string
+	if trimmed == "" {
+		updatedBody = " " + newElements + " "
+	} else if strings.HasSuffix(trimmed, ";") {
+		updatedBody = strings.TrimRight(body, " \t") + " " + newElements + " "
+	} else {
+		updatedBody = strings.TrimRight(body, " \t") + "; " + newElements + " "
+	}
+	return content[:blockStart] + updatedBody + content[blockEnd:], true
+}
+
 func reconcileConsoleAntiLockoutNft(cfg NetworkConfig, extraIfaces []map[string]interface{}) {
-	lockdownPath := "/usr/share/axonwall/lockdown.nft"
+	alEnabled, allowedIfaces, alPorts := readAntiLockoutFromStatePaths("/etc/axonwall", "/var/lib/axonwall")
+	reconcileConsoleAntiLockoutNftWithConfig(cfg, extraIfaces, allowedIfaces, alPorts, alEnabled)
+}
+
+func reconcileConsoleAntiLockoutNftWithConfig(cfg NetworkConfig, extraIfaces []map[string]interface{}, allowedIfaces []string, ports []int, alEnabled bool) {
+	reconcileConsoleAntiLockoutNftWithPaths(cfg, extraIfaces, allowedIfaces, ports, alEnabled, "/usr/share/axonwall/lockdown.nft")
+}
+
+func reconcileConsoleAntiLockoutNftWithPaths(cfg NetworkConfig, extraIfaces []map[string]interface{}, allowedIfaces []string, ports []int, alEnabled bool, lockdownPath string) {
+	cfg.WanDevice = normalizeAssignedDevice(cfg.WanDevice)
+	cfg.LanDevice = normalizeAssignedDevice(cfg.LanDevice)
+	cfg.Opt1Device = normalizeAssignedDevice(cfg.Opt1Device)
+	cfg.Opt2Device = normalizeAssignedDevice(cfg.Opt2Device)
+
 	internalDevs := []struct {
 		role string
 		dev  string
@@ -1280,43 +2091,39 @@ func reconcileConsoleAntiLockoutNft(cfg NetworkConfig, extraIfaces []map[string]
 	if cfg.WanDevice != "" {
 		wanDevs = append(wanDevs, cfg.WanDevice)
 	}
-	for _, entry := range extraIfaces {
-		en, hasEn := entry["enabled"].(bool)
-		if hasEn && !en {
+	validExtras, _ := filterAndValidateExtraInterfaces(extraIfaces)
+	for _, v := range validExtras {
+		if !v.Enabled || v.Device == "" {
 			continue
 		}
-		name, _ := entry["name"].(string)
-		devStr := normalizeAssignedDevice(fmt.Sprintf("%v", entry["device"]))
-		if devStr == "" {
-			continue
-		}
-		roleStr, _ := entry["role"].(string)
-		if roleStr == "wan" || (roleStr == "" && strings.HasPrefix(name, "wan")) {
-			wanDevs = append(wanDevs, devStr)
+		if v.Role == "wan" || v.Role == "wan-delegated" {
+			wanDevs = append(wanDevs, v.Device)
 		} else {
 			internalDevs = append(internalDevs, struct {
 				role string
 				dev  string
-			}{name, devStr})
+			}{v.Name, v.Device})
 		}
 	}
 
 	internalSet := make(map[string]bool)
-	internalHasLink := false
 	for _, item := range internalDevs {
 		if item.dev == "" {
 			continue
 		}
 		internalSet[item.dev] = true
-		if cData, cErr := os.ReadFile(filepath.Join("/sys/class/net", item.dev, "carrier")); cErr == nil && strings.TrimSpace(string(cData)) == "1" {
-			internalHasLink = true
+	}
+	wanSet := make(map[string]bool)
+	for _, wDev := range wanDevs {
+		if wDev != "" {
+			wanSet[wDev] = true
 		}
 	}
 
 	if lData, lErr := os.ReadFile(lockdownPath); lErr == nil {
 		content := string(lData)
 		elemList := []string{`"wan0"`}
-		if internalHasLink {
+		if len(internalSet) > 0 {
 			seenWan := map[string]bool{"wan0": true}
 			for _, wDev := range wanDevs {
 				if wDev != "" && !seenWan[wDev] && !internalSet[wDev] {
@@ -1325,17 +2132,9 @@ func reconcileConsoleAntiLockoutNft(cfg NetworkConfig, extraIfaces []map[string]
 				}
 			}
 		}
-		newElements := fmt.Sprintf("elements = { %s }", strings.Join(elemList, ", "))
-		var updatedLines []string
-		for _, line := range strings.Split(content, "\n") {
-			if strings.Contains(line, "elements = {") {
-				indent := line[:strings.Index(line, "elements")]
-				updatedLines = append(updatedLines, indent+newElements)
-			} else {
-				updatedLines = append(updatedLines, line)
-			}
+		if updated, ok := updateLockdownWanInterfaces(content, elemList); ok && updated != content {
+			writeAtomicFile(lockdownPath, []byte(updated), 0755, 0644, "")
 		}
-		_ = os.WriteFile(lockdownPath, []byte(strings.Join(updatedLines, "\n")), 0644)
 	}
 
 	// Ensure wan_interfaces set in live nftables does not block LAN/OPT interfaces
@@ -1345,17 +2144,56 @@ func reconcileConsoleAntiLockoutNft(cfg NetworkConfig, extraIfaces []map[string]
 		}
 	}
 
-	currentRulesOut, _ := exec.Command("nft", "list", "chain", "inet", "axonwall", "input").CombinedOutput()
+	allowedSet := make(map[string]bool, len(allowedIfaces))
+	for _, name := range allowedIfaces {
+		if norm := strings.ToLower(strings.TrimSpace(name)); norm != "" {
+			allowedSet[norm] = true
+		}
+	}
+	portSet := formatNftPortSet(ports)
+
+	// Inspect live chain rules (with handles) so we remove stale anti-lockout-* rules
+	// for interfaces no longer permitted, and only insert rules for allowedIfaces.
+	currentRulesOut, _ := exec.Command("nft", "-a", "list", "chain", "inet", "axonwall", "input").CombinedOutput()
 	currentRules := string(currentRulesOut)
+	reCommentHandle := regexp.MustCompile(`comment\s+"(anti-lockout(?:-[^"]+)?)"\s+#\s+handle\s+(\d+)`)
+	for _, line := range strings.Split(currentRules, "\n") {
+		m := reCommentHandle.FindStringSubmatch(line)
+		if len(m) != 3 {
+			continue
+		}
+		commentTag, handle := m[1], m[2]
+		roleName := "lan"
+		if commentTag != "anti-lockout" {
+			roleName = strings.ToLower(strings.TrimPrefix(commentTag, "anti-lockout-"))
+		}
+		if !alEnabled || !allowedSet[roleName] {
+			_ = exec.Command("nft", "delete", "rule", "inet", "axonwall", "input", "handle", handle).Run()
+		}
+	}
+
+	if !alEnabled {
+		return
+	}
+
+	// Re-read chain output after pruning stale rules so insertion check reflects current rules.
+	if strings.Contains(currentRules, "anti-lockout") {
+		if freshOut, err := exec.Command("nft", "list", "chain", "inet", "axonwall", "input").CombinedOutput(); err == nil {
+			currentRules = string(freshOut)
+		}
+	}
 	for _, entry := range internalDevs {
-		if entry.dev == "" || entry.dev == cfg.WanDevice {
+		if entry.dev == "" || wanSet[entry.dev] {
+			continue
+		}
+		if !allowedSet[strings.ToLower(strings.TrimSpace(entry.role))] {
 			continue
 		}
 		if !strings.Contains(currentRules, fmt.Sprintf(`iifname %q tcp dport`, entry.dev)) {
 			_ = exec.Command(
 				"nft", "insert", "rule", "inet", "axonwall", "input",
 				"iifname", entry.dev,
-				"tcp", "dport", "{ 22, 80, 443, 2966, 3000 }",
+				"tcp", "dport", portSet,
 				"accept", "comment", fmt.Sprintf("\"anti-lockout-%s\"", entry.role),
 			).Run()
 		}
@@ -1484,6 +2322,23 @@ func getAdminCredentials() (string, string) {
 		}
 	}
 
+	// 3. Fallback: If no password is configured and password was never explicitly changed,
+	// default to standard initial factory credentials "axonwall"
+	hasChanged := false
+	changedCandidates := []string{
+		"/var/lib/axonwall/.password_changed",
+		"/etc/axonwall/.password_changed",
+	}
+	for _, f := range changedCandidates {
+		if _, err := os.Stat(f); err == nil {
+			hasChanged = true
+			break
+		}
+	}
+	if !hasChanged && adminPass == "" {
+		adminPass = "axonwall"
+	}
+
 	return adminUser, adminPass
 }
 
@@ -1586,13 +2441,53 @@ func readPassword(reader *bufio.Reader, prompt string) (string, error) {
 }
 
 func detectInstalledEdition() string {
+	// D-M9 (marker): the canonical edition file first, then the legacy
+	// markers — same order as axonwall-update.
+	if edition := readEditionFile(); edition != "" {
+		return edition
+	}
 	if _, err := os.Stat("/etc/axonwall/.k3s-edition"); err == nil {
 		return "k3s-storage"
 	}
 	if _, err := os.Stat("/etc/axonwall/.vault-edition"); err == nil {
 		return "vault"
 	}
+	if _, err := os.Stat("/etc/axonwall/.minimal-edition"); err == nil {
+		return "minimal"
+	}
 	return "axonwall"
+}
+
+func isNastyMapMenuAvailable() bool {
+	if !isAxonwallFirewallMenuAvailable() {
+		return false
+	}
+	if detectInstalledEdition() != "minimal" {
+		return true
+	}
+	_, err := exec.LookPath("nmap")
+	return err == nil
+}
+
+func isAxonwallFirewallMenuAvailable() bool {
+	ed := detectInstalledEdition()
+	return ed == "axonwall" || ed == "minimal" || isLiveMode()
+}
+
+func isK3sAgentHost() bool {
+	if _, err := os.Stat("/etc/rancher/k3s/agent-mode"); err == nil {
+		return true
+	}
+	for _, envPath := range []string{"/etc/axonwall/.k3s-edition", "/etc/axonwall/k3s-storage.env"} {
+		if data, err := os.ReadFile(envPath); err == nil {
+			s := string(data)
+			if strings.Contains(s, "K3S_ROLE=agent") || strings.Contains(s, "K3S_ROLE='agent'") || strings.Contains(s, `K3S_ROLE="agent"`) {
+				return true
+			}
+		}
+	}
+	return unitExistsAny([]string{"/etc/systemd/system/k3s-agent.service", "/usr/lib/systemd/system/k3s-agent.service"}) &&
+		!unitExistsAny([]string{"/etc/systemd/system/k3s.service", "/usr/lib/systemd/system/k3s.service"})
 }
 
 func authenticateConsole(reader *bufio.Reader) (string, bool) {
@@ -1603,6 +2498,8 @@ func authenticateConsole(reader *bufio.Reader) (string, bool) {
 
 	loginTitle := "                       Axonwall Appliance Console Login                         "
 	switch edition {
+	case "minimal":
+		loginTitle = "                   Axonwall Minimal Appliance Console Login                     "
 	case "k3s-storage":
 		loginTitle = "               Axonwall K3s + ZFS Storage Host Console Login                    "
 	case "vault":
@@ -1630,11 +2527,37 @@ func authenticateConsole(reader *bufio.Reader) (string, bool) {
 	}
 	fmt.Println("--------------------------------------------------------------------------------")
 	fmt.Println(" Authentication required. Please enter appliance credentials to proceed.")
+	hasChanged := false
+	for _, f := range []string{"/var/lib/axonwall/.password_changed", "/etc/axonwall/.password_changed"} {
+		if _, err := os.Stat(f); err == nil {
+			hasChanged = true
+			break
+		}
+	}
 	if isLiveMode() {
 		fmt.Printf(" %s[Live ISO Mode: Default Credentials: admin / axonwall]%s\n", colorYellow, colorReset)
+	} else if !hasChanged {
+		fmt.Printf(" %s[Factory Default Credentials: admin / axonwall (Change recommended)]%s\n", colorYellow, colorReset)
 	}
 	fmt.Println("--------------------------------------------------------------------------------")
 	fmt.Println()
+
+	expectedUser, expectedPass := getAdminCredentials()
+	if expectedPass == "" {
+		fmt.Printf("%s[!] No appliance administrator password configured or discovered in persistent storage.%s\n", colorYellow, colorBold)
+		fmt.Println("    An administrator password must be set before accessing the console.")
+		fmt.Println()
+		actionResetAdminPassword(reader)
+		expectedUser, expectedPass = getAdminCredentials()
+		if expectedPass != "" {
+			fmt.Printf("\n%s[✓] Administrator credentials configured successfully. Entering console session...%s\n", colorGreen, colorReset)
+			time.Sleep(500 * time.Millisecond)
+			return expectedUser, true
+		}
+		fmt.Printf("\n%s[!] Administrator password configuration was not completed.%s\n", colorRed, colorReset)
+		pause(reader)
+		return "", false
+	}
 
 	fmt.Print(" Username: ")
 	username, err := reader.ReadString('\n')
@@ -1659,17 +2582,10 @@ func authenticateConsole(reader *bufio.Reader) (string, bool) {
 		return "", false
 	}
 
-	expectedUser, expectedPass := getAdminCredentials()
-	if expectedPass == "" {
-		time.Sleep(1500 * time.Millisecond)
-		fmt.Printf("\n%s[!] No appliance admin password configured or found in persistent storage.%s\n", colorRed, colorReset)
-		fmt.Printf("    Please configure credentials via the Web Console or check /etc/axonwall/initial-admin-password.\n\n")
-		time.Sleep(2 * time.Second)
-		return "", false
-	}
-
-	// Verify constant-time match for configured administrator account
-	userMatches := subtle.ConstantTimeCompare([]byte(username), []byte(expectedUser)) == 1
+	// Verify constant-time match for configured administrator account (or root/admin alias)
+	userMatches := subtle.ConstantTimeCompare([]byte(username), []byte(expectedUser)) == 1 ||
+		subtle.ConstantTimeCompare([]byte(username), []byte("admin")) == 1 ||
+		subtle.ConstantTimeCompare([]byte(username), []byte("root")) == 1
 	passMatches := verifyPassword(password, expectedPass)
 
 	if userMatches && passMatches {
@@ -1684,26 +2600,59 @@ func authenticateConsole(reader *bufio.Reader) (string, bool) {
 	return "", false
 }
 
-func isLiveMode() bool {
-	if data, err := os.ReadFile("/proc/cmdline"); err == nil {
-		cmd := string(data)
-		if strings.Contains(cmd, "slot=A") || strings.Contains(cmd, "slot=B") || strings.Contains(cmd, "root=LABEL=axon_root") {
-			return false
-		}
-		if strings.Contains(cmd, "boot=live") || strings.Contains(cmd, "axonwall_install=1") || strings.Contains(cmd, "axonwall.install=1") || strings.Contains(cmd, "axonwall.unattended=1") {
-			return true
-		}
+func detectLiveMode(cmdline string, statExists func(string) bool) bool {
+	if strings.Contains(cmdline, "slot=A") || strings.Contains(cmdline, "slot=B") || strings.Contains(cmdline, "root=LABEL=axon_root") || strings.Contains(cmdline, "root=LABEL=axon_btrfs") || strings.Contains(cmdline, "rootfstype=btrfs") || strings.Contains(cmdline, "root=ZFS=") {
+		return false
 	}
-	if _, err := os.Stat("/run/live/medium"); err == nil {
+	if strings.Contains(cmdline, "boot=live") || strings.Contains(cmdline, "axonwall_install=1") || strings.Contains(cmdline, "axonwall.install=1") || strings.Contains(cmdline, "axonwall.unattended=1") {
 		return true
 	}
-	if _, err := os.Stat("/usr/local/bin/axonwall-install"); err == nil {
-		if _, errMode := os.Stat("/etc/axonwall/install-mode"); errMode == nil {
-			return false
-		}
+	if statExists("/run/live/medium") {
+		return true
+	}
+	if statExists("/etc/axonwall/install-mode") || statExists("/var/lib/axonwall/install-mode") {
+		return false
+	}
+	if statExists("/usr/local/bin/axonwall-install") {
 		return true
 	}
 	return false
+}
+
+func isLiveMode() bool {
+	cmdline := ""
+	if data, err := os.ReadFile("/proc/cmdline"); err == nil {
+		cmdline = string(data)
+	}
+	return detectLiveMode(cmdline, func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	})
+}
+
+func readInstalledMode() string {
+	for _, path := range []string{"/etc/axonwall/install-mode", "/var/lib/axonwall/install-mode"} {
+		if data, err := os.ReadFile(path); err == nil {
+			mode := strings.TrimSpace(string(data))
+			if mode != "" {
+				return mode
+			}
+		}
+	}
+	if data, err := os.ReadFile("/proc/cmdline"); err == nil {
+		cmd := string(data)
+		switch {
+		case strings.Contains(cmd, "slot=A") || strings.Contains(cmd, "slot=B"):
+			return "ab"
+		case strings.Contains(cmd, "root=ZFS="):
+			return "zbm"
+		case strings.Contains(cmd, "axon_btrfs") || strings.Contains(cmd, "rootfstype=btrfs"):
+			return "btrfs"
+		case strings.Contains(cmd, "root=LABEL=axon_root"):
+			return "rolling"
+		}
+	}
+	return "installed"
 }
 
 func printHeader() {
@@ -1721,6 +2670,8 @@ func printHeader() {
 	fmt.Println(" ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═══╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚══════╝╚══════╝")
 	fmt.Printf("%s", colorReset)
 	switch edition {
+	case "minimal":
+		fmt.Printf("         %sHardened Minimal Axonwall Appliance (Reduced Attack Surface)%s\n\n", colorBold, colorReset)
 	case "k3s-storage":
 		fmt.Printf("       %sBarebones K3s + OpenZFS + OpenEBS ZFS-LocalPV Storage Host%s\n\n", colorBold, colorReset)
 	case "vault":
@@ -1817,11 +2768,11 @@ func printHeader() {
 	fmt.Println("  2) Assign Network Interfaces (WAN, LAN, OPT1, OPT2)")
 	fmt.Println("  3) Configure Interface IP & DHCP (WAN, LAN, OPT1, OPT2)")
 	fmt.Println("  4) Reset the Admin Password")
-	if edition == "axonwall" || isLiveMode() {
+	if isAxonwallFirewallMenuAvailable() {
 		fmt.Println("  5) Break-Glass Disable / Reset TOTP MFA")
 	}
 	fmt.Println("  6) Network Diagnostics (Ping, DNS Lookup)")
-	if edition == "axonwall" || isLiveMode() {
+	if isAxonwallFirewallMenuAvailable() {
 		fmt.Println("  7) Display Web Console Scannable QR Code")
 	}
 	switch edition {
@@ -1841,8 +2792,8 @@ func printHeader() {
 	fmt.Println(" 11) Power Off System")
 	if isLiveMode() {
 		fmt.Printf(" %s12) Install Axonwall OS to Storage Disk (A/B + RAID + OpenZFS) [Press I]%s\n", colorGreen+colorBold, colorReset)
-	} else if _, err := os.Stat("/usr/local/bin/axonwall-install"); err == nil {
-		fmt.Println(" 12) Run Axonwall Disk Installer Utility")
+	} else {
+		fmt.Println(" 12) Advanced & Recovery Menu")
 	}
 	switch edition {
 	case "k3s-storage":
@@ -1850,25 +2801,93 @@ func printHeader() {
 	case "vault":
 		fmt.Printf("  %sS) Vault S3 Object-Lock & Storage Status (axonwall-vault-status)%s\n", colorGreen+colorBold, colorReset)
 	}
-	if edition == "axonwall" || isLiveMode() {
+	showNastyMap := isNastyMapMenuAvailable()
+	if isAxonwallFirewallMenuAvailable() {
 		fmt.Printf("  %sT) Launch Interactive Ink Web-Console & NastyMap TUI (axonwall-tui)%s\n", colorGreen+colorBold, colorReset)
-		fmt.Printf("  %sN) Launch NastyMap Interactive Nmap Scanner & Topology TUI%s\n", colorCyan+colorBold, colorReset)
+		if showNastyMap {
+			fmt.Printf("  %sN) Launch NastyMap Interactive Nmap Scanner & Topology TUI%s\n", colorCyan+colorBold, colorReset)
+		}
 		fmt.Printf("  %sA) Manage Anti-Lockout / Allowed Management Interfaces (LAN, OPT1, OPT2)%s\n", colorYellow, colorReset)
 	}
 	fmt.Printf("  %sE) Edit / Validate / Apply /etc/axonwall/*.yaml Configuration Files%s\n", colorCyan, colorReset)
 	fmt.Println("  0) Logout / Lock Console")
 	fmt.Println("================================================================================")
 	if isLiveMode() {
-		fmt.Print(" Enter option [0-12, T, N, A, E, or I]: ")
+		if showNastyMap {
+			fmt.Print(" Enter option [0-12, T, N, A, E, or I]: ")
+		} else {
+			fmt.Print(" Enter option [0-12, T, A, E, or I]: ")
+		}
 	} else if edition == "k3s-storage" || edition == "vault" {
-		fmt.Print(" Enter option [0-11, S, or E]: ")
+		fmt.Print(" Enter option [0-12, S, or E]: ")
+	} else if showNastyMap {
+		fmt.Print(" Enter option [0-12, T, N, A, or E]: ")
 	} else {
-		fmt.Print(" Enter option [0-11, T, N, A, or E]: ")
+		fmt.Print(" Enter option [0-12, T, A, or E]: ")
 	}
 }
 
 func actionInstallToDisk(reader *bufio.Reader) {
 	RunNextGenInstallerTUI(reader)
+}
+
+func actionAdvancedMenu(reader *bufio.Reader) {
+	for {
+		clearScreen()
+		hostname, _, _, _, _, _ := getSystemInfo()
+		edition := detectInstalledEdition()
+		mode := readInstalledMode()
+		_, instErr := os.Stat("/usr/local/bin/axonwall-install")
+		hasInstaller := instErr == nil
+
+		fmt.Println("================================================================================")
+		fmt.Printf("  %s=== Advanced & Recovery Menu ===%s\n", colorBold, colorReset)
+		fmt.Printf("  Host: %s | Edition: %s | Mode: %s\n", hostname, edition, mode)
+		fmt.Println("================================================================================")
+		if hasInstaller {
+			fmt.Printf("  %s1) Run Axonwall Disk Installer Utility (WARNING: Active Installed System)%s\n", colorYellow+colorBold, colorReset)
+		}
+		fmt.Println("  2) View Last Installation Log (/var/log/axonwall-install.log)")
+		fmt.Println("  0) Return to Main Console Menu")
+		fmt.Println("--------------------------------------------------------------------------------")
+		fmt.Print(" Enter option [0-2]: ")
+
+		choice, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		switch strings.ToUpper(strings.TrimSpace(choice)) {
+		case "1", "I", "INSTALL":
+			if hasInstaller {
+				actionInstallToDisk(reader)
+			} else {
+				fmt.Printf("\n%s[!] Installer utility '/usr/local/bin/axonwall-install' is not present on this system.%s\n", colorRed, colorReset)
+				pause(reader)
+			}
+		case "2", "L", "LOG":
+			clearScreen()
+			fmt.Println("=== Last Installation Log (/var/log/axonwall-install.log) ===")
+			if data, readErr := os.ReadFile("/var/log/axonwall-install.log"); readErr != nil {
+				fmt.Printf("\n%sNo installation log found at /var/log/axonwall-install.log (%v).%s\n", colorYellow, readErr, colorReset)
+			} else {
+				lines := strings.Split(strings.TrimRight(string(data), "\r\n"), "\n")
+				start := 0
+				if len(lines) > 60 {
+					start = len(lines) - 60
+					fmt.Printf("%s(Showing last 60 of %d lines)%s\n\n", colorDim, len(lines), colorReset)
+				}
+				for _, line := range lines[start:] {
+					fmt.Println(line)
+				}
+			}
+			pause(reader)
+		case "0", "B", "Q", "":
+			return
+		default:
+			fmt.Println("Invalid selection. Press [Enter] to continue...")
+			_, _ = reader.ReadString('\n')
+		}
+	}
 }
 
 func pause(reader *bufio.Reader) {
@@ -2136,7 +3155,7 @@ func actionConfigureInterfaceIP(reader *bufio.Reader) {
 		if modeChoice != "2" {
 			// DHCP Client
 			fmt.Printf("\nConfiguring WAN (%s) as DHCP client...\n", iface)
-			triggerDhcpClient(iface)
+			triggerDhcpClient(iface, "wan")
 			cfg := readCurrentNetworkConfig()
 			cfg.WanDevice = iface
 			cfg.WanMode = "dhcp"
@@ -2284,7 +3303,7 @@ func actionConfigureInterfaceIP(reader *bufio.Reader) {
 	if modeChoice == "2" {
 		// Join Existing Network via DHCP Client (Non-authoritative)
 		fmt.Printf("\nConfiguring %s (%s) to join existing network via DHCP client (Non-authoritative)...\n", strings.ToUpper(ifName), iface)
-		triggerDhcpClient(iface)
+		triggerDhcpClient(iface, ifName)
 		cfg := readCurrentNetworkConfig()
 		if ifName == "lan" {
 			cfg.LanDevice = iface
@@ -2583,7 +3602,7 @@ func flushSSSDCache() {
 	}
 	_ = exec.Command(sssCacheBin, "-u", "admin").Run()
 	_ = exec.Command(sssCacheBin, "-E").Run()
-	_ = exec.Command("systemctl", "try-restart", "sssd").Run()
+	_ = exec.Command("systemctl", "--no-ask-password", "try-restart", "sssd").Run()
 }
 
 func updateSambaUser(username, password string) bool {
@@ -2737,7 +3756,7 @@ func actionResetAdminPassword(reader *bufio.Reader) {
 
 	// 6. Restart Web UI to apply new credentials
 	fmt.Println("Restarting Web UI to apply new credentials...")
-	_ = exec.Command("systemctl", "restart", "axonwall-ui").Run()
+	_ = exec.Command("systemctl", "--no-ask-password", "restart", "axonwall-ui").Run()
 	fmt.Printf("%s[✓] Web UI reloaded.%s\n", colorGreen, colorReset)
 
 	pause(reader)
@@ -2785,12 +3804,76 @@ func actionResetMFA(reader *bufio.Reader) {
 		stripMfaFromEnv("/etc/axonwall/axonwall.env", false)
 
 		fmt.Printf("\n%s[✓] MFA enforcement removed. Admin login will now only require username/password.%s\n", colorGreen, colorReset)
-		_ = exec.Command("systemctl", "restart", "axonwall-ui").Run()
+		_ = exec.Command("systemctl", "--no-ask-password", "restart", "axonwall-ui").Run()
 	} else {
 		fmt.Println("Cancelled.")
 	}
 
 	pause(reader)
+}
+
+// saveAntiLockoutSelectionWithPaths persists the operator's anti-lockout interface selection
+// under the DesiredState lock while preserving configured ports.
+func saveAntiLockoutSelectionWithPaths(etcDir, varDir, lockPath string, currentIfaces []string) ([]int, error) {
+	if len(currentIfaces) == 0 {
+		currentIfaces = []string{"lan"}
+	}
+	releaseLock, lockErr := acquireConsoleLockFile(lockPath, 10*time.Second)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer releaseLock()
+
+	canonicalPath := filepath.Join(varDir, "state.json")
+	etcStatePath := filepath.Join(etcDir, "state.json")
+	_ = os.MkdirAll(etcDir, 0775)
+	_ = os.MkdirAll(varDir, 0775)
+
+	var state map[string]interface{}
+	if data, err := os.ReadFile(canonicalPath); err == nil {
+		_ = json.Unmarshal(data, &state)
+	} else if data, err := os.ReadFile(etcStatePath); err == nil {
+		_ = json.Unmarshal(data, &state)
+	}
+	if state == nil {
+		state = make(map[string]interface{})
+	}
+	sys, ok := state["system"].(map[string]interface{})
+	if !ok {
+		sys = make(map[string]interface{})
+	}
+	al, ok := sys["antiLockout"].(map[string]interface{})
+	if !ok {
+		al = make(map[string]interface{})
+	}
+	_, _, preservedPorts := extractAntiLockoutSettings(al, nil)
+	al["enabled"] = true
+	al["interface"] = currentIfaces[0]
+	ifaceInterfaces := make([]interface{}, 0, len(currentIfaces))
+	for _, it := range currentIfaces {
+		ifaceInterfaces = append(ifaceInterfaces, it)
+	}
+	al["interfaces"] = ifaceInterfaces
+	alPorts := make([]interface{}, 0, len(preservedPorts))
+	for _, p := range preservedPorts {
+		alPorts = append(alPorts, p)
+	}
+	al["ports"] = alPorts
+	sys["antiLockout"] = al
+	state["system"] = sys
+
+	out, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	writeSharedConfigFile(canonicalPath, out, 0660)
+	writeSharedConfigFile(etcStatePath, out, 0660)
+	writeSharedConfigFile(filepath.Join(varDir, "etc-axonwall", "state.json"), out, 0660)
+
+	if etcDir == "/etc/axonwall" && varDir == "/var/lib/axonwall" {
+		writeSystemYamlAntiLockoutWithOptions(currentIfaces, preservedPorts, true)
+	}
+	return preservedPorts, nil
 }
 
 func actionManageAntiLockout(reader *bufio.Reader) {
@@ -2802,7 +3885,7 @@ func actionManageAntiLockout(reader *bufio.Reader) {
 
 	wan, lan, opt1, opt2 := getInterfaceAssignments()
 
-	// Read current anti-lockout config from /etc/axonwall/system.yaml or state.json
+	// Read current anti-lockout config from /var/lib/axonwall/state.json (fallback /etc/axonwall/state.json)
 	currentIfaces := []string{"lan"}
 	statePath := "/var/lib/axonwall/state.json"
 	var state map[string]interface{}
@@ -2817,19 +3900,7 @@ func actionManageAntiLockout(reader *bufio.Reader) {
 	if state != nil {
 		if sys, ok := state["system"].(map[string]interface{}); ok {
 			if al, ok := sys["antiLockout"].(map[string]interface{}); ok {
-				if ifList, ok := al["interfaces"].([]interface{}); ok && len(ifList) > 0 {
-					var loaded []string
-					for _, item := range ifList {
-						if s, ok := item.(string); ok && s != "" {
-							loaded = append(loaded, s)
-						}
-					}
-					if len(loaded) > 0 {
-						currentIfaces = loaded
-					}
-				} else if single, ok := al["interface"].(string); ok && single != "" {
-					currentIfaces = []string{single}
-				}
+				_, currentIfaces, _ = extractAntiLockoutSettings(al, nil)
 			}
 		}
 	}
@@ -2912,30 +3983,15 @@ func actionManageAntiLockout(reader *bufio.Reader) {
 		return
 	}
 
-	// Persist to state.json
-	if state == nil {
-		state = make(map[string]interface{})
+	lockPath := consoleDesiredStateLockPath("/etc/axonwall", "/var/lib/axonwall")
+	preservedPorts, err := saveAntiLockoutSelectionWithPaths("/etc/axonwall", "/var/lib/axonwall", lockPath, currentIfaces)
+	if err != nil {
+		fmt.Printf("\n%s[!] Failed to save Anti-Lockout configuration (DesiredState locked): %v%s\n", colorRed, err, colorReset)
+		pause(reader)
+		return
 	}
-	sys, ok := state["system"].(map[string]interface{})
-	if !ok {
-		sys = make(map[string]interface{})
-	}
-	al, ok := sys["antiLockout"].(map[string]interface{})
-	if !ok {
-		al = make(map[string]interface{})
-	}
-	al["enabled"] = true
-	al["interface"] = currentIfaces[0]
-	var ifaceInterfaces []interface{}
-	for _, it := range currentIfaces {
-		ifaceInterfaces = append(ifaceInterfaces, it)
-	}
-	al["interfaces"] = ifaceInterfaces
-	al["ports"] = []interface{}{22, 80, 443, 2966, 3000}
-	sys["antiLockout"] = al
-	state["system"] = sys
 
-	// Ensure all current interfaces are present in NetworkConfig and persisted to interfaces.conf / interfaces.yaml / state.json
+	// Ensure all current interfaces are present in NetworkConfig and persisted while preserving the updated antiLockout selection
 	cfg := readCurrentNetworkConfig()
 	if cfg.LanDevice == "" && lan != "" {
 		cfg.LanDevice = lan
@@ -2954,51 +4010,14 @@ func actionManageAntiLockout(reader *bufio.Reader) {
 	}
 	persistNetworkInterfaces(cfg)
 
-	// Refresh state from state.json after persistNetworkInterfaces
-	if data, err := os.ReadFile(statePath); err == nil {
-		var refreshed map[string]interface{}
-		if err := json.Unmarshal(data, &refreshed); err == nil {
-			state = refreshed
-			if s, ok := state["system"].(map[string]interface{}); ok {
-				s["antiLockout"] = al
-			} else {
-				state["system"] = sys
-			}
-		}
-	}
-
-	if out, err := json.MarshalIndent(state, "", "  "); err == nil {
-		writeSharedConfigFile(statePath, out, 0660)
-		writeSharedConfigFile("/etc/axonwall/state.json", out, 0660)
-		writeSharedConfigFile("/var/lib/axonwall/etc-axonwall/state.json", out, 0660)
-	}
-
-	// Update /etc/axonwall/system.yaml and /var/lib/axonwall/etc-axonwall/system.yaml
-	writeSystemYamlAntiLockout(currentIfaces)
-
-	// Recompile and apply ruleset via axonwallctl or axonwalld
+	// Recompile and apply ruleset via axonwallctl (never send SIGHUP to axonwalld, which terminates it)
 	fmt.Printf("\n%sApplying new Anti-Lockout ruleset...%s\n", colorCyan, colorReset)
-	if err := exec.Command("axonwallctl", "apply", "--no-confirm").Run(); err != nil {
-		// Fallback: trigger axonwalld or direct nft reload
-		_ = exec.Command("pkill", "-HUP", "axonwalld").Run()
-	}
-
-	// Ensure immediate nftables rules are present at the top of chain input for zero-downtime access
-	devMap := map[string]string{
-		"lan":  lan,
-		"opt1": opt1,
-		"opt2": opt2,
-	}
-	currentRulesOut, _ := exec.Command("nft", "list", "chain", "inet", "axonwall", "input").CombinedOutput()
-	currentRules := string(currentRulesOut)
-	for _, ifName := range currentIfaces {
-		dev := devMap[strings.ToLower(ifName)]
-		if dev != "" {
-			_ = exec.Command("nft", "delete", "element", "inet", "axonwall", "wan_interfaces", fmt.Sprintf("{ %q }", dev)).Run()
-			if !strings.Contains(currentRules, fmt.Sprintf(`iifname %q tcp dport`, dev)) {
-				_ = exec.Command("nft", "insert", "rule", "inet", "axonwall", "input", "iifname", dev, "tcp", "dport", "{ 22, 80, 443, 2966, 3000 }", "accept", "comment", fmt.Sprintf("\"anti-lockout-%s\"", ifName)).Run()
-			}
-		}
+	if out, applyErr := exec.Command("axonwallctl", "apply").CombinedOutput(); applyErr != nil {
+		fmt.Printf("%s[!] Warning: 'axonwallctl apply' failed (%v): %s%s\n", colorYellow, applyErr, strings.TrimSpace(string(out)), colorReset)
+		fmt.Printf("%s[i] Live nftables anti-lockout rules remain synchronized directly.%s\n", colorCyan, colorReset)
+	} else {
+		// Re-ensure immediate live nftables state aligns with preservedPorts & currentIfaces
+		reconcileConsoleAntiLockoutNftWithConfig(cfg, nil, currentIfaces, preservedPorts, true)
 	}
 
 	fmt.Printf("\n%s[✓] Anti-Lockout updated successfully!%s\n", colorGreen, colorReset)
@@ -3065,18 +4084,13 @@ func actionRestartServices(reader *bufio.Reader) {
 	case "k3s-storage":
 		fmt.Println("Restarting K3s + OpenZFS Storage Host services...")
 		k3sUnit := "k3s"
-		if data, err := os.ReadFile("/etc/axonwall/.k3s-edition"); err == nil && strings.Contains(string(data), "K3S_ROLE=agent") ||
-			strings.Contains(func() string { b, _ := os.ReadFile("/etc/axonwall/.k3s-edition"); return string(b) }(), "K3S_ROLE='agent'") {
+		if isK3sAgentHost() {
 			k3sUnit = "k3s-agent"
-		} else if _, err := os.Stat("/etc/systemd/system/k3s-agent.service"); err == nil {
-			if _, srvErr := os.Stat("/etc/systemd/system/k3s.service"); srvErr != nil {
-				k3sUnit = "k3s-agent"
-			}
 		}
-		services = []string{"axonwalld", k3sUnit}
+		services = []string{k3sUnit}
 	case "vault":
 		fmt.Println("Restarting Axonwall Vault S3 Storage services...")
-		services = []string{"axonwalld", "axonwall-vault"}
+		services = []string{"seaweedfs"}
 	default:
 		fmt.Println("Restarting axonwalld, axonwall-ui, and axonwall-controller...")
 		services = []string{"axonwalld", "axonwall-ui", "axonwall-controller", "nftables", "slapd", "sssd"}
@@ -3084,7 +4098,7 @@ func actionRestartServices(reader *bufio.Reader) {
 
 	for _, s := range services {
 		fmt.Printf("Restarting %s... ", s)
-		cmd := exec.Command("systemctl", "restart", s)
+		cmd := exec.Command("systemctl", "--no-ask-password", "restart", s)
 		if err := cmd.Run(); err == nil {
 			fmt.Printf("%s[OK]%s\n", colorGreen, colorReset)
 		} else {
@@ -3153,6 +4167,8 @@ func actionEditYamlConfigs(reader *bufio.Reader) {
 		"ha",
 		"storage",
 		"k3s",
+		"virt",
+		"vigilante",
 	}
 	for i, d := range domains {
 		path := fmt.Sprintf("/etc/axonwall/%s.yaml", d)
@@ -3167,7 +4183,7 @@ func actionEditYamlConfigs(reader *bufio.Reader) {
 	fmt.Println("  [D] Run `axonwallctl diff`")
 	fmt.Println("  [A] Run `axonwallctl apply`")
 	fmt.Println("  [Q] Return to Console Menu")
-	fmt.Print("\nSelect file [1-10] to edit or action [V/D/A/Q]: ")
+	fmt.Printf("\nSelect file [1-%d] to edit or action [V/D/A/Q]: ", len(domains))
 
 	choice, _ := reader.ReadString('\n')
 	choice = strings.TrimSpace(choice)
@@ -3346,11 +4362,21 @@ func main() {
 			case "4":
 				actionResetAdminPassword(reader)
 			case "5":
-				actionResetMFA(reader)
+				if isAxonwallFirewallMenuAvailable() {
+					actionResetMFA(reader)
+				} else {
+					fmt.Println("Invalid selection. Press [Enter] to continue...")
+					_, _ = reader.ReadString('\n')
+				}
 			case "6":
 				actionDiagnostics(reader)
 			case "7":
-				actionDisplayQRCode(reader)
+				if isAxonwallFirewallMenuAvailable() {
+					actionDisplayQRCode(reader)
+				} else {
+					fmt.Println("Invalid selection. Press [Enter] to continue...")
+					_, _ = reader.ReadString('\n')
+				}
 			case "8":
 				actionRestartServices(reader)
 			case "9":
@@ -3361,7 +4387,7 @@ func main() {
 				if strings.ToLower(strings.TrimSpace(ans)) == "y" {
 					fmt.Println("Rebooting appliance...")
 					// Try OpenRC / systemctl / standard reboot
-					_ = exec.Command("systemctl", "reboot").Run()
+					_ = exec.Command("systemctl", "--no-ask-password", "reboot").Run()
 					_ = exec.Command("/sbin/reboot").Run()
 					_ = exec.Command("reboot").Run()
 					// Block while system shuts down
@@ -3375,7 +4401,7 @@ func main() {
 				if strings.ToLower(strings.TrimSpace(ans)) == "y" {
 					fmt.Println("Powering off...")
 					// Try OpenRC / systemctl / poweroff
-					_ = exec.Command("systemctl", "poweroff").Run()
+					_ = exec.Command("systemctl", "--no-ask-password", "poweroff").Run()
 					_ = exec.Command("/sbin/poweroff").Run()
 					_ = exec.Command("poweroff").Run()
 					_ = exec.Command("/sbin/halt", "-p").Run()
@@ -3385,26 +4411,60 @@ func main() {
 						time.Sleep(1 * time.Second)
 					}
 				}
-			case "12", "I", "INSTALL":
-				actionInstallToDisk(reader)
+			case "12":
+				if isLiveMode() {
+					actionInstallToDisk(reader)
+				} else {
+					actionAdvancedMenu(reader)
+				}
+			case "X", "ADV", "ADVANCED":
+				if !isLiveMode() {
+					actionAdvancedMenu(reader)
+				} else {
+					fmt.Println("Invalid selection. Press [Enter] to continue...")
+					_, _ = reader.ReadString('\n')
+				}
+			case "I", "INSTALL":
+				if isLiveMode() {
+					actionInstallToDisk(reader)
+				} else {
+					fmt.Printf("\n%s[!] This system is currently booted into an installed Axonwall instance.%s\n", colorYellow+colorBold, colorReset)
+					fmt.Printf("    To access the Disk Installer Utility, open %s[12] Advanced & Recovery Menu%s.\n", colorBold, colorReset)
+					pause(reader)
+				}
 			case "S", "STATUS":
 				actionApplianceEditionStatus(reader)
 			case "T", "TUI":
-				clearScreen()
-				cmd := exec.Command("/usr/local/bin/axonwall-tui")
-				cmd.Stdin = os.Stdin
-				cmd.Stdout = os.Stdout
-				cmd.Stderr = os.Stderr
-				_ = cmd.Run()
+				if isAxonwallFirewallMenuAvailable() {
+					clearScreen()
+					cmd := exec.Command("/usr/local/bin/axonwall-tui")
+					cmd.Stdin = os.Stdin
+					cmd.Stdout = os.Stdout
+					cmd.Stderr = os.Stderr
+					_ = cmd.Run()
+				} else {
+					fmt.Println("Invalid selection. Press [Enter] to continue...")
+					_, _ = reader.ReadString('\n')
+				}
 			case "N", "NASTYMAP":
-				clearScreen()
-				cmd := exec.Command("/usr/local/bin/axonwall-tui", "--tab", "nastymap")
-				cmd.Stdin = os.Stdin
-				cmd.Stdout = os.Stdout
-				cmd.Stderr = os.Stderr
-				_ = cmd.Run()
+				if isNastyMapMenuAvailable() {
+					clearScreen()
+					cmd := exec.Command("/usr/local/bin/axonwall-tui", "--tab", "nastymap")
+					cmd.Stdin = os.Stdin
+					cmd.Stdout = os.Stdout
+					cmd.Stderr = os.Stderr
+					_ = cmd.Run()
+				} else {
+					fmt.Println("Invalid selection. Press [Enter] to continue...")
+					_, _ = reader.ReadString('\n')
+				}
 			case "A", "ANTILOCKOUT", "LOCKOUT":
-				actionManageAntiLockout(reader)
+				if isAxonwallFirewallMenuAvailable() {
+					actionManageAntiLockout(reader)
+				} else {
+					fmt.Println("Invalid selection. Press [Enter] to continue...")
+					_, _ = reader.ReadString('\n')
+				}
 			case "E", "YAML":
 				actionEditYamlConfigs(reader)
 			case "0":
@@ -3417,4 +4477,13 @@ func main() {
 			}
 		}
 	}
+}
+
+func unitExistsAny(paths []string) bool {
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
 }

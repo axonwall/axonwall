@@ -8,13 +8,20 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/axonwall/axonwall/apps/axonwalld/engine"
 )
 
-var validGwIfaceRegex = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+var validGwIfaceRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$`)
+
+func isValidGwIface(dev string) bool {
+	return validGwIfaceRegex.MatchString(dev) && !strings.Contains(dev, "..")
+}
 
 type GatewayTarget struct {
 	ID          string `json:"id"`
@@ -59,10 +66,13 @@ func (c *SDWanConfig) isEnabled() bool {
 }
 
 type SDWanProber struct {
-	config *SDWanConfig
-	mu     sync.Mutex
-	active map[string]bool
-	cancel context.CancelFunc
+	config        *SDWanConfig
+	mu            sync.Mutex
+	reloadMu      sync.Mutex
+	active        map[string]bool
+	stats         map[string]engine.GatewayProbeStats
+	ownedDefaults map[string]bool
+	cancel        context.CancelFunc
 	// generation is bumped by ReloadConfig every time the config
 	// changes. triggerFailover snapshots it with the active map and
 	// re-checks it just before the `ip route` exec: a reload that
@@ -82,11 +92,16 @@ type SDWanProber struct {
 
 func NewSDWanProber() *SDWanProber {
 	return &SDWanProber{
-		active: make(map[string]bool),
+		active:        make(map[string]bool),
+		stats:         make(map[string]engine.GatewayProbeStats),
+		ownedDefaults: make(map[string]bool),
 	}
 }
 
 func (p *SDWanProber) ReloadConfig(path string) error {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -96,7 +111,7 @@ func (p *SDWanProber) ReloadConfig(path string) error {
 			p.mu.Lock()
 			p.generation++
 			p.mu.Unlock()
-			p.stop()
+			p.stopLocked()
 			// A-M6, same join as restart: a disabled prober must not
 			// leave a stale loop that can still move the default route.
 			p.wg.Wait()
@@ -130,16 +145,16 @@ func (p *SDWanProber) ReloadConfig(path string) error {
 	p.mu.Unlock()
 
 	if !config.isEnabled() {
-		p.stop()
+		p.stopLocked()
 		p.wg.Wait()
 		return nil
 	}
 
-	p.restart()
+	p.restartLocked()
 	return nil
 }
 
-func (p *SDWanProber) stop() {
+func (p *SDWanProber) stopLocked() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cancel != nil {
@@ -148,8 +163,21 @@ func (p *SDWanProber) stop() {
 	}
 }
 
+func (p *SDWanProber) stop() {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+	p.stopLocked()
+	p.wg.Wait()
+}
+
 func (p *SDWanProber) restart() {
-	p.stop()
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+	p.restartLocked()
+}
+
+func (p *SDWanProber) restartLocked() {
+	p.stopLocked()
 	// A-M6: wait for the old run goroutine to exit before starting a
 	// new one. The wait is deliberately outside p.mu: the old loop's
 	// exit path takes no lock, and probeAll's post-cancel path returns
@@ -174,6 +202,9 @@ func (p *SDWanProber) run(ctx context.Context) {
 
 	// Initial probe
 	p.probeAll(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 
 	// A-M4: evaluate failover unconditionally after the first
 	// post-reload probe cycle, even if no gateway changed state in
@@ -209,6 +240,54 @@ func (p *SDWanProber) evaluateFailover() {
 	p.triggerFailover(gateways, groups)
 }
 
+var (
+	pingLossRegex = regexp.MustCompile(`(\d+(?:\.\d+)?)%\s*packet loss`)
+	pingRttRegex  = regexp.MustCompile(`(?:rtt|round-trip)\s+min/avg/max(?:/(?:mdev|stddev))?\s*=\s*([0-9.]+)/([0-9.]+)/([0-9.]+)(?:/([0-9.]+))?\s*ms`)
+)
+
+// ParsePingOutput extracts average RTT (ms), jitter (ms), and packet loss (%) from
+// iputils or BusyBox ping output.
+func ParsePingOutput(out string) (rttMs, jitterMs, lossPct float64) {
+	if m := pingLossRegex.FindStringSubmatch(out); len(m) >= 2 {
+		if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+			lossPct = v
+		}
+	} else {
+		lossPct = 100
+	}
+	if m := pingRttRegex.FindStringSubmatch(out); len(m) >= 4 {
+		minV, _ := strconv.ParseFloat(m[1], 64)
+		avgV, _ := strconv.ParseFloat(m[2], 64)
+		maxV, _ := strconv.ParseFloat(m[3], 64)
+		rttMs = avgV
+		if len(m) >= 5 && m[4] != "" {
+			jitterMs, _ = strconv.ParseFloat(m[4], 64)
+		} else if maxV >= minV {
+			jitterMs = (maxV - minV) / 2.0
+		}
+	}
+	return rttMs, jitterMs, lossPct
+}
+
+// Snapshot returns the most recent probe statistics for all tracked gateways.
+func (p *SDWanProber) Snapshot() []engine.GatewayProbeStats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.stats) == 0 {
+		return nil
+	}
+	out := make([]engine.GatewayProbeStats, 0, len(p.stats))
+	for _, st := range p.stats {
+		out = append(out, st)
+	}
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j].Name < out[j-1].Name; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
 // markGatewayOffline records a gateway that could not be probed at
 // all as offline (A-M5). It is called from every skip branch of
 // probeAll, including a disabled gateway: a gateway that cannot be
@@ -216,6 +295,15 @@ func (p *SDWanProber) evaluateFailover() {
 func (p *SDWanProber) markGatewayOffline(name string, stateChanged *bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stats == nil {
+		p.stats = make(map[string]engine.GatewayProbeStats)
+	}
+	st := p.stats[name]
+	st.Name = name
+	st.Up = false
+	st.PacketLossPct = 100
+	st.LastProbeUnix = time.Now().Unix()
+	p.stats[name] = st
 	if p.active[name] {
 		p.active[name] = false
 		*stateChanged = true
@@ -256,22 +344,43 @@ func (p *SDWanProber) probeAll(ctx context.Context) {
 			continue
 		}
 		resolvedDev := resolveInterfaceDevice(gw.Interface, devMap)
-		if resolvedDev == "" || !validGwIfaceRegex.MatchString(resolvedDev) {
+		if !isValidGwIface(resolvedDev) {
 			// A-M5: same treatment for an unresolvable device.
 			p.markGatewayOffline(gw.Name, &stateChanged)
 			continue
 		}
 
 		// Basic ICMP ping with a 1-second timeout, sending 2 packets
-		cmd := exec.CommandContext(ctx, "ping", "-c", "2", "-W", "1", "-I", resolvedDev, targetIP)
-		err := cmd.Run()
+		pingArgs := []string{"-c", "2", "-W", "1", "-I", resolvedDev, targetIP}
+		if ip := net.ParseIP(targetIP); ip != nil && ip.To4() == nil {
+			pingArgs = append([]string{"-6"}, pingArgs...)
+		}
+		cmd := exec.CommandContext(ctx, "ping", pingArgs...)
+		outBytes, err := cmd.CombinedOutput()
 		if ctx.Err() != nil {
 			return
 		}
+		rttMs, jitterMs, lossPct := ParsePingOutput(string(outBytes))
+		if err != nil && lossPct == 0 {
+			lossPct = 100
+		}
 
 		p.mu.Lock()
+		if p.stats == nil {
+			p.stats = make(map[string]engine.GatewayProbeStats)
+		}
 		wasActive := p.active[gw.Name]
 		isActive := err == nil
+		p.stats[gw.Name] = engine.GatewayProbeStats{
+			Name:          gw.Name,
+			Interface:     gw.Interface,
+			MonitorIP:     targetIP,
+			Up:            isActive,
+			RttMs:         rttMs,
+			JitterMs:      jitterMs,
+			PacketLossPct: lossPct,
+			LastProbeUnix: time.Now().Unix(),
+		}
 
 		if isActive && !wasActive {
 			slog.Info("SD-WAN Prober: Gateway came ONLINE", "gateway", gw.Name, "interface", gw.Interface, "device", resolvedDev)
@@ -357,12 +466,14 @@ func (p *SDWanProber) triggerFailover(gateways []GatewayTarget, groups []Gateway
 		return
 	}
 
-	// Build the multipath route command
-	// Example: ip route replace default nexthop via 192.168.1.1 dev eth0 weight 1 nexthop via 10.0.0.1 dev eth2 weight 1
-	args := []string{"route", "replace", "default"}
+	// Build multipath route commands separated by address family.
+	args4 := []string{"route", "replace", "default"}
+	args6 := []string{"-6", "route", "replace", "default"}
+	var hops4, hops6 []string
 	for _, gw := range activeTargets {
 		resolvedDev := resolveInterfaceDevice(gw.Interface, devMap)
-		if net.ParseIP(gw.GatewayIP) == nil || resolvedDev == "" || !validGwIfaceRegex.MatchString(resolvedDev) {
+		gwIP := net.ParseIP(gw.GatewayIP)
+		if gwIP == nil || !isValidGwIface(resolvedDev) {
 			continue
 		}
 		weight := gw.Weight
@@ -370,21 +481,23 @@ func (p *SDWanProber) triggerFailover(gateways []GatewayTarget, groups []Gateway
 		if weight > 0 {
 			weightStr = strconv.Itoa(weight)
 		}
-		args = append(args, "nexthop", "via", gw.GatewayIP, "dev", resolvedDev, "weight", weightStr)
+		hopKey := gw.GatewayIP + "@" + resolvedDev
+		if gwIP.To4() != nil {
+			args4 = append(args4, "nexthop", "via", gw.GatewayIP, "dev", resolvedDev, "weight", weightStr)
+			hops4 = append(hops4, hopKey)
+		} else {
+			args6 = append(args6, "nexthop", "via", gw.GatewayIP, "dev", resolvedDev, "weight", weightStr)
+			hops6 = append(hops6, hopKey)
+		}
 	}
 
-	if len(args) == 3 {
+	if len(args4) == 3 && len(args6) == 4 {
 		slog.Error("SD-WAN Prober: No valid IP/interface targets for default route")
 		p.withdrawStaleDefaultRoute()
 		return
 	}
 
-	// L3: re-validate the snapshot before the exec. A ReloadConfig
-	// that landed after the snapshot (and before this point) makes
-	// this failover stale; installing it would put a default route
-	// via a gateway the new config removed, and the new loop's
-	// unconditional evaluateFailover cannot repair that when the
-	// new config has no active gateway at all.
+	// L3: re-validate the snapshot before the exec.
 	p.mu.Lock()
 	stale := p.generation != gen
 	p.mu.Unlock()
@@ -395,24 +508,60 @@ func (p *SDWanProber) triggerFailover(gateways []GatewayTarget, groups []Gateway
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ip", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		slog.Error("SD-WAN Prober: Failed to update default route", "error", err, "output", string(out))
-	} else {
-		slog.Info("SD-WAN Prober: Default route updated successfully", "active_links", len(activeTargets))
+	if len(args4) > 3 {
+		cmd := exec.CommandContext(ctx, "ip", args4...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			slog.Error("SD-WAN Prober: Failed to update IPv4 default route", "error", err, "output", string(out))
+		} else {
+			p.recordOwnedDefault("4", hops4)
+			slog.Info("SD-WAN Prober: IPv4 default route updated successfully", "active_links", len(activeTargets))
+		}
+	}
+	if len(args6) > 4 {
+		cmd := exec.CommandContext(ctx, "ip", args6...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			slog.Error("SD-WAN Prober: Failed to update IPv6 default route", "error", err, "output", string(out))
+		} else {
+			p.recordOwnedDefault("6", hops6)
+			slog.Info("SD-WAN Prober: IPv6 default route updated successfully", "active_links", len(activeTargets))
+		}
 	}
 }
 
-// withdrawStaleDefaultRoute deletes the kernel default route when it
-// points at a gateway the CURRENT config no longer contains (L3).
-// It runs on the all-offline paths, where triggerFailover otherwise
-// returns without touching the route: a stale default via a removed
-// gateway would persist indefinitely while the prober reports
-// everything down. When every configured gateway is merely down,
-// the route is left alone — its gateway is still configured, so it
-// recovers with the gateway. A multipath default is left alone too:
-// with several nexthops there is no single stale gateway to blame.
+func proberDefaultRouteKey(family string, hops []string) string {
+	sorted := append([]string(nil), hops...)
+	sort.Strings(sorted)
+	return family + ":" + strings.Join(sorted, "|")
+}
+
+func (p *SDWanProber) recordOwnedDefault(family string, hops []string) {
+	if len(hops) == 0 {
+		return
+	}
+	key := proberDefaultRouteKey(family, hops)
+	prefix := family + ":"
+	p.mu.Lock()
+	if p.ownedDefaults == nil {
+		p.ownedDefaults = make(map[string]bool)
+	}
+	for existing := range p.ownedDefaults {
+		if strings.HasPrefix(existing, prefix) {
+			delete(p.ownedDefaults, existing)
+		}
+	}
+	p.ownedDefaults[key] = true
+	p.mu.Unlock()
+}
+
+// withdrawStaleDefaultRoute deletes kernel default routes that were
+// installed by SDWanProber when any gateway in the route (including
+// multipath ECMP nexthops) is no longer present in the current config.
+// Unowned routes (such as DHCP WAN defaults or static operator routes)
+// are never deleted. In host or dev mode, never mutate default routes.
 func (p *SDWanProber) withdrawStaleDefaultRoute() {
+	if currentRuntimeMode != engine.ModeAppliance {
+		return
+	}
 	p.mu.Lock()
 	configured := make(map[string]bool)
 	if p.config != nil {
@@ -422,30 +571,90 @@ func (p *SDWanProber) withdrawStaleDefaultRoute() {
 			}
 		}
 	}
+	owned := make(map[string]bool, len(p.ownedDefaults))
+	for k, v := range p.ownedDefaults {
+		if v {
+			owned[k] = true
+		}
+	}
 	p.mu.Unlock()
 
-	out, err := exec.Command("ip", "route", "show", "default").CombinedOutput()
-	if err != nil {
+	if len(owned) == 0 {
 		return
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+
+	for _, family := range []struct {
+		id       string
+		showArgs []string
+		delBase  []string
+	}{
+		{"4", []string{"-j", "-4", "route", "show", "default"}, []string{"route", "del", "default"}},
+		{"6", []string{"-j", "-6", "route", "show", "default"}, []string{"-6", "route", "del", "default"}},
+	} {
+		out, err := exec.Command("ip", family.showArgs...).CombinedOutput()
+		if err != nil {
 			continue
 		}
-		var vias []string
-		fields := strings.Fields(line)
-		for i, f := range fields {
-			if f == "via" && i+1 < len(fields) {
-				vias = append(vias, fields[i+1])
-			}
+		var entries []ipRouteShowEntry
+		if err := json.Unmarshal(bytesTrimSpace(out), &entries); err != nil {
+			continue
 		}
-		if len(vias) == 1 && !configured[vias[0]] {
-			slog.Warn("SD-WAN Prober: Withdrawing stale default route via unconfigured gateway", "gateway", vias[0])
-			if delOut, err := exec.Command("ip", "route", "del", "default").CombinedOutput(); err != nil {
+		for _, r := range entries {
+			if r.Protocol == "dhcp" {
+				continue
+			}
+			var hops []string
+			var gateways []string
+			delArgs := append([]string(nil), family.delBase...)
+			if len(r.Nexthops) > 0 {
+				for _, nh := range r.Nexthops {
+					if nh.Gateway == "" || nh.Dev == "" {
+						continue
+					}
+					hops = append(hops, nh.Gateway+"@"+nh.Dev)
+					gateways = append(gateways, nh.Gateway)
+					delArgs = append(delArgs, "nexthop", "via", nh.Gateway, "dev", nh.Dev)
+					if nh.Weight > 0 {
+						delArgs = append(delArgs, "weight", strconv.Itoa(nh.Weight))
+					}
+				}
+			} else if r.Gateway != "" && r.Dev != "" {
+				hops = append(hops, r.Gateway+"@"+r.Dev)
+				gateways = append(gateways, r.Gateway)
+				delArgs = append(delArgs, "via", r.Gateway, "dev", r.Dev)
+			}
+			if r.Metric > 0 {
+				delArgs = append(delArgs, "metric", strconv.Itoa(r.Metric))
+			}
+			if len(hops) == 0 {
+				continue
+			}
+			routeKey := proberDefaultRouteKey(family.id, hops)
+			if !owned[routeKey] {
+				continue
+			}
+			stale := false
+			for _, gwIP := range gateways {
+				if !configured[gwIP] {
+					stale = true
+					break
+				}
+			}
+			if !stale {
+				continue
+			}
+			slog.Warn("SD-WAN Prober: Withdrawing owned stale default route", "family", family.id, "gateways", gateways)
+			if delOut, err := exec.Command("ip", delArgs...).CombinedOutput(); err != nil {
 				slog.Error("SD-WAN Prober: Failed to withdraw stale default route", "error", err, "output", string(delOut))
+			} else {
+				p.mu.Lock()
+				delete(p.ownedDefaults, routeKey)
+				p.mu.Unlock()
 			}
 		}
-		return
 	}
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
 }

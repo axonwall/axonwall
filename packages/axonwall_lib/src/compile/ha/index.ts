@@ -1,4 +1,5 @@
 import type { HighAvailabilityConfig, DesiredState, HaSyncSections } from '../../schemas/index.js';
+import { resolveKeaHaHookPathPure as resolveKeaHaHookPath, type OsFamily } from '../../os/pure.js';
 
 /**
  * Compiles keepalived VRRP configuration (/etc/keepalived/keepalived.conf).
@@ -32,20 +33,25 @@ export function compileKeepalived(ha: HighAvailabilityConfig, hostname: string =
 
     const effectiveRole = ha.role || ha.nodeRole || 'master';
     const isMaster = effectiveRole === 'master' && !ha.maintenanceMode;
+    const useNoPreempt = vrrp.nopreempt !== false;
+    // Keepalived forbids `nopreempt` on a `state MASTER` instance; force BACKUP initial state when nopreempt is enabled
+    const vrrpState = useNoPreempt ? 'BACKUP' : isMaster ? 'MASTER' : 'BACKUP';
     // In maintenance mode, drop priority to lowest to force peer takeover
     const effectivePriority = ha.maintenanceMode ? 1 : Math.max(1, Math.min(255, Number(vrrp.priority) || 100));
     const safeVrid = Math.max(1, Math.min(255, Number(vrrp.vrid) || 1));
 
     lines.push(`vrrp_instance ${safeName} {`);
-    lines.push(`    state ${isMaster ? 'MASTER' : 'BACKUP'}`);
+    lines.push(`    state ${vrrpState}`);
     lines.push(`    interface ${safeInterface}`);
     lines.push(`    virtual_router_id ${safeVrid}`);
     lines.push(`    priority ${effectivePriority}`);
     lines.push('    advert_int 1');
-    lines.push('    nopreempt');
+    if (useNoPreempt) {
+      lines.push('    nopreempt');
+    }
 
     if (vrrp.authPassword) {
-      const safePassword = vrrp.authPassword.split(/[\r\n]/)[0].trim().replace(/[\r\n\s]+/g, '').slice(0, 8);
+      const safePassword = vrrp.authPassword.split(/[\r\n]/)[0].trim().replace(/[\r\n\s{}]+/g, '').slice(0, 8);
       if (safePassword) {
         lines.push('    authentication {');
         lines.push('        auth_type PASS');
@@ -67,9 +73,9 @@ export function compileKeepalived(ha: HighAvailabilityConfig, hostname: string =
     lines.push('        chk_axonwalld');
     lines.push('    }');
 
-    lines.push('    notify_master "/usr/sbin/conntrackd -C /etc/conntrackd/conntrackd.conf -c; /usr/local/bin/axonwall-ha-notify MASTER"');
-    lines.push('    notify_backup "/usr/sbin/conntrackd -C /etc/conntrackd/conntrackd.conf -f; /usr/local/bin/axonwall-ha-notify BACKUP"');
-    lines.push('    notify_fault  "/usr/sbin/conntrackd -C /etc/conntrackd/conntrackd.conf -t; /usr/local/bin/axonwall-ha-notify FAULT"');
+    lines.push('    notify_master "/usr/local/bin/axonwall-ha-notify MASTER"');
+    lines.push('    notify_backup "/usr/local/bin/axonwall-ha-notify BACKUP"');
+    lines.push('    notify_fault  "/usr/local/bin/axonwall-ha-notify FAULT"');
     lines.push('}');
     lines.push('');
   }
@@ -92,19 +98,25 @@ export function compileConntrackd(ha: HighAvailabilityConfig, localIp: string = 
   lines.push('# conntrackd.conf - Axonwall High Availability State Synchronization');
   lines.push('Sync {');
   lines.push(`    Mode ${safeMode} {`);
-  lines.push('        ResendQueueSize 131072');
+  if (safeMode === 'FTFW') {
+    lines.push('        ResendQueueSize 131072');
+  }
   lines.push('        CommitTimeout 180');
   lines.push('        PurgeTimeout 60');
-  lines.push('        ACKWindowSize 300');
+  if (safeMode === 'FTFW') {
+    lines.push('        ACKWindowSize 300');
+  }
   lines.push('    }');
   lines.push('');
 
   if (sync.protocol === 'multicast') {
-    const safeMulticastGroup = (sync.multicastGroup || '225.0.0.50').split(/[\r\n]/)[0].trim().replace(/[^0-9.]/g, '');
+    const safeMulticastGroup = (sync.multicastGroup || '225.0.0.50').split(/[\r\n]/)[0].trim().replace(/[^a-fA-F0-9:.]/g, '');
+    const mcastKey = safeMulticastGroup.includes(':') ? 'IPv6_address' : 'IPv4_address';
+    const ifaceKey = safeLocalIp.includes(':') ? 'IPv6_interface' : 'IPv4_interface';
     lines.push('    Multicast {');
-    lines.push(`        IPv4_address ${safeMulticastGroup}`);
+    lines.push(`        ${mcastKey} ${safeMulticastGroup}`);
     lines.push(`        Group ${safePort}`);
-    lines.push(`        IPv4_interface ${safeLocalIp}`);
+    lines.push(`        ${ifaceKey} ${safeLocalIp}`);
     lines.push(`        Interface ${safeInterface}`);
     lines.push(`        SndSocketBuffer ${bufSize}`);
     lines.push(`        RcvSocketBuffer ${bufSize}`);
@@ -115,9 +127,11 @@ export function compileConntrackd(ha: HighAvailabilityConfig, localIp: string = 
     const effectivePeer = ha.peerIp || ha.peerAddress || '';
     const rawPeer = (sync.peerAddress || effectivePeer || '192.168.1.2').split(/[\r\n]/)[0].trim();
     const safePeerAddress = rawPeer.replace(/[^a-fA-F0-9:.]/g, '');
+    const srcKey = safeLocalIp.includes(':') ? 'IPv6_address' : 'IPv4_address';
+    const dstKey = safePeerAddress.includes(':') ? 'IPv6_Destination_Address' : 'IPv4_Destination_Address';
     lines.push('    UDP {');
-    lines.push(`        IPv4_address ${safeLocalIp}`);
-    lines.push(`        IPv4_Destination_Address ${safePeerAddress}`);
+    lines.push(`        ${srcKey} ${safeLocalIp}`);
+    lines.push(`        ${dstKey} ${safePeerAddress}`);
     lines.push(`        Port ${safePort}`);
     lines.push(`        Interface ${safeInterface}`);
     lines.push(`        SndSocketBuffer ${bufSize}`);
@@ -153,7 +167,7 @@ export function compileConntrackd(ha: HighAvailabilityConfig, localIp: string = 
     for (const ip of sync.filterIgnoreIps) {
       const safeIp = ip.split(/[\r\n]/)[0].trim().replace(/[^a-fA-F0-9:.]/g, '');
       if (safeIp && safeIp !== '127.0.0.1') {
-        lines.push(`            IPv4_address ${safeIp}`);
+        lines.push(`            ${safeIp.includes(':') ? 'IPv6_address' : 'IPv4_address'} ${safeIp}`);
       }
     }
   }
@@ -194,6 +208,7 @@ export function filterHaSyncState(state: DesiredState, sync: HaSyncSections): Pa
     filtered.wireguard = state.wireguard;
     filtered.ipsec = state.ipsec;
     filtered.openvpn = state.openvpn;
+    filtered.rosenpass = state.rosenpass;
   }
 
   if (sync.interfaces) {
@@ -228,7 +243,17 @@ export function filterHaSyncState(state: DesiredState, sync: HaSyncSections): Pa
 /**
  * Compiles ISC Kea DHCPv4 HA hook configuration block.
  */
-export function compileKeaHaHook(ha: HighAvailabilityConfig, localIp: string): Record<string, any> | null {
+export function compileKeaHaHook(
+  ha: HighAvailabilityConfig,
+  localIp: string,
+  opts?: {
+    osFamily?: OsFamily;
+    arch?: string;
+    hookPath?: string;
+    probeHost?: boolean;
+    existsFn?: (p: string) => boolean;
+  },
+): Record<string, any> | null {
   if (!ha.enabled) return null;
 
   const effectiveRole = ha.role || ha.nodeRole || 'master';
@@ -244,8 +269,17 @@ export function compileKeaHaHook(ha: HighAvailabilityConfig, localIp: string): R
   }
 
   const isPrimary = effectiveRole === 'master';
+  const library =
+    opts?.hookPath ||
+    resolveKeaHaHookPath({
+      osFamily: opts?.osFamily,
+      arch: opts?.arch,
+      probeHost: opts?.probeHost,
+      existsFn: opts?.existsFn,
+    });
+  const formatUrlHost = (h: string) => (h.includes(':') && !h.startsWith('[') ? `[${h}]` : h);
   return {
-    library: '/usr/lib/x86_64-linux-gnu/kea/hooks/libdhcp_ha.so',
+    library,
     parameters: {
       'high-availability': [
         {
@@ -258,13 +292,13 @@ export function compileKeaHaHook(ha: HighAvailabilityConfig, localIp: string): R
           peers: [
             {
               name: 'axon-primary',
-              url: `http://${isPrimary ? safeLocal : safePeer}:8001/`,
+              url: `http://${formatUrlHost(isPrimary ? safeLocal : safePeer)}:8001/`,
               role: 'primary',
               auto_failover: true,
             },
             {
               name: 'axon-secondary',
-              url: `http://${!isPrimary ? safeLocal : safePeer}:8001/`,
+              url: `http://${formatUrlHost(!isPrimary ? safeLocal : safePeer)}:8001/`,
               role: 'standby',
               auto_failover: true,
             },
@@ -320,7 +354,9 @@ export function compileLitestreamConfig(ha: HighAvailabilityConfig): string {
       }
     } else {
       // Local/peer directory replica
-      const replicaDir = safeDbPath.replace('.sqlite', '.replica');
+      const replicaDir = safeDbPath.endsWith('.sqlite')
+        ? safeDbPath.slice(0, -7) + '.replica'
+        : `${safeDbPath}.replica`;
       lines.push(`      - type: file`);
       lines.push(`        path: ${JSON.stringify(replicaDir)}`);
     }
@@ -360,7 +396,7 @@ export function compileSqliteSyncConfig(ha: HighAvailabilityConfig, localIp: str
     requireSignedPayloads: sync.requireSignedPayloads,
     peerAddress: sync.peerAddress || effectivePeer,
     peerPort: sync.peerPort || sync.listenPort,
-    authToken: sync.authToken || ha.vrrpInstances?.[0]?.authPassword || '',
+    authToken: sync.authToken || '',
     localAddress: localIp,
     autoPromoteHeadscale: true,
     checkpointOnSync: true,

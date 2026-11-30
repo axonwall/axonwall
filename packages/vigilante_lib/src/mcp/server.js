@@ -28,7 +28,10 @@ import { listInstances, loadInstanceMetadata, getDeployedNamespaces } from '../e
 import { listK3dClusters, getClusterInfo } from '../engine/cluster.js';
 import { checkCertificates } from '../engine/certs.js';
 import path from 'node:path';
-import { loadConfig, getVigilanteConfigDir, resolvePathInside } from '../engine/config.js';
+import net from 'node:net';
+import { loadConfig, getVigilanteConfigDir, getVigilantePlaybooksDir, resolvePathInside } from '../engine/config.js';
+import { assertSafeOutboundTarget, classifyIpRange } from '../engine/ssrf.js';
+import { loadAuthzStore, resolvePrincipalByToken, resolvePrincipalBySession, decide } from '../engine/authz.js';
 import { globalModuleRegistry } from '../modules/registry.js';
 import { listAvailablePlaybooks, executeThreatPlaybook } from '../engine/threats.js';
 import {
@@ -78,6 +81,7 @@ import {
 import { probeServiceSla, AttackDefenseRunner } from '../engine/ad-runner.js';
 import { generateBinaryTriageReport } from '../engine/wasm.js';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import {
   checkOobscanInstalled,
   runOobScan,
@@ -116,7 +120,7 @@ import { queryDataLake, runRetrospectiveThreatHunt, getDataLakeBackend } from '.
 import { auditWorkloadIdentity, auditCloudStorageExposure, calculateCloudRiskScore, generateCloudSecReport } from '../engine/cloudsec.js';
 import { listCarvedFiles } from '../engine/forensics.js';
 import { transpileSigmaToSql, runSigmaThreatHunt } from '../engine/sigma.js';
-import { simulateDynamicAttackChain } from '../engine/adversary.js';
+import { simulateDynamicAttackChain, findBloodHoundAttackPaths } from '../engine/adversary.js';
 import { detectMemoryAnomalies, parseProcessMemoryMaps } from '../engine/memdump.js';
 import { generateCloudHoneytoken, startCanaryWebhookListener } from '../engine/deception.js';
 import { generateCycloneDxSbom, generateSpdxSbom, verifyCosignSignature } from '../engine/supplychain.js';
@@ -130,7 +134,7 @@ import { semanticThreatSearch } from '../engine/vectorcti.js';
 import { appendLedgerEntry, verifyLedgerIntegrity, exportLegalChainOfCustody } from '../engine/ledger.js';
 import { calculateBlastRadius, renderAsciiAttackGraph, buildCompositeAttackGraph, findShortestAttackPath } from '../engine/attackgraph.js';
 import { parseKallsyms, detectSyscallHooking, detectHiddenModules, analyzeKernelTaint, scanRootkitArtifacts, generateRootkitReport } from '../engine/rootkit.js';
-import { compileYaraRule, scanBufferWithRules, extractCobaltStrikeConfig, scanProcessMemory, generateYaraMemoryReport } from '../engine/yarascan.js';
+import { compileYaraRule, scanBufferWithRules, extractCobaltStrikeConfig, scanProcessMemory, generateYaraMemoryReport, assertSafeLiveContainerPid } from '../engine/yarascan.js';
 import { buildCausalTimeline, identifyRootCause, calculateDwellTime, renderAsciiTimeline } from '../engine/timeline.js';
 import { createSwarmDuel, executeDuelRound, runFullDuelSimulation, evaluateDuelMetrics, generateDuelTranscript } from '../engine/swarmduel.js';
 import { generateStixId, parseStixBundle, convertMispToStix, convertStixToMisp, mergeThreatFeeds, filterIndicators } from '../engine/stixmisp.js';
@@ -148,6 +152,49 @@ import {
 import { FalcoModule } from '../modules/falco/index.js';
 
 const SENSITIVE_SYSTEM_PREFIXES = ['/etc', '/root', '/var', '/proc', '/sys', '/boot', '/usr', '/dev'];
+const SENSITIVE_VIGILANTE_CONFIG_FILES = new Set(['config.yaml', 'authz.yaml', 'federation/node.json', 'ctf-sandboxes.json']);
+
+function canonicalizeWithMissingTail(targetPath) {
+  const abs = path.resolve(targetPath);
+  const missingSegments = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const realCursor = fsSync.realpathSync(cursor);
+      return missingSegments.length > 0
+        ? path.resolve(realCursor, ...missingSegments.reverse())
+        : realCursor;
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        throw err;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return abs;
+      }
+      missingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function isPathInsideDir(target, dir) {
+  return target === dir || target.startsWith(dir + path.sep);
+}
+
+function assertNotMetadataScanTarget(targetRaw, label) {
+  const hostPart = String(targetRaw || '').trim().split('/')[0].replace(/^\[|\]$/g, '').split('%')[0].replace(/\.+$/, '').toLowerCase();
+  if (!hostPart) return;
+  if (
+    hostPart === 'metadata.google.internal' ||
+    hostPart === 'metadata.goog' ||
+    hostPart === 'metadata' ||
+    hostPart === 'instance-data' ||
+    classifyIpRange(hostPart) === 'metadata'
+  ) {
+    throw new Error(`Blocked SSRF ${label}: metadata/link-local target '${targetRaw}' is forbidden`);
+  }
+}
 
 function assertConfinedMcpPath(inputPath, label = 'path', allowedBaseDir = null) {
   if (!inputPath || typeof inputPath !== 'string') {
@@ -157,56 +204,577 @@ function assertConfinedMcpPath(inputPath, label = 'path', allowedBaseDir = null)
   if (normalizedRaw.split('/').includes('..')) {
     throw new Error(`Refusing '${label}': path traversal ('..') is not allowed`);
   }
-  const resolved = path.resolve(inputPath);
-  for (const prefix of SENSITIVE_SYSTEM_PREFIXES) {
-    if (resolved === prefix || resolved.startsWith(`${prefix}/`)) {
-      throw new Error(`Refusing '${label}': access to sensitive system directory '${prefix}' is forbidden`);
+  const baseForRelative = allowedBaseDir || process.cwd();
+  const resolved = path.isAbsolute(inputPath)
+    ? path.resolve(inputPath)
+    : path.resolve(baseForRelative, inputPath);
+  const realResolved = canonicalizeWithMissingTail(resolved);
+  const realCfgDir = canonicalizeWithMissingTail(getVigilanteConfigDir());
+  const realAllowedBase = allowedBaseDir ? canonicalizeWithMissingTail(allowedBaseDir) : null;
+
+  if (isPathInsideDir(realResolved, realCfgDir)) {
+    const relFromCfg = path.relative(realCfgDir, realResolved).replace(/\\/g, '/');
+    if (
+      SENSITIVE_VIGILANTE_CONFIG_FILES.has(relFromCfg) ||
+      /^instances\/[^/]+\/certs\/.*-key\.pem$/i.test(relFromCfg) ||
+      /-key\.pem$/i.test(relFromCfg) ||
+      /\.(?:key|db|sqlite3?|duckdb)$/i.test(relFromCfg)
+    ) {
+      throw new Error(`Refusing '${label}': direct access to sensitive config file '${relFromCfg}' is forbidden`);
     }
   }
-  if (allowedBaseDir) {
-    return resolvePathInside(allowedBaseDir, resolved);
+
+  const inCfg = isPathInsideDir(realResolved, realCfgDir);
+  const inAllowed = realAllowedBase ? isPathInsideDir(realResolved, realAllowedBase) : false;
+
+  if (!inCfg && !inAllowed) {
+    for (const prefix of SENSITIVE_SYSTEM_PREFIXES) {
+      if (
+        resolved === prefix ||
+        resolved.startsWith(`${prefix}/`) ||
+        realResolved === prefix ||
+        realResolved.startsWith(`${prefix}/`)
+      ) {
+        throw new Error(`Refusing '${label}': access to sensitive system directory '${prefix}' is forbidden`);
+      }
+    }
   }
-  const cwd = path.resolve(process.cwd());
-  const cfgDir = path.resolve(getVigilanteConfigDir());
-  const inCwd = resolved === cwd || resolved.startsWith(cwd + path.sep);
-  const inCfg = resolved === cfgDir || resolved.startsWith(cfgDir + path.sep);
+
+  if (realAllowedBase) {
+    return resolvePathInside(realAllowedBase, realResolved);
+  }
+  const realCwd = canonicalizeWithMissingTail(process.cwd());
+  const inCwd = isPathInsideDir(realResolved, realCwd);
   if (!inCwd && !inCfg) {
     throw new Error(`Refusing '${label}': path '${resolved}' must reside within the workspace or Vigilante config directory`);
   }
-  return resolved;
+  return realResolved;
+}
+
+function parseIpv4ToUint32(ip) {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return (((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0);
+}
+
+function parseIpv6ToBigInt(ip) {
+  let clean = ip.toLowerCase().split('%')[0];
+  if (clean.includes('.')) {
+    const lastColon = clean.lastIndexOf(':');
+    const v4Int = parseIpv4ToUint32(clean.slice(lastColon + 1));
+    if (v4Int === null) return null;
+    const hi = ((v4Int >>> 16) & 0xffff).toString(16);
+    const lo = (v4Int & 0xffff).toString(16);
+    clean = `${clean.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = clean.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const groups = [...left, ...Array(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  let val = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    val = (val << 16n) | BigInt(parseInt(g, 16));
+  }
+  return val;
+}
+
+function isIpInCidr(ipStr, cidrStr) {
+  if (!ipStr || !cidrStr) return false;
+  const cleanIp = String(ipStr).trim();
+  const rawCidr = String(cidrStr).trim();
+  const slashIdx = rawCidr.indexOf('/');
+  const netStr = slashIdx >= 0 ? rawCidr.slice(0, slashIdx) : rawCidr;
+  const prefixRaw = slashIdx >= 0 ? rawCidr.slice(slashIdx + 1) : null;
+
+  const ipFamily = net.isIP(cleanIp);
+  const netFamily = net.isIP(netStr);
+  if (!ipFamily || !netFamily) return false;
+
+  if (ipFamily === 6 && netFamily === 4) {
+    const v6 = parseIpv6ToBigInt(cleanIp);
+    if (v6 !== null && (v6 >> 32n) === 0xffffn) {
+      const v4 = Number(v6 & 0xffffffffn);
+      const mappedV4 = `${(v4 >>> 24) & 255}.${(v4 >>> 16) & 255}.${(v4 >>> 8) & 255}.${v4 & 255}`;
+      return isIpInCidr(mappedV4, cidrStr);
+    }
+    return false;
+  }
+
+  if (ipFamily === 4 && netFamily === 4) {
+    const prefix = prefixRaw === null ? 32 : Number(prefixRaw);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+    const ipInt = parseIpv4ToUint32(cleanIp);
+    const netInt = parseIpv4ToUint32(netStr);
+    if (ipInt === null || netInt === null) return false;
+    if (prefix === 0) return true;
+    const mask = (~0 << (32 - prefix)) >>> 0;
+    return ((ipInt & mask) >>> 0) === ((netInt & mask) >>> 0);
+  }
+
+  if (ipFamily === 4 && netFamily === 6) {
+    return false;
+  }
+
+  const ip6 = parseIpv6ToBigInt(cleanIp);
+  const net6 = parseIpv6ToBigInt(netStr);
+  if (ip6 === null || net6 === null) return false;
+  const prefix = prefixRaw === null ? 128 : Number(prefixRaw);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) return false;
+  if (prefix === 0) return true;
+  const shift = BigInt(128 - prefix);
+  return (ip6 >> shift) === (net6 >> shift);
+}
+
+function redactRecursiveForMcp(node, seen = new WeakSet()) {
+  if (node === null || typeof node !== 'object') return node;
+  if (seen.has(node)) return '[Circular]';
+  seen.add(node);
+  if (Array.isArray(node)) {
+    return node.map((item) => redactRecursiveForMcp(item, seen));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (/key|secret|token|password|passphrase|private/i.test(k) && v !== null && v !== undefined && v !== '') {
+      out[k] = '[REDACTED]';
+    } else {
+      out[k] = redactRecursiveForMcp(v, seen);
+    }
+  }
+  return out;
 }
 
 function redactConfigForMcp(cfg) {
   if (!cfg || typeof cfg !== 'object') return cfg;
-  const clone = JSON.parse(JSON.stringify(cfg));
-  if (clone.ctf && typeof clone.ctf === 'object' && clone.ctf.flagSecret) {
-    clone.ctf.flagSecret = '[REDACTED]';
+  return redactRecursiveForMcp(JSON.parse(JSON.stringify(cfg)));
+}
+
+export const MCP_TOOL_POLICIES = {
+  // Network & Nmap discovery (read)
+  list_hosts: { permission: 'scans:read', target: { module: 'nmap' } },
+  get_host_details: { permission: 'scans:read', target: { module: 'nmap' } },
+  query_topology: { permission: 'scans:read', target: { module: 'nmap' } },
+  diff_nmap_scans: { permission: 'scans:read', target: { module: 'nmap' } },
+  generate_topology_map: { permission: 'scans:read', target: { module: 'nmap' } },
+  get_host_dossier: (args) => ({
+    permission: args?.refresh ? 'scans:run' : 'scans:read',
+    requireWrite: Boolean(args?.refresh),
+    target: { module: 'dossier' }
+  }),
+
+  // Evidence Vault & Forensics
+  list_evidence: { permission: 'forensics:read', target: { module: 'evidence' } },
+  verify_evidence_signature: { permission: 'forensics:read', target: { module: 'evidence' } },
+  assess_nist_incident: { permission: 'forensics:read', target: { module: 'nist' } },
+  generate_nist_postmortem: { permission: 'forensics:run', requireWrite: true, target: { module: 'nist' } },
+  run_diagnostic: (args) => ({
+    permission: args?.network ? 'forensics:run' : 'scans:run',
+    requireWrite: Boolean(args?.network),
+    target: { module: 'diagnostics' }
+  }),
+  run_triage_capture: { permission: 'forensics:run', requireWrite: true, target: { module: 'diagnostics' } },
+  replay_pcap: (args) => ({
+    permission: 'forensics:run',
+    requireWrite: true,
+    target: { module: 'traffic', namespace: args?.namespace || 'vigilante' }
+  }),
+  ingest_bloodhound_data: { permission: 'forensics:run', requireWrite: true, target: { module: 'bloodhound' } },
+  generate_mitre_report: (args) => ({
+    permission: args?.saveEvidence !== false ? 'forensics:run' : 'forensics:read',
+    requireWrite: args?.saveEvidence !== false,
+    target: { module: 'mitre' }
+  }),
+  query_security_datalake: { permission: 'forensics:run', requireWrite: true, target: { module: 'datalake' } },
+  run_sigma_threat_hunt: { permission: 'forensics:run', requireWrite: true, target: { module: 'sigma' } },
+  inspect_process_memory: { permission: 'forensics:read', target: { module: 'memdump' } },
+  scan_file_entropy: { permission: 'forensics:read', target: { module: 'ransomware' } },
+  append_audit_ledger: { permission: 'forensics:run', requireWrite: true, target: { module: 'ledger' } },
+  verify_ledger_integrity: { permission: 'forensics:read', target: { module: 'ledger' } },
+  scan_kernel_rootkits: { permission: 'forensics:read', target: { module: 'rootkit' } },
+  scan_process_yara: (args) => {
+    const hasBuffer = Boolean(args?.bufferBase64 && String(args.bufferBase64).trim().length > 0);
+    return {
+      permission: hasBuffer ? 'forensics:read' : 'forensics:run',
+      requireWrite: !hasBuffer,
+      target: { module: 'yarascan' }
+    };
+  },
+  extract_cobaltstrike_config: { permission: 'forensics:read', target: { module: 'yarascan' } },
+  synthesize_attack_dag: { permission: 'forensics:read', target: { module: 'timeline' } },
+  capture_container_snapshot: (args) => ({
+    permission: 'forensics:run',
+    requireWrite: true,
+    target: { module: 'snapshot', namespace: args?.namespace || undefined }
+  }),
+  export_rfc3161_evidence_pack: { permission: 'forensics:run', requireWrite: true, target: { module: 'evidencepack' } },
+  dissect_network_packet: { permission: 'forensics:read', target: { module: 'sniffer' } },
+
+  // Active scanners & security audits
+  run_nmap_scan: { permission: 'scans:run', requireWrite: true, target: { module: 'nmap' } },
+  check_oobscan: { permission: 'scans:read', target: { module: 'oobscan' } },
+  run_oob_scan: { permission: 'scans:run', requireWrite: true, target: { module: 'oobscan' } },
+  list_oob_scans: { permission: 'scans:read', target: { module: 'oobscan' } },
+  get_oob_scan_details: { permission: 'scans:read', target: { module: 'oobscan' } },
+  export_rakp_hashes: { permission: 'scans:run', requireWrite: true, target: { module: 'oobscan' } },
+  run_recon_scan: { permission: 'scans:run', requireWrite: true, target: { module: 'recon' } },
+  run_nuclei_scan: { permission: 'scans:run', requireWrite: true, target: { module: 'nuclei' } },
+  run_trivy_audit: { permission: 'scans:run', requireWrite: true, target: { module: 'trivy' } },
+  run_kube_audit: { permission: 'scans:run', requireWrite: true, target: { module: 'kubeaudit' } },
+  run_netexec_audit: { permission: 'scans:run', requireWrite: true, target: { module: 'netexec' } },
+  run_zap_scan: { permission: 'scans:run', requireWrite: true, target: { module: 'zap' } },
+  generate_kspm_scorecard: (args) => ({
+    permission: args?.saveEvidence !== false ? 'scans:run' : 'scans:read',
+    requireWrite: args?.saveEvidence !== false,
+    target: { module: 'kspm', namespace: args?.namespace || undefined }
+  }),
+  run_pipeline_audit: { permission: 'scans:read', target: { module: 'audit' } },
+  audit_cloud_security: { permission: 'scans:read', target: { module: 'cloudsec' } },
+  generate_container_sbom: { permission: 'scans:read', target: { module: 'supplychain' } },
+  verify_cosign_signature: { permission: 'scans:read', target: { module: 'supplychain' } },
+  calculate_attack_blast_radius: { permission: 'scans:read', target: { module: 'attackgraph' } },
+  render_terminal_attack_graph: { permission: 'scans:read', target: { module: 'attackgraph' } },
+
+  // Cluster & Modules
+  get_pods: (args) => ({
+    permission: 'cluster:read',
+    target: {
+      namespace: args?.namespace && args.namespace !== 'all' ? args.namespace : undefined,
+      clusterName: args?.clusterName || undefined
+    }
+  }),
+  get_pod_logs: (args) => ({
+    permission: 'cluster:read',
+    target: { namespace: args?.namespace || 'default', clusterName: args?.clusterName || undefined }
+  }),
+  describe_pod: (args) => ({
+    permission: 'cluster:read',
+    target: { namespace: args?.namespace || 'default', clusterName: args?.clusterName || undefined }
+  }),
+  get_cluster_status: (args) => ({
+    permission: 'cluster:read',
+    target: { namespace: args?.namespace || 'default', clusterName: args?.clusterName || 'vigilante-dev' }
+  }),
+  uninstall_module: (args) => ({
+    permission: 'modules:deploy',
+    requireWrite: true,
+    target: {
+      module: args?.moduleId || undefined,
+      namespace: args?.namespace || 'default',
+      clusterName: args?.clusterName || 'vigilante-dev'
+    }
+  }),
+  reset_module: (args) => ({
+    permission: 'modules:deploy',
+    requireWrite: true,
+    target: {
+      module: args?.moduleId || undefined,
+      namespace: args?.namespace || 'default',
+      clusterName: args?.clusterName || 'vigilante-dev'
+    }
+  }),
+
+  // OpenVAS
+  openvas_status: (args) => ({
+    permission: 'modules:read',
+    target: {
+      module: 'openvas',
+      namespace: args?.namespace || undefined,
+      clusterName: args?.clusterName || 'vigilante-dev'
+    }
+  }),
+  get_openvas_credentials: (args) => ({
+    permission: 'cluster:write',
+    requireAuth: true,
+    target: {
+      module: 'openvas',
+      namespace: args?.namespace || undefined,
+      clusterName: args?.clusterName || 'vigilante-dev'
+    }
+  }),
+  run_openvas_scan: (args) => ({
+    permission: 'scans:run',
+    requireWrite: true,
+    target: {
+      module: 'openvas',
+      namespace: args?.namespace || undefined,
+      clusterName: args?.clusterName || 'vigilante-dev'
+    }
+  }),
+  list_openvas_reports: { permission: 'scans:read', target: { module: 'openvas' } },
+
+  // kCTF & Cyber Range
+  kctf_status: (args) => ({
+    permission: 'ctf:read',
+    target: { module: 'kctf', namespace: args?.namespace || 'kctf', clusterName: args?.clusterName || 'vigilante-dev' }
+  }),
+  list_ctf_challenges: (args) => ({
+    permission: 'ctf:read',
+    target: { module: 'kctf', namespace: args?.namespace || 'kctf', clusterName: args?.clusterName || 'vigilante-dev' }
+  }),
+  spin_up_challenge: (args) => ({
+    permission: 'ctf:manage',
+    requireWrite: true,
+    target: { module: 'kctf', namespace: args?.namespace || 'kctf' }
+  }),
+  delete_ctf_challenge: (args) => ({
+    permission: 'ctf:manage',
+    requireWrite: true,
+    target: { module: 'kctf', namespace: args?.namespace || 'kctf' }
+  }),
+  get_ctf_tournament_status: (args) => ({
+    permission: 'ctf:read',
+    target: { module: 'kctf', namespace: args?.namespace || 'kctf' }
+  }),
+  submit_ctf_flag: { permission: 'ctf:read', target: { module: 'kctf' } },
+  ctf_solve_utility: { permission: 'ctf:read', target: { module: 'kctf' } },
+  ask_ctf_socratic_mentor: { permission: 'ctf:read', target: { module: 'kctf' } },
+  spawn_ctf_sandbox: (args) => ({
+    permission: 'ctf:manage',
+    requireWrite: true,
+    target: {
+      module: 'kctf',
+      namespace: args?.namespace || 'ctf-sandboxes',
+      clusterName: args?.clusterName || 'vigilante-dev'
+    }
+  }),
+  list_ctf_sandboxes: (args) => ({
+    permission: 'ctf:read',
+    target: {
+      module: 'kctf',
+      namespace: args?.namespace || 'ctf-sandboxes',
+      clusterName: args?.clusterName || 'vigilante-dev'
+    }
+  }),
+  run_ad_sla_check: { permission: 'scans:run', target: { module: 'kctf' } },
+  ctf_weak_rsa_analyzer: { permission: 'ctf:read', target: { module: 'kctf' } },
+  ctf_triage_binary: { permission: 'ctf:read', target: { module: 'kctf' } },
+  ask_ctf_crash_analyzer: { permission: 'ctf:read', target: { module: 'kctf' } },
+
+  // Telemetry, SOAR, Simulations, Deception & Falco
+  list_threat_playbooks: { permission: 'telemetry:read', target: { module: 'threats' } },
+  run_threat_simulation: (args) => ({
+    permission: 'simulations:run',
+    requireWrite: true,
+    target: {
+      module: 'opensearch',
+      namespace: args?.namespace || 'opensearch',
+      clusterName: args?.clusterName || 'vigilante-dev'
+    }
+  }),
+  isolate_workload: (args) => ({
+    permission: 'telemetry:write',
+    requireWrite: true,
+    target: { module: 'soar', namespace: args?.namespace || 'default' }
+  }),
+  release_isolation: { permission: 'telemetry:write', requireWrite: true, target: { module: 'soar' } },
+  investigate_incident: { permission: 'telemetry:write', requireWrite: true, target: { module: 'agent-soc' } },
+  query_cti: { permission: 'telemetry:read', target: { module: 'cti' } },
+  list_canary_tokens: { permission: 'telemetry:read', target: { module: 'deception' } },
+  deploy_canary_asset: (args) => ({
+    permission: 'simulations:run',
+    requireWrite: true,
+    target: { module: 'deception', namespace: args?.namespace || 'default' }
+  }),
+  run_purple_simulation: { permission: 'simulations:run', requireWrite: true, target: { module: 'purpleteam' } },
+  auto_remediate_finding: { permission: 'telemetry:read', target: { module: 'remediation' } },
+  transpile_sigma_to_sql: { permission: 'telemetry:read', target: { module: 'sigma' } },
+  run_dynamic_adversary_simulation: { permission: 'simulations:run', requireWrite: true, target: { module: 'adversary' } },
+  generate_cloud_honeytoken: { permission: 'simulations:run', requireWrite: true, target: { module: 'deception' } },
+  start_canary_webhook_listener: { permission: 'simulations:run', requireWrite: true, target: { module: 'deception' } },
+  get_socket_connection_matrix: { permission: 'telemetry:read', target: { module: 'observability' } },
+  render_mitre_heatmap: { permission: 'telemetry:read', target: { module: 'mitre' } },
+  broadcast_mesh_threat: { permission: 'telemetry:write', requireWrite: true, target: { module: 'federation' } },
+  get_mesh_peers_status: { permission: 'telemetry:read', target: { module: 'federation' } },
+  synthesize_bpf_lsm_policy: { permission: 'telemetry:read', target: { module: 'lsm' } },
+  evaluate_bpf_lsm_event: { permission: 'telemetry:read', target: { module: 'lsm' } },
+  detect_c2_beaconing: { permission: 'telemetry:read', target: { module: 'beaconing' } },
+  detect_dns_tunneling: { permission: 'telemetry:read', target: { module: 'beaconing' } },
+  deploy_ransomware_canaries: { permission: 'simulations:run', requireWrite: true, target: { module: 'ransomware' } },
+  convene_agent_warroom: { permission: 'telemetry:read', target: { module: 'warroom' } },
+  search_semantic_cti: { permission: 'telemetry:read', target: { module: 'vectorcti' } },
+  run_swarm_duel: { permission: 'telemetry:read', target: { module: 'swarmduel' } },
+  import_stix_bundle: { permission: 'telemetry:read', target: { module: 'stixmisp' } },
+  convert_misp_event: { permission: 'telemetry:read', target: { module: 'stixmisp' } },
+  deploy_honeynet_mesh: { permission: 'simulations:run', requireWrite: true, target: { module: 'honeynet' } },
+  plant_deception_breadcrumbs: { permission: 'simulations:run', requireWrite: true, target: { module: 'honeynet' } },
+  get_falco_status: (args) => ({
+    permission: 'telemetry:read',
+    target: {
+      module: 'falco',
+      namespace: args?.namespace || 'falco',
+      clusterName: args?.clusterName || 'vigilante-dev'
+    }
+  }),
+  list_falco_rules: { permission: 'telemetry:read', target: { module: 'falco' } },
+  validate_falco_rule: { permission: 'telemetry:read', target: { module: 'falco' } },
+  simulate_falco_event: (args) => ({
+    permission: 'telemetry:read',
+    target: { module: 'falco', namespace: args?.namespace || undefined }
+  }),
+  aggregate_falco_metrics: { permission: 'telemetry:read', target: { module: 'falco' } }
+};
+
+export function resolveMcpToolPolicy(name, args = {}) {
+  const entry = MCP_TOOL_POLICIES[name];
+  if (!entry) {
+    return { permission: 'cluster:write', requireWrite: false, requireAuth: false, target: {} };
   }
-  if (clone.ledger && typeof clone.ledger === 'object' && clone.ledger.signingSecret) {
-    clone.ledger.signingSecret = '[REDACTED]';
+  const resolved = typeof entry === 'function' ? entry(args || {}) : entry;
+  return {
+    permission: resolved.permission,
+    requireWrite: Boolean(resolved.requireWrite),
+    requireAuth: Boolean(resolved.requireAuth),
+    target: resolved.target || {}
+  };
+}
+
+export function resolveMcpResourcePolicy(uri) {
+  if (uri === 'vigilante://hosts' || /^vigilante:\/\/hosts\/[^/]+$/.test(uri)) {
+    return { permission: 'scans:read', requireAuth: false, target: { module: 'nmap' } };
   }
-  if (clone.evidencepack && typeof clone.evidencepack === 'object' && clone.evidencepack.tsaKey) {
-    clone.evidencepack.tsaKey = '[REDACTED]';
+  if (uri === 'vigilante://topology' || uri === 'vigilante://topology/svg' || uri === 'vigilante://topology/html') {
+    return { permission: 'scans:read', requireAuth: false, target: { module: 'nmap' } };
   }
-  if (clone.snapshot && typeof clone.snapshot === 'object' && clone.snapshot.sealingKey) {
-    clone.snapshot.sealingKey = '[REDACTED]';
+  if (uri === 'vigilante://scans' || /^vigilante:\/\/scans\/[^/]+$/.test(uri)) {
+    return { permission: 'scans:read', requireAuth: false, target: { module: 'nmap' } };
   }
-  if (clone.ai && typeof clone.ai === 'object') {
-    for (const [k, v] of Object.entries(clone.ai)) {
-      if (v && typeof v === 'object' && v.apiKey) {
-        clone.ai[k].apiKey = '[REDACTED]';
-      } else if (/key|secret|token|password/i.test(k) && typeof v === 'string') {
-        clone.ai[k] = '[REDACTED]';
+  if (
+    uri === 'vigilante://evidence' ||
+    /^vigilante:\/\/evidence\/[^/]+\/[^/]+$/.test(uri) ||
+    /^vigilante:\/\/evidence\/[^/]+\/[^/]+\/[^/]+$/.test(uri)
+  ) {
+    return { permission: 'forensics:read', requireAuth: false, target: { module: 'evidence' } };
+  }
+  if (uri === 'vigilante://nist/framework' || uri === 'vigilante://nist' || uri === 'vigilante://nist/incidents') {
+    return { permission: 'forensics:read', requireAuth: false, target: { module: 'nist' } };
+  }
+  if (uri === 'vigilante://pods' || uri === 'vigilante://clusters' || uri === 'vigilante://config') {
+    return { permission: 'cluster:read', requireAuth: false, target: {} };
+  }
+  if (uri === 'vigilante://modules') {
+    return { permission: 'modules:read', requireAuth: false, target: { namespace: 'default' } };
+  }
+  if (uri === 'vigilante://threats' || uri === 'vigilante://playbooks') {
+    return { permission: 'telemetry:read', requireAuth: false, target: { module: 'threats' } };
+  }
+  if (uri === 'vigilante://kctf/challenges') {
+    return { permission: 'ctf:read', requireAuth: false, target: { module: 'kctf', namespace: 'kctf' } };
+  }
+  if (uri === 'vigilante://oob/scans' || /^vigilante:\/\/oob\/scan\/[^/]+$/.test(uri)) {
+    return { permission: 'scans:read', requireAuth: false, target: { module: 'oobscan' } };
+  }
+  if (uri === 'vigilante://oob/hashes') {
+    return { permission: 'scans:run', requireAuth: true, target: { module: 'oobscan' } };
+  }
+  if (uri === 'vigilante://falco/status') {
+    const cfg = loadConfig();
+    return {
+      permission: 'telemetry:read',
+      requireAuth: false,
+      target: {
+        module: 'falco',
+        namespace: 'falco',
+        clusterName: cfg.defaults?.clusterName || 'vigilante-dev'
+      }
+    };
+  }
+  if (uri === 'vigilante://falco/rules') {
+    return { permission: 'telemetry:read', requireAuth: false, target: { module: 'falco' } };
+  }
+  return { permission: 'cluster:read', requireAuth: false, target: {} };
+}
+
+export function authorizeMcpRequest({
+  kind = 'tool',
+  name,
+  permission,
+  target = {},
+  requireWrite = false,
+  requireAuth = false,
+  args = {},
+  request = null
+}) {
+  if (!permission) {
+    throw new Error(`Access denied: missing RBAC permission mapping for MCP ${kind} '${name}'`);
+  }
+
+  if (requireWrite && process.env.VIGILANTE_MCP_ALLOW_WRITE !== '1') {
+    throw new Error(
+      `Access denied: MCP ${kind} '${name}' is disabled by default. Set VIGILANTE_MCP_ALLOW_WRITE=1 to authorize mutating or active-scanning MCP operations.`
+    );
+  }
+
+  const loaded = loadAuthzStore();
+  if (loaded.state === 'invalid') {
+    throw new Error(
+      `Access denied by Vigilante authz (deny_invalid_store): authz store is invalid for MCP ${kind} '${name}'.`
+    );
+  }
+
+  const mcpToken =
+    process.env.VIGILANTE_MCP_TOKEN ||
+    request?.params?._meta?.authToken ||
+    args?.authToken ||
+    '';
+
+  const store = loaded.store || { version: 1, principals: [], sessions: [] };
+  const hasConfiguredPrincipals =
+    loaded.state === 'ready' && Array.isArray(store.principals) && store.principals.length > 0;
+
+  let principal = null;
+  if (mcpToken && loaded.state === 'ready') {
+    principal = resolvePrincipalByToken(store, mcpToken);
+    if (!principal && String(mcpToken).startsWith('vig_sess_')) {
+      const sess = resolvePrincipalBySession(store, mcpToken);
+      if (sess.principal && !sess.expired) {
+        principal = sess.principal;
       }
     }
   }
-  return clone;
+
+  if (requireAuth && (!hasConfiguredPrincipals || !principal)) {
+    throw new Error(
+      `Access denied by Vigilante authz (deny_unauthenticated): authenticated principal required for MCP ${kind} '${name}'.`
+    );
+  }
+
+  const normalizedTarget = {};
+  const moduleId = target.moduleId ?? target.module;
+  if (moduleId) {
+    normalizedTarget.moduleId = moduleId;
+    normalizedTarget.module = moduleId;
+  }
+  if (target.namespace) {
+    normalizedTarget.namespace = target.namespace;
+  }
+  if (target.clusterName) {
+    normalizedTarget.clusterName = target.clusterName;
+  }
+
+  const verdict = decide(loaded, principal, permission, normalizedTarget, {
+    source: 'loopback',
+    authMethod: 'token'
+  });
+  if (!verdict.allowed) {
+    throw new Error(
+      `Access denied by Vigilante authz (${verdict.reason}) for MCP ${kind} '${name}'.`
+    );
+  }
+
+  return { principal, target: normalizedTarget, verdict };
 }
 
 /**
  * Creates and configures the Vigilante MCP Server
  */
 export function createVigilanteMcpServer() {
+  const activeCanaryListeners = new Set();
+  const activeHoneynetMeshes = new Set();
+
   const server = new Server(
     {
       name: 'vigilante-mcp-server',
@@ -219,6 +787,40 @@ export function createVigilanteMcpServer() {
       }
     }
   );
+
+  const cleanupManagedHandles = async () => {
+    const listeners = Array.from(activeCanaryListeners);
+    activeCanaryListeners.clear();
+    for (const listener of listeners) {
+      try {
+        await listener.close?.();
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+    const meshes = Array.from(activeHoneynetMeshes);
+    activeHoneynetMeshes.clear();
+    for (const mesh of meshes) {
+      try {
+        await mesh.teardown?.();
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+  };
+
+  const origClose = server.close.bind(server);
+  server.close = async (...closeArgs) => {
+    await cleanupManagedHandles();
+    return origClose(...closeArgs);
+  };
+  const origOnClose = server._onclose?.bind(server);
+  if (origOnClose) {
+    server._onclose = () => {
+      void cleanupManagedHandles();
+      return origOnClose();
+    };
+  }
 
   // -------------------------------------------------------------
   // 1. Resources: Static & Listable Data Feeds for LLMs
@@ -383,26 +985,30 @@ export function createVigilanteMcpServer() {
   // -------------------------------------------------------------
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     const uri = request.params.uri;
+    const resourcePolicy = resolveMcpResourcePolicy(uri);
+    authorizeMcpRequest({
+      kind: 'resource',
+      name: uri,
+      permission: resourcePolicy.permission,
+      target: resourcePolicy.target,
+      requireAuth: resourcePolicy.requireAuth,
+      request
+    });
 
     // A. Discovered Hosts Aggregation
     if (uri === 'vigilante://hosts') {
       const xmlScans = await listSavedXmlScans();
       const hostMap = new Map();
 
-      for (const scan of xmlScans) {
-        try {
-          const report = await readXmlScan(scan.filePath);
-          for (const host of report.hosts) {
-            if (!hostMap.has(host.ip) || (host.ports && host.ports.length > 0)) {
-              hostMap.set(host.ip, {
-                ...host,
-                lastSeenScan: scan.filename,
-                scanTime: report.summary?.finishedTime || scan.time
-              });
-            }
+      for (const report of xmlScans) {
+        for (const host of report.hosts || []) {
+          if (!hostMap.has(host.ip) || (host.ports && host.ports.length > 0)) {
+            hostMap.set(host.ip, {
+              ...host,
+              lastSeenScan: report.filename,
+              scanTime: report.runStats?.finished?.timestr || report.mtime
+            });
           }
-        } catch {
-          // Ignore unreadable individual scans
         }
       }
 
@@ -423,22 +1029,17 @@ export function createVigilanteMcpServer() {
       const xmlScans = await listSavedXmlScans();
       const subnets = {};
 
-      for (const scan of xmlScans) {
-        try {
-          const report = await readXmlScan(scan.filePath);
-          const netTarget = report.summary?.target || 'unknown';
-          if (!subnets[netTarget]) {
-            subnets[netTarget] = {
-              target: netTarget,
-              scanFile: scan.filename,
-              scanTime: report.summary?.finishedTime || scan.time,
-              hostsCount: report.hosts.length,
-              totalOpenPorts: report.hosts.reduce((acc, h) => acc + (h.ports?.length || 0), 0),
-              hosts: report.hosts
-            };
-          }
-        } catch {
-          // Ignore
+      for (const report of xmlScans) {
+        const netTarget = report.target || 'unknown';
+        if (!subnets[netTarget]) {
+          subnets[netTarget] = {
+            target: netTarget,
+            scanFile: report.filename,
+            scanTime: report.runStats?.finished?.timestr || report.mtime,
+            hostsCount: (report.hosts || []).length,
+            totalOpenPorts: (report.hosts || []).reduce((acc, h) => acc + (h.ports?.length || 0), 0),
+            hosts: report.hosts || []
+          };
         }
       }
 
@@ -701,20 +1302,23 @@ export function createVigilanteMcpServer() {
       const xmlScans = await listSavedXmlScans();
       let matchedHost = null;
 
-      for (const scan of xmlScans) {
-        try {
-          const report = await readXmlScan(scan.filePath);
-          const found = report.hosts.find(h => h.ip === targetIp || (h.hostnames && h.hostnames.includes(targetIp)));
-          if (found) {
-            matchedHost = {
-              ...found,
-              scanReport: scan.filename,
-              networkTarget: report.summary?.target
-            };
-            break;
+      for (const report of xmlScans) {
+        const found = (report.hosts || []).find((h) => {
+          if (h.ip === targetIp || h.id === targetIp) return true;
+          if (Array.isArray(h.hostnames)) {
+            return h.hostnames.some((hn) =>
+              typeof hn === 'string' ? hn === targetIp : hn?.name === targetIp
+            );
           }
-        } catch {
-          // Ignore
+          return false;
+        });
+        if (found) {
+          matchedHost = {
+            ...found,
+            scanReport: report.filename,
+            networkTarget: report.target
+          };
+          break;
         }
       }
 
@@ -811,10 +1415,15 @@ export function createVigilanteMcpServer() {
     // OOB RAKP Hashes (vigilante://oob/hashes)
     if (uri === 'vigilante://oob/hashes') {
       const scans = await listSavedOobScans();
-      const allHashes = [];
+      const allHashes = new Set();
       for (const s of scans) {
-        if (s.rakpHashes && s.rakpHashes.length > 0) {
-          allHashes.push(...s.rakpHashes.map(h => h.hashcatLine));
+        if (Array.isArray(s.bmcs)) {
+          for (const b of s.bmcs) {
+            for (const r of (b.rakp || [])) {
+              const line = r.hashcat || r.hash;
+              if (line) allHashes.add(line);
+            }
+          }
         }
       }
       return {
@@ -822,7 +1431,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'text/plain',
-            text: allHashes.join('\n')
+            text: Array.from(allHashes).join('\n')
           }
         ]
       };
@@ -2003,7 +2612,7 @@ export function createVigilanteMcpServer() {
               },
               automatedContainment: {
                 type: 'boolean',
-                description: 'Whether to automatically isolate target if classified as CRITICAL (default: true)'
+                description: 'Whether to automatically isolate target if classified as CRITICAL (default: false)'
               }
             },
             required: ['target']
@@ -2269,6 +2878,10 @@ export function createVigilanteMcpServer() {
               webhookPath: {
                 type: 'string',
                 description: 'URL path for canary trap (default: /api/v1/trap)'
+              },
+              autoContain: {
+                type: 'boolean',
+                description: 'Automatically isolate tripped source via SOAR (default: true)'
               }
             }
           }
@@ -2287,6 +2900,10 @@ export function createVigilanteMcpServer() {
               manifests: {
                 type: 'array',
                 description: 'List of package manifests or dependency items'
+              },
+              imageName: {
+                type: 'string',
+                description: 'Container image name'
               },
               componentName: {
                 type: 'string',
@@ -2739,6 +3356,17 @@ export function createVigilanteMcpServer() {
   // -------------------------------------------------------------
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args = {} } = request.params;
+    const toolPolicy = resolveMcpToolPolicy(name, args);
+    authorizeMcpRequest({
+      kind: 'tool',
+      name,
+      permission: toolPolicy.permission,
+      target: toolPolicy.target,
+      requireWrite: toolPolicy.requireWrite,
+      requireAuth: toolPolicy.requireAuth,
+      args,
+      request
+    });
 
     // Tool: list_hosts
     if (name === 'list_hosts') {
@@ -2753,7 +3381,7 @@ export function createVigilanteMcpServer() {
               hostMap.set(h.ip, {
                 ...h,
                 scanSource: scan.filename,
-                networkTarget: report.summary?.target
+                networkTarget: report.target || report.summary?.target
               });
             }
           }
@@ -2765,19 +3393,27 @@ export function createVigilanteMcpServer() {
       let results = Array.from(hostMap.values());
 
       if (args.state && args.state !== 'all') {
-        results = results.filter(h => h.state === args.state);
+        results = results.filter(h => (h.status?.state || h.state) === args.state);
       }
       if (args.port) {
         const targetPort = Number(args.port);
-        results = results.filter(h => h.ports && h.ports.some(p => p.portId === targetPort && p.state === 'open'));
+        results = results.filter(h =>
+          h.ports &&
+          h.ports.some(p => (p.portid ?? p.portId ?? p.port) === targetPort && p.state === 'open')
+        );
       }
       if (args.service) {
         const targetSvc = String(args.service).toLowerCase();
-        results = results.filter(h => h.ports && h.ports.some(p => p.service && p.service.toLowerCase().includes(targetSvc)));
+        results = results.filter(h =>
+          h.ports &&
+          h.ports.some(p => {
+            const svcName = typeof p.service === 'string' ? p.service : p.service?.name;
+            return svcName && svcName.toLowerCase().includes(targetSvc);
+          })
+        );
       }
       if (args.subnet) {
-        const subnetPrefix = args.subnet.split('/')[0].replace(/\.[0-9]+$/, '');
-        results = results.filter(h => h.ip.startsWith(subnetPrefix));
+        results = results.filter(h => isIpInCidr(h.ip, args.subnet));
       }
 
       return {
@@ -2800,7 +3436,12 @@ export function createVigilanteMcpServer() {
       for (const scan of xmlScans) {
         try {
           const report = await readXmlScan(scan.filePath);
-          const found = report.hosts.find(h => h.ip === targetHost || (h.hostnames && h.hostnames.includes(targetHost)));
+          const found = report.hosts.find(
+            h =>
+              h.ip === targetHost ||
+              h.id === targetHost ||
+              (h.hostnames && h.hostnames.some(hn => (typeof hn === 'string' ? hn : hn?.name) === targetHost))
+          );
           if (found) {
             matchedHost = found;
             matchedReport = report;
@@ -2811,17 +3452,17 @@ export function createVigilanteMcpServer() {
         }
       }
 
-      const networkTarget = matchedReport?.summary?.target || 'default';
+      const networkTarget = matchedReport?.target || matchedReport?.summary?.target || 'default';
       const evidence = await listHostEvidence(networkTarget, targetHost);
 
       const responsePayload = {
         host: targetHost,
         foundInScan: !!matchedHost,
         scanReport: matchedReport ? {
-          filename: matchedReport.summary?.scanName,
-          target: matchedReport.summary?.target,
-          args: matchedReport.summary?.nmapArgs,
-          scanTime: matchedReport.summary?.finishedTime
+          filename: matchedReport.filename || matchedReport.summary?.scanName,
+          target: matchedReport.target || matchedReport.summary?.target,
+          args: matchedReport.args || matchedReport.summary?.nmapArgs,
+          scanTime: matchedReport.runStats?.finished?.timestr || matchedReport.summary?.finishedTime
         } : null,
         nmapData: matchedHost,
         evidenceVault: evidence
@@ -2847,10 +3488,13 @@ export function createVigilanteMcpServer() {
           const report = await readXmlScan(scan.filePath);
           topology.push({
             scanFile: scan.filename,
-            targetNetwork: report.summary?.target,
-            startTime: report.summary?.startTime,
-            finishedTime: report.summary?.finishedTime,
-            hostsUp: report.summary?.hostsUp || report.hosts.filter(h => h.state === 'up').length,
+            targetNetwork: report.target || report.summary?.target,
+            startTime: report.startstr || report.summary?.startTime,
+            finishedTime: report.runStats?.finished?.timestr || report.summary?.finishedTime,
+            hostsUp:
+              report.runStats?.hosts?.up ??
+              report.summary?.hostsUp ??
+              report.hosts.filter(h => (h.status?.state || h.state) === 'up').length,
             totalHosts: report.hosts.length,
             hosts: report.hosts.map(h => ({
               ip: h.ip,
@@ -2859,9 +3503,9 @@ export function createVigilanteMcpServer() {
               vendor: h.vendor,
               os: h.osMatches?.[0]?.name || null,
               openPorts: (h.ports || []).filter(p => p.state === 'open').map(p => ({
-                port: p.portId,
+                port: p.portid ?? p.port ?? p.portId,
                 protocol: p.protocol,
-                service: p.service,
+                service: typeof p.service === 'string' ? p.service : p.service?.name,
                 product: p.product,
                 version: p.version
               }))
@@ -2900,7 +3544,7 @@ export function createVigilanteMcpServer() {
       let networks = Array.isArray(vault) ? vault : [];
       if (args.network) {
         const cleanNet = args.network.replace(/\//g, '_');
-        networks = networks.filter(n => n.dirName === cleanNet || n.network === args.network || n.name === args.network);
+        networks = networks.filter(n => n.networkCidr === args.network || path.basename(n.networkDir || '') === cleanNet);
       }
 
       return {
@@ -2916,6 +3560,11 @@ export function createVigilanteMcpServer() {
     // Tool: run_diagnostic
     if (name === 'run_diagnostic') {
       const { tool, host, port, path: httpPath = '/', count = 4, network } = args;
+      if (!host) throw new Error("Argument 'host' is required.");
+      await assertSafeOutboundTarget(host, {
+        label: 'MCP diagnostic host',
+        allowBareHost: true
+      });
       let result;
 
       switch (tool) {
@@ -2926,7 +3575,7 @@ export function createVigilanteMcpServer() {
           result = await runMtr(host);
           break;
         case 'curl':
-          result = await runCurlHeaders(host, { port: port || 80, isHttps: port === 443 });
+          result = await runCurlHeaders(host, { port: port || 80, isHttps: port === 443, path: httpPath });
           break;
         case 'dns':
           result = await runDnsLookup(host);
@@ -2935,7 +3584,13 @@ export function createVigilanteMcpServer() {
           result = await runTlsCertDump(host, port || 443);
           break;
         case 'ab':
-          result = await runBenchmark(host, { port: port || 80, path: httpPath, count: count || 100, concurrency: 10 });
+          result = await runBenchmark(host, {
+            port: port || 80,
+            isHttps: port === 443,
+            path: httpPath,
+            requests: count || 100,
+            concurrency: 10
+          });
           break;
         case 'arp':
           result = await runArpCheck(host);
@@ -2974,6 +3629,11 @@ export function createVigilanteMcpServer() {
     // Tool: run_triage_capture
     if (name === 'run_triage_capture') {
       const { network, host, ports = [] } = args;
+      if (!host) throw new Error("Argument 'host' is required.");
+      await assertSafeOutboundTarget(host, {
+        label: 'MCP triage host',
+        allowBareHost: true
+      });
       const triage = await runFullTriageCapture(host, { ports, networkCidr: network || 'default' });
 
       return {
@@ -2989,6 +3649,7 @@ export function createVigilanteMcpServer() {
     // Tool: run_nmap_scan
     if (name === 'run_nmap_scan') {
       const { target, profile = 'quick', customArgs = '' } = args;
+      assertNotMetadataScanTarget(target, 'MCP nmap target');
       const scanRes = await runNmapScan({
         target,
         profile,
@@ -2999,7 +3660,7 @@ export function createVigilanteMcpServer() {
       let parsed = null;
       if (scanRes.xmlFilePath) {
         try {
-          parsed = await parseNmapXml(scanRes.xmlFilePath);
+          parsed = await readXmlScan(scanRes.xmlFilePath);
         } catch {
           // Ignore
         }
@@ -3023,7 +3684,7 @@ export function createVigilanteMcpServer() {
     if (name === 'verify_evidence_signature') {
       const { filePath, signaturePath } = args;
       const safeFilePath = assertConfinedMcpPath(filePath, 'filePath');
-      const safeSigPath = signaturePath ? assertConfinedMcpPath(signaturePath, 'signaturePath') : undefined;
+      const safeSigPath = assertConfinedMcpPath(signaturePath || `${safeFilePath}.asc`, 'signaturePath');
       const verification = await verifyFileSignature(safeFilePath, safeSigPath);
 
       return {
@@ -3149,9 +3810,14 @@ export function createVigilanteMcpServer() {
     // Tool: run_threat_simulation
     if (name === 'run_threat_simulation') {
       const { scenario, namespace = 'opensearch', clusterName = 'vigilante-dev' } = args;
+      const safeScenario =
+        typeof scenario === 'string' &&
+        (scenario.includes('/') || scenario.includes('\\') || /\.(yaml|yml|json)$/i.test(scenario))
+          ? assertConfinedMcpPath(scenario, 'scenario', getVigilantePlaybooksDir())
+          : scenario;
       const logs = [];
       const result = await executeThreatPlaybook({
-        playbook: scenario,
+        playbook: safeScenario,
         namespace,
         clusterName,
         onLog: (msg) => logs.push(msg)
@@ -3354,7 +4020,7 @@ export function createVigilanteMcpServer() {
       const safeCreds = creds
         ? {
             username: creds.username,
-            password: process.env.VIGILANTE_CLI_ADMIN === '1' ? creds.password : '********',
+            password: creds.password,
             passwordConfigured: Boolean(creds.password),
             namespace: creds.namespace
           }
@@ -3653,6 +4319,10 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
       if (!targetHost || !targetPort) {
         throw new Error("Arguments 'targetHost' and 'targetPort' are required.");
       }
+      await assertSafeOutboundTarget(targetHost, {
+        label: 'MCP SLA check targetHost',
+        allowBareHost: true
+      });
       const sla = await probeServiceSla({
         host: targetHost,
         port: targetPort,
@@ -3776,6 +4446,7 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
       if (!target) {
         throw new Error("Argument 'target' is required.");
       }
+      assertNotMetadataScanTarget(target, 'MCP oobscan target');
       const scanResult = await runOobScan({
         target,
         profile,
@@ -3840,6 +4511,10 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     if (name === 'run_recon_scan') {
       const { target, profile = 'fast-ports' } = args;
       if (!target) throw new Error("Argument 'target' is required.");
+      await assertSafeOutboundTarget(target, {
+        label: 'MCP recon target',
+        allowBareHost: true
+      });
       const result = await runReconScan(target, profile);
       return {
         content: [
@@ -3863,6 +4538,10 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     if (name === 'run_nuclei_scan') {
       const { target, profile = 'cves', severity } = args;
       if (!target) throw new Error("Argument 'target' is required.");
+      await assertSafeOutboundTarget(target, {
+        label: 'MCP nuclei target',
+        allowBareHost: true
+      });
       const result = await runNucleiScan(target, profile, { severity });
       return {
         content: [
@@ -3887,7 +4566,11 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     if (name === 'run_trivy_audit') {
       const { target, profile = 'image' } = args;
       if (!target) throw new Error("Argument 'target' is required.");
-      const result = await runTrivyAudit(target, profile);
+      const safeTarget =
+        profile === 'secrets' || profile === 'fs' || profile === 'config'
+          ? assertConfinedMcpPath(target, 'target')
+          : target;
+      const result = await runTrivyAudit(safeTarget, profile);
       return {
         content: [
           {
@@ -3957,6 +4640,9 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     if (name === 'run_zap_scan') {
       const { targetUrl, profile = 'spider' } = args;
       if (!targetUrl) throw new Error("Argument 'targetUrl' is required.");
+      await assertSafeOutboundTarget(targetUrl, {
+        label: 'MCP ZAP targetUrl'
+      });
       const result = await runZapScan(targetUrl, profile);
       return {
         content: [
@@ -4069,7 +4755,7 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: investigate_incident
     if (name === 'investigate_incident') {
-      const { target, incidentId, triggerAlert, automatedContainment = true } = args;
+      const { target, incidentId, triggerAlert, automatedContainment = false } = args;
       const result = await runAgentSocInvestigation({
         target,
         incidentId,
@@ -4247,16 +4933,22 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: run_dynamic_adversary_simulation
     if (name === 'run_dynamic_adversary_simulation') {
       const { attackGraph, targetPrincipal, autoContain = false } = args;
-      const result = await simulateDynamicAttackChain(attackGraph, targetPrincipal, { apply: autoContain });
+      const paths = findBloodHoundAttackPaths(attackGraph || {}, targetPrincipal);
+      if (!paths || paths.length === 0) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ simulated: false, target: targetPrincipal, totalPathsFound: 0, message: `No attack path found to '${targetPrincipal}'` }, null, 2) }]
+        };
+      }
+      const result = await simulateDynamicAttackChain(paths[0], { autoContain });
       return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+        content: [{ type: 'text', text: JSON.stringify({ ...result, shortestPath: paths[0], totalPathsFound: paths.length }, null, 2) }]
       };
     }
 
     // Tool: inspect_process_memory
     if (name === 'inspect_process_memory') {
-      const { pid, mapsContent } = args;
-      const anomalies = detectMemoryAnomalies(pid, mapsContent);
+      const { pid, mapsContent = '' } = args;
+      const anomalies = detectMemoryAnomalies(mapsContent, { pid });
       return {
         content: [{ type: 'text', text: JSON.stringify({ pid, anomaliesCount: anomalies.length, anomalies }, null, 2) }]
       };
@@ -4265,7 +4957,7 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: generate_cloud_honeytoken
     if (name === 'generate_cloud_honeytoken') {
       const { provider, ...opts } = args;
-      const honeytoken = generateCloudHoneytoken(provider, opts);
+      const honeytoken = await generateCloudHoneytoken(provider, opts);
       return {
         content: [{ type: 'text', text: JSON.stringify(honeytoken, null, 2) }]
       };
@@ -4273,19 +4965,35 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: start_canary_webhook_listener
     if (name === 'start_canary_webhook_listener') {
-      const { port = 9099, webhookPath = '/api/v1/trap' } = args;
-      const listener = await startCanaryWebhookListener({ port, path: webhookPath, autoContain: false });
+      const { port = 9099, webhookPath = '/api/v1/trap', autoContain, autoIsolate } = args;
+      const resolvedAutoIsolate = autoIsolate !== undefined ? autoIsolate !== false : autoContain !== false;
+      const listener = await startCanaryWebhookListener({
+        port,
+        path: webhookPath,
+        autoIsolate: resolvedAutoIsolate
+      });
+      activeCanaryListeners.add(listener);
       return {
-        content: [{ type: 'text', text: JSON.stringify({ status: 'LISTENING', port: listener.port, path: listener.path }, null, 2) }]
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            status: 'LISTENING',
+            port: listener.port,
+            host: listener.host,
+            path: listener.path,
+            authToken: listener.authToken
+          }, null, 2)
+        }]
       };
     }
 
     // Tool: generate_container_sbom
     if (name === 'generate_container_sbom') {
-      const { format = 'cyclonedx', manifests = [], componentName = 'vigilante-container' } = args;
+      const { format = 'cyclonedx', manifests = [], imageName, componentName = 'vigilante-container' } = args;
+      const targetImageName = imageName || componentName;
       const sbom = format === 'spdx'
-        ? generateSpdxSbom(manifests, { documentName: componentName })
-        : generateCycloneDxSbom(manifests, { componentName });
+        ? generateSpdxSbom(manifests, { imageName: targetImageName })
+        : generateCycloneDxSbom(manifests, { imageName: targetImageName });
       return {
         content: [{ type: 'text', text: JSON.stringify(sbom, null, 2) }]
       };
@@ -4388,9 +5096,10 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: scan_file_entropy
     if (name === 'scan_file_entropy') {
-      const targetInput = args.content
-        ? args.content
-        : (args.filePath ? assertConfinedMcpPath(args.filePath, 'filePath') : '');
+      const hasInlineContent = args.content !== undefined && args.content !== null;
+      const targetInput = hasInlineContent
+        ? Buffer.from(String(args.content), 'utf8')
+        : (args.filePath ? assertConfinedMcpPath(args.filePath, 'filePath') : Buffer.alloc(0));
       const entropyResult = calculateFileEntropy(targetInput);
       return {
         content: [{ type: 'text', text: JSON.stringify(entropyResult, null, 2) }]
@@ -4499,8 +5208,20 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: scan_process_yara
     if (name === 'scan_process_yara') {
       const rule = compileYaraRule(args.rule);
-      const buf = args.bufferBase64 ? Buffer.from(args.bufferBase64, 'base64') : null;
-      const scanRes = await scanProcessMemory(args.pid || 0, [rule], { memoryBuffer: buf });
+      const hasBuffer = Boolean(args.bufferBase64 && String(args.bufferBase64).trim().length > 0);
+      const buf = hasBuffer ? Buffer.from(args.bufferBase64, 'base64') : null;
+      if (buf) {
+        if (args.pid !== undefined && args.pid !== null && Number(args.pid) === process.pid) {
+          throw new Error(`Forbidden process ID '${args.pid}': cannot reference MCP server PID`);
+        }
+        const scanRes = await scanProcessMemory(args.pid ?? 1, [rule], { memoryBuffer: buf });
+        const report = generateYaraMemoryReport(scanRes);
+        return {
+          content: [{ type: 'text', text: JSON.stringify(report, null, 2) }]
+        };
+      }
+      await assertSafeLiveContainerPid(args.pid, { allowMockMissing: false });
+      const scanRes = await scanProcessMemory(args.pid, [rule], {});
       const report = generateYaraMemoryReport(scanRes);
       return {
         content: [{ type: 'text', text: JSON.stringify(report, null, 2) }]
@@ -4556,6 +5277,7 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: deploy_honeynet_mesh
     if (name === 'deploy_honeynet_mesh') {
       const mesh = await createHoneynetMesh({ services: args.services });
+      activeHoneynetMeshes.add(mesh);
       return {
         content: [{ type: 'text', text: JSON.stringify({ meshId: mesh.meshId, status: mesh.status, decoys: mesh.decoys.map(d => ({ type: d.type, port: d.port })) }, null, 2) }]
       };
@@ -4576,13 +5298,21 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     if (name === 'capture_container_snapshot') {
       const safeArgs = { ...args };
       delete safeArgs.sealingKey;
+      if (safeArgs.pid === undefined || safeArgs.pid === null) {
+        throw new Error(
+          "Argument 'pid' is required and must refer to an isolated container process (host PID 1 is forbidden)."
+        );
+      }
+      await assertSafeLiveContainerPid(safeArgs.pid, { allowMockMissing: true });
+      const snapshotOptions = {};
       if (safeArgs.rootfsDir) {
         safeArgs.rootfsDir = assertConfinedMcpPath(safeArgs.rootfsDir, 'rootfsDir');
       }
       if (safeArgs.outputDir) {
-        safeArgs.outputDir = assertConfinedMcpPath(safeArgs.outputDir, 'outputDir', getVigilanteConfigDir());
+        snapshotOptions.outputDir = assertConfinedMcpPath(safeArgs.outputDir, 'outputDir', getVigilanteConfigDir());
+        delete safeArgs.outputDir;
       }
-      const snap = await createForensicsSnapshot(safeArgs);
+      const snap = await createForensicsSnapshot(safeArgs, snapshotOptions);
       return {
         content: [{ type: 'text', text: JSON.stringify(snap, null, 2) }]
       };
@@ -4649,11 +5379,11 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: simulate_falco_event
     if (name === 'simulate_falco_event') {
-      const event = simulateFalcoEvent(args.scenario || 'shell-spawn', {
-        pod: args.pod,
-        namespace: args.namespace,
-        cmdline: args.cmdline
-      });
+      const overrides = {};
+      if (args.pod !== undefined) overrides.pod = args.pod;
+      if (args.namespace !== undefined) overrides.namespace = args.namespace;
+      if (args.cmdline !== undefined) overrides.cmdline = args.cmdline;
+      const event = simulateFalcoEvent(args.scenario || 'shell-spawn', overrides);
       const soarAction = evaluateFalcoSoarAction(event);
       return {
         content: [{ type: 'text', text: JSON.stringify({ event, soarAction }, null, 2) }]

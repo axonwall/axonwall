@@ -44,7 +44,10 @@ export default function ZfsPoolsPage() {
       if (selectedDisks.length === 0 && eligible.length > 0) {
         setSelectedDisks(eligible.slice(0, 2));
       }
-    } catch {}
+    } catch (err: any) {
+      setStatusKind('error');
+      setStatusMsg(err?.message || 'Failed to load ZFS pools and disks');
+    }
   };
 
   useEffect(() => {
@@ -139,23 +142,38 @@ export default function ZfsPoolsPage() {
   };
 
   const handleScrub = async (name: string) => {
-    const res = await scrubNasPoolAction(name);
-    setStatusKind(res.success ? 'success' : 'error');
-    setStatusMsg(res.message);
+    try {
+      const res = await scrubNasPoolAction(name);
+      setStatusKind(res.success ? 'success' : 'error');
+      setStatusMsg(res.message);
+    } catch (err: any) {
+      setStatusKind('error');
+      setStatusMsg(err?.message || `Failed to scrub pool '${name}'`);
+    }
   };
 
   const handleTrim = async (name: string) => {
-    const res = await trimNasPoolAction(name);
-    setStatusKind(res.success ? 'success' : 'error');
-    setStatusMsg(res.message);
+    try {
+      const res = await trimNasPoolAction(name);
+      setStatusKind(res.success ? 'success' : 'error');
+      setStatusMsg(res.message);
+    } catch (err: any) {
+      setStatusKind('error');
+      setStatusMsg(err?.message || `Failed to trim pool '${name}'`);
+    }
   };
 
   const handleCheckpoint = async (name: string, discard = false) => {
     if (!discard && !confirm(`Create pool-wide ZFS checkpoint on '${name}'?`)) return;
     if (discard && !confirm(`Discard active ZFS checkpoint on '${name}'?`)) return;
-    const res = await checkpointNasPoolAction(name, discard);
-    setStatusKind(res.success ? 'success' : 'error');
-    setStatusMsg(res.message);
+    try {
+      const res = await checkpointNasPoolAction(name, discard);
+      setStatusKind(res.success ? 'success' : 'error');
+      setStatusMsg(res.message);
+    } catch (err: any) {
+      setStatusKind('error');
+      setStatusMsg(err?.message || `Failed to manage checkpoint on pool '${name}'`);
+    }
   };
 
   const configuredPools = state?.nas?.pools ?? [];
@@ -355,8 +373,17 @@ export default function ZfsPoolsPage() {
                     Topology: {pool.topology} • Compression: {pool.compression}
                   </span>
                 </div>
-                <span className="px-2.5 py-1 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-xs font-mono font-bold">
-                  {live?.health || 'ONLINE'}
+                <span
+                  className={`px-2.5 py-1 rounded-md border text-xs font-mono font-bold ${
+                    live?.health === 'ONLINE'
+                      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  }`}
+                >
+                  {/* C-M9: a pool with no live runtime is UNKNOWN, not
+                      ONLINE — the old fallback asserted health the daemon
+                      never reported. */}
+                  {live?.health || 'UNKNOWN'}
                 </span>
               </div>
 

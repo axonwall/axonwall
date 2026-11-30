@@ -81,7 +81,9 @@ describe('Phase 4: High Availability Compilers', () => {
     const output = compileKeepalived(mockHaConfig, 'axon-node-1');
     expect(output).toContain('router_id axon-node-1');
     expect(output).toContain('vrrp_instance VI_WAN');
-    expect(output).toContain('state MASTER');
+    expect(output).toContain('state BACKUP');
+    expect(output).toContain('nopreempt');
+    expect(output).not.toContain('state MASTER');
     expect(output).toContain('priority 150');
     expect(output).toContain('virtual_router_id 51');
     expect(output).toContain('192.168.1.254/24');
@@ -274,15 +276,27 @@ describe('Phase 4: Plugin Compilers', () => {
     };
 
     const output = compileFreeRadiusClients(config);
-    expect(output).toContain('client localhost');
+    expect(output).not.toContain('client localhost');
+    expect(output).not.toContain('testing123');
     expect(output).toContain('client ap_office_1');
     expect(output).toContain('ipaddr = 192.168.100.200');
     expect(output).toContain('secret = "radiussecret123"');
+    expect(output).toContain('require_message_authenticator = yes');
+    expect(output).toContain('limit_proxy_state = yes');
+
+    const withLocalhost = compileFreeRadiusClients({
+      ...config,
+      localhostSecret: 'local-gen-secret-999',
+    } as FreeRadiusPluginConfig);
+    expect(withLocalhost).toContain('client localhost');
+    expect(withLocalhost).toContain('secret = "local-gen-secret-999"');
+    expect(withLocalhost).toContain('require_message_authenticator = yes');
   });
 
   it('compiles Net-SNMP snmpd configuration', () => {
     const config: SnmpPluginConfig = {
       enabled: true,
+      version: 'v2c',
       community: 'secureReadOnly',
       sysLocation: 'Datacenter Rack 4',
       sysContact: 'ops@example.com',
@@ -290,6 +304,7 @@ describe('Phase 4: Plugin Compilers', () => {
     };
 
     const output = compileSnmpd(config);
+    expect(output).toContain('agentAddress udp:127.0.0.1:161,udp6:[::1]:161');
     expect(output).toContain('rocommunity secureReadOnly default');
     expect(output).toContain('sysLocation Datacenter Rack 4');
     expect(output).toContain('sysContact ops@example.com');
@@ -368,10 +383,10 @@ describe('Phase 4: Plugin Framework & Registry', () => {
     expect(isPluginEnabled('tailscale', { plugins: [{ id: 'tailscale', enabled: true }] })).toBe(true);
     expect(isPluginEnabled('tailscale', { plugins: [{ id: 'tailscale', enabled: false }] })).toBe(false);
 
-    // Modern Operator Shell & Editor (cli-workstation) is enabled by default and can be explicitly disabled
-    expect(isPluginEnabled('cli-workstation', undefined)).toBe(true);
-    expect(isPluginEnabled('cli-workstation', {})).toBe(true);
-    expect(isPluginEnabled('cli-workstation', { plugins: [] })).toBe(true);
+    // Modern Operator Shell & Editor (cli-workstation) is opt-in (disabled by default on Lean Core)
+    expect(isPluginEnabled('cli-workstation', undefined)).toBe(false);
+    expect(isPluginEnabled('cli-workstation', {})).toBe(false);
+    expect(isPluginEnabled('cli-workstation', { plugins: [] })).toBe(false);
     expect(isPluginEnabled('cli-workstation', { plugins: [{ id: 'cli-workstation', enabled: true }] })).toBe(true);
     expect(isPluginEnabled('cli-workstation', { plugins: [{ id: 'cli-workstation', enabled: false }] })).toBe(false);
   });

@@ -1,4 +1,5 @@
 import type { CaptivePortalConfig, CaptivePortalZone } from '../schemas/index.js';
+import { isValidCIDR, isValidIPv4, isValidIPv6, isValidMAC } from '../util/index.js';
 
 export interface CaptiveSession {
   sessionId: string;
@@ -25,27 +26,38 @@ export function compileCaptivePortal(config?: CaptivePortalConfig): CompiledCapt
     return { nftRules: [] };
   }
 
+  const SAFE_IFACE = /^[a-zA-Z0-9_.:-]+$/;
   const nftRules: string[] = [];
 
   for (const zone of config.zones) {
     if (!zone.enabled) continue;
-    const iface = zone.interface;
-    const port = zone.listenPort || 8999;
+    const iface = String(zone.interface || '').trim();
+    if (!SAFE_IFACE.test(iface)) {
+      throw new Error(`Invalid captive portal interface: ${zone.interface}`);
+    }
+    const safeZoneName = String(zone.name || 'portal').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const port = Math.max(1, Math.min(65535, Math.trunc(Number(zone.listenPort) || 8999)));
 
     // Skip passthrough MACs
-    for (const mac of zone.passThroughMacs) {
-      nftRules.push(`iifname "${iface}" ether saddr ${mac} accept comment "captive-passthrough-mac"`);
+    for (const rawMac of zone.passThroughMacs) {
+      const mac = String(rawMac).trim();
+      if (!isValidMAC(mac)) continue;
+      const normMac = mac.replace(/-/g, ':').toLowerCase();
+      nftRules.push(`iifname "${iface}" ether saddr ${normMac} accept comment "captive-passthrough-mac"`);
     }
 
     // Skip passthrough IPs
-    for (const ip of zone.passThroughIps) {
-      nftRules.push(`iifname "${iface}" ip saddr ${ip} accept comment "captive-passthrough-ip"`);
+    for (const rawIp of zone.passThroughIps) {
+      const ip = String(rawIp).trim();
+      if (!(isValidIPv4(ip) || isValidIPv6(ip) || isValidCIDR(ip))) continue;
+      const family = ip.includes(':') ? 'ip6' : 'ip';
+      nftRules.push(`iifname "${iface}" ${family} saddr ${ip} accept comment "captive-passthrough-ip"`);
     }
 
     // HTTP redirection to captive portal portal
     nftRules.push(
-      `iifname "${iface}" tcp dport 80 redirect to :${port} comment "captive-${zone.name}-http"`,
-      `iifname "${iface}" tcp dport 443 redirect to :${port} comment "captive-${zone.name}-https"`
+      `iifname "${iface}" tcp dport 80 redirect to :${port} comment "captive-${safeZoneName}-http"`,
+      `iifname "${iface}" tcp dport 443 redirect to :${port} comment "captive-${safeZoneName}-https"`
     );
   }
 
@@ -84,13 +96,26 @@ export class CaptiveSessionManager {
     return session;
   }
 
+  private pruneExpired(now: number): void {
+    for (const [id, s] of this.sessions.entries()) {
+      if (s.expiresAt <= now) {
+        this.sessions.delete(id);
+      }
+    }
+  }
+
   isClientAuthenticated(clientIp: string, clientMac?: string): boolean {
     const now = Date.now();
+    this.pruneExpired(now);
+    const normIp = clientIp.trim();
+    const normMac = clientMac?.trim().toLowerCase() || '';
     for (const s of this.sessions.values()) {
-      if (s.clientIp === clientIp || (clientMac && s.clientMac === clientMac)) {
-        if (s.expiresAt > now) {
+      if (normMac) {
+        if (s.clientIp === normIp && s.clientMac.toLowerCase() === normMac) {
           return true;
         }
+      } else if (s.clientIp === normIp) {
+        return true;
       }
     }
     return false;
@@ -102,12 +127,7 @@ export class CaptiveSessionManager {
 
   getActiveSessions(): CaptiveSession[] {
     const now = Date.now();
-    const active: CaptiveSession[] = [];
-    for (const s of this.sessions.values()) {
-      if (s.expiresAt > now) {
-        active.push(s);
-      }
-    }
-    return active;
+    this.pruneExpired(now);
+    return Array.from(this.sessions.values());
   }
 }

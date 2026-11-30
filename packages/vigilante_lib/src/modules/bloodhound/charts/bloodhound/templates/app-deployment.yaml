@@ -1,3 +1,4 @@
+{{- $secretName := .Values.existingSecret | default (printf "%s-secrets" (include "bloodhound.fullname" .)) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -20,13 +21,25 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: app
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: bloodhound
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}{{- if .Values.image.digest }}@{{ .Values.image.digest }}{{- end }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           env:
             - name: bhe_database_connection
-              value: "postgresql://{{ .Values.postgres.username }}:{{ .Values.postgres.password }}@{{ include "bloodhound.fullname" . }}-postgres:5432/{{ .Values.postgres.database }}?sslmode=disable"
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: BHE_DATABASE_CONNECTION
             - name: bhe_database_addr
               value: "{{ include "bloodhound.fullname" . }}-postgres:5432"
             - name: bhe_database_database
@@ -34,19 +47,31 @@ spec:
             - name: bhe_database_username
               value: {{ .Values.postgres.username | quote }}
             - name: bhe_database_password
-              value: {{ .Values.postgres.password | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: POSTGRES_PASSWORD
             - name: bhe_neo4j_connection
-              value: "neo4j://neo4j:{{ .Values.neo4j.password }}@{{ include "bloodhound.fullname" . }}-neo4j:7687"
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: BHE_NEO4J_CONNECTION
             - name: bhe_neo4j_addr
               value: "{{ include "bloodhound.fullname" . }}-neo4j:7687"
             - name: bhe_neo4j_username
               value: "neo4j"
             - name: bhe_neo4j_password
-              value: {{ .Values.neo4j.password | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: NEO4J_PASSWORD
             - name: bhe_default_admin_principal_name
               value: {{ .Values.admin.principalName | quote }}
             - name: bhe_default_admin_password
-              value: {{ .Values.admin.password | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: ADMIN_PASSWORD
           ports:
             - name: http
               containerPort: 8080

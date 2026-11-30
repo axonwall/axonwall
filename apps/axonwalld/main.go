@@ -6,16 +6,17 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
-	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -46,13 +47,14 @@ type AgentServer struct {
 	// only take s.mu, so they stay live during an apply (Confirm and
 	// Rollback fail fast while one is in progress — see
 	// applyInProgress — instead of acting on state mid-apply).
-	applyMu sync.Mutex
+	applyMu            sync.Mutex
 	// applyInProgress is set under s.mu for the whole of ApplyBundle
 	// (including the windows where s.mu itself is released) so
 	// Confirm, Rollback, and the auto-rollback timer can tell an
 	// apply is running without taking applyMu.
-	applyInProgress bool
-	bundleDir       string
+	applyInProgress    bool
+	rollbackInProgress bool
+	bundleDir          string
 	activeHash      string
 	lastGoodHash    string
 	lastGoodScript  string
@@ -67,27 +69,83 @@ type AgentServer struct {
 	// cannot stop a callback that already started, so without this a
 	// stale callback could fire into a newer bundle's apply window
 	// and roll back the wrong bundle.
-	rollbackGen      uint64
-	nodeId           string
-	startTime        time.Time
-	iapManager       *engine.IAPManager
-	haEngine         *HAEngine
-	sdwanProber      *SDWanProber
-	pcapManager      *engine.PacketCaptureManager
-	watchdog         *engine.WatchdogEngine
-	nasManager       *engine.NasManager
-	k3sManager       *engine.K3sManager
-	virtManager      *engine.VirtManager
-	vigilanteManager *engine.VigilanteManager
-	etckeeperManager *engine.EtckeeperManager
-	directoryManager *engine.DirectoryManager
-	ddnsManager      *engine.DdnsManager
+	rollbackGen            uint64
+	nodeId                 string
+	startTime              time.Time
+	iapManager             *engine.IAPManager
+	haEngine               *HAEngine
+	sdwanProber            *SDWanProber
+	pcapManager            *engine.PacketCaptureManager
+	watchdog               *engine.WatchdogEngine
+	nasManager             *engine.NasManager
+	k3sManager             *engine.K3sManager
+	virtManager            *engine.VirtManager
+	vigilanteManager       *engine.VigilanteManager
+	threatHarvesterManager *engine.ThreatHarvesterManager
+	netboxManager          *engine.NetBoxManager
+	librenmsManager        *engine.LibreNMSManager
+	topologyManager        *engine.TopologyManager
+	netflowManager         *engine.NetFlowManager
+	observabilityManager   *engine.ObservabilityManager
+	etckeeperManager       *engine.EtckeeperManager
+	directoryManager       *engine.DirectoryManager
+	pluginManager           *engine.PluginManager
+	ddnsManager             *engine.DdnsManager
+	headscaleWanGateManager *engine.HeadscaleWanGateManager
+}
+
+func (s *AgentServer) SetHeadscaleWanGateManager(m *engine.HeadscaleWanGateManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.headscaleWanGateManager = m
+}
+
+func (s *AgentServer) SetPluginManager(pm *engine.PluginManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pluginManager = pm
 }
 
 func (s *AgentServer) SetVirtManager(vm *engine.VirtManager) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.virtManager = vm
+}
+
+func (s *AgentServer) SetThreatHarvesterManager(thm *engine.ThreatHarvesterManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.threatHarvesterManager = thm
+}
+
+func (s *AgentServer) SetNetBoxManager(nm *engine.NetBoxManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.netboxManager = nm
+}
+
+func (s *AgentServer) SetLibreNMSManager(lm *engine.LibreNMSManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.librenmsManager = lm
+}
+
+func (s *AgentServer) SetTopologyManager(tm *engine.TopologyManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.topologyManager = tm
+}
+
+func (s *AgentServer) SetNetFlowManager(nfm *engine.NetFlowManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.netflowManager = nfm
+}
+
+func (s *AgentServer) SetObservabilityManager(om *engine.ObservabilityManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.observabilityManager = om
 }
 
 // isSnapshotEligibleName reports whether a config file name is covered
@@ -103,42 +161,127 @@ func isSnapshotEligibleName(name string) bool {
 var lkgConfigSrcDirs = []string{"/var/lib/axonwall/etc-axonwall", "/etc/axonwall"}
 var lkgConfigDstDirs = []string{"/etc/axonwall", "/var/lib/axonwall/etc-axonwall"}
 
+func axonwallEtcDir() string {
+	if v := strings.TrimSpace(os.Getenv("AXONWALL_ETC_DIR")); v != "" {
+		return v
+	}
+	return "/etc/axonwall"
+}
+
+func axonwallStateDir() string {
+	if v := strings.TrimSpace(os.Getenv("AXONWALL_STATE_DIR")); v != "" {
+		return v
+	}
+	return "/var/lib/axonwall"
+}
+
+func resolveRepoDevDir() string {
+	if v := strings.TrimSpace(os.Getenv("AXONWALL_DEV_DIR")); v != "" {
+		return filepath.Clean(v)
+	}
+	cwd, err := os.Getwd()
+	if err == nil {
+		dir := cwd
+		for {
+			if _, serr := os.Stat(filepath.Join(dir, "pnpm-workspace.yaml")); serr == nil {
+				return filepath.Join(dir, ".axonwall-dev")
+			}
+			if _, serr := os.Stat(filepath.Join(dir, ".git")); serr == nil {
+				return filepath.Join(dir, ".axonwall-dev")
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return ".axonwall-dev"
+}
+
+func readHostKernelRelease() string {
+	if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+		if rel := strings.TrimSpace(string(data)); rel != "" {
+			return rel
+		}
+	}
+	if data, err := os.ReadFile("/proc/version"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) >= 3 {
+			return fields[2]
+		}
+	}
+	return ""
+}
+
 func snapshotLkgConfig(bundleDir string) {
 	lkgConfigDir := filepath.Join(bundleDir, "lkg-config")
 	if err := os.MkdirAll(lkgConfigDir, 0700); err != nil {
 		return
 	}
 
-	// Read fallback dir first so live /etc/axonwall files take precedence
+	// Walk configured directories recursively so managed/* and conf.d/*
+	// subsystem files are preserved alongside top-level configs.
 	srcDirs := lkgConfigSrcDirs
+	seenRels := make(map[string]bool)
 	for _, srcDir := range srcDirs {
-		entries, err := os.ReadDir(srcDir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
+		_ = filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
 			}
-			name := e.Name()
-			if isSnapshotEligibleName(name) {
-				srcPath := filepath.Join(srcDir, name)
-				dstPath := filepath.Join(lkgConfigDir, name)
-				if data, err := os.ReadFile(srcPath); err == nil && len(data) > 0 {
-					_ = os.WriteFile(dstPath, data, 0600)
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			base := d.Name()
+			if !isSnapshotEligibleName(base) {
+				return nil
+			}
+			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "mfa.env" || base == "slapd.seed" {
+				return nil
+			}
+			rel, err := filepath.Rel(srcDir, path)
+			if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+				return nil
+			}
+			dstPath := filepath.Join(lkgConfigDir, rel)
+			if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+				if mkErr := os.MkdirAll(filepath.Dir(dstPath), 0700); mkErr == nil {
+					if wErr := os.WriteFile(dstPath, data, 0600); wErr == nil {
+						seenRels[rel] = true
+					}
 				}
 			}
-		}
+			return nil
+		})
+	}
+
+	// Prune stale files from lkg-config that no longer exist in source dirs so
+	// previously removed configs are not resurrected on a future rollback.
+	if len(seenRels) > 0 {
+		_ = filepath.WalkDir(lkgConfigDir, func(dstPath string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(lkgConfigDir, dstPath)
+			if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+				return nil
+			}
+			if !seenRels[rel] {
+				_ = os.Remove(dstPath)
+			}
+			return nil
+		})
 	}
 }
 
 func resolveAxonwallApiGid() int {
-	if grp, err := user.LookupGroup("axonwall-api"); err == nil {
-		if gid, err := strconv.Atoi(grp.Gid); err == nil {
-			return gid
-		}
-	}
-	return -1
+	return resolveSocketGroupGID()
 }
 
 func ensureSharedConfigPerm(path string, mode os.FileMode) {
@@ -232,38 +375,47 @@ func normalizeConfigTreePermissions() {
 // successful restore (M3).
 func restoreLkgConfig(bundleDir string) bool {
 	lkgConfigDir := filepath.Join(bundleDir, "lkg-config")
-	entries, err := os.ReadDir(lkgConfigDir)
-	if err != nil {
+	if _, err := os.Stat(lkgConfigDir); err != nil {
 		return false
 	}
 
 	restored := false
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	snapshotRels := make(map[string]bool)
+	_ = filepath.WalkDir(lkgConfigDir, func(srcPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
 		}
-		name := e.Name()
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
 		if name == "admin.env" || name == "axonwall.env" || name == "agent.token" || name == "controller.env" || name == "mfa.env" || name == "slapd.seed" {
-			continue
+			return nil
 		}
-		srcPath := filepath.Join(lkgConfigDir, name)
-		if fi, lerr := os.Lstat(srcPath); lerr != nil || (fi.Mode()&os.ModeSymlink) != 0 {
-			continue
+		rel, err := filepath.Rel(lkgConfigDir, srcPath)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			return nil
 		}
+		snapshotRels[rel] = true
 		data, err := os.ReadFile(srcPath)
 		if err != nil || len(data) == 0 {
-			continue
+			return nil
 		}
 
 		mode := os.FileMode(0660)
-		if name == "interfaces.conf" {
+		if rel == "interfaces.conf" {
 			mode = 0664
 		}
 
-		targetDirs := lkgConfigDstDirs
-		for _, dir := range targetDirs {
-			_ = os.MkdirAll(dir, 0775)
-			dst := filepath.Join(dir, name)
+		for _, dir := range lkgConfigDstDirs {
+			dst := filepath.Join(dir, rel)
+			_ = os.MkdirAll(filepath.Dir(dst), 0775)
 			if fi, lerr := os.Lstat(dst); lerr == nil && (fi.Mode()&os.ModeSymlink) != 0 {
 				continue
 			}
@@ -272,51 +424,87 @@ func restoreLkgConfig(bundleDir string) bool {
 				restored = true
 			}
 		}
-		if name == "state.json" {
-			if fi, lerr := os.Lstat("/var/lib/axonwall/state.json"); lerr != nil || (fi.Mode()&os.ModeSymlink) == 0 {
-				if err := os.WriteFile("/var/lib/axonwall/state.json", data, 0660); err == nil {
-					ensureSharedConfigPerm("/var/lib/axonwall/state.json", 0660)
+		if rel == "state.json" {
+			statePath := filepath.Join(axonwallStateDir(), "state.json")
+			if fi, lerr := os.Lstat(statePath); lerr != nil || (fi.Mode()&os.ModeSymlink) == 0 {
+				if err := os.WriteFile(statePath, data, 0660); err == nil {
+					ensureSharedConfigPerm(statePath, 0660)
 					restored = true
 				}
 			}
 		}
-	}
+		return nil
+	})
 
 	// A-H1 (round 2): delete files the failed bundle added — snapshot-
 	// eligible files present on disk but absent from the snapshot.
-	// Without this, a bundle that introduced e.g. a new subsystem
-	// config file leaves it live after rollback, and the subsystem
-	// keeps running config that never existed in last-known-good.
 	// state.json is excluded: it is runtime appliance state maintained
-	// by the HA sync (engine/sqlite_sync.go), not bundle config, so
-	// its presence on disk is not evidence a bundle added it.
-	snapshotNames := make(map[string]bool, len(entries))
-	for _, e := range entries {
-		snapshotNames[e.Name()] = true
-	}
+	// by HA sync (engine/sqlite_sync.go), not bundle config.
 	for _, dir := range lkgConfigDstDirs {
-		live, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range live {
-			if e.IsDir() {
-				continue
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
 			}
-			name := e.Name()
-			if name == "state.json" || !isSnapshotEligibleName(name) || snapshotNames[name] {
-				continue
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
 			}
-			p := filepath.Join(dir, name)
-			if fi, lerr := os.Lstat(p); lerr != nil || (fi.Mode()&os.ModeSymlink) != 0 {
-				continue
+			if d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(dir, p)
+			if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+				return nil
+			}
+			base := d.Name()
+			if rel == "state.json" || !isSnapshotEligibleName(base) || snapshotRels[rel] {
+				return nil
+			}
+			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "mfa.env" || base == "slapd.seed" {
+				return nil
 			}
 			if err := os.Remove(p); err == nil {
 				log.Printf("[Agent] Rollback: removed config file added by failed bundle: %s", p)
 			}
-		}
+			return nil
+		})
 	}
 	return restored
+}
+
+func isSafeLkgNftScript(checkPath string, data []byte) bool {
+	text := string(data)
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	if checkPath == "/etc/nftables.conf" {
+		if strings.Contains(text, "flush ruleset") || !strings.Contains(text, "table inet axonwall") {
+			return false
+		}
+	}
+	return true
+}
+
+func captureLiveAxonwallLkgNft(lkgPath string) (string, string, bool) {
+	out, err := exec.Command("nft", "list", "table", "inet", "axonwall").Output()
+	if err != nil {
+		return "", "", false
+	}
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" || !strings.Contains(trimmed, "table inet axonwall") {
+		return "", "", false
+	}
+	scriptStr := "table inet axonwall {}\nflush table inet axonwall\n" + string(out)
+	scriptBytes := []byte(scriptStr)
+	h := sha256.Sum256(scriptBytes)
+	if lkgPath != "" {
+		if err := os.MkdirAll(filepath.Dir(lkgPath), 0700); err == nil {
+			_ = os.WriteFile(lkgPath, scriptBytes, 0600)
+		}
+	}
+	return scriptStr, hex.EncodeToString(h[:]), true
 }
 
 func NewAgentServer(bundleDir string, iapManager *engine.IAPManager, haEngine *HAEngine, sdwanProber *SDWanProber, pcapManager *engine.PacketCaptureManager, watchdog *engine.WatchdogEngine, nasManager *engine.NasManager, k3sManager *engine.K3sManager, vigilanteManager *engine.VigilanteManager, etckeeperManager *engine.EtckeeperManager, directoryManager *engine.DirectoryManager) *AgentServer {
@@ -334,26 +522,17 @@ func NewAgentServer(bundleDir string, iapManager *engine.IAPManager, haEngine *H
 	initHash := ""
 	lastGoodScript := ""
 	for _, checkPath := range []string{filepath.Join(bundleDir, "last-known-good.nft"), "/etc/axonwall/last-known-good.nft", "/etc/nftables.conf"} {
-		if data, err := os.ReadFile(checkPath); err == nil && len(data) > 0 {
+		if data, err := os.ReadFile(checkPath); err == nil && isSafeLkgNftScript(checkPath, data) {
 			h := sha256.Sum256(data)
 			initHash = hex.EncodeToString(h[:])
 			lastGoodScript = string(data)
 			break
 		}
 	}
-	if lastGoodScript == "" && !pendingExists {
-		if out, err := exec.Command("nft", "list", "ruleset").CombinedOutput(); err == nil && len(out) > 0 {
-			scriptStr := string(out)
-			if !strings.HasPrefix(strings.TrimSpace(scriptStr), "flush ruleset") {
-				scriptStr = "flush ruleset\n" + scriptStr
-			}
-			scriptBytes := []byte(scriptStr)
-			h := sha256.Sum256(scriptBytes)
-			initHash = hex.EncodeToString(h[:])
+	if lastGoodScript == "" && !pendingExists && currentRuntimeMode != engine.ModeCollector {
+		if scriptStr, scriptHash, ok := captureLiveAxonwallLkgNft(filepath.Join(bundleDir, "last-known-good.nft")); ok {
+			initHash = scriptHash
 			lastGoodScript = scriptStr
-			if err := os.MkdirAll(bundleDir, 0700); err == nil {
-				_ = os.WriteFile(filepath.Join(bundleDir, "last-known-good.nft"), scriptBytes, 0600)
-			}
 		}
 	}
 
@@ -435,6 +614,13 @@ func (s *AgentServer) handlePendingConfirmAtStartup(bundleDir string) {
 // as LKG and the live files are NOT snapshotted as LKG.
 func (s *AgentServer) rollbackPendingAtStartup(bundleDir string) {
 	restored := restoreLkgConfig(bundleDir)
+	restoredServices, extRestored := restoreExternalBundleFiles(bundleDir)
+	if currentRuntimeMode != engine.ModeCollector && (restored || extRestored) {
+		if err := reapplyRestoredNetdev(); err != nil {
+			log.Printf("[Agent] Startup rollback: netdev re-apply warning: %v", err)
+		}
+	}
+	netRestored := restoreLiveNetSnapshot(bundleDir)
 	if s.lastGoodScript != "" {
 		if err := applyNftScriptString(s.lastGoodScript); err != nil {
 			log.Printf("[Agent] WARNING: startup rollback could not apply last-known-good ruleset: %v", err)
@@ -445,11 +631,37 @@ func (s *AgentServer) rollbackPendingAtStartup(bundleDir string) {
 			}
 		}
 	}
+	if restored || extRestored || netRestored {
+		if err := applyBootInterfaces(); err != nil {
+			log.Printf("[Agent] Startup rollback: boot interfaces re-apply failed: %v", err)
+		}
+		if err := ReconcileStaticRoutes(); err != nil {
+			log.Printf("[Agent] Startup rollback: static routes reconciliation: %v", err)
+		}
+		if len(restoredServices) > 0 {
+			for _, rErr := range reloadBundleServices(restoredServices) {
+				log.Printf("[Agent] Startup rollback service reload warning: %v", rErr)
+			}
+		}
+		if err := runWithTimeout(func() error {
+			return s.reapplyRestoredSubsystemsImpl(false)
+		}, subsystemApplyTimeout); err != nil {
+			log.Printf("[Agent] Startup rollback: subsystem re-apply warning: %v", err)
+		}
+		if s.headscaleWanGateManager != nil {
+			if err := s.headscaleWanGateManager.Reconcile(); err != nil {
+				log.Printf("[Agent] Startup rollback: headscale WAN gate reconcile warning: %v", err)
+			}
+		}
+		if err := s.restartNgfwDaemonsIfEnabled(); err != nil {
+			log.Printf("[Agent] Startup rollback: NGFW daemon restart warning: %v", err)
+		}
+	}
 	if restored {
 		// The restored files are the confirmed LKG config; snapshot
 		// them so the lkg-config dir matches what is live now.
 		snapshotLkgConfig(bundleDir)
-	} else {
+	} else if !extRestored {
 		if s.lastGoodScript == "" {
 			log.Printf("[Agent] WARNING: no last-known-good configuration exists to roll back to; the unconfirmed bundle from the previous run stays live but is NOT promoted to last-known-good")
 		} else {
@@ -457,6 +669,7 @@ func (s *AgentServer) rollbackPendingAtStartup(bundleDir string) {
 		}
 	}
 	clearPendingConfirmFiles(bundleDir)
+	clearPendingRollbackSnapshots(bundleDir)
 	_ = os.Remove("/run/axonwall/commit-confirm.pending")
 }
 
@@ -474,10 +687,11 @@ var nftApplyTimeout = 120 * time.Second
 // bound here a hung subsystem wedged the agent API and the
 // auto-rollback timer behind s.mu. A variable so tests can shrink it.
 // On timeout the bundle fails and rolls back; the timed-out apply
-// keeps running in the background and its late result is logged and
-// discarded — it can no longer wedge the API, but it may still land
-// its own side effects after the rollback, which only restores the
-// nft script and the LKG config files.
+// keeps running in the background (Go cannot kill it), but it is
+// reported as an orphan and watchOrphanedSubsystemApply re-applies
+// the rolled-back subsystem state once it lands, so its late side
+// effects do not stand (R5-B-M2). An apply that never returns is
+// never re-converged — see watchOrphanedSubsystemApply.
 var subsystemApplyTimeout = 120 * time.Second
 
 // autoRollbackDeferDelay is how long a commit-confirm timer callback
@@ -494,6 +708,16 @@ type validatedBundleFile struct {
 	isSharedAxonwallCfg bool
 }
 
+// testBundleAllowedPrefixes is empty in production and may only be set
+// inside unit tests to redirect bundle writes into an isolated TempDir.
+var testBundleAllowedPrefixes []string
+
+// testOrphanReconverged is nil in production and may only be set
+// inside unit tests to observe the orphan watcher's terminal
+// decision (R5-B-M2): called with the orphan name, whether the
+// re-convergence was skipped as superseded, and any re-apply error.
+var testOrphanReconverged func(name string, skipped bool, err error)
+
 // validateBundleFiles checks every file in a bundle — allowed prefix,
 // protected credential/PKI paths, leaf and intermediate symlinks, and
 // the sanitized mode — without writing anything. ApplyBundle runs
@@ -504,7 +728,7 @@ type validatedBundleFile struct {
 func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) {
 	allowedPrefixes := []string{
 		"/etc/axonwall/",
-		"/tmp/",
+		"/run/axonwall/tmp/",
 		"/etc/network/",
 		"/etc/suricata/",
 		"/etc/crowdsec/",
@@ -516,13 +740,19 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 		"/etc/swanctl/",
 		"/etc/haproxy/",
 		"/etc/freeradius/",
+		"/etc/raddb/",
 		"/etc/snmp/",
 		"/etc/nut/",
+		"/etc/ups/",
 		"/etc/openvpn/",
 		"/etc/avahi/",
 		"/etc/miniupnpd/",
 		"/etc/rtslib-fb-target/",
+		"/etc/target/",
+		"/etc/minio/",
+		"/etc/systemd/network/",
 	}
+	allowedPrefixes = append(allowedPrefixes, testBundleAllowedPrefixes...)
 	allowedExactFiles := map[string]bool{
 		"/etc/radvd.conf":    true,
 		"/etc/default/minio": true,
@@ -555,37 +785,22 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 		if fi, lerr := os.Lstat(cleanPath); lerr == nil && (fi.Mode()&os.ModeSymlink) != 0 {
 			return nil, status.Errorf(codes.PermissionDenied, "destination path is a symlink: %s", cleanPath)
 		}
-		// Reject symlinked intermediate directories (audit D-S02): the
-		// prefix check and O_NOFOLLOW leaf open do not stop a planted
-		// symlink one level up from redirecting the write outside the
-		// allowed tree.
-		for _, prefix := range allowedPrefixes {
-			if strings.HasPrefix(cleanPath, prefix) {
-				rel, _ := filepath.Rel(strings.TrimSuffix(prefix, "/"), filepath.Dir(cleanPath))
-				cur := strings.TrimSuffix(prefix, "/")
-				unsafe := false
-				if rel != "." {
-					for _, part := range strings.Split(rel, string(filepath.Separator)) {
-						cur = filepath.Join(cur, part)
-						if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-							unsafe = true
-							break
-						}
-					}
-				}
-				if unsafe {
-					return nil, status.Errorf(codes.PermissionDenied, "destination path traverses a symlink: %s", cleanPath)
-				}
-			}
+		// Verify all parent directory components from "/" via O_DIRECTORY|O_NOFOLLOW
+		// so symlinked parents anywhere in the hierarchy are rejected cleanly.
+		if err := verifyParentDirsNoSymlinks(cleanPath); err != nil {
+			return nil, status.Errorf(codes.PermissionDenied, "destination path traverses an unsafe or symlinked directory (%v): %s", err, cleanPath)
 		}
-		if allowedExactFiles[cleanPath] {
-			dir := filepath.Dir(cleanPath)
-			if fi, err := os.Lstat(dir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-				return nil, status.Errorf(codes.PermissionDenied, "destination path traverses a symlink: %s", cleanPath)
+		if strings.HasPrefix(cleanPath, "/run/axonwall/tmp/") {
+			if fi, err := os.Lstat("/run/axonwall/tmp"); err == nil {
+				st, ok := fi.Sys().(*syscall.Stat_t)
+				if !fi.IsDir() || (fi.Mode()&os.ModeSymlink) != 0 || fi.Mode().Perm() != 0700 || (ok && st.Uid != 0) {
+					return nil, status.Errorf(codes.PermissionDenied, "unsafe /run/axonwall/tmp directory permissions or ownership for %s", cleanPath)
+				}
 			}
 		}
 		// Sanitize the caller-chosen mode (audit D-S02): plain permission
-		// bits only (drops setuid/setgid/sticky), and never world-writable.
+		// bits only (drops setuid/setgid/sticky), strip execute bits on
+		// config files, and never world-writable.
 		// Shared config files under /etc/axonwall (*.yaml, *.yml, state.json, interfaces.conf)
 		// must remain group-readable and group-writable (0660 / 0664) for group axonwall-api
 		// so axonwall-ui and axonwall-controller can read and update them across reboots.
@@ -598,7 +813,7 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 			} else {
 				mode = 0660
 			}
-			mode &^= 0o002
+			mode &^= 0o113
 		} else {
 			if mode == 0 {
 				if (strings.HasPrefix(cleanPath, "/etc/axonwall/") && strings.HasSuffix(cleanPath, ".json")) || cleanPath == "/etc/default/minio" {
@@ -607,7 +822,10 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 					mode = 0644
 				}
 			}
-			mode &^= 0o022
+			mode &^= 0o133
+			if mode == 0 {
+				mode = 0600
+			}
 		}
 		out = append(out, validatedBundleFile{file: f, cleanPath: cleanPath, mode: mode, isSharedAxonwallCfg: isSharedAxonwallCfg})
 	}
@@ -627,6 +845,27 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 // results used to be discarded, so a bundle naming a typo'd, renamed,
 // or non-allowlisted unit reported full success while the service
 // kept running its old config.
+func ensureUnboundDropInInclude() {
+	if os.Geteuid() != 0 || currentRuntimeMode == engine.ModeDev {
+		return
+	}
+	const confPath = "/etc/unbound/unbound.conf"
+	data, err := os.ReadFile(confPath)
+	if err != nil {
+		return
+	}
+	text := string(data)
+	if strings.Contains(text, "/etc/unbound/unbound.conf.d") {
+		return
+	}
+	_ = os.MkdirAll("/etc/unbound/unbound.conf.d", 0755)
+	if !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	text += "\n# Added by Axonwall to load managed DNS overrides\ninclude-toplevel: \"/etc/unbound/unbound.conf.d/*.conf\"\n"
+	_ = os.WriteFile(confPath, []byte(text), 0644)
+}
+
 func reloadBundleServices(services []string) []error {
 	var errs []error
 	for _, svc := range services {
@@ -635,6 +874,9 @@ func reloadBundleServices(services []string) []error {
 			log.Printf("[Agent] Rejected malformed/malicious service reload request: %s", svc)
 			errs = append(errs, fmt.Errorf("rejected malformed service reload request: %s", svc))
 			continue
+		}
+		if svc == "unbound" {
+			ensureUnboundDropInInclude()
 		}
 		log.Printf("[Agent] Reloading system service: %s", svc)
 		if _, err := reloadOrRestartService(svc); err != nil {
@@ -685,9 +927,38 @@ func mirrorBundleFile(mirrorPath string, mode os.FileMode, content []byte, isSha
 // when this fails — a discarded error left the box reporting host
 // mode while NGFW enforcement was still live.
 func stopNgfwDaemons() error {
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
-	defer stopCancel()
-	return exec.CommandContext(stopCtx, "systemctl", "stop", "kea-dhcp4-server", "suricata", "frr", "conntrackd", "crowdsec-firewall-bouncer").Run()
+	units := []string{"kea-dhcp4-server", "suricata", "frr", "conntrackd", "crowdsec-firewall-bouncer"}
+	if !hasSystemdOrFakeSystemctl() {
+		for _, u := range units {
+			rcUnit := resolveOpenRCServiceName(u)
+			if _, err := os.Stat(filepath.Join("/etc/init.d", rcUnit)); err != nil {
+				continue
+			}
+			if _, err := stopSystemService(u); err != nil {
+				return fmt.Errorf("stop OpenRC NGFW service %s: %w", rcUnit, err)
+			}
+		}
+		return nil
+	}
+
+	sysPath, _ := exec.LookPath("systemctl")
+	cleanSysPath := filepath.Clean(sysPath)
+	isFakeSystemctl := cleanSysPath != "" && cleanSysPath != "/usr/bin/systemctl" && cleanSysPath != "/bin/systemctl"
+
+	for _, u := range units {
+		resolved := resolveDistroServiceUnit(u)
+		if !isFakeSystemctl && !systemdUnitFileExists(resolved) {
+			continue
+		}
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
+		cmd := exec.CommandContext(stopCtx, "systemctl", "--no-ask-password", "stop", resolved)
+		err := cmd.Run()
+		stopCancel()
+		if err != nil {
+			return fmt.Errorf("stop %s: %w", resolved, err)
+		}
+	}
+	return nil
 }
 
 // pendingSubsystemApply is one subsystem apply queued while the
@@ -697,22 +968,127 @@ func stopNgfwDaemons() error {
 // agent lock. The manager pointers and file contents are captured
 // while s.mu is held, so the applies themselves touch no AgentServer
 // state.
+//
+// R5-B-M2: apply takes the request ctx (via a per-apply timeout
+// child). An apply that has not started yet never starts once the
+// ctx is done, and an apply that honours ctx stops promptly; a
+// manager apply that ignores ctx still runs to completion in the
+// background — Go cannot kill it — so runSubsystemApplies reports
+// it as an orphan and the caller re-converges subsystem state once
+// it lands (watchOrphanedSubsystemApply).
 type pendingSubsystemApply struct {
 	name  string
-	apply func() error
+	apply func(ctx context.Context) error
+}
+
+// applyWithCtx runs fn unless ctx is already done (timed out or
+// client-abandoned). The check is the entry gate every subsystem
+// apply goes through; mid-flight cancellation depends on the
+// manager honouring ctx, and the orphan watcher covers managers
+// that do not (R5-B-M2).
+func applyWithCtx(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+// orphanedSubsystemApply is a subsystem apply that outlived its
+// timeout (or its request ctx) and is still running in the
+// background. Its late result arrives on done; the caller must
+// re-converge subsystem state once it lands — see
+// watchOrphanedSubsystemApply. cancel releases the per-apply
+// timeout context and must be called once the late result is read.
+type orphanedSubsystemApply struct {
+	name   string
+	done   chan error
+	cancel context.CancelFunc
 }
 
 // runSubsystemApplies runs each queued subsystem apply in file order,
 // stopping at the first failure, with each apply bounded by
-// subsystemApplyTimeout (A-M14).
-func runSubsystemApplies(applies []pendingSubsystemApply) error {
+// subsystemApplyTimeout (A-M14) and by ctx (R5-B-M2: the ApplyBundle
+// request ctx, so a client disconnect abandons the bundle instead
+// of letting applies run on). On timeout or parent cancellation it
+// returns the orphan alongside the error: the timed-out apply keeps
+// running in the background, and the caller rolls back and watches
+// it so its late side effects are reverted once it lands.
+func runSubsystemApplies(ctx context.Context, applies []pendingSubsystemApply) (error, *orphanedSubsystemApply) {
 	for _, a := range applies {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("%s: apply abandoned: %w", a.name, err), nil
+		}
 		log.Printf("[Agent] Applying %s", a.name)
-		if err := runWithTimeout(a.apply, subsystemApplyTimeout); err != nil {
-			return fmt.Errorf("%s: %w", a.name, err)
+		applyCtx, cancel := context.WithTimeout(ctx, subsystemApplyTimeout)
+		done := make(chan error, 1)
+		go func() {
+			done <- a.apply(applyCtx)
+		}()
+		select {
+		case err := <-done:
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%s: %w", a.name, err), nil
+			}
+		case <-applyCtx.Done():
+			orphan := &orphanedSubsystemApply{name: a.name, done: done, cancel: cancel}
+			if ctx.Err() != nil {
+				return fmt.Errorf("%s: apply abandoned: %w", a.name, ctx.Err()), orphan
+			}
+			return fmt.Errorf("%s: timed out after %s", a.name, subsystemApplyTimeout), orphan
 		}
 	}
-	return nil
+	return nil, nil
+}
+
+// watchOrphanedSubsystemApply waits for a timed-out or abandoned
+// subsystem apply to finish, then re-converges subsystem state to
+// the rolled-back bundle (R5-B-M2). The orphan's late side effects
+// would otherwise stand after rollback — rollback only restores
+// files — so the watcher re-applies the restored (LKG) subsystem
+// configs once the orphan lands, mirroring rollback's own
+// re-apply. It runs under applyMu so it serialises with any later
+// bundle, and it skips the re-apply (with a loud log) if a newer
+// bundle has since landed, since re-applying LKG over a newer
+// bundle would be a second divergence; the orphan is then logged
+// as a residual risk for the operator. An orphan that never
+// returns cannot be killed and is never re-converged — that case
+// is logged by the timeout itself and the goroutine stays parked,
+// as before; killing it would require ctx-plumbing every manager's
+// ApplyConfig (out of scope for this fix, which is main.go only).
+func (s *AgentServer) watchOrphanedSubsystemApply(orphan *orphanedSubsystemApply, rolledBackHash string) {
+	go func() {
+		err := <-orphan.done
+		orphan.cancel()
+		if err != nil {
+			log.Printf("[Agent] WARNING: timed-out subsystem apply %q finished late with error: %v; re-applying rolled-back subsystem state", orphan.name, err)
+		} else {
+			log.Printf("[Agent] WARNING: timed-out subsystem apply %q finished late (success) after the bundle already failed and rolled back; re-applying rolled-back subsystem state so its side effects do not stand", orphan.name)
+		}
+		s.applyMu.Lock()
+		defer s.applyMu.Unlock()
+		s.mu.Lock()
+		superseded := s.activeHash != rolledBackHash || s.pendingConfirm || s.applyInProgress
+		s.mu.Unlock()
+		if superseded {
+			log.Printf("[Agent] WARNING: skipping late-apply re-convergence for %q: a newer bundle has landed since the rollback; the orphan's side effects may diverge from live state — re-apply the current bundle to re-converge", orphan.name)
+			if testOrphanReconverged != nil {
+				testOrphanReconverged(orphan.name, true, nil)
+			}
+			return
+		}
+		if rerr := s.reapplyRestoredSubsystemsImpl(false); rerr != nil {
+			log.Printf("[Agent] WARNING: late-apply re-convergence for %q failed: %v; subsystem state may diverge from the rolled-back bundle", orphan.name, rerr)
+			if testOrphanReconverged != nil {
+				testOrphanReconverged(orphan.name, false, rerr)
+			}
+			return
+		}
+		log.Printf("[Agent] Late subsystem apply %q re-converged: rolled-back subsystem state re-applied", orphan.name)
+		if testOrphanReconverged != nil {
+			testOrphanReconverged(orphan.name, false, nil)
+		}
+	}()
 }
 
 // runWithTimeout runs fn and returns its error, or a timeout error if
@@ -741,23 +1117,43 @@ func runWithTimeout(fn func() error, timeout time.Duration) error {
 }
 
 func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleRequest) (*pb.ApplyBundleResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	// M1: serialise whole applies. A second ApplyBundle waits here
 	// instead of interleaving with the first across the lock-release
 	// windows below and corrupting its pending-confirm state.
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 
-	s.mu.Lock()
+	muHeld := false
+	lockMu := func() {
+		if !muHeld {
+			s.mu.Lock()
+			muHeld = true
+		}
+	}
+	unlockMu := func() {
+		if muHeld {
+			s.mu.Unlock()
+			muHeld = false
+		}
+	}
+
+	lockMu()
 	s.applyInProgress = true
-	// Registered before the deferred s.mu.Unlock below, so it runs
-	// after the lock is released at return: clear the flag under the
-	// lock, then let the deferred applyMu unlock run.
 	defer func() {
-		s.mu.Lock()
+		if !muHeld {
+			s.mu.Lock()
+			muHeld = true
+		}
 		s.applyInProgress = false
 		s.mu.Unlock()
+		muHeld = false
 	}()
-	defer s.mu.Unlock()
 
 	log.Printf("[Agent] Received ApplyBundle request (hash: %s, timeout: %ds)", req.BundleHash, req.ConfirmTimeoutSeconds)
 
@@ -765,30 +1161,46 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		return nil, status.Error(codes.InvalidArgument, "nft_script cannot be empty")
 	}
 
-	// 1. Dry run syntax check using `nft -c -f`
-	tmpFile, err := os.CreateTemp("", "axonwall-candidate-*.nft")
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to create temp candidate file: %v", err)
+	if s.rollbackInProgress {
+		return nil, status.Errorf(codes.FailedPrecondition, "a configuration rollback is currently in progress; retry after rollback completes")
 	}
-	defer os.Remove(tmpFile.Name())
 
-	if _, err := tmpFile.WriteString(req.NftScript); err != nil {
+	// B-M1 (round 3): refuse an overlapping apply.
+	if s.pendingConfirm {
+		return nil, status.Errorf(codes.FailedPrecondition, "another configuration apply (job %s) is still pending confirmation; confirm that job or roll it back (or wait for its deadline at %s) before applying a new bundle", s.pendingJobID, s.confirmDeadline.Format(time.RFC3339))
+	}
+
+	wasPending := s.pendingConfirm
+	bundleDir := s.bundleDir
+	lastGoodScript := s.lastGoodScript
+	unlockMu()
+
+	// 1. Dry run syntax check using `nft -c -f` outside s.mu.
+	var tmpFilePath string
+	if currentRuntimeMode != engine.ModeCollector {
+		tmpFile, err := os.CreateTemp("", "axonwall-candidate-*.nft")
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to create temp candidate file: %v", err)
+		}
+		tmpFilePath = tmpFile.Name()
+		defer os.Remove(tmpFilePath)
+
+		if _, err := tmpFile.WriteString(req.NftScript); err != nil {
+			_ = tmpFile.Close()
+			return nil, status.Errorf(codes.Internal, "failed to write candidate script: %v", err)
+		}
 		_ = tmpFile.Close()
-		return nil, status.Errorf(codes.Internal, "failed to write candidate script: %v", err)
-	}
-	_ = tmpFile.Close()
 
-	// A-M2: bound the validation exec; an nft binary that hangs must
-	// not wedge the agent API behind s.mu forever.
-	validateCtx, validateCancel := context.WithTimeout(context.Background(), nftValidateTimeout)
-	defer validateCancel()
-	validateCmd := exec.CommandContext(validateCtx, "nft", "-c", "-f", tmpFile.Name())
-	if out, err := validateCmd.CombinedOutput(); err != nil {
-		log.Printf("[Agent] nft validation error: %s", string(out))
-		return &pb.ApplyBundleResponse{
-			Success: false,
-			Message: fmt.Sprintf("nftables syntax validation failed: %s", string(out)),
-		}, nil
+		validateCtx, validateCancel := context.WithTimeout(context.Background(), nftValidateTimeout)
+		defer validateCancel()
+		validateCmd := exec.CommandContext(validateCtx, "nft", "-c", "-f", tmpFilePath)
+		if out, err := validateCmd.CombinedOutput(); err != nil {
+			log.Printf("[Agent] nft validation error: %s", string(out))
+			return &pb.ApplyBundleResponse{
+				Success: false,
+				Message: fmt.Sprintf("nftables syntax validation failed: %s", string(out)),
+			}, nil
+		}
 	}
 
 	// A-H2: validate every file before writing any of them.
@@ -797,54 +1209,63 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		return nil, err
 	}
 
-	// Snapshot verified configuration before writing candidate changes
-	if !s.pendingConfirm {
-		snapshotLkgConfig(s.bundleDir)
+	// Snapshot verified configuration, external bundle files, and live kernel
+	// network state BEFORE writing candidate changes (outside s.mu).
+	if !wasPending {
+		if currentRuntimeMode != engine.ModeCollector {
+			if lastGoodScript == "" {
+				lkgPath := filepath.Join(bundleDir, "last-known-good.nft")
+				if data, rErr := os.ReadFile(lkgPath); rErr == nil && isSafeLkgNftScript(lkgPath, data) {
+					h := sha256.Sum256(data)
+					lockMu()
+					s.lastGoodScript = string(data)
+					s.lastGoodHash = hex.EncodeToString(h[:])
+					unlockMu()
+				} else if scriptStr, scriptHash, ok := captureLiveAxonwallLkgNft(lkgPath); ok {
+					lockMu()
+					s.lastGoodScript = scriptStr
+					s.lastGoodHash = scriptHash
+					unlockMu()
+				}
+			}
+			captureLiveNetSnapshot(bundleDir)
+		}
+		snapshotLkgConfig(bundleDir)
 	}
+	snapshotExternalBundleFiles(bundleDir, validatedFiles, wasPending)
 
-	// 2. Write the already-validated bundle configuration files (e.g.
-	// kea, unbound, suricata, crowdsec). Paths, symlinks, and modes
-	// were checked for every file up front by validateBundleFiles, so
-	// a failure here can only come from the writes themselves — and
-	// any such failure rolls back instead of leaving a half-applied
-	// bundle behind (A-H2).
-	//
-	// A-M14: the subsystem applies for each config file are only
-	// QUEUED here; they run after the write loop, without holding
-	// s.mu (see runSubsystemApplies). Running them inline used to
-	// hold the agent lock across unbounded subsystem work — HA
-	// Apply runs keepalived/conntrackd reloads plus LDAP syncrepl
-	// setup, NAS/K3s/Vigilante applies shell out to ZFS/kubectl-class
-	// tooling — so a hung subsystem wedged GetStatus, Confirm,
-	// Rollback, and the auto-rollback timer behind s.mu.
 	var subsystemErr error
 	var pendingApplies []pendingSubsystemApply
-	// applyWarnings collects non-fatal apply problems (L5 mirror
-	// failures, L6 service-reload failures) to surface in the
-	// ApplyBundle response instead of silently discarding them.
 	var applyWarnings []string
+	// R5-A-M1: capture the plugin manager once for the subsystem
+	// gates below — a DesiredState apply must not (re)start the
+	// harvester or the NetFlow collector while its plugin is
+	// disabled.
+	s.mu.Lock()
+	bundlePM := s.pluginManager
+	s.mu.Unlock()
+	hostModeStopNgfw := false
+
 	for _, vf := range validatedFiles {
 		f := vf.file
 		cleanPath := vf.cleanPath
 		mode := vf.mode
 		isSharedAxonwallCfg := vf.isSharedAxonwallCfg
-		if err := os.MkdirAll(filepath.Dir(cleanPath), 0755); err != nil {
-			log.Printf("[Agent] Failed to create directories for %s: %v; rolling back", cleanPath, err)
-			_ = s.executeRollback("bundle file write failed")
-			return nil, status.Errorf(codes.Internal, "failed to create directories for %s: %v", cleanPath, err)
-		}
 
-		// Use syscall.O_NOFOLLOW to prevent symlink TOCTOU attacks
-		file, err := os.OpenFile(cleanPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
+		dirPerm := os.FileMode(0755)
+		if strings.HasPrefix(cleanPath, "/run/axonwall/tmp/") {
+			dirPerm = 0700
+		}
+		file, err := openFileNoSymlinkParents(cleanPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode, dirPerm)
 		if err != nil {
-			log.Printf("[Agent] Failed to open file %s: %v; rolling back", cleanPath, err)
-			_ = s.executeRollback("bundle file write failed")
+			log.Printf("[Agent] Failed to open file %s safely: %v; rolling back", cleanPath, err)
+			_ = s.rollbackUnlocked("bundle file write failed", &muHeld)
 			return nil, status.Errorf(codes.Internal, "failed to open file %s: %v", cleanPath, err)
 		}
 		if _, err := file.Write([]byte(f.Content)); err != nil {
 			file.Close()
 			log.Printf("[Agent] Failed to write file %s: %v; rolling back", cleanPath, err)
-			_ = s.executeRollback("bundle file write failed")
+			_ = s.rollbackUnlocked("bundle file write failed", &muHeld)
 			return nil, status.Errorf(codes.Internal, "failed to write file %s: %v", cleanPath, err)
 		}
 		_ = file.Chmod(mode)
@@ -854,22 +1275,17 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		}
 
 		// Mirror /etc/axonwall/*.yaml, *.json, and interfaces.conf to /var/lib/axonwall/etc-axonwall/ for A/B rootfs persistence.
-		// L5: the mirror write used to discard every error, so a
-		// bundle could be live in /etc and reported successful
-		// while its mirror was stale or missing. Failures are
-		// logged loudly and carried into the ApplyBundle response
-		// as warnings instead.
 		if strings.HasPrefix(cleanPath, "/etc/axonwall/") &&
 			(strings.HasSuffix(cleanPath, ".yaml") || strings.HasSuffix(cleanPath, ".yml") || strings.HasSuffix(cleanPath, ".json") || filepath.Base(cleanPath) == "interfaces.conf") {
 			relPath := strings.TrimPrefix(cleanPath, "/etc/axonwall/")
-			persistPath := filepath.Join("/var/lib/axonwall/etc-axonwall", relPath)
+			persistPath := filepath.Join(axonwallStateDir(), "etc-axonwall", relPath)
 			if err := mirrorBundleFile(persistPath, mode, []byte(f.Content), isSharedAxonwallCfg); err != nil {
 				log.Printf("[Agent] ERROR: Failed to mirror bundle file %s to %s: %v; the live config is applied but will not survive an A/B slot switch", cleanPath, persistPath, err)
 				applyWarnings = append(applyWarnings, fmt.Sprintf("mirror write failed for %s: %v", relPath, err))
 			}
 			if filepath.Base(cleanPath) == "state.json" {
-				if err := mirrorBundleFile("/var/lib/axonwall/state.json", 0660, []byte(f.Content), true); err != nil {
-					log.Printf("[Agent] ERROR: Failed to mirror state.json to /var/lib/axonwall/state.json: %v", err)
+				if err := mirrorBundleFile(filepath.Join(axonwallStateDir(), "state.json"), 0660, []byte(f.Content), true); err != nil {
+					log.Printf("[Agent] ERROR: Failed to mirror state.json to %s: %v", filepath.Join(axonwallStateDir(), "state.json"), err)
 					applyWarnings = append(applyWarnings, fmt.Sprintf("mirror write failed for state.json: %v", err))
 				}
 			}
@@ -880,84 +1296,171 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 				Enabled bool `json:"enabled"`
 			}
 			if err := json.Unmarshal([]byte(f.Content), &fwCfg); err == nil && !fwCfg.Enabled {
-				log.Printf("[Agent] Core-Firewall plugin is disabled (Host Mode); stopping NGFW-only daemons")
-				// L9: the stop error used to be discarded, so the
-				// bundle proceeded as host mode while kea/suricata/
-				// FRR/conntrackd kept enforcing. Fail the bundle
-				// (with rollback, like other subsystem failures)
-				// instead of reporting host mode with NGFW live.
-				if err := stopNgfwDaemons(); err != nil {
-					subsystemErr = fmt.Errorf("failed to stop NGFW daemons for host mode: %w", err)
-					break
-				}
+				log.Printf("[Agent] Core-Firewall plugin is disabled (Host Mode); scheduling NGFW-only daemon stop")
+				hostModeStopNgfw = true
 			}
 		}
 
-		// A-M3: a subsystem apply failure fails the bundle instead of
-		// being logged and then confirmed into last-known-good. The
-		// applies are queued in file order and run after the write
-		// loop (A-M14); the first failure stops the run and the
-		// bundle is rolled back below.
 		if filepath.Base(cleanPath) == "zero_trust_apps.json" {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "IAP config",
-				apply: func() error { return s.iapManager.ApplyConfig(content) },
+				name: "IAP config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.iapManager.ApplyConfig(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "sdwan_config.json" {
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "SD-WAN config",
-				apply: func() error { return s.sdwanProber.ReloadConfig(cleanPath) },
+				name: "SD-WAN config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.sdwanProber.ReloadConfig(cleanPath) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "ha_config.json" {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "HA config",
-				apply: func() error { return s.haEngine.ApplyFromJSON(content) },
+				name: "HA config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.haEngine.ApplyFromJSON(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "nas_config.json" && s.nasManager != nil {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "NAS config",
-				apply: func() error { return s.nasManager.ApplyConfig(content) },
+				name: "NAS config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.nasManager.ApplyConfig(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "k3s_config.json" && s.k3sManager != nil {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "K3s config",
-				apply: func() error { return s.k3sManager.ApplyConfig(content) },
+				name: "K3s config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.k3sManager.ApplyConfig(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "vigilante_config.json" && s.vigilanteManager != nil {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Vigilante config",
-				apply: func() error { return s.vigilanteManager.ApplyConfig(content) },
+				name: "Vigilante config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.vigilanteManager.ApplyConfig(content) })
+				},
+			})
+		}
+
+		if filepath.Base(cleanPath) == "threat_harvester_config.json" && s.threatHarvesterManager != nil {
+			content := []byte(f.Content)
+			pendingApplies = append(pendingApplies, pendingSubsystemApply{
+				name: "eBPF Threat Harvester config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error {
+						// R5-A-M1: a DesiredState apply must not
+						// start the Ring-0 harvester while its
+						// plugin is disabled — force the config
+						// disabled instead of applying
+						// enabled:true from the bundle.
+						c := content
+						if bundlePM != nil && !bundlePM.IsPluginEnabled("ebpf-threat-harvester") {
+							c = forceConfigDisabled(c)
+						}
+						return s.threatHarvesterManager.ApplyConfig(c)
+					})
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "vow_config.json" && s.k3sManager != nil {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "VOW config",
-				apply: func() error { return s.k3sManager.ApplyVowConfig(content) },
+				name: "VOW config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return s.k3sManager.ApplyVowConfig(content) })
+				},
+			})
+		}
+
+		if filepath.Base(cleanPath) == "netbox_config.json" && s.netboxManager != nil {
+			content := []byte(f.Content)
+			nm := s.netboxManager
+			pendingApplies = append(pendingApplies, pendingSubsystemApply{
+				name: "NetBox config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return nm.ApplyConfig(content) })
+				},
+			})
+		}
+
+		if filepath.Base(cleanPath) == "librenms_config.json" && s.librenmsManager != nil {
+			content := []byte(f.Content)
+			lm := s.librenmsManager
+			pendingApplies = append(pendingApplies, pendingSubsystemApply{
+				name: "LibreNMS config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return lm.ApplyConfig(content) })
+				},
+			})
+		}
+
+		if filepath.Base(cleanPath) == "topology_config.json" && s.topologyManager != nil {
+			content := []byte(f.Content)
+			tm := s.topologyManager
+			pendingApplies = append(pendingApplies, pendingSubsystemApply{
+				name: "Topology Studio config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return tm.ApplyConfig(content) })
+				},
+			})
+		}
+
+		if filepath.Base(cleanPath) == "netflow_config.json" && s.netflowManager != nil {
+			content := []byte(f.Content)
+			nfm := s.netflowManager
+			pendingApplies = append(pendingApplies, pendingSubsystemApply{
+				name: "NetFlow Collector config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error {
+						// R5-A-M1: same gate as the harvester
+						// above, for netflow-collector.
+						c := content
+						if bundlePM != nil && !bundlePM.IsPluginEnabled("netflow-collector") {
+							c = forceConfigDisabled(c)
+						}
+						return nfm.ApplyConfig(c)
+					})
+				},
+			})
+		}
+
+		if filepath.Base(cleanPath) == "observability_config.json" && s.observabilityManager != nil {
+			content := []byte(f.Content)
+			om := s.observabilityManager
+			pendingApplies = append(pendingApplies, pendingSubsystemApply{
+				name: "Observability & Offload config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return om.ApplyConfig(content) })
+				},
 			})
 		}
 
 		if filepath.Base(cleanPath) == "netdev_config.json" {
 			content := []byte(f.Content)
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Netdev topology config",
-				apply: func() error { return engine.ApplyNetdevBundleJSON(content, json.Unmarshal) },
+				name: "Netdev topology config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return engine.ApplyNetdevBundleJSON(content, json.Unmarshal) })
+				},
 			})
 		}
 
@@ -965,8 +1468,10 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			vm := s.virtManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Virt hypervisor config",
-				apply: func() error { return vm.ApplyVirtBundleJSON(content) },
+				name: "Virt hypervisor config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return vm.ApplyVirtBundleJSON(content) })
+				},
 			})
 		}
 
@@ -974,32 +1479,47 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 			content := []byte(f.Content)
 			dm := s.ddnsManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
-				name:  "Dynamic DNS config",
-				apply: func() error { return dm.ApplyConfigJSON(content) },
+				name: "Dynamic DNS config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return dm.ApplyConfigJSON(content) })
+				},
+			})
+		}
+
+		if filepath.Base(cleanPath) == "headscale_wan_config.json" && s.headscaleWanGateManager != nil {
+			content := []byte(f.Content)
+			hwm := s.headscaleWanGateManager
+			pendingApplies = append(pendingApplies, pendingSubsystemApply{
+				name: "Headscale WAN invite gate config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return hwm.ApplyConfig(content) })
+				},
 			})
 		}
 	}
 
-	// A-M14: run the queued subsystem applies without holding s.mu —
-	// the same pattern as reloadBundleServices below. The applyMu
-	// serialisation and the applyInProgress flag still protect
-	// Confirm/Rollback (they fail fast while an apply is in flight,
-	// M1), and the auto-rollback timer defers while an apply is in
-	// progress (M2) instead of rolling back underneath it. The
-	// deferred s.mu.Unlock at the top of ApplyBundle releases the
-	// lock re-acquired here.
-	if len(pendingApplies) > 0 {
-		s.mu.Unlock()
-		subsystemErr = runSubsystemApplies(pendingApplies)
-		s.mu.Lock()
+	if hostModeStopNgfw {
+		if err := stopNgfwDaemons(); err != nil {
+			subsystemErr = fmt.Errorf("failed to stop NGFW daemons for host mode: %w", err)
+		}
 	}
 
-	// A-M3: report the subsystem failure and roll back instead of
-	// entering pending-confirm with a half-applied bundle.
+	// R5-B-M2: thread the request ctx into the subsystem applies
+	// and watch any orphan a timeout/cancel leaves behind.
+	var orphanApply *orphanedSubsystemApply
+	if subsystemErr == nil && len(pendingApplies) > 0 {
+		subsystemErr, orphanApply = runSubsystemApplies(ctx, pendingApplies)
+	}
+
 	if subsystemErr != nil {
 		log.Printf("[Agent] Subsystem apply failed (%v); rolling back", subsystemErr)
-		if rbErr := s.executeRollback("subsystem apply failed"); rbErr != nil {
+		if rbErr := s.rollbackUnlocked("subsystem apply failed", &muHeld); rbErr != nil {
 			log.Printf("[Agent] Rollback after subsystem failure also failed: %v", rbErr)
+		}
+		if orphanApply != nil {
+			// muHeld is true here (rollbackUnlocked leaves it
+			// held), so activeHash is the rolled-back hash.
+			s.watchOrphanedSubsystemApply(orphanApply, s.activeHash)
 		}
 		return &pb.ApplyBundleResponse{
 			Success: false,
@@ -1007,45 +1527,63 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		}, nil
 	}
 
-	// Reconcile physical/logical interfaces and static routes whenever a bundle is applied
-	// A-M16: a failed static address assignment fails the apply (with
-	// rollback, like the nft failure below) instead of being logged
-	// while the WAN is left address-less.
-	if err := applyBootInterfaces(); err != nil {
-		log.Printf("[Agent] Failed to apply boot interfaces: %v; rolling back", err)
-		_ = s.executeRollback("interface apply failed")
-		return &pb.ApplyBundleResponse{
-			Success: false,
-			Message: fmt.Sprintf("failed to apply interfaces: %v", err),
-		}, nil
-	}
-	if err := ReconcileStaticRoutes(); err != nil {
-		log.Printf("[Agent] Warning: Static routes reconciliation: %v", err)
+	if currentRuntimeMode != engine.ModeCollector {
+		if err := applyBootInterfaces(); err != nil {
+			log.Printf("[Agent] Failed to apply boot interfaces: %v; rolling back", err)
+			_ = s.rollbackUnlocked("interface apply failed", &muHeld)
+			return &pb.ApplyBundleResponse{
+				Success: false,
+				Message: fmt.Sprintf("failed to apply interfaces: %v", err),
+			}, nil
+		}
+		if err := ReconcileStaticRoutes(); err != nil {
+			log.Printf("[Agent] Warning: Static routes reconciliation: %v", err)
+		}
 	}
 
-	if s.etckeeperManager != nil && len(req.Files) > 0 {
+	if s.etckeeperManager != nil && len(req.Files) > 0 && currentRuntimeMode != engine.ModeCollector {
 		commitMsg := fmt.Sprintf("Axonwall configuration bundle applied (%s)", req.BundleHash)
 		s.etckeeperManager.ScheduleCommit(commitMsg, "axonwall")
 	}
 
-	// 3. Backup current script for rollback
-	s.candidateScript = req.NftScript
-
-	// 4. Apply ruleset atomically (bounded by A-M2's timeout).
-	applyCtx, applyCancel := context.WithTimeout(context.Background(), nftApplyTimeout)
-	defer applyCancel()
-	applyCmd := exec.CommandContext(applyCtx, "nft", "-f", tmpFile.Name())
-	if out, err := applyCmd.CombinedOutput(); err != nil {
-		log.Printf("[Agent] Failed to apply nftables ruleset: %s; rolling back config files and services", string(out))
-		if rbErr := s.executeRollback("nftables apply failed"); rbErr != nil {
-			log.Printf("[Agent] Rollback after nftables apply failure also failed: %v", rbErr)
+	if currentRuntimeMode != engine.ModeCollector {
+		applyCtx, applyCancel := context.WithTimeout(context.Background(), nftApplyTimeout)
+		defer applyCancel()
+		applyCmd := exec.CommandContext(applyCtx, "nft", "-f", tmpFilePath)
+		if out, err := applyCmd.CombinedOutput(); err != nil {
+			log.Printf("[Agent] Failed to apply nftables ruleset: %s; rolling back config files and services", string(out))
+			if rbErr := s.rollbackUnlocked("nftables apply failed", &muHeld); rbErr != nil {
+				log.Printf("[Agent] Rollback after nftables apply failure also failed: %v", rbErr)
+			}
+			return &pb.ApplyBundleResponse{
+				Success: false,
+				Message: fmt.Sprintf("failed to execute atomic nft application: %s", string(out)),
+			}, nil
 		}
-		return &pb.ApplyBundleResponse{
-			Success: false,
-			Message: fmt.Sprintf("failed to execute atomic nft application: %s", string(out)),
-		}, nil
 	}
 
+	// Re-populate dynamic Headscale WAN invite window elements after nft -f flush/recreate.
+	lockMu()
+	hwm := s.headscaleWanGateManager
+	unlockMu()
+	if hwm != nil {
+		if err := hwm.Reconcile(); err != nil {
+			log.Printf("[Agent] WARNING: Headscale WAN gate reconcile failed after nftables apply: %v", err)
+			applyWarnings = append(applyWarnings, fmt.Sprintf("headscale WAN gate reconcile failed: %v", err))
+		}
+	}
+
+	if currentRuntimeMode != engine.ModeCollector {
+		if len(req.ReloadServices) > 0 {
+			recordPendingReloadServices(bundleDir, req.ReloadServices)
+		}
+		for _, err := range reloadBundleServices(req.ReloadServices) {
+			applyWarnings = append(applyWarnings, err.Error())
+		}
+	}
+
+	lockMu()
+	s.candidateScript = req.NftScript
 	if req.BundleHash != "" {
 		s.activeHash = req.BundleHash
 	} else {
@@ -1053,22 +1591,7 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		s.activeHash = hex.EncodeToString(h[:])
 	}
 
-	// 5. Reload any changed systemd units requested. A-M2: this runs
-	// without holding s.mu (see reloadBundleServices); the deferred
-	// unlock at the top of ApplyBundle releases the re-acquired lock.
-	s.mu.Unlock()
-	for _, err := range reloadBundleServices(req.ReloadServices) {
-		applyWarnings = append(applyWarnings, err.Error())
-	}
-	s.mu.Lock()
-
-	// 6. Setup Commit-Confirm deadline
-	// C26 (daemon side): the UI now validates/clamps this value, but
-	// the daemon must not trust it. Out-of-range values previously
-	// passed through verbatim: a negative timeout armed a deadline
-	// in the past (immediate auto-rollback racing the confirm), and
-	// a huge timeout left a ruleset effectively unconfirmed forever.
-	// Clamp to 10-3600s, defaulting an absent value to 120s.
+	// 6. Setup Commit-Confirm deadline (clamped to 10-3600s, default 120s).
 	timeoutSec := req.ConfirmTimeoutSeconds
 	if timeoutSec == 0 {
 		timeoutSec = 120
@@ -1090,20 +1613,12 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 	_ = os.MkdirAll("/run/axonwall", 0755)
 	_ = os.WriteFile("/run/axonwall/commit-confirm.pending", []byte(fmt.Sprintf("COMMIT-CONFIRM (%ds)", timeoutSec)), 0644)
 
-	// M2: the callback captures the generation it was armed with.
-	// A stale callback (already running when a newer bundle armed
-	// its own timer) must not roll back the newer bundle.
 	s.rollbackGen++
 	rollbackGen := s.rollbackGen
 	s.rollbackTimer = time.AfterFunc(time.Duration(timeoutSec)*time.Second, func() {
 		s.triggerAutoRollback(req.JobId, rollbackGen)
 	})
 
-	// M3: persist the pending-confirm state (job, deadline, candidate
-	// script) so a daemon restart neither promotes the unconfirmed
-	// bundle to last-known-good nor loses the chance to confirm or
-	// roll it back. A persist failure is loud but does not fail the
-	// apply: the in-memory state is still correct for this run.
 	if err := writePendingConfirmState(s.bundleDir, pendingConfirmState{
 		JobID:        req.JobId,
 		DeadlineUnix: s.confirmDeadline.Unix(),
@@ -1144,6 +1659,7 @@ func (s *AgentServer) clearPendingLocked() {
 	// restart does not try to confirm or roll back a bundle that
 	// already finished.
 	clearPendingConfirmFiles(s.bundleDir)
+	clearPendingRollbackSnapshots(s.bundleDir)
 }
 
 // pendingConfirmState is the on-disk record of an unconfirmed bundle
@@ -1213,6 +1729,12 @@ func loadPendingConfirmState(bundleDir string) (pendingConfirmState, string, boo
 	return state, string(candidate), true
 }
 
+// pendingConfirmFileExists reports whether a persisted pending-confirm state file exists on disk.
+func pendingConfirmFileExists(bundleDir string) bool {
+	_, err := os.Stat(pendingConfirmStatePath(bundleDir))
+	return err == nil
+}
+
 // pendingConfirmIsLive reports whether a previous run left a pending
 // confirm whose deadline is still in the future.
 func pendingConfirmIsLive(bundleDir string) bool {
@@ -1226,6 +1748,23 @@ func pendingConfirmIsLive(bundleDir string) bool {
 func clearPendingConfirmFiles(bundleDir string) {
 	_ = os.Remove(pendingConfirmStatePath(bundleDir))
 	_ = os.Remove(pendingCandidatePath(bundleDir))
+}
+
+func readManagedOrRootConfig(etcDir, name string) ([]byte, error) {
+	if !strings.Contains(name, "/") {
+		if data, err := os.ReadFile(filepath.Join(etcDir, "managed", name)); err == nil && len(data) > 0 {
+			return data, nil
+		}
+	}
+	return os.ReadFile(filepath.Join(etcDir, name))
+}
+
+func reapplyRestoredNetdev() error {
+	data, err := readManagedOrRootConfig(axonwallEtcDir(), "netdev_config.json")
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	return engine.ApplyNetdevBundleJSON(data, json.Unmarshal)
 }
 
 // applyNftScriptString applies an nftables script via a temp file,
@@ -1251,84 +1790,173 @@ func applyNftScriptString(script string) error {
 	return nil
 }
 
-func (s *AgentServer) executeRollback(reason string) error {
-	if s.lastGoodScript == "" {
-		lkgPath := filepath.Join(s.bundleDir, "last-known-good.nft")
-		if data, err := os.ReadFile(lkgPath); err == nil && len(data) > 0 {
-			s.lastGoodScript = string(data)
-		} else {
-			// A-M1: no rollback target means the pending candidate
-			// must die here, not linger for a later Confirm.
-			s.clearPendingLocked()
-			return fmt.Errorf("no previous last-known-good configuration available for rollback")
-		}
-	}
-
-	if s.lastGoodScript != "" {
-		if err := applyNftScriptString(s.lastGoodScript); err != nil {
-			log.Printf("[Agent] ERROR applying rollback ruleset: %v", err)
-			s.clearPendingLocked()
-			return fmt.Errorf("failed to execute rollback nftables application: %w", err)
-		}
-
-		if s.lastGoodHash != "" {
-			s.activeHash = s.lastGoodHash
-		} else {
-			h := sha256.Sum256([]byte(s.lastGoodScript))
-			s.activeHash = hex.EncodeToString(h[:])
-		}
-	}
-
-	// Restore LKG configuration files & state
-	restoreLkgConfig(s.bundleDir)
-
-	// Re-apply restored physical/logical interfaces and reconcile static routes
-	// A-M16: a rollback must not itself fail because one interface
-	// re-apply failed; log and continue restoring the rest.
-	if err := applyBootInterfaces(); err != nil {
-		log.Printf("[Agent] Rollback: boot interfaces re-apply failed: %v", err)
-	}
-	if err := ReconcileStaticRoutes(); err != nil {
-		log.Printf("[Agent] Rollback: static routes reconciliation: %v", err)
-	}
-
-	// A-H1 (round 2): restoring the files is not a rollback — re-apply
-	// the restored subsystem configs so live state matches the files,
-	// and restart the NGFW daemons the failed bundle stopped. A
-	// failure here is loud and degrades the rollback response instead
-	// of reporting a clean success while subsystems still run the
-	// failed bundle's live state.
+func (s *AgentServer) runRollbackIO(reason, bundleDir, lastGoodScript, lastGoodHash string) (updatedLastGood, updatedActiveHash string, err error) {
+	cancelPostBootVerification()
 	var rollbackErrs []string
-	if err := s.reapplyRestoredSubsystems(); err != nil {
-		rollbackErrs = append(rollbackErrs, err.Error())
-	}
-	if err := s.restartNgfwDaemonsIfEnabled(); err != nil {
-		log.Printf("[Agent] Rollback: %v", err)
-		rollbackErrs = append(rollbackErrs, err.Error())
+
+	updatedLastGood = lastGoodScript
+	if updatedLastGood == "" {
+		lkgPath := filepath.Join(bundleDir, "last-known-good.nft")
+		if data, rErr := os.ReadFile(lkgPath); rErr == nil && isSafeLkgNftScript(lkgPath, data) {
+			updatedLastGood = string(data)
+		}
 	}
 
-	s.clearPendingLocked()
+	// Always restore LKG configuration files, external bundle files, netdev
+	// topology, and live kernel network state BEFORE giving up on a
+	// missing/failing nft script, so partial/broken candidate files, IPs, and
+	// routes are never stranded live on the appliance.
+	restored := restoreLkgConfig(bundleDir)
+	restoredServices, extRestored := restoreExternalBundleFiles(bundleDir)
+	if currentRuntimeMode != engine.ModeCollector && (restored || extRestored) {
+		// Re-create restored VLANs/bonds/bridges BEFORE re-applying IPs/routes.
+		if nErr := reapplyRestoredNetdev(); nErr != nil {
+			log.Printf("[Agent] Rollback: netdev re-apply failed: %v", nErr)
+			rollbackErrs = append(rollbackErrs, fmt.Sprintf("netdev_config.json: %v", nErr))
+		}
+	}
+	netRestored := restoreLiveNetSnapshot(bundleDir)
+
+	if updatedLastGood == "" {
+		rollbackErrs = append(rollbackErrs, "no previous last-known-good configuration available for rollback")
+	} else {
+		if nErr := applyNftScriptString(updatedLastGood); nErr != nil {
+			log.Printf("[Agent] ERROR applying rollback ruleset: %v", nErr)
+			rollbackErrs = append(rollbackErrs, fmt.Sprintf("failed to execute rollback nftables application: %v", nErr))
+		} else {
+			if lastGoodHash != "" {
+				updatedActiveHash = lastGoodHash
+			} else {
+				h := sha256.Sum256([]byte(updatedLastGood))
+				updatedActiveHash = hex.EncodeToString(h[:])
+			}
+		}
+	}
+
+	if restored || extRestored || netRestored || updatedLastGood != "" {
+		// A-M16: a rollback must not itself abort because one interface
+		// re-apply failed; log and continue restoring the rest.
+		if bErr := applyBootInterfaces(); bErr != nil {
+			log.Printf("[Agent] Rollback: boot interfaces re-apply failed: %v", bErr)
+		}
+		if rErr := ReconcileStaticRoutes(); rErr != nil {
+			log.Printf("[Agent] Rollback: static routes reconciliation: %v", rErr)
+		}
+		if len(restoredServices) > 0 {
+			for _, rErr := range reloadBundleServices(restoredServices) {
+				log.Printf("[Agent] Rollback: service reload warning: %v", rErr)
+			}
+		}
+
+		// A-H1 (round 2): bound subsystem re-apply during rollback as well
+		// so a slow/wedged subsystem cannot hang manual or auto-rollback.
+		if subErr := runWithTimeout(func() error {
+			return s.reapplyRestoredSubsystemsImpl(false)
+		}, subsystemApplyTimeout); subErr != nil {
+			rollbackErrs = append(rollbackErrs, subErr.Error())
+		}
+		if s.headscaleWanGateManager != nil {
+			if hErr := s.headscaleWanGateManager.Reconcile(); hErr != nil {
+				log.Printf("[Agent] Rollback: headscale WAN gate reconcile failed: %v", hErr)
+				rollbackErrs = append(rollbackErrs, fmt.Sprintf("headscale WAN gate: %v", hErr))
+			}
+		}
+		if nErr := s.restartNgfwDaemonsIfEnabled(); nErr != nil {
+			log.Printf("[Agent] Rollback: %v", nErr)
+			rollbackErrs = append(rollbackErrs, nErr.Error())
+		}
+	}
+
 	if len(rollbackErrs) > 0 {
-		return fmt.Errorf("rolled back files and ruleset but subsystem re-apply failed: %s", strings.Join(rollbackErrs, "; "))
+		return updatedLastGood, updatedActiveHash, fmt.Errorf("%s", strings.Join(rollbackErrs, "; "))
 	}
 	log.Printf("[Agent] Successfully rolled back to last known good configuration (reason: %s).", reason)
-	return nil
+	return updatedLastGood, updatedActiveHash, nil
+}
+
+func (s *AgentServer) rollbackUnlocked(reason string, muHeld *bool) error {
+	if *muHeld {
+		s.mu.Unlock()
+		*muHeld = false
+	}
+	s.mu.Lock()
+	s.rollbackInProgress = true
+	bundleDir := s.bundleDir
+	lastGoodScript := s.lastGoodScript
+	lastGoodHash := s.lastGoodHash
+	s.mu.Unlock()
+
+	updatedLastGood, updatedActiveHash, err := s.runRollbackIO(reason, bundleDir, lastGoodScript, lastGoodHash)
+
+	s.mu.Lock()
+	*muHeld = true
+	s.rollbackInProgress = false
+	if updatedLastGood != "" && s.lastGoodScript == "" {
+		s.lastGoodScript = updatedLastGood
+	}
+	if updatedActiveHash != "" {
+		s.activeHash = updatedActiveHash
+	}
+	s.clearPendingLocked()
+	return err
+}
+
+// executeRollback performs a synchronous rollback for callers that already hold
+// (or intentionally omit) external synchronization, such as direct tests.
+func (s *AgentServer) executeRollback(reason string) error {
+	updatedLastGood, updatedActiveHash, err := s.runRollbackIO(reason, s.bundleDir, s.lastGoodScript, s.lastGoodHash)
+	if updatedLastGood != "" && s.lastGoodScript == "" {
+		s.lastGoodScript = updatedLastGood
+	}
+	if updatedActiveHash != "" {
+		s.activeHash = updatedActiveHash
+	}
+	s.clearPendingLocked()
+	return err
+}
+
+// forceConfigDisabled returns rawJSON with its top-level "enabled"
+// forced to false (R5-A-M1). Subsystem configs carry their own
+// "enabled" flag (threat_harvester_config.json, netflow_config.json);
+// when the owning plugin is disabled, callers apply the forced
+// payload instead of the on-disk config so a reboot, DesiredState
+// apply, or rollback cannot restart a collector the operator turned
+// off. An empty or unparseable payload yields {"enabled":false}.
+func forceConfigDisabled(rawJSON []byte) []byte {
+	disabled := []byte(`{"enabled":false}`)
+	var m map[string]any
+	if err := json.Unmarshal(rawJSON, &m); err != nil {
+		return disabled
+	}
+	m["enabled"] = false
+	out, err := json.Marshal(m)
+	if err != nil {
+		return disabled
+	}
+	return out
 }
 
 // reapplyRestoredSubsystems re-applies the subsystem configs that
 // restoreLkgConfig just put back, from the restored files on disk,
-// mirroring the subsystem applies in ApplyBundle. Each apply is
-// best-effort — one failing subsystem must not prevent the others from
-// being restored — but failures are aggregated into the returned error
-// so the rollback response reports degraded instead of clean success.
-// A config file absent after restore means it never existed in
-// last-known-good; for SD-WAN that stops the prober (its ReloadConfig
-// stops on a missing file), for the others there is nothing to apply.
+// mirroring the subsystem applies in ApplyBundle.
 func (s *AgentServer) reapplyRestoredSubsystems() error {
+	return s.reapplyRestoredSubsystemsImpl(true)
+}
+
+func (s *AgentServer) reapplyRestoredSubsystemsImpl(includeNetdev bool) error {
 	var errs []string
-	apply := func(name string, fn func([]byte) error) {
-		data, err := os.ReadFile(filepath.Join("/etc/axonwall", name))
+	etcDir := axonwallEtcDir()
+	applyOrDisable := func(name string, fn func([]byte) error, disabledPayload []byte) {
+		data, err := readManagedOrRootConfig(etcDir, name)
 		if err != nil {
+			if os.IsNotExist(err) && len(disabledPayload) > 0 {
+				if dErr := fn(disabledPayload); dErr != nil {
+					errs = append(errs, fmt.Sprintf("%s (disable): %v", name, dErr))
+					log.Printf("[Agent] Rollback: disabling absent %s failed: %v", name, dErr)
+				} else {
+					log.Printf("[Agent] Rollback: disabled %s (absent from LKG)", name)
+				}
+			}
 			return
 		}
 		if err := fn(data); err != nil {
@@ -1338,13 +1966,21 @@ func (s *AgentServer) reapplyRestoredSubsystems() error {
 			log.Printf("[Agent] Rollback: re-applied %s", name)
 		}
 	}
+	disabledJSON := []byte(`{"enabled":false}`)
+	if includeNetdev {
+		applyOrDisable("netdev_config.json", func(b []byte) error { return engine.ApplyNetdevBundleJSON(b, json.Unmarshal) }, nil)
+	}
 	if s.iapManager != nil {
-		apply("zero_trust_apps.json", func(b []byte) error { return s.iapManager.ApplyConfig(b) })
+		applyOrDisable("zero_trust_apps.json", func(b []byte) error { return s.iapManager.ApplyConfig(b) }, disabledJSON)
 	}
 	if s.sdwanProber != nil {
 		// ReloadConfig reads the file from the path and stops the
 		// prober when it is missing (correct: no config, no prober).
-		if err := s.sdwanProber.ReloadConfig("/etc/axonwall/sdwan_config.json"); err != nil {
+		sdwanPath := filepath.Join(etcDir, "managed", "sdwan_config.json")
+		if _, err := os.Stat(sdwanPath); err != nil {
+			sdwanPath = filepath.Join(etcDir, "sdwan_config.json")
+		}
+		if err := s.sdwanProber.ReloadConfig(sdwanPath); err != nil {
 			errs = append(errs, fmt.Sprintf("sdwan_config.json: %v", err))
 			log.Printf("[Agent] Rollback: re-applying sdwan_config.json failed: %v", err)
 		} else {
@@ -1352,20 +1988,67 @@ func (s *AgentServer) reapplyRestoredSubsystems() error {
 		}
 	}
 	if s.haEngine != nil {
-		apply("ha_config.json", func(b []byte) error { return s.haEngine.ApplyFromJSON(b) })
+		applyOrDisable("ha_config.json", func(b []byte) error { return s.haEngine.ApplyFromJSON(b) }, disabledJSON)
 	}
 	if s.nasManager != nil {
-		apply("nas_config.json", func(b []byte) error { return s.nasManager.ApplyConfig(b) })
+		applyOrDisable("nas_config.json", func(b []byte) error { return s.nasManager.ApplyConfig(b) }, nil)
+	}
+	if s.virtManager != nil {
+		applyOrDisable("virt_config.json", func(b []byte) error { return s.virtManager.ApplyVirtBundleJSON(b) }, nil)
 	}
 	if s.k3sManager != nil {
-		apply("k3s_config.json", func(b []byte) error { return s.k3sManager.ApplyConfig(b) })
-		apply("vow_config.json", func(b []byte) error { return s.k3sManager.ApplyVowConfig(b) })
+		applyOrDisable("k3s_config.json", func(b []byte) error { return s.k3sManager.ApplyConfig(b) }, nil)
+		applyOrDisable("vow_config.json", func(b []byte) error { return s.k3sManager.ApplyVowConfig(b) }, nil)
+	}
+	if s.netboxManager != nil {
+		applyOrDisable("netbox_config.json", func(b []byte) error { return s.netboxManager.ApplyConfig(b) }, nil)
+	}
+	if s.librenmsManager != nil {
+		applyOrDisable("librenms_config.json", func(b []byte) error { return s.librenmsManager.ApplyConfig(b) }, nil)
+	}
+	if s.topologyManager != nil {
+		applyOrDisable("topology_config.json", func(b []byte) error { return s.topologyManager.ApplyConfig(b) }, nil)
+	}
+	if s.netflowManager != nil {
+		applyOrDisable("netflow_config.json", func(b []byte) error {
+			// R5-A-M1: a restored config must not restart the
+			// collector while its plugin is disabled.
+			if s.pluginManager != nil && !s.pluginManager.IsPluginEnabled("netflow-collector") {
+				b = forceConfigDisabled(b)
+			}
+			return s.netflowManager.ApplyConfig(b)
+		}, disabledJSON)
+	}
+	if s.observabilityManager != nil {
+		applyOrDisable("observability_config.json", func(b []byte) error { return s.observabilityManager.ApplyConfig(b) }, nil)
 	}
 	if s.vigilanteManager != nil {
-		apply("vigilante_config.json", func(b []byte) error { return s.vigilanteManager.ApplyConfig(b) })
+		applyOrDisable("vigilante_config.json", func(b []byte) error { return s.vigilanteManager.ApplyConfig(b) }, disabledJSON)
+	}
+	if s.threatHarvesterManager != nil {
+		// R5-A-M1: pass the disabled payload, not nil — the old
+		// nil left a running harvester running after a rollback
+		// to a bundle without a harvester config, while netflow
+		// next door correctly got {"enabled":false}. A present
+		// config is likewise forced disabled while the plugin is
+		// off, so a restored enabled:true cannot restart it.
+		applyOrDisable("threat_harvester_config.json", func(b []byte) error {
+			if s.pluginManager != nil && !s.pluginManager.IsPluginEnabled("ebpf-threat-harvester") {
+				b = forceConfigDisabled(b)
+			}
+			return s.threatHarvesterManager.ApplyConfig(b)
+		}, disabledJSON)
 	}
 	if s.ddnsManager != nil {
-		apply("managed/ddns_config.json", func(b []byte) error { return s.ddnsManager.ApplyConfigJSON(b) })
+		applyOrDisable("ddns_config.json", func(b []byte) error { return s.ddnsManager.ApplyConfigJSON(b) }, disabledJSON)
+	}
+	if s.headscaleWanGateManager != nil {
+		applyOrDisable("headscale_wan_config.json", func(b []byte) error {
+			if err := s.headscaleWanGateManager.ApplyConfig(b); err != nil {
+				return err
+			}
+			return s.headscaleWanGateManager.Reconcile()
+		}, disabledJSON)
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("subsystem re-apply failures: %s", strings.Join(errs, "; "))
@@ -1381,7 +2064,7 @@ func (s *AgentServer) reapplyRestoredSubsystems() error {
 // daemons as they are. `systemctl start` on an already-running unit is
 // a no-op, so this is safe when the bundle never stopped them.
 func (s *AgentServer) restartNgfwDaemonsIfEnabled() error {
-	data, err := os.ReadFile("/etc/axonwall/firewall_config.json")
+	data, err := readManagedOrRootConfig(axonwallEtcDir(), "firewall_config.json")
 	if err != nil {
 		return nil
 	}
@@ -1391,9 +2074,51 @@ func (s *AgentServer) restartNgfwDaemonsIfEnabled() error {
 	if err := json.Unmarshal(data, &fwCfg); err != nil || !fwCfg.Enabled {
 		return nil
 	}
+	units := []string{"kea-dhcp4-server", "suricata", "frr", "conntrackd", "crowdsec-firewall-bouncer"}
+	if !hasSystemdOrFakeSystemctl() {
+		for _, u := range units {
+			if (u == "kea-dhcp4-server" || u == "kea-dhcp4") && !keaHasActiveInterfaces() {
+				continue
+			}
+			rcUnit := resolveOpenRCServiceName(u)
+			if _, err := os.Stat(filepath.Join("/etc/init.d", rcUnit)); err != nil {
+				continue
+			}
+			if _, err := reloadOrRestartService(u); err != nil {
+				return fmt.Errorf("restarting OpenRC NGFW daemon %s after rollback: %w", rcUnit, err)
+			}
+		}
+		log.Printf("[Agent] Rollback: restarted OpenRC NGFW daemons (restored firewall config is enabled)")
+		return nil
+	}
+	sysPath, _ := exec.LookPath("systemctl")
+	cleanSysPath := filepath.Clean(sysPath)
+	isFakeSystemctl := cleanSysPath != "" && cleanSysPath != "/usr/bin/systemctl" && cleanSysPath != "/bin/systemctl"
+
+	var unitsToStart []string
+	for _, u := range units {
+		if (u == "kea-dhcp4-server" || u == "kea-dhcp4") && !keaHasActiveInterfaces() {
+			continue
+		}
+		resolved := resolveDistroServiceUnit(u)
+		if !isFakeSystemctl {
+			if !systemdUnitFileExists(resolved) {
+				continue
+			}
+			if exec.Command("systemctl", "is-enabled", "--quiet", resolved).Run() != nil {
+				continue
+			}
+		}
+		unitsToStart = append(unitsToStart, resolved)
+	}
+	if len(unitsToStart) == 0 {
+		return nil
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
 	defer cancel()
-	if err := exec.CommandContext(ctx, "systemctl", "start", "kea-dhcp4-server", "suricata", "frr", "conntrackd", "crowdsec-firewall-bouncer").Run(); err != nil {
+	args := append([]string{"--no-ask-password", "start"}, unitsToStart...)
+	if err := exec.CommandContext(ctx, "systemctl", args...).Run(); err != nil {
 		return fmt.Errorf("restarting NGFW daemons after rollback: %w", err)
 	}
 	log.Printf("[Agent] Rollback: restarted NGFW daemons (restored firewall config is enabled)")
@@ -1402,39 +2127,42 @@ func (s *AgentServer) restartNgfwDaemonsIfEnabled() error {
 
 func (s *AgentServer) triggerAutoRollback(jobId string, gen uint64) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if !s.pendingConfirm {
+	if !s.pendingConfirm || jobId != s.pendingJobID || gen != s.rollbackGen {
+		s.mu.Unlock()
 		return
 	}
 
-	// M2: the callback only rolls back the bundle it was armed for.
-	// Timer.Stop cannot stop a callback that already started, so a
-	// stale callback can acquire the lock after a newer bundle went
-	// pending; without the job-id and generation checks it would
-	// roll back the newer bundle.
-	if jobId != s.pendingJobID || gen != s.rollbackGen {
-		return
-	}
-
-	// M2/M1: an apply in progress owns the config files and the
-	// kernel state right now; rolling back underneath it would
-	// restore LKG files under the new bundle's writes. Defer the
-	// rollback instead of dropping it: the re-armed callback
-	// re-checks the job id and generation, so it becomes a no-op
-	// if the apply armed a newer pending bundle in the meantime.
-	if s.applyInProgress {
-		log.Printf("[Agent] WARNING: Commit-confirm deadline expired for job %s, but a configuration apply is in progress; deferring automatic rollback.", jobId)
+	if s.applyInProgress || s.rollbackInProgress {
+		log.Printf("[Agent] WARNING: Commit-confirm deadline expired for job %s, but an apply/rollback is in progress; deferring automatic rollback.", jobId)
 		s.rollbackTimer = time.AfterFunc(autoRollbackDeferDelay, func() {
 			s.triggerAutoRollback(jobId, gen)
 		})
+		s.mu.Unlock()
 		return
 	}
 
+	s.rollbackInProgress = true
+	bundleDir := s.bundleDir
+	lastGoodScript := s.lastGoodScript
+	lastGoodHash := s.lastGoodHash
+	s.mu.Unlock()
+
 	log.Printf("[Agent] WARNING: Commit-confirm deadline expired for job %s! Initiating automatic rollback.", jobId)
-	if err := s.executeRollback(fmt.Sprintf("commit-confirm timeout for job %s", jobId)); err != nil {
+	updatedLastGood, updatedActiveHash, err := s.runRollbackIO(fmt.Sprintf("commit-confirm timeout for job %s", jobId), bundleDir, lastGoodScript, lastGoodHash)
+	if err != nil {
 		log.Printf("[Agent] Automatic rollback failed: %v", err)
 	}
+
+	s.mu.Lock()
+	s.rollbackInProgress = false
+	if updatedLastGood != "" && s.lastGoodScript == "" {
+		s.lastGoodScript = updatedLastGood
+	}
+	if updatedActiveHash != "" {
+		s.activeHash = updatedActiveHash
+	}
+	s.clearPendingLocked()
+	s.mu.Unlock()
 }
 
 func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.ConfirmResponse, error) {
@@ -1443,15 +2171,16 @@ func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.
 
 	log.Printf("[Agent] Received Confirm request for job %s", req.JobId)
 
-	// M1: a confirm arriving while an apply is in progress is
-	// premature — the pending state it would act on belongs to the
-	// previous bundle, while the new bundle's files are already on
-	// disk. Fail fast instead of confirming (and snapshotting) a
-	// half-applied state; the caller retries after the apply returns.
 	if s.applyInProgress {
 		return &pb.ConfirmResponse{
 			Success: false,
 			Message: "Configuration apply in progress; retry the confirm after it completes.",
+		}, nil
+	}
+	if s.rollbackInProgress {
+		return &pb.ConfirmResponse{
+			Success: false,
+			Message: "Configuration rollback in progress; retry after it completes.",
 		}, nil
 	}
 
@@ -1461,15 +2190,6 @@ func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.
 			Message: "No pending configuration to confirm (already confirmed or rolled back).",
 		}, nil
 	}
-	// C10/C11 (daemon side): the literal job id "confirm" used to be
-	// exempt from the mismatch check, so a stale confirm — sent for
-	// a job that is no longer pending, or with no job known at all —
-	// confirmed whatever bundle happened to be pending, promoting a
-	// ruleset the operator never reviewed. The UI now sends real job
-	// ids, and axonwallctl resolves the pending id before confirming,
-	// so the daemon requires an exact match: the confirm must name
-	// the pending job (including both sides being empty for applies
-	// submitted without a job id). Anything else is a mismatch.
 	if req.JobId != s.pendingJobID {
 		return &pb.ConfirmResponse{
 			Success: false,
@@ -1485,7 +2205,6 @@ func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.
 	s.pendingConfirm = false
 	s.pendingJobID = ""
 	_ = os.Remove("/run/axonwall/commit-confirm.pending")
-	// M3: drop the persisted pending-confirm record too.
 	clearPendingConfirmFiles(s.bundleDir)
 	if s.candidateScript != "" {
 		s.lastGoodScript = s.candidateScript
@@ -1496,13 +2215,6 @@ func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.
 		s.lastGoodHash = s.activeHash
 	}
 
-	// Save to bundle directory. L4: the write error used to be
-	// discarded while the success log below was emitted regardless,
-	// so a Confirm on an unwritable bundle dir logged "persisted"
-	// and the next daemon restart silently loaded the previous LKG
-	// as the rollback target. Surface the failure in the response:
-	// the in-memory state is already promoted, but the on-disk
-	// last-known-good is stale.
 	if err := os.MkdirAll(s.bundleDir, 0700); err != nil {
 		log.Printf("[Agent] ERROR: Failed to create bundle directory for last-known-good persist: %v", err)
 		return &pb.ConfirmResponse{
@@ -1520,8 +2232,9 @@ func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.
 	}
 	log.Printf("[Agent] Persisted last-known-good configuration to %s", lkgPath)
 
-	// Snapshot confirmed YAML configuration to LKG
+	// Snapshot confirmed YAML configuration to LKG and clear transient rollback snapshots
 	snapshotLkgConfig(s.bundleDir)
+	clearPendingRollbackSnapshots(s.bundleDir)
 
 	return &pb.ConfirmResponse{
 		Success: true,
@@ -1531,18 +2244,20 @@ func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.
 
 func (s *AgentServer) Rollback(ctx context.Context, req *pb.RollbackRequest) (*pb.RollbackResponse, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	log.Printf("[Agent] Manual Rollback requested: %s", req.Reason)
 
-	// M1: same premature-action guard as Confirm — rolling back
-	// while an apply is mid-flight would restore LKG files under
-	// the new bundle's writes. Fail fast; the caller retries after
-	// the apply returns.
 	if s.applyInProgress {
+		s.mu.Unlock()
 		return &pb.RollbackResponse{
 			Success: false,
 			Message: "Configuration apply in progress; retry the rollback after it completes.",
+		}, nil
+	}
+	if s.rollbackInProgress {
+		s.mu.Unlock()
+		return &pb.RollbackResponse{
+			Success: false,
+			Message: "Configuration rollback already in progress; retry after it completes.",
 		}, nil
 	}
 
@@ -1550,8 +2265,26 @@ func (s *AgentServer) Rollback(ctx context.Context, req *pb.RollbackRequest) (*p
 		s.rollbackTimer.Stop()
 		s.rollbackTimer = nil
 	}
+	s.rollbackInProgress = true
+	bundleDir := s.bundleDir
+	lastGoodScript := s.lastGoodScript
+	lastGoodHash := s.lastGoodHash
+	s.mu.Unlock()
 
-	if err := s.executeRollback(req.Reason); err != nil {
+	updatedLastGood, updatedActiveHash, err := s.runRollbackIO(req.Reason, bundleDir, lastGoodScript, lastGoodHash)
+
+	s.mu.Lock()
+	s.rollbackInProgress = false
+	if updatedLastGood != "" && s.lastGoodScript == "" {
+		s.lastGoodScript = updatedLastGood
+	}
+	if updatedActiveHash != "" {
+		s.activeHash = updatedActiveHash
+	}
+	s.clearPendingLocked()
+	s.mu.Unlock()
+
+	if err != nil {
 		return &pb.RollbackResponse{
 			Success: false,
 			Message: err.Error(),
@@ -1628,6 +2361,15 @@ func (s *AgentServer) ExecuteDiagnostic(ctx context.Context, req *pb.DiagnosticR
 
 	// Special handling for Packet Capture diagnostic (Type 5 or target prefixed with pcap:)
 	if int32(req.Type) == 5 || strings.HasPrefix(target, "pcap:") {
+		s.mu.Lock()
+		pm := s.pluginManager
+		s.mu.Unlock()
+		if pm != nil && !pm.IsPluginEnabled("packet-diagnostics") {
+			return &pb.DiagnosticResponse{
+				Success: false,
+				Output:  "Packet Diagnostics plugin (packet-diagnostics) is disabled. Enable it in System -> Plugin Store & Roles first.",
+			}, nil
+		}
 		filter := strings.TrimPrefix(target, "pcap:")
 		if filter == "all" || filter == "any" {
 			filter = ""
@@ -1668,7 +2410,7 @@ func (s *AgentServer) ExecuteDiagnostic(ctx context.Context, req *pb.DiagnosticR
 	}
 
 	count := req.Count
-	if count == 0 || count > 10 {
+	if count <= 0 || count > 10 {
 		count = 3
 	}
 
@@ -1683,7 +2425,7 @@ func (s *AgentServer) ExecuteDiagnostic(ctx context.Context, req *pb.DiagnosticR
 		cmd = exec.CommandContext(ctx, "host", "-W", "2", target)
 	case pb.DiagnosticType_DIAGNOSTIC_TYPE_PORT_PROBE:
 		port := req.Port
-		if port == 0 || port > 65535 {
+		if port <= 0 || port > 65535 {
 			port = 80
 		}
 		// Probe TCP port directly using net.DialTimeout
@@ -1751,12 +2493,22 @@ func sanitizeEtcNetworkInterfaces() {
 }
 
 type bootIfaceSpec struct {
-	Name    string
-	Role    string // "wan" or "lan"
-	Device  string
-	Mode    string // "dhcp" or "static"
-	IPv4    string
-	Gateway string
+	Name              string
+	Role              string // "wan", "lan", or "wan-delegated"
+	Device            string
+	Mode              string // "dhcp" or "static"
+	IPv4              string
+	Gateway           string
+	AllowDefaultRoute *bool
+}
+
+func specsHaveWan(specs []bootIfaceSpec) bool {
+	for _, s := range specs {
+		if s.Role == "wan" || s.Role == "wan-delegated" {
+			return true
+		}
+	}
+	return false
 }
 
 func loadAllBootInterfaces(config map[string]string) []bootIfaceSpec {
@@ -1854,29 +2606,32 @@ func loadAllBootInterfaces(config map[string]string) []bootIfaceSpec {
 			lanIP = "192.168.1.1/24"
 		}
 		upsert(bootIfaceSpec{
-			Name:   "lan",
-			Role:   "lan",
-			Device: d,
-			Mode:   lanMode,
-			IPv4:   lanIP,
+			Name:    "lan",
+			Role:    "lan",
+			Device:  d,
+			Mode:    lanMode,
+			IPv4:    lanIP,
+			Gateway: validIP(config["LAN_IPV4_GATEWAY"]),
 		})
 	}
 	if d := validDev(config["OPT1_INTERFACE"]); d != "" {
 		upsert(bootIfaceSpec{
-			Name:   "opt1",
-			Role:   "lan",
-			Device: d,
-			Mode:   config["OPT1_MODE"],
-			IPv4:   validCIDR(config["OPT1_IPV4_ADDRESS"]),
+			Name:    "opt1",
+			Role:    "lan",
+			Device:  d,
+			Mode:    config["OPT1_MODE"],
+			IPv4:    validCIDR(config["OPT1_IPV4_ADDRESS"]),
+			Gateway: validIP(config["OPT1_IPV4_GATEWAY"]),
 		})
 	}
 	if d := validDev(config["OPT2_INTERFACE"]); d != "" {
 		upsert(bootIfaceSpec{
-			Name:   "opt2",
-			Role:   "lan",
-			Device: d,
-			Mode:   config["OPT2_MODE"],
-			IPv4:   validCIDR(config["OPT2_IPV4_ADDRESS"]),
+			Name:    "opt2",
+			Role:    "lan",
+			Device:  d,
+			Mode:    config["OPT2_MODE"],
+			IPv4:    validCIDR(config["OPT2_IPV4_ADDRESS"]),
+			Gateway: validIP(config["OPT2_IPV4_GATEWAY"]),
 		})
 	}
 
@@ -1914,9 +2669,16 @@ func loadAllBootInterfaces(config map[string]string) []bootIfaceSpec {
 		}
 	}
 
-	// 3. Merge interfaces from /etc/axonwall/interfaces.yaml or /var/lib/axonwall/etc-axonwall/interfaces.yaml
-	confStat, errConfStat := os.Stat("/etc/axonwall/interfaces.conf")
-	for _, yamlPath := range []string{"/etc/axonwall/interfaces.yaml", "/var/lib/axonwall/etc-axonwall/interfaces.yaml"} {
+	// 3. Merge interfaces from interfaces.yaml
+	etcDir := axonwallEtcDir()
+	stateDir := axonwallStateDir()
+	confStat, errConfStat := os.Stat(filepath.Join(etcDir, "interfaces.conf"))
+	yamlPaths := []string{filepath.Join(etcDir, "interfaces.yaml")}
+	if etcDir == "/etc/axonwall" {
+		yamlPaths = append(yamlPaths, "/var/lib/axonwall/etc-axonwall/interfaces.yaml")
+	}
+	yamlLoaded := false
+	for _, yamlPath := range yamlPaths {
 		yamlStat, errYamlStat := os.Stat(yamlPath)
 		raw, err := os.ReadFile(yamlPath)
 		if err != nil || len(raw) == 0 {
@@ -1935,6 +2697,7 @@ func loadAllBootInterfaces(config map[string]string) []bootIfaceSpec {
 			} `yaml:"interfaces"`
 		}
 		if yaml.Unmarshal(raw, &parsed) == nil && len(parsed.Interfaces) > 0 {
+			yamlLoaded = true
 			// If interfaces.yaml was modified more recently than interfaces.conf, treat interfaces.yaml
 			// as authoritative and prune any stale interfaces from interfaces.conf that were deleted.
 			if errYamlStat == nil && (errConfStat != nil || yamlStat.ModTime().After(confStat.ModTime().Add(2*time.Second))) {
@@ -1975,44 +2738,47 @@ func loadAllBootInterfaces(config map[string]string) []bootIfaceSpec {
 		}
 	}
 
-	// 4. Also merge interfaces from /etc/axonwall/state.json or /var/lib/axonwall/state.json
-	for _, statePath := range []string{"/etc/axonwall/state.json", "/var/lib/axonwall/state.json"} {
-		raw, err := os.ReadFile(statePath)
-		if err != nil {
-			continue
-		}
-		var parsed struct {
-			Interfaces []struct {
-				Name        string `json:"name"`
-				Role        string `json:"role"`
-				Device      string `json:"device"`
-				Type        string `json:"type"`
-				Enabled     *bool  `json:"enabled"`
-				IPv4Address string `json:"ipv4Address"`
-				IPv4Gateway string `json:"ipv4Gateway"`
-			} `json:"interfaces"`
-		}
-		if json.Unmarshal(raw, &parsed) == nil && len(parsed.Interfaces) > 0 {
-			for _, stIface := range parsed.Interfaces {
-				if stIface.Enabled != nil && !*stIface.Enabled {
-					remove(stIface.Name)
-					continue
-				}
-				dev := validDev(stIface.Device)
-				if dev == "" {
-					remove(stIface.Name)
-					continue
-				}
-				upsert(bootIfaceSpec{
-					Name:    stIface.Name,
-					Role:    stIface.Role,
-					Device:  dev,
-					Mode:    stIface.Type,
-					IPv4:    validCIDR(stIface.IPv4Address),
-					Gateway: validIP(stIface.IPv4Gateway),
-				})
+	// 4. Fall back to state.json only when interfaces.yaml was not loaded, so
+	// an older state.json never overrides a freshly restored interfaces.yaml.
+	if !yamlLoaded {
+		for _, statePath := range []string{filepath.Join(etcDir, "state.json"), filepath.Join(stateDir, "state.json")} {
+			raw, err := os.ReadFile(statePath)
+			if err != nil {
+				continue
 			}
-			break
+			var parsed struct {
+				Interfaces []struct {
+					Name        string `json:"name"`
+					Role        string `json:"role"`
+					Device      string `json:"device"`
+					Type        string `json:"type"`
+					Enabled     *bool  `json:"enabled"`
+					IPv4Address string `json:"ipv4Address"`
+					IPv4Gateway string `json:"ipv4Gateway"`
+				} `json:"interfaces"`
+			}
+			if json.Unmarshal(raw, &parsed) == nil && len(parsed.Interfaces) > 0 {
+				for _, stIface := range parsed.Interfaces {
+					if stIface.Enabled != nil && !*stIface.Enabled {
+						remove(stIface.Name)
+						continue
+					}
+					dev := validDev(stIface.Device)
+					if dev == "" {
+						remove(stIface.Name)
+						continue
+					}
+					upsert(bootIfaceSpec{
+						Name:    stIface.Name,
+						Role:    stIface.Role,
+						Device:  dev,
+						Mode:    stIface.Type,
+						IPv4:    validCIDR(stIface.IPv4Address),
+						Gateway: validIP(stIface.IPv4Gateway),
+					})
+				}
+				break
+			}
 		}
 	}
 
@@ -2072,7 +2838,7 @@ func staleStaticAddrs(addrShowOut string, targetCIDR string) []string {
 		}
 		addr := fields[1]
 		ip := strings.Split(addr, "/")[0]
-		if addr == targetCIDR || ip == targetIP {
+		if addr == targetCIDR || (!strings.Contains(targetCIDR, "/") && ip == targetIP) {
 			continue
 		}
 		// Keepalived VIPs are secondary addresses; link-local
@@ -2122,11 +2888,107 @@ func installStaticDefaultRoute(gateways []staticWanGateway) error {
 	return fmt.Errorf("no static WAN gateway yielded a default route (last error: %w)", lastErr)
 }
 
+func isResolvConfSymlink() bool {
+	fi, err := os.Lstat("/etc/resolv.conf")
+	return err == nil && (fi.Mode()&os.ModeSymlink) != 0
+}
+
+func isSystemdUnitActive(unit string) bool {
+	if !engine.IsSystemdRunning() {
+		return false
+	}
+	return exec.Command("systemctl", "is-active", "--quiet", unit).Run() == nil
+}
+
+func isExternallyManagedHostIface(dev string) bool {
+	if currentRuntimeMode == engine.ModeAppliance {
+		return false
+	}
+	if isSystemdUnitActive("NetworkManager.service") {
+		if out, err := exec.Command("nmcli", "-t", "-f", "DEVICE,STATE", "dev").Output(); err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				parts := strings.SplitN(strings.TrimSpace(line), ":", 2)
+				if len(parts) == 2 && parts[0] == dev {
+					state := strings.ToLower(parts[1])
+					if state != "unmanaged" && state != "" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if isSystemdUnitActive("iwd.service") && strings.HasPrefix(dev, "wl") {
+		return true
+	}
+	return false
+}
+
+func configureSystemdResolvedDNS(dnsServers []string) {
+	if currentRuntimeMode == engine.ModeDev || len(dnsServers) == 0 || !isSystemdUnitActive("systemd-resolved.service") {
+		return
+	}
+	_ = os.MkdirAll("/etc/systemd/resolved.conf.d", 0755)
+	content := fmt.Sprintf("[Resolve]\nDNS=%s\n", strings.Join(dnsServers, " "))
+	_ = os.WriteFile("/etc/systemd/resolved.conf.d/axonwall.conf", []byte(content), 0644)
+	_ = exec.Command("systemctl", "--no-ask-password", "reload-or-restart", "systemd-resolved.service").Run()
+}
+
+func configureArchSystemdNetworkd(spec bootIfaceSpec, allowDefaultRoute bool) bool {
+	if engine.DetectOSFamily() != string(engine.OSFamilyArch) || currentRuntimeMode == engine.ModeDev {
+		return false
+	}
+	if _, err := os.Stat("/etc/network/interfaces"); err == nil {
+		return false
+	}
+	if !isSystemdUnitActive("systemd-networkd.service") {
+		return false
+	}
+	_ = os.MkdirAll("/etc/systemd/network", 0755)
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Match]\nName=%s\n\n[Network]\n", spec.Device)
+	if spec.Mode == "static" && spec.IPv4 != "" {
+		fmt.Fprintf(&b, "Address=%s\n", spec.IPv4)
+		if spec.Gateway != "" && allowDefaultRoute {
+			fmt.Fprintf(&b, "Gateway=%s\n", spec.Gateway)
+		}
+	} else {
+		b.WriteString("DHCP=ipv4\n")
+		if !allowDefaultRoute {
+			b.WriteString("\n[DHCPv4]\nUseRoutes=false\nUseDNS=false\n")
+		}
+	}
+	_ = os.WriteFile(filepath.Join("/etc/systemd/network", "10-axonwall-"+spec.Device+".network"), []byte(b.String()), 0644)
+	_ = exec.Command("networkctl", "reload").Run()
+	_ = exec.Command("networkctl", "reconfigure", spec.Device).Run()
+	return true
+}
+
+func discoverActiveNetIfaces() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, ifa := range ifaces {
+		if (ifa.Flags&net.FlagLoopback) != 0 || (ifa.Flags&net.FlagUp) == 0 {
+			continue
+		}
+		out = append(out, ifa.Name)
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
+}
+
 func applyBootInterfaces() error {
+	if currentRuntimeMode == engine.ModeDev {
+		return nil
+	}
 	sanitizeEtcNetworkInterfaces()
 
 	config := make(map[string]string)
-	if data, err := os.ReadFile("/etc/axonwall/interfaces.conf"); err == nil {
+	if data, err := os.ReadFile(filepath.Join(axonwallEtcDir(), "interfaces.conf")); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			line = strings.TrimSpace(line)
 			if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
@@ -2151,24 +3013,36 @@ func applyBootInterfaces() error {
 	wanDNS1 := validIP(config["WAN_DNS1"])
 	wanDNS2 := validIP(config["WAN_DNS2"])
 
-	// Ensure fast DNS failover (1s timeout instead of 5s glibc default) and fallback resolvers
-	_ = os.WriteFile("/etc/resolv.conf.head", []byte("options timeout:1 attempts:2\n"), 0644)
-	{
-		var tail strings.Builder
+	// Preserve systemd-resolved / NetworkManager stub symlinks in host mode
+	if currentRuntimeMode == engine.ModeAppliance && !isResolvConfSymlink() {
+		// Ensure fast DNS failover (1s timeout instead of 5s glibc default) and fallback resolvers
+		_ = os.WriteFile("/etc/resolv.conf.head", []byte("options timeout:1 attempts:2\n"), 0644)
+		{
+			var tail strings.Builder
+			if wanDNS1 != "" {
+				tail.WriteString(fmt.Sprintf("nameserver %s\n", wanDNS1))
+			} else {
+				tail.WriteString("nameserver 1.1.1.1\n")
+			}
+			if wanDNS2 != "" {
+				tail.WriteString(fmt.Sprintf("nameserver %s\n", wanDNS2))
+			} else {
+				tail.WriteString("nameserver 8.8.8.8\n")
+			}
+			_ = os.WriteFile("/etc/resolv.conf.tail", []byte(tail.String()), 0644)
+		}
+		if rData, rErr := os.ReadFile("/etc/resolv.conf"); rErr == nil && len(rData) > 0 && !strings.Contains(string(rData), "options timeout:") {
+			_ = os.WriteFile("/etc/resolv.conf", []byte("options timeout:1 attempts:2\n"+string(rData)), 0644)
+		}
+	} else {
+		var dnsList []string
 		if wanDNS1 != "" {
-			tail.WriteString(fmt.Sprintf("nameserver %s\n", wanDNS1))
-		} else {
-			tail.WriteString("nameserver 1.1.1.1\n")
+			dnsList = append(dnsList, wanDNS1)
 		}
 		if wanDNS2 != "" {
-			tail.WriteString(fmt.Sprintf("nameserver %s\n", wanDNS2))
-		} else {
-			tail.WriteString("nameserver 8.8.8.8\n")
+			dnsList = append(dnsList, wanDNS2)
 		}
-		_ = os.WriteFile("/etc/resolv.conf.tail", []byte(tail.String()), 0644)
-	}
-	if rData, rErr := os.ReadFile("/etc/resolv.conf"); rErr == nil && len(rData) > 0 && !strings.Contains(string(rData), "options timeout:") {
-		_ = os.WriteFile("/etc/resolv.conf", []byte("options timeout:1 attempts:2\n"+string(rData)), 0644)
+		configureSystemdResolvedDNS(dnsList)
 	}
 
 	var dhcpSpecs []bootIfaceSpec
@@ -2181,7 +3055,13 @@ func applyBootInterfaces() error {
 	// while the WAN is left address-less after a flush.
 	var firstIfaceErr error
 
+	hasWan := specsHaveWan(specs)
+
 	for _, spec := range specs {
+		if isExternallyManagedHostIface(spec.Device) {
+			log.Printf("[Agent] Host mode: skipping externally managed interface %s (%s)", spec.Device, spec.Name)
+			continue
+		}
 		if spec.Role == "wan-delegated" {
 			log.Printf("[Agent] Boot-apply: delegating WAN device %s (%s) to br-wan (host L3 disabled)", spec.Device, spec.Name)
 			if err := engine.HardenDelegatedWAN(spec.Device, "br-wan"); err != nil {
@@ -2198,34 +3078,41 @@ func applyBootInterfaces() error {
 			continue
 		}
 
+		allowDefaultRoute := spec.Role == "wan" || !hasWan
+		networkdManaged := configureArchSystemdNetworkd(spec, allowDefaultRoute)
+
 		_ = exec.Command("ip", "link", "set", spec.Device, "up").Run()
 		if spec.Mode == "static" && spec.IPv4 != "" {
+			if dhcpClientRunning(spec.Device) {
+				stopDhcpClient(spec.Device)
+			}
 			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", spec.Device).CombinedOutput()
 			if !bootAddrMatches(string(out), spec.IPv4) {
 				log.Printf("[Agent] Boot-apply: configuring static IP %s on %s (%s, role=%s)", spec.IPv4, spec.Name, spec.Device, spec.Role)
-				if spec.Role == "wan" {
-					// A-M16: never flush the device — that deletes
-					// HA VIPs and secondary addresses. Delete only
-					// the specific stale global addresses, then use
-					// `ip addr replace` (add-or-replace just this
-					// address) for the target.
+				// Ensure promote_secondaries is enabled on Linux before removing stale
+				// primary addresses so newly added same-subnet IPs and VIPs are preserved.
+				if isValidNetdev(spec.Device) {
+					_ = os.WriteFile(filepath.Join("/proc/sys/net/ipv4/conf", spec.Device, "promote_secondaries"), []byte("1\n"), 0644)
+				}
+				// Add/replace the target address FIRST so a failed assignment never leaves the interface
+				// address-less, then remove stale non-secondary global addresses for ALL roles.
+				if addOut, err := exec.Command("ip", "addr", "replace", spec.IPv4, "dev", spec.Device).CombinedOutput(); err != nil {
+					log.Printf("[Agent] Boot-apply: failed to assign IP %s on %s: %s", spec.IPv4, spec.Device, string(addOut))
+					if firstIfaceErr == nil {
+						firstIfaceErr = fmt.Errorf("failed to assign IP %s on %s: %s", spec.IPv4, spec.Device, string(addOut))
+					}
+				} else {
 					for _, stale := range staleStaticAddrs(string(out), spec.IPv4) {
 						if delOut, err := exec.Command("ip", "addr", "del", stale, "dev", spec.Device).CombinedOutput(); err != nil {
 							log.Printf("[Agent] Boot-apply: warning: failed to remove stale address %s on %s: %s", stale, spec.Device, string(delOut))
 						}
 					}
 				}
-				if addOut, err := exec.Command("ip", "addr", "replace", spec.IPv4, "dev", spec.Device).CombinedOutput(); err != nil {
-					log.Printf("[Agent] Boot-apply: failed to assign IP %s on %s: %s", spec.IPv4, spec.Device, string(addOut))
-					if firstIfaceErr == nil {
-						firstIfaceErr = fmt.Errorf("failed to assign IP %s on %s: %s", spec.IPv4, spec.Device, string(addOut))
-					}
-				}
 			}
-			if spec.Gateway != "" && spec.Role == "wan" {
+			if spec.Gateway != "" && allowDefaultRoute {
 				staticGateways = append(staticGateways, staticWanGateway{gateway: spec.Gateway, device: spec.Device})
 			}
-			if spec.Role == "wan" && (wanDNS1 != "" || wanDNS2 != "") {
+			if currentRuntimeMode == engine.ModeAppliance && !isResolvConfSymlink() && allowDefaultRoute && (wanDNS1 != "" || wanDNS2 != "") {
 				if rData, rErr := os.ReadFile("/etc/resolv.conf"); rErr != nil || len(strings.TrimSpace(string(rData))) == 0 {
 					var resolv strings.Builder
 					resolv.WriteString("# Generated by Axonwall\noptions timeout:1 attempts:2\n")
@@ -2239,11 +3126,36 @@ func applyBootInterfaces() error {
 				}
 			}
 		} else if spec.Mode == "dhcp" {
-			dhcpSpecs = append(dhcpSpecs, spec)
+			if networkdManaged {
+				if dhcpClientRunning(spec.Device) {
+					stopDhcpClient(spec.Device)
+				}
+				continue
+			}
+			adr := allowDefaultRoute
+			specCopy := spec
+			specCopy.AllowDefaultRoute = &adr
+			dhcpSpecs = append(dhcpSpecs, specCopy)
+
 			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", spec.Device).CombinedOutput()
-			if !strings.Contains(string(out), "inet ") {
-				log.Printf("[Agent] Boot-apply: starting DHCP client on %s (%s, role=%s)", spec.Name, spec.Device, spec.Role)
-				triggerDhcpClient(spec.Device, spec.Role)
+			var staleStaticOnDhcp []string
+			for _, line := range strings.Split(string(out), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if !strings.HasPrefix(trimmed, "inet ") || strings.Contains(trimmed, " secondary") || strings.Contains(trimmed, " scope link") || strings.Contains(trimmed, " dynamic") {
+					continue
+				}
+				if fields := strings.Fields(trimmed); len(fields) >= 2 && strings.Contains(fields[1], "/") {
+					staleStaticOnDhcp = append(staleStaticOnDhcp, fields[1])
+				}
+			}
+			for _, stale := range staleStaticOnDhcp {
+				if delOut, err := exec.Command("ip", "addr", "del", stale, "dev", spec.Device).CombinedOutput(); err != nil {
+					log.Printf("[Agent] Boot-apply: warning removing stale static IP %s on DHCP %s: %s", stale, spec.Device, string(delOut))
+				}
+			}
+			if len(staleStaticOnDhcp) > 0 || !strings.Contains(string(out), "inet ") || !dhcpClientRunning(spec.Device) || dhcpClientNeedsRebind(spec.Device, spec.Role, allowDefaultRoute) {
+				log.Printf("[Agent] Boot-apply: starting DHCP client on %s (%s, role=%s, allowDefaultRoute=%v)", spec.Name, spec.Device, spec.Role, allowDefaultRoute)
+				rebindOrStartDhcpClient(spec.Device, spec.Role, allowDefaultRoute)
 			}
 		}
 	}
@@ -2268,6 +3180,8 @@ func applyBootInterfaces() error {
 	// Post-boot DHCP & static route verification once networking.service settles
 	if len(dhcpSpecs) > 0 {
 		schedulePostBootVerification(dhcpSpecs)
+	} else {
+		cancelPostBootVerification()
 	}
 
 	return firstIfaceErr
@@ -2293,6 +3207,15 @@ var postBootVerificationCancel context.CancelFunc
 // goroutine, so an earlier goroutine's prune phase could delete a
 // route the newer config just installed; now at most one verifier
 // runs, and it is cancelled by the next apply.
+func cancelPostBootVerification() {
+	postBootVerificationMu.Lock()
+	if postBootVerificationCancel != nil {
+		postBootVerificationCancel()
+		postBootVerificationCancel = nil
+	}
+	postBootVerificationMu.Unlock()
+}
+
 func schedulePostBootVerification(ifSpecs []bootIfaceSpec) {
 	postBootVerificationMu.Lock()
 	if postBootVerificationCancel != nil {
@@ -2305,6 +3228,7 @@ func schedulePostBootVerification(ifSpecs []bootIfaceSpec) {
 }
 
 func runPostBootVerification(ctx context.Context, ifSpecs []bootIfaceSpec) {
+	hasWan := specsHaveWan(ifSpecs)
 	for _, delay := range postBootVerificationDelays {
 		timer := time.NewTimer(delay)
 		select {
@@ -2317,10 +3241,17 @@ func runPostBootVerification(ctx context.Context, ifSpecs []bootIfaceSpec) {
 			if ctx.Err() != nil {
 				return
 			}
+			allowDefaultRoute := sp.Role == "wan" || sp.Role == "wan-delegated" || !hasWan
+			if sp.AllowDefaultRoute != nil {
+				allowDefaultRoute = *sp.AllowDefaultRoute
+			}
 			out, _ := exec.Command("ip", "-4", "addr", "show", "dev", sp.Device).CombinedOutput()
 			if !dhcpClientRunning(sp.Device) || !strings.Contains(string(out), "inet ") {
 				log.Printf("[Agent] Post-boot check: ensuring DHCP client is active on %s", sp.Device)
-				triggerDhcpClient(sp.Device, sp.Role)
+				triggerDhcpClient(sp.Device, sp.Role, allowDefaultRoute)
+			} else if dhcpClientNeedsRebind(sp.Device, sp.Role, allowDefaultRoute) {
+				log.Printf("[Agent] Post-boot check: rebinding DHCP client on %s (role=%s, allowDefaultRoute=%v)", sp.Device, sp.Role, allowDefaultRoute)
+				rebindOrStartDhcpClient(sp.Device, sp.Role, allowDefaultRoute)
 			}
 		}
 		if ctx.Err() != nil {
@@ -2330,9 +3261,33 @@ func runPostBootVerification(ctx context.Context, ifSpecs []bootIfaceSpec) {
 	}
 }
 
+var bootLockdownNftPath = "/usr/share/axonwall/lockdown.nft"
+
+func findAntiLockoutAnchorHandle(rulesWithHandles string) string {
+	anchorHandle := ""
+	for _, line := range strings.Split(rulesWithHandles, "\n") {
+		if !strings.Contains(line, "@blocked_ips") &&
+			!strings.Contains(line, "@blocked_ips6") &&
+			!strings.Contains(line, "ct state invalid drop") {
+			continue
+		}
+		idx := strings.LastIndex(line, "# handle ")
+		if idx < 0 {
+			continue
+		}
+		h := strings.TrimSpace(line[idx+len("# handle "):])
+		if fields := strings.Fields(h); len(fields) > 0 {
+			if _, err := strconv.Atoi(fields[0]); err == nil {
+				anchorHandle = fields[0]
+			}
+		}
+	}
+	return anchorHandle
+}
+
 func reconcileBootAntiLockoutNft(hasLkgBundle bool) {
 	config := make(map[string]string)
-	if data, err := os.ReadFile("/etc/axonwall/interfaces.conf"); err == nil {
+	if data, err := os.ReadFile(filepath.Join(axonwallEtcDir(), "interfaces.conf")); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			line = strings.TrimSpace(line)
 			if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
@@ -2369,8 +3324,8 @@ func reconcileBootAntiLockoutNft(hasLkgBundle bool) {
 		}
 	}
 
-	// Update /usr/share/axonwall/lockdown.nft so wan_interfaces matches actual multi-WAN topology
-	lockdownPath := "/usr/share/axonwall/lockdown.nft"
+	// Update lockdown.nft so wan_interfaces matches actual multi-WAN topology
+	lockdownPath := bootLockdownNftPath
 	if lData, lErr := os.ReadFile(lockdownPath); lErr == nil {
 		content := string(lData)
 		elems := []string{`"wan0"`}
@@ -2397,103 +3352,145 @@ func reconcileBootAntiLockoutNft(hasLkgBundle bool) {
 		}
 	}
 
-	// Ensure all configured LAN interfaces are permitted for anti-lockout in inet axonwall input
-	currentRulesOut, _ := exec.Command("nft", "list", "chain", "inet", "axonwall", "input").CombinedOutput()
+	// When an LKG bundle was applied cleanly, preserve its configured input policy
+	// without injecting extra anti-lockout rules.
+	if hasLkgBundle {
+		return
+	}
+
+	// Fallback anti-lockout (no LKG bundle applied): insert ONLY for primary
+	// "lan" interface, positioned after @blocked_ips / ct state invalid drop.
+	currentRulesOut, _ := exec.Command("nft", "-a", "list", "chain", "inet", "axonwall", "input").CombinedOutput()
 	currentRules := string(currentRulesOut)
+	anchorHandle := findAntiLockoutAnchorHandle(currentRules)
 	for _, entry := range lanSpecs {
-		if entry.Device == "" || wanDevSet[entry.Device] {
+		if entry.Name != "lan" || entry.Device == "" || wanDevSet[entry.Device] {
 			continue
 		}
 		if !strings.Contains(currentRules, fmt.Sprintf(`iifname %q tcp dport`, entry.Device)) {
-			_ = exec.Command(
-				"nft", "insert", "rule", "inet", "axonwall", "input",
-				"iifname", entry.Device,
-				"tcp", "dport", "{ 22, 80, 443, 2966, 3000 }",
-				"accept", "comment", fmt.Sprintf("\"anti-lockout-%s\"", entry.Name),
-			).Run()
+			var args []string
+			if anchorHandle != "" {
+				args = []string{
+					"add", "rule", "inet", "axonwall", "input", "position", anchorHandle,
+					"iifname", entry.Device,
+					"tcp", "dport", "{ 22, 80, 443, 2966, 3000 }",
+					"accept", "comment", fmt.Sprintf("\"anti-lockout-%s\"", entry.Name),
+				}
+			} else {
+				args = []string{
+					"insert", "rule", "inet", "axonwall", "input",
+					"iifname", entry.Device,
+					"tcp", "dport", "{ 22, 80, 443, 2966, 3000 }",
+					"accept", "comment", fmt.Sprintf("\"anti-lockout-%s\"", entry.Name),
+				}
+			}
+			_ = exec.Command("nft", args...).Run()
 		}
+		break
+	}
+}
+
+func writeSyncedFile(targetPath string, data []byte, perm os.FileMode) {
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		return
+	}
+	if err := os.WriteFile(targetPath, data, perm); err != nil {
+		return
+	}
+	if (perm & 0o070) != 0 {
+		ensureSharedConfigPerm(targetPath, perm)
+	} else {
+		_ = os.Chmod(targetPath, perm)
 	}
 }
 
 func syncFile(srcPath, dstPath string, perm os.FileMode) {
-	base := filepath.Base(srcPath)
-	if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "mfa.env" || base == "slapd.seed" {
-		return
-	}
 	srcInfo, err1 := os.Lstat(srcPath)
-	if err1 != nil || (srcInfo.Mode()&os.ModeSymlink) != 0 {
+	if err1 == nil && ((srcInfo.Mode()&os.ModeSymlink) != 0 || srcInfo.IsDir()) {
 		return
 	}
 	dstInfo, err2 := os.Lstat(dstPath)
-	if err2 == nil && (dstInfo.Mode()&os.ModeSymlink) != 0 {
+	if err2 == nil && ((dstInfo.Mode()&os.ModeSymlink) != 0 || dstInfo.IsDir()) {
 		return
 	}
-	if err2 != nil || srcInfo.ModTime().After(dstInfo.ModTime()) {
+	if err1 != nil && err2 != nil {
+		return
+	}
+	if err2 != nil || (err1 == nil && srcInfo.ModTime().After(dstInfo.ModTime())) {
 		if data, err := os.ReadFile(srcPath); err == nil {
-			_ = os.WriteFile(dstPath, data, perm)
-			ensureSharedConfigPerm(dstPath, perm)
+			writeSyncedFile(dstPath, data, perm)
 		}
-	} else if dstInfo.ModTime().After(srcInfo.ModTime()) {
-		// Also sync newer /etc/axonwall edits back to /var/lib/axonwall/etc-axonwall
+	} else if err1 != nil || dstInfo.ModTime().After(srcInfo.ModTime()) {
+		// Also sync newer or /etc-only edits back to persistent state storage.
 		if data, err := os.ReadFile(dstPath); err == nil {
-			_ = os.WriteFile(srcPath, data, perm)
-			ensureSharedConfigPerm(srcPath, perm)
+			writeSyncedFile(srcPath, data, perm)
 		}
 	}
 }
 
 func syncPersistentYamlConfigs() {
-	srcDir := "/var/lib/axonwall/etc-axonwall"
-	dstDir := "/etc/axonwall"
+	srcDir := filepath.Join(axonwallStateDir(), "etc-axonwall")
+	dstDir := axonwallEtcDir()
 	_ = os.MkdirAll(srcDir, 0775)
 	_ = os.MkdirAll(dstDir, 0775)
+	_ = os.MkdirAll(filepath.Join(srcDir, "conf.d"), 0775)
 	_ = os.MkdirAll(filepath.Join(dstDir, "conf.d"), 0775)
-	entries, err := os.ReadDir(srcDir)
-	if err != nil {
-		normalizeConfigTreePermissions()
-		return
-	}
+	_ = os.MkdirAll(filepath.Join(srcDir, "managed"), 0775)
+	_ = os.MkdirAll(filepath.Join(dstDir, "managed"), 0775)
 
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() {
-			if name == "conf.d" {
-				confEntries, err := os.ReadDir(filepath.Join(srcDir, "conf.d"))
-				if err == nil {
-					for _, ce := range confEntries {
-						if ce.IsDir() {
-							continue
+	if entries, err := os.ReadDir(srcDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() {
+				if name == "conf.d" {
+					if confEntries, err := os.ReadDir(filepath.Join(srcDir, "conf.d")); err == nil {
+						for _, ce := range confEntries {
+							if ce.IsDir() {
+								continue
+							}
+							cName := ce.Name()
+							if strings.HasSuffix(cName, ".yaml") || strings.HasSuffix(cName, ".yml") {
+								syncFile(filepath.Join(srcDir, "conf.d", cName), filepath.Join(dstDir, "conf.d", cName), 0660)
+							}
 						}
-						cName := ce.Name()
-						if strings.HasSuffix(cName, ".yaml") || strings.HasSuffix(cName, ".yml") {
-							syncFile(filepath.Join(srcDir, "conf.d", cName), filepath.Join(dstDir, "conf.d", cName), 0660)
+					}
+				} else if name == "managed" {
+					if mgEntries, err := os.ReadDir(filepath.Join(srcDir, "managed")); err == nil {
+						for _, me := range mgEntries {
+							if me.IsDir() {
+								continue
+							}
+							if strings.HasSuffix(me.Name(), ".json") {
+								syncFile(filepath.Join(srcDir, "managed", me.Name()), filepath.Join(dstDir, "managed", me.Name()), 0600)
+							}
 						}
 					}
 				}
+				continue
 			}
-			continue
-		}
 
-		if strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml") || name == "state.json" {
-			syncFile(filepath.Join(srcDir, name), filepath.Join(dstDir, name), 0660)
+			if strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml") || name == "state.json" {
+				syncFile(filepath.Join(srcDir, name), filepath.Join(dstDir, name), 0660)
+			}
 		}
 	}
 
-	// Also ensure administrative credentials, MFA secrets, MCP configs, controller configs, and interface assignments are synced
+	// Ensure administrative credentials, secrets, MCP configs, controller configs, and interface assignments are synced bidirectionally
+	agentTokenPerm := os.FileMode(0600)
+	if resolveSocketGroupGID() >= 0 {
+		agentTokenPerm = 0640
+	}
 	syncFile(filepath.Join(srcDir, "admin.env"), filepath.Join(dstDir, "admin.env"), 0660)
+	syncFile(filepath.Join(srcDir, "axonwall.env"), filepath.Join(dstDir, "axonwall.env"), 0600)
 	syncFile(filepath.Join(srcDir, "mfa.env"), filepath.Join(dstDir, "mfa.env"), 0660)
+	syncFile(filepath.Join(srcDir, "controller.env"), filepath.Join(dstDir, "controller.env"), 0640)
+	syncFile(filepath.Join(srcDir, "agent.token"), filepath.Join(dstDir, "agent.token"), agentTokenPerm)
+	syncFile(filepath.Join(srcDir, "slapd.seed"), filepath.Join(dstDir, "slapd.seed"), 0600)
 	syncFile(filepath.Join(srcDir, "mcp-keys.json"), filepath.Join(dstDir, "mcp-keys.json"), 0660)
 	syncFile(filepath.Join(srcDir, "mcp-settings.json"), filepath.Join(dstDir, "mcp-settings.json"), 0660)
-	syncFile(filepath.Join(srcDir, "controller.env"), filepath.Join(dstDir, "controller.env"), 0640)
 	syncFile(filepath.Join(srcDir, "interfaces.conf"), filepath.Join(dstDir, "interfaces.conf"), 0664)
 
-	// L5: mirror /etc-only files into the mirror as well. The loop
-	// above only iterates mirror entries, so a config file that never
-	// reached the mirror (a failed mirror write during a bundle
-	// apply) was never healed: after an A/B slot switch the box
-	// booted with the pre-bundle config and no record of why.
-	// syncFile copies a missing destination from the source, so
-	// syncing each /etc-only mirrorable file heals exactly that case.
+	// Heal /etc-only files (including managed/*.json and conf.d/) back into the persistent mirror.
 	mirrorable := func(name string) bool {
 		return strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml") ||
 			strings.HasSuffix(name, ".json") || name == "interfaces.conf"
@@ -2501,17 +3498,27 @@ func syncPersistentYamlConfigs() {
 	if etcEntries, err := os.ReadDir(dstDir); err == nil {
 		for _, entry := range etcEntries {
 			if entry.IsDir() {
-				if entry.Name() != "conf.d" {
-					continue
-				}
-				_ = os.MkdirAll(filepath.Join(srcDir, "conf.d"), 0775)
-				if confEntries, err := os.ReadDir(filepath.Join(dstDir, "conf.d")); err == nil {
-					for _, ce := range confEntries {
-						if ce.IsDir() || !mirrorable(ce.Name()) {
-							continue
+				switch entry.Name() {
+				case "conf.d":
+					if confEntries, err := os.ReadDir(filepath.Join(dstDir, "conf.d")); err == nil {
+						for _, ce := range confEntries {
+							if ce.IsDir() || !mirrorable(ce.Name()) {
+								continue
+							}
+							if _, err := os.Lstat(filepath.Join(srcDir, "conf.d", ce.Name())); os.IsNotExist(err) {
+								syncFile(filepath.Join(srcDir, "conf.d", ce.Name()), filepath.Join(dstDir, "conf.d", ce.Name()), 0660)
+							}
 						}
-						if _, err := os.Lstat(filepath.Join(srcDir, "conf.d", ce.Name())); os.IsNotExist(err) {
-							syncFile(filepath.Join(dstDir, "conf.d", ce.Name()), filepath.Join(srcDir, "conf.d", ce.Name()), 0660)
+					}
+				case "managed":
+					if mgEntries, err := os.ReadDir(filepath.Join(dstDir, "managed")); err == nil {
+						for _, me := range mgEntries {
+							if me.IsDir() || !strings.HasSuffix(me.Name(), ".json") {
+								continue
+							}
+							if _, err := os.Lstat(filepath.Join(srcDir, "managed", me.Name())); os.IsNotExist(err) {
+								syncFile(filepath.Join(srcDir, "managed", me.Name()), filepath.Join(dstDir, "managed", me.Name()), 0600)
+							}
 						}
 					}
 				}
@@ -2521,7 +3528,13 @@ func syncPersistentYamlConfigs() {
 				continue
 			}
 			if _, err := os.Lstat(filepath.Join(srcDir, entry.Name())); os.IsNotExist(err) {
-				syncFile(filepath.Join(dstDir, entry.Name()), filepath.Join(srcDir, entry.Name()), 0660)
+				perm := os.FileMode(0660)
+				if strings.HasSuffix(entry.Name(), ".json") && entry.Name() != "state.json" && entry.Name() != "mcp-keys.json" && entry.Name() != "mcp-settings.json" {
+					perm = 0600
+				} else if entry.Name() == "interfaces.conf" {
+					perm = 0664
+				}
+				syncFile(filepath.Join(srcDir, entry.Name()), filepath.Join(dstDir, entry.Name()), perm)
 			}
 		}
 	}
@@ -2545,12 +3558,115 @@ func ensureStandardPath() {
 	_ = os.Setenv("PATH", strings.Join(current, string(os.PathListSeparator)))
 }
 
+const defaultMaxHTTPBodyBytes int64 = 4 << 20
+
+func httpMaxBodyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+			if r.Body != nil {
+				limit := defaultMaxHTTPBodyBytes
+				if r.URL.Path == "/v1/apply" {
+					limit = 64 << 20
+				}
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func handleAgentConfirmHTTP(w http.ResponseWriter, r *http.Request, agentServer *AgentServer) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("failed to read body: %v", err), http.StatusBadRequest)
+		return
+	}
+	var req pb.ConfirmRequest
+	if len(strings.TrimSpace(string(bodyBytes))) > 0 {
+		unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
+		if err := unmarshaler.Unmarshal(bodyBytes, &req); err != nil {
+			if errJson := json.Unmarshal(bodyBytes, &req); errJson != nil {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", errJson), http.StatusBadRequest)
+				return
+			}
+		}
+	}
+	resp, err := agentServer.Confirm(r.Context(), &req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleAgentRollbackHTTP(w http.ResponseWriter, r *http.Request, agentServer *AgentServer) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("failed to read body: %v", err), http.StatusBadRequest)
+		return
+	}
+	var req pb.RollbackRequest
+	if len(strings.TrimSpace(string(bodyBytes))) > 0 {
+		unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
+		if err := unmarshaler.Unmarshal(bodyBytes, &req); err != nil {
+			if errJson := json.Unmarshal(bodyBytes, &req); errJson != nil {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", errJson), http.StatusBadRequest)
+				return
+			}
+		}
+	}
+	resp, err := agentServer.Rollback(r.Context(), &req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleHeadscaleWanSyncHTTP(w http.ResponseWriter, r *http.Request, mgr *engine.HeadscaleWanGateManager) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st, err := mgr.SyncFromInvites()
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": false,
+			"error":   err.Error(),
+			"data":    st,
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success": true,
+		"data":    st,
+	})
+}
+
 func main() {
 	ensureStandardPath()
 	notifyState := flag.String("notify", "", "Send state change notification to running axonwalld HA engine (MASTER/BACKUP/FAULT)")
 	socketPath := flag.String("socket", "/run/axonwall/agent.sock", "Path to agent Unix socket")
 	bundleDir := flag.String("bundle-dir", "/var/lib/axonwall/bundles", "Directory for storing last-known-good bundles")
 	bootApply := flag.Bool("boot-apply", false, "Apply last-known-good configuration immediately on boot")
+	modeFlag := flag.String("mode", "auto", "Runtime mode: auto, appliance, host, dev, or collector")
+	devFlag := flag.Bool("dev", false, "Run in non-destructive local development mode (equivalent to --mode=dev)")
+	socketGroupFlag := flag.String("socket-group", "", "Group name or GID granted access to agent sockets and token")
 	flag.Parse()
 
 	if *notifyState != "" {
@@ -2561,52 +3677,102 @@ func main() {
 		os.Exit(0)
 	}
 
-	log.Printf("Starting Axonwall Privileged Agent (axonwalld)")
-	syncPersistentYamlConfigs()
+	runtimeMode, modeErr := engine.ParseRuntimeMode(*modeFlag, *devFlag, *bootApply || engine.HasAxonwallMarker("/"))
+	if modeErr != nil {
+		log.Fatalf("Invalid runtime mode: %v", modeErr)
+	}
+	currentRuntimeMode = runtimeMode
+	runtimeSocketGroup = strings.TrimSpace(*socketGroupFlag)
 
-	// If boot-apply is requested, load last-known-good configuration and ensure network interfaces are configured
-	if *bootApply {
-		// A-M16: log a failed interface apply at boot; boot itself
-		// must not abort on one interface (the post-boot checks and
-		// later bundle applies still run).
-		if err := applyBootInterfaces(); err != nil {
-			log.Printf("[Agent] Boot-apply: boot interfaces failed: %v", err)
+	if runtimeMode == engine.ModeDev {
+		devDir := resolveRepoDevDir()
+		if os.Getenv("AXONWALL_ETC_DIR") == "" {
+			_ = os.Setenv("AXONWALL_ETC_DIR", filepath.Join(devDir, "etc"))
 		}
+		if os.Getenv("AXONWALL_STATE_DIR") == "" {
+			_ = os.Setenv("AXONWALL_STATE_DIR", filepath.Join(devDir, "var"))
+		}
+		if *socketPath == "/run/axonwall/agent.sock" {
+			*socketPath = filepath.Join(devDir, "run", "agent.sock")
+		}
+		if *bundleDir == "/var/lib/axonwall/bundles" {
+			*bundleDir = filepath.Join(axonwallStateDir(), "bundles")
+		}
+		_ = os.MkdirAll(axonwallEtcDir(), 0750)
+		_ = os.MkdirAll(axonwallStateDir(), 0750)
+	} else if runtimeMode == engine.ModeCollector {
+		_ = os.MkdirAll(axonwallEtcDir(), 0750)
+		_ = os.MkdirAll(axonwallStateDir(), 0750)
+		_ = os.MkdirAll(*bundleDir, 0750)
+	}
 
-		lkgPath := filepath.Join(*bundleDir, "last-known-good.nft")
-		hasLkg := false
-		if pendingConfirmIsLive(*bundleDir) {
-			// M3: a confirm is still pending from the previous run
-			// with time left on its deadline. The live ruleset is
-			// that unconfirmed bundle; applying LKG here would roll
-			// it back underneath the restored pending state (see
-			// NewAgentServer), so leave the kernel alone.
-			log.Printf("[Agent] Early-boot: a configuration confirm is still pending from the previous run; skipping last-known-good apply so the pending bundle stays live until its deadline")
-		} else if _, err := os.Stat(lkgPath); err == nil {
-			log.Printf("[Agent] Early-boot: applying last-known-good bundle from %s", lkgPath)
-			cmd := exec.Command("nft", "-f", lkgPath)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				log.Printf("[Agent] Failed to apply boot bundle: %s", string(out))
-			} else {
-				log.Printf("[Agent] Boot bundle applied successfully.")
-				hasLkg = true
+	osInfo := engine.DetectOSInfo("/")
+	log.Printf("Starting Axonwall Privileged Agent (axonwalld) [os=%s family=%s mode=%s]", osInfo.ID, osInfo.Family, runtimeMode)
+	if runtimeMode == engine.ModeAppliance {
+		syncPersistentYamlConfigs()
+	}
+
+	// If boot-apply is requested in appliance mode, load last-known-good configuration
+	bootNetdevApplied := false
+	if *bootApply && runtimeMode == engine.ModeAppliance {
+		if pendingConfirmFileExists(*bundleDir) && !pendingConfirmIsLive(*bundleDir) {
+			log.Printf("[Agent] Early-boot: expired/corrupt pending-confirm bundle detected; deferring boot interface/firewall apply until startup rollback restores last-known-good")
+		} else {
+			if data, err := readManagedOrRootConfig(axonwallEtcDir(), "netdev_config.json"); err == nil && len(data) > 0 {
+				if err := engine.ApplyNetdevBundleJSON(data, json.Unmarshal); err != nil {
+					log.Printf("[Agent] Boot-apply: netdev topology failed: %v", err)
+				}
 			}
-		}
-		reconcileBootAntiLockoutNft(hasLkg)
-		if err := ReconcileStaticRoutes(); err != nil {
-			log.Printf("[Agent] Early-boot: static routes reconciliation: %v", err)
-		}
-		if keaHasActiveInterfaces() {
-			_, _ = reloadOrRestartService("kea-dhcp4-server")
+			bootNetdevApplied = true
+			// A-M16: log a failed interface apply at boot; boot itself
+			// must not abort on one interface (the post-boot checks and
+			// later bundle applies still run).
+			if err := applyBootInterfaces(); err != nil {
+				log.Printf("[Agent] Boot-apply: boot interfaces failed: %v", err)
+			}
+
+			lkgPath := filepath.Join(*bundleDir, "last-known-good.nft")
+			hasLkg := false
+			if pendingConfirmIsLive(*bundleDir) {
+				// M3: a confirm is still pending from the previous run
+				// with time left on its deadline. ExecStartPre installed
+				// lockdown.nft before starting axonwalld, so re-apply the
+				// live pending candidate script now while preserving the
+				// remaining deadline in NewAgentServer.
+				if _, candidate, ok := loadPendingConfirmState(*bundleDir); ok {
+					log.Printf("[Agent] Early-boot: restoring active pending-confirm candidate ruleset (deadline still in future)")
+					if err := applyNftScriptString(candidate); err != nil {
+						log.Printf("[Agent] Failed to apply pending candidate ruleset at boot: %v", err)
+					} else {
+						hasLkg = true
+					}
+				}
+			} else if _, err := os.Stat(lkgPath); err == nil {
+				log.Printf("[Agent] Early-boot: applying last-known-good bundle from %s", lkgPath)
+				cmd := exec.Command("nft", "-f", lkgPath)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					log.Printf("[Agent] Failed to apply boot bundle: %s", string(out))
+				} else {
+					log.Printf("[Agent] Boot bundle applied successfully.")
+					hasLkg = true
+				}
+			}
+			reconcileBootAntiLockoutNft(hasLkg)
+			if err := ReconcileStaticRoutes(); err != nil {
+				log.Printf("[Agent] Early-boot: static routes reconciliation: %v", err)
+			}
+			if keaHasActiveInterfaces() {
+				_, _ = reloadOrRestartService("kea-dhcp4-server")
+			}
 		}
 	}
 
 	// Ensure directory for socket exists
 	sockDir := filepath.Dir(*socketPath)
-	if err := os.MkdirAll(sockDir, 0770); err != nil {
+	if err := os.MkdirAll(sockDir, 0750); err != nil {
 		log.Fatalf("Failed to create socket directory %s: %v", sockDir, err)
 	}
-	chownSocketToAPIGroup(sockDir, 0770)
+	chownSocketToAPIGroup(sockDir, 0750)
 	_ = os.Remove(*socketPath)
 
 	listener, err := net.Listen("unix", *socketPath)
@@ -2615,15 +3781,17 @@ func main() {
 	}
 	defer os.Remove(*socketPath)
 
-	// Socket permissions: 0660 root:axonwall-api so control plane group can access
+	// Socket permissions: 0660 root:<group> so control plane group can access
 	chownSocketToAPIGroup(*socketPath, 0660)
 
 	// Agent API authentication: every gRPC call and every HTTP REST
 	// call must carry the per-install agent token (see agent_auth.go).
 	agentToken, agentTokenSource := resolveAgentToken()
+	writeRuntimeTokenCopy(sockDir, agentToken)
 	log.Printf("[Agent] Agent API token authentication enabled (source: %s)", agentTokenSource)
 
 	grpcServer := grpc.NewServer(
+		grpc.MaxRecvMsgSize(64<<20),
 		grpc.UnaryInterceptor(agentTokenUnaryInterceptor(agentToken)),
 		grpc.StreamInterceptor(agentTokenStreamInterceptor(agentToken)),
 	)
@@ -2632,6 +3800,9 @@ func main() {
 	nasManager := engine.NewNasManager()
 	k3sManager := engine.NewK3sManager()
 	haEngine := NewHAEngine(nasManager)
+	if sockDir != "/run/axonwall" {
+		haEngine.sockPath = filepath.Join(sockDir, "ha.sock")
+	}
 	haEngine.SetK3sManager(k3sManager)
 	if err := haEngine.StartSocketListener(); err != nil {
 		log.Printf("[Agent] Warning: Failed to start HA socket listener: %v", err)
@@ -2641,79 +3812,252 @@ func main() {
 	pcapManager := engine.NewPacketCaptureManager()
 	packetStreamMgr := engine.NewPacketStreamManager(pcapManager)
 	hardwareMgr := engine.NewHardwareManager()
+	kernelStudioMgr := engine.NewKernelStudioManager()
 	terminalMgr := engine.NewTerminalManager()
 	taskManager := engine.NewTaskManager()
 	virtManager := engine.NewVirtManager(taskManager, nasManager)
-	go virtManager.AutostartAll()
+	if runtimeMode != engine.ModeCollector {
+		go virtManager.AutostartAll()
+	}
 	vfioManager := engine.NewVFIOManager()
 	consoleProxy := engine.NewConsoleProxy()
 	watchdog := engine.NewWatchdogEngine()
-	watchdog.Start()
-	vigilanteManager := engine.NewVigilanteManager("/var/lib/axonwall/vigilante")
-	etckeeperManager := engine.NewEtckeeperManager("/etc")
-	if etckeeperManager.IsInstalled() {
-		_ = etckeeperManager.Init()
+	if runtimeMode == engine.ModeAppliance {
+		watchdog.Start()
+	} else {
+		log.Printf("[Agent] Mode %s: skipping hardware boot watchdog takeover", runtimeMode)
 	}
+	stateDir := axonwallStateDir()
+	etcDir := axonwallEtcDir()
+	vigilanteManager := engine.NewVigilanteManager(filepath.Join(stateDir, "vigilante"))
+	etckeeperManager := engine.NewEtckeeperManager("/etc")
 	userManager := engine.NewUserManager(etckeeperManager)
 	directoryManager := engine.NewDirectoryManager(userManager, etckeeperManager)
-	pluginManager := engine.NewPluginManager("/var/lib/axonwall")
+	pluginManager := engine.NewPluginManager(stateDir)
 	pluginManager.SetDirectoryManager(directoryManager)
+	if runtimeMode == engine.ModeAppliance {
+		pluginManager.RunUpgradePreservation(etcDir)
+	}
+	if runtimeMode == engine.ModeAppliance && pluginManager.IsPluginEnabled("etckeeper-audit") && etckeeperManager.IsInstalled() {
+		_ = etckeeperManager.Init()
+	}
+	// Shell PATH: repair plugin snippets after a reboot, a zshenv wipe,
+	// or a crashed lifecycle call. Soft-fail: log + continue.
+	if runtimeMode != engine.ModeCollector {
+		if err := engine.RebuildPluginShellPaths(pluginManager); err != nil {
+			log.Printf("[PluginManager] Warning: failed to rebuild plugin shell PATHs at startup: %v", err)
+		}
+	}
 	mcpTrafficManager := engine.NewMcpTrafficManager()
 	haEngine.SetDirectoryManager(directoryManager)
+	haEngine.SetPluginManager(pluginManager)
 
-	go func() {
-		if err := directoryManager.Bootstrap("axonwall.local", 1); err != nil {
-			log.Printf("[Directory] Warning during initial OpenLDAP bootstrap: %v", err)
-		}
-	}()
+	if runtimeMode == engine.ModeAppliance && pluginManager.IsPluginEnabled("directory-ldap") {
+		domain, serverID := pluginManager.ResolveDirectoryBootstrapParams()
+		go func(dom string, sid int) {
+			if err := directoryManager.Bootstrap(dom, sid); err != nil {
+				log.Printf("[Directory] Warning during initial OpenLDAP bootstrap: %v", err)
+			}
+		}(domain, serverID)
+	} else {
+		log.Printf("[Agent] Skipping automatic OpenLDAP/sshd directory bootstrap (mode=%s, directory-ldap=%v)", runtimeMode, pluginManager.IsPluginEnabled("directory-ldap"))
+	}
 
 	agentServer := NewAgentServer(*bundleDir, iapManager, haEngine, sdwanProber, pcapManager, watchdog, nasManager, k3sManager, vigilanteManager, etckeeperManager, directoryManager)
+	agentServer.SetPluginManager(pluginManager)
 	agentServer.SetVirtManager(virtManager)
+	netboxManager := engine.NewNetBoxManager(filepath.Join(etcDir, "netbox"), k3sManager, virtManager)
+	agentServer.SetNetBoxManager(netboxManager)
+	librenmsManager := engine.NewLibreNMSManager(filepath.Join(etcDir, "librenms"), k3sManager, netboxManager)
+	agentServer.SetLibreNMSManager(librenmsManager)
+	topologyManager := engine.NewTopologyManager(filepath.Join(etcDir, "topology"), k3sManager, virtManager, hardwareMgr, netboxManager, librenmsManager)
+	agentServer.SetTopologyManager(topologyManager)
 	pb.RegisterAgentServiceServer(grpcServer, agentServer)
 
 	go func() {
-		readManagedOrRoot := func(name string) ([]byte, error) {
-			if data, err := os.ReadFile(filepath.Join("/etc/axonwall/managed", name)); err == nil && len(data) > 0 {
-				return data, nil
-			}
-			return os.ReadFile(filepath.Join("/etc/axonwall", name))
-		}
-		if data, err := readManagedOrRoot("netdev_config.json"); err == nil {
-			if err := engine.ApplyNetdevBundleJSON(data, json.Unmarshal); err != nil {
-				log.Printf("[Agent] Startup netdev config load warning: %v", err)
+		if !bootNetdevApplied {
+			if data, err := readManagedOrRootConfig(etcDir, "netdev_config.json"); err == nil && len(data) > 0 {
+				if err := engine.ApplyNetdevBundleJSON(data, json.Unmarshal); err != nil {
+					log.Printf("[Agent] Startup netdev config load warning: %v", err)
+				}
 			}
 		}
-		if data, err := readManagedOrRoot("nas_config.json"); err == nil {
+		sdwanPath := filepath.Join(etcDir, "managed", "sdwan_config.json")
+		if _, err := os.Stat(sdwanPath); err != nil {
+			sdwanPath = filepath.Join(etcDir, "sdwan_config.json")
+		}
+		if _, err := os.Stat(sdwanPath); err == nil {
+			if err := sdwanProber.ReloadConfig(sdwanPath); err != nil {
+				log.Printf("[Agent] Startup SD-WAN config load warning: %v", err)
+			}
+		}
+		if data, err := readManagedOrRootConfig(etcDir, "zero_trust_apps.json"); err == nil {
+			if err := iapManager.ApplyConfig(data); err != nil {
+				log.Printf("[Agent] Startup IAP config load warning: %v", err)
+			}
+		}
+		if data, err := readManagedOrRootConfig(etcDir, "ddns_config.json"); err == nil {
+			if err := agentServer.ddnsManager.ApplyConfigJSON(data); err != nil {
+				log.Printf("[Agent] Startup DDNS config load warning: %v", err)
+			}
+		}
+		if data, err := readManagedOrRootConfig(etcDir, "vigilante_config.json"); err == nil {
+			if err := vigilanteManager.ApplyConfig(data); err != nil {
+				log.Printf("[Agent] Startup Vigilante config load warning: %v", err)
+			}
+		}
+		if data, err := readManagedOrRootConfig(etcDir, "vow_config.json"); err == nil {
+			if err := k3sManager.ApplyVowConfig(data); err != nil {
+				log.Printf("[Agent] Startup VOW config load warning: %v", err)
+			}
+		}
+		if data, err := readManagedOrRootConfig(etcDir, "nas_config.json"); err == nil {
 			if err := nasManager.ApplyConfig(data); err != nil {
 				log.Printf("[Agent] Startup NAS config load warning: %v", err)
 			}
 		}
-		if data, err := readManagedOrRoot("virt_config.json"); err == nil {
+		if data, err := readManagedOrRootConfig(etcDir, "virt_config.json"); err == nil {
 			if err := virtManager.ApplyVirtBundleJSON(data); err != nil {
 				log.Printf("[Agent] Startup virt config load warning: %v", err)
 			}
 		}
-		if data, err := readManagedOrRoot("k3s_config.json"); err == nil {
+		if data, err := readManagedOrRootConfig(etcDir, "k3s_config.json"); err == nil {
 			k3sManager.LoadSavedConfig(data)
 		}
-		if data, err := readManagedOrRoot("ha_config.json"); err == nil {
+		if data, err := readManagedOrRootConfig(etcDir, "netbox_config.json"); err == nil {
+			if err := netboxManager.ApplyConfig(data); err != nil {
+				log.Printf("[Agent] Startup NetBox config load warning: %v", err)
+			}
+		}
+		if data, err := readManagedOrRootConfig(etcDir, "librenms_config.json"); err == nil {
+			if err := librenmsManager.ApplyConfig(data); err != nil {
+				log.Printf("[Agent] Startup LibreNMS config load warning: %v", err)
+			}
+		}
+		if data, err := readManagedOrRootConfig(etcDir, "topology_config.json"); err == nil {
+			if err := topologyManager.ApplyConfig(data); err != nil {
+				log.Printf("[Agent] Startup Topology Studio config load warning: %v", err)
+			}
+		}
+		if data, err := readManagedOrRootConfig(etcDir, "ha_config.json"); err == nil {
 			if err := haEngine.ApplyFromJSON(data); err != nil {
 				log.Printf("[Agent] Startup HA config load warning: %v", err)
 			}
 		}
 	}()
 
-	// Start eBPF Manager
+	// Start eBPF Manager across real UP non-loopback host interfaces
 	ebpfManager := engine.NewEBPFManager()
-	if err := ebpfManager.Start([]string{"eth0"}); err != nil {
-		log.Printf("[Agent] Warning: Failed to start eBPF manager: %v", err)
+	if runtimeMode == engine.ModeCollector {
+		log.Printf("[Agent] Collector mode: skipping XDP/eBPF interface attach")
+	} else if runtimeMode == engine.ModeDev && strings.TrimSpace(os.Getenv("AXONWALL_DEV_EBPF")) != "1" {
+		log.Printf("[Agent] Dev mode: skipping automatic XDP/eBPF interface attach (set AXONWALL_DEV_EBPF=1 to enable)")
+	} else if activeIfaces := discoverActiveNetIfaces(); len(activeIfaces) > 0 {
+		if err := ebpfManager.Start(activeIfaces); err != nil {
+			log.Printf("[Agent] Warning: Failed to start eBPF manager (%v): %v", activeIfaces, err)
+		}
 	}
 
-	// Start in-kernel BPF-LSM Preventive Guard & Copy Fail (CVE-2026-31431) Mitigation
+	// Start in-kernel BPF-LSM Preventive Guard only in appliance mode or when explicitly enabled
 	lsmGuardManager := engine.NewLsmGuardManager()
-	if err := lsmGuardManager.Start(engine.DefaultLsmGuardPolicyConfig()); err != nil {
-		log.Printf("[Agent] Warning: Failed to start BPF-LSM guard: %v", err)
+	lsmGuardManager.SetStateDir(stateDir)
+	if runtimeMode != engine.ModeCollector && (runtimeMode == engine.ModeAppliance || strings.TrimSpace(os.Getenv("AXONWALL_LSM_ENFORCE")) == "1") {
+		if err := lsmGuardManager.Start(engine.DefaultLsmGuardPolicyConfig()); err != nil {
+			log.Printf("[Agent] ALERT [DEGRADED SECURITY]: Failed to start BPF-LSM guard: %v", err)
+			lsmGuardManager.RecordDegradedState(err)
+		}
+	} else {
+		log.Printf("[Agent] Mode %s: skipping BPF-LSM enforcing attachment (set AXONWALL_LSM_ENFORCE=1 to enable)", runtimeMode)
 	}
+
+	threatHarvesterManager := engine.NewThreatHarvesterManager(ebpfManager, lsmGuardManager, vigilanteManager, mcpTrafficManager)
+	agentServer.SetThreatHarvesterManager(threatHarvesterManager)
+	// R4-A-M4: wire the harvester into the plugin manager so the
+	// ebpf-threat-harvester toggle actually starts/stops it.
+	pluginManager.SetThreatHarvesterManager(threatHarvesterManager)
+
+	netflowManager := engine.NewNetFlowManager(filepath.Join(etcDir, "netflow"), ebpfManager, vigilanteManager, k3sManager, netboxManager, librenmsManager)
+	agentServer.SetNetFlowManager(netflowManager)
+	topologyManager.SetNetFlowManager(netflowManager)
+	netflowManager.SetTopologyManager(topologyManager)
+	pluginManager.SetNetFlowManager(netflowManager)
+	// R5-A-M5: wire the TopologyManager into the plugin manager so
+	// disabling/uninstalling topology-studio stops lldpd through it
+	// instead of only deleting its config file.
+	pluginManager.SetTopologyManager(topologyManager)
+
+	observabilityManager := engine.NewObservabilityManager(ebpfManager, hardwareMgr, nasManager, netflowManager, sdwanProber.Snapshot)
+	agentServer.SetObservabilityManager(observabilityManager)
+
+	headscaleWanGateManager := engine.NewHeadscaleWanGateManager(stateDir, runtimeMode == engine.ModeDev || runtimeMode == engine.ModeCollector || os.Geteuid() != 0)
+	agentServer.SetHeadscaleWanGateManager(headscaleWanGateManager)
+	if data, err := readManagedOrRootConfig(etcDir, "headscale_wan_config.json"); err == nil && len(data) > 0 {
+		if err := headscaleWanGateManager.ApplyConfig(data); err != nil {
+			log.Printf("[Agent] Startup Headscale WAN gate config warning: %v", err)
+		}
+	}
+	if err := headscaleWanGateManager.Reconcile(); err != nil {
+		log.Printf("[Agent] Startup Headscale WAN gate reconcile warning: %v", err)
+	}
+	headscaleWanGateManager.Start()
+
+	go func() {
+		loadedNetFlow := false
+		if data, err := readManagedOrRootConfig(etcDir, "netflow_config.json"); err == nil && len(data) > 0 {
+			loadedNetFlow = true
+			// R5-A-M1: the on-disk config must not restart the
+			// collector after a reboot while its plugin is
+			// disabled — force it disabled (settings are kept,
+			// collection stays off).
+			if !pluginManager.IsPluginEnabled("netflow-collector") {
+				data = forceConfigDisabled(data)
+				log.Printf("[Agent] Startup NetFlow Collector config: netflow-collector plugin is disabled; applying config with collection disabled")
+			}
+			if err := netflowManager.ApplyConfig(data); err != nil {
+				log.Printf("[Agent] Startup NetFlow Collector config warning: %v", err)
+			}
+		}
+		if pluginManager.IsPluginEnabled("netflow-collector") && (!loadedNetFlow || !netflowManager.GetStatus().Running) {
+			if err := netflowManager.SetEnabled(true); err != nil {
+				log.Printf("[Agent] Warning: netflow-collector plugin is enabled but failed to start: %v", err)
+			}
+		}
+		if data, err := readManagedOrRootConfig(etcDir, "observability_config.json"); err == nil && len(data) > 0 {
+			if err := observabilityManager.ApplyConfig(data); err != nil {
+				log.Printf("[Agent] Startup Observability config warning: %v", err)
+			}
+		}
+	}()
+	go func() {
+		for _, cand := range []string{
+			filepath.Join(etcDir, "managed", "threat_harvester_config.json"),
+			filepath.Join(etcDir, "threat_harvester_config.json"),
+		} {
+			if data, err := os.ReadFile(cand); err == nil && len(data) > 0 {
+				// R5-A-M1: same gate as NetFlow above — a reboot
+				// must not re-attach a disabled Ring-0 harvester.
+				if !pluginManager.IsPluginEnabled("ebpf-threat-harvester") {
+					data = forceConfigDisabled(data)
+					log.Printf("[Agent] Startup Threat Harvester config: ebpf-threat-harvester plugin is disabled; applying config with collection disabled")
+				}
+				if err := threatHarvesterManager.ApplyConfig(data); err != nil {
+					log.Printf("[Agent] Startup Threat Harvester config warning (%s): %v", cand, err)
+				}
+				break
+			}
+		}
+		// R4-A-M4: if the plugin was left enabled (e.g. from a prior
+		// boot), the harvester must be running — force-enable it
+		// after the config load. A failure is logged, not fatal:
+		// the plugin toggle reports the true state via
+		// SnapshotStatus (BpfLoadError) and the next enable attempt
+		// fails closed instead of claiming success.
+		if runtimeMode != engine.ModeCollector && pluginManager.IsPluginEnabled("ebpf-threat-harvester") {
+			if err := threatHarvesterManager.SetEnabled(true); err != nil {
+				log.Printf("[Agent] Warning: ebpf-threat-harvester plugin is enabled but the harvester failed to start: %v", err)
+			}
+		}
+	}()
 
 	// Start HTTP REST listener over Unix socket for local UI and management tooling
 	apiSocketPath := filepath.Join(sockDir, "agent-api.sock")
@@ -2725,6 +4069,20 @@ func main() {
 	} else {
 		chownSocketToAPIGroup(apiSocketPath, 0660)
 		mux := http.NewServeMux()
+		requirePluginEnabled := func(w http.ResponseWriter, pluginID string) bool {
+			if pluginManager != nil && !pluginManager.IsPluginEnabled(pluginID) {
+				msg := fmt.Sprintf("Plugin '%s' is disabled. Enable it in System -> Plugin Store & Roles first.", pluginID)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"error":   msg,
+					"message": msg,
+				})
+				return false
+			}
+			return true
+		}
 		mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
 			resp, err := agentServer.GetStatus(r.Context(), &pb.GetStatusRequest{})
 			if err != nil {
@@ -2747,6 +4105,11 @@ func main() {
 				"pending_job_id":        currentPendingJobID,
 				"pendingJobId":          currentPendingJobID,
 				"interfaces":            resp.Interfaces,
+				"os_name":               osInfo.PrettyName,
+				"os_id":                 osInfo.ID,
+				"os_family":             osInfo.Family,
+				"kernel_version":        readHostKernelRelease(),
+				"runtime_mode":          string(currentRuntimeMode),
 			}
 			_ = json.NewEncoder(w).Encode(statusMap)
 		})
@@ -2755,6 +4118,7 @@ func main() {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 			bodyBytes, err := io.ReadAll(r.Body)
 			if err != nil {
 				http.Error(w, fmt.Sprintf("failed to read body: %v", err), http.StatusBadRequest)
@@ -2802,46 +4166,10 @@ func main() {
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Static routes reconciled successfully"})
 		})
 		mux.HandleFunc("/v1/confirm", func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			bodyBytes, _ := io.ReadAll(r.Body)
-			var req pb.ConfirmRequest
-			if len(bodyBytes) > 0 {
-				unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
-				if err := unmarshaler.Unmarshal(bodyBytes, &req); err != nil {
-					_ = json.Unmarshal(bodyBytes, &req)
-				}
-			}
-			resp, err := agentServer.Confirm(r.Context(), &req)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(resp)
+			handleAgentConfirmHTTP(w, r, agentServer)
 		})
 		mux.HandleFunc("/v1/rollback", func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			bodyBytes, _ := io.ReadAll(r.Body)
-			var req pb.RollbackRequest
-			if len(bodyBytes) > 0 {
-				unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
-				if err := unmarshaler.Unmarshal(bodyBytes, &req); err != nil {
-					_ = json.Unmarshal(bodyBytes, &req)
-				}
-			}
-			resp, err := agentServer.Rollback(r.Context(), &req)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(resp)
+			handleAgentRollbackHTTP(w, r, agentServer)
 		})
 		mux.HandleFunc("/v1/diagnostic", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
@@ -3003,6 +4331,101 @@ func main() {
 				http.Error(w, fmt.Sprintf("unknown action: %s", action), http.StatusBadRequest)
 			}
 		})
+		mux.HandleFunc("/v1/system/btrfs", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				snaps, err := watchdog.ListBtrfsSnapshots()
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":   true,
+					"snapshots": snaps,
+					"status":    watchdog.GetStatus(),
+				})
+				return
+			}
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Action      string `json:"action"` // "list", "snapshot", "delete-snapshot", "rollback-snapshot", "sync-grub"
+				Description string `json:"description,omitempty"`
+				Important   bool   `json:"important,omitempty"`
+				SnapshotID  int    `json:"snapshotId,omitempty"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			action := strings.ToLower(strings.TrimSpace(req.Action))
+			switch action {
+			case "list":
+				snaps, err := watchdog.ListBtrfsSnapshots()
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":   true,
+					"snapshots": snaps,
+				})
+			case "snapshot":
+				id, err := watchdog.CreateBtrfsSnapshot(req.Description, req.Important)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				snaps, _ := watchdog.ListBtrfsSnapshots()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":    true,
+					"message":    fmt.Sprintf("Created Btrfs Snapper snapshot #%d and updated GRUB snapshot menu.", id),
+					"snapshotId": id,
+					"snapshots":  snaps,
+				})
+			case "delete-snapshot":
+				if err := watchdog.DeleteBtrfsSnapshot(req.SnapshotID); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				snaps, _ := watchdog.ListBtrfsSnapshots()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":   true,
+					"message":   fmt.Sprintf("Deleted Btrfs Snapper snapshot #%d.", req.SnapshotID),
+					"snapshots": snaps,
+				})
+			case "rollback-snapshot":
+				msg, err := watchdog.RollbackBtrfsSnapshot(req.SnapshotID)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				snaps, _ := watchdog.ListBtrfsSnapshots()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":   true,
+					"message":   msg,
+					"snapshots": snaps,
+				})
+			case "sync-grub":
+				if err := watchdog.SyncBtrfsGrubMenu(); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": true,
+					"message": "Regenerated /boot/grub/btrfs-snapshots.cfg from current Snapper snapshots.",
+				})
+			default:
+				http.Error(w, fmt.Sprintf("unknown action: %s", action), http.StatusBadRequest)
+			}
+		})
 		mux.HandleFunc("/v1/system/slot/activate", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -3058,8 +4481,11 @@ func main() {
 				return
 			}
 			effectiveSlot := strings.ToUpper(strings.TrimSpace(req.Slot))
-			if watchdog.GetStatus().InstallMode == "zbm" {
+			curMode := watchdog.GetStatus().InstallMode
+			if curMode == "zbm" {
 				effectiveSlot = "B"
+			} else if curMode == "btrfs" || curMode == "rolling" {
+				effectiveSlot = "A"
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -3143,7 +4569,7 @@ func main() {
 				}
 				if action == "reboot" {
 					log.Printf("[Agent] System reboot initiated via API")
-					if runPower("systemctl", "reboot") {
+					if runPower("systemctl", "--no-ask-password", "reboot") {
 						return
 					}
 					if runPower("/sbin/reboot") {
@@ -3152,7 +4578,7 @@ func main() {
 					runPower("reboot")
 				} else {
 					log.Printf("[Agent] System poweroff initiated via API")
-					if runPower("systemctl", "poweroff") {
+					if runPower("systemctl", "--no-ask-password", "poweroff") {
 						return
 					}
 					if runPower("/sbin/poweroff") {
@@ -3168,7 +4594,12 @@ func main() {
 				}
 			}()
 		})
-		mux.HandleFunc("/v1/events/packets", packetStreamMgr.HandleStreamSSE)
+		mux.HandleFunc("/v1/events/packets", func(w http.ResponseWriter, r *http.Request) {
+			if !requirePluginEnabled(w, "packet-diagnostics") {
+				return
+			}
+			packetStreamMgr.HandleStreamSSE(w, r)
+		})
 		mux.HandleFunc("/v1/system/telemetry/hardware", func(w http.ResponseWriter, r *http.Request) {
 			telem, err := hardwareMgr.CollectTelemetry()
 			if err != nil {
@@ -3178,9 +4609,80 @@ func main() {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(telem)
 		})
+		mux.HandleFunc("/v1/system/kernel/studio", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if !requirePluginEnabled(w, "custom-kernel-studio") {
+				return
+			}
+			upid := strings.TrimSpace(r.URL.Query().Get("upid"))
+			state := kernelStudioMgr.InspectStudioState(watchdog, taskManager, upid)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(state)
+		})
+		mux.HandleFunc("/v1/system/kernel/build", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if !requirePluginEnabled(w, "custom-kernel-studio") {
+				return
+			}
+			var req engine.KernelBuildRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			upid, buildID, err := kernelStudioMgr.StartBuild(taskManager, req, "api@axonwall")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"upid":    upid,
+				"buildId": buildID,
+				"message": "Kernel build task started",
+			})
+		})
+		mux.HandleFunc("/v1/system/kernel/install", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if !requirePluginEnabled(w, "custom-kernel-studio") {
+				return
+			}
+			var req struct {
+				ArtifactName string `json:"artifactName"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			upid, installMode, safetyNote, err := kernelStudioMgr.InstallArtifactSafely(taskManager, watchdog, req.ArtifactName, "api@axonwall")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":     true,
+				"upid":        upid,
+				"installMode": installMode,
+				"safetyNote":  safetyNote,
+				"message":     fmt.Sprintf("Safe kernel install staged (%s)", installMode),
+			})
+		})
 		mux.HandleFunc("/v1/terminal/exec", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if !requirePluginEnabled(w, "web-terminal") {
 				return
 			}
 			var req engine.TerminalExecRequest
@@ -3477,7 +4979,45 @@ func main() {
 				"snapshots": k3sManager.ListEtcdSnapshots(),
 			})
 		})
+		mux.HandleFunc("/v1/k3s/nodes/scheduling", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"error":   "Method not allowed: expected POST",
+				})
+				return
+			}
+			var req engine.K3sNodeUpdateRequest
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024))
+			if err := dec.Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"error":   fmt.Sprintf("Invalid JSON request body: %v", err),
+				})
+				return
+			}
+			node, err := k3sManager.UpdateNodeScheduling(req)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"error":   err.Error(),
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"message": fmt.Sprintf("Updated scheduling roles and taints on node %s", req.NodeName),
+				"node":    node,
+			})
+		})
 		mux.HandleFunc("/v1/ha/sync-trust", func(w http.ResponseWriter, r *http.Request) {
+			if !requirePluginEnabled(w, "high-availability") {
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if haEngine == nil {
 				_ = json.NewEncoder(w).Encode(map[string]any{"pkiEnrolled": false})
@@ -3508,6 +5048,153 @@ func main() {
 				"success": true,
 				"message": fmt.Sprintf("Auto-joined K3s cluster at %s", net.JoinHostPort(req.PeerIp, "6443")),
 			})
+		})
+		mux.HandleFunc("/v1/k3s/pulse", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "Method not allowed: expected GET"})
+				return
+			}
+			pulse, err := k3sManager.GetClusterPulse(r.Context())
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"available": false, "error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(pulse)
+		})
+		mux.HandleFunc("/v1/k3s/api-resources", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "Method not allowed: expected GET"})
+				return
+			}
+			resources, err := k3sManager.ListAPIResources(r.Context())
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{"resources": []engine.K3sAPIResource{}, "error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"resources": resources})
+		})
+		mux.HandleFunc("/v1/k3s/namespaces", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "Method not allowed: expected GET"})
+				return
+			}
+			namespaces, err := k3sManager.ListNamespaces(r.Context())
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{"namespaces": []engine.K3sNamespaceSummary{}, "error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"namespaces": namespaces})
+		})
+		mux.HandleFunc("/v1/k3s/resources", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "Method not allowed: expected GET"})
+				return
+			}
+			q := r.URL.Query()
+			res, err := k3sManager.ListResources(r.Context(), q.Get("resource"), q.Get("namespace"), q.Get("labelSelector"))
+			if err != nil {
+				statusCode := http.StatusBadRequest
+				if res != nil && res.Error != "" {
+					statusCode = http.StatusBadGateway
+				}
+				w.WriteHeader(statusCode)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"resource":  q.Get("resource"),
+					"namespace": q.Get("namespace"),
+					"items":     []engine.K3sResourceItem{},
+					"count":     0,
+					"error":     err.Error(),
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(res)
+		})
+		mux.HandleFunc("/v1/k3s/resource/inspect", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "Method not allowed: expected GET"})
+				return
+			}
+			q := r.URL.Query()
+			decode := q.Get("decode") == "true" || q.Get("decode") == "1"
+			res, err := k3sManager.InspectResource(r.Context(), q.Get("resource"), q.Get("namespace"), q.Get("name"), decode)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(res)
+		})
+		mux.HandleFunc("/v1/k3s/logs", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "Method not allowed: expected GET"})
+				return
+			}
+			q := r.URL.Query()
+			tail, _ := strconv.Atoi(q.Get("tail"))
+			since, _ := strconv.Atoi(q.Get("sinceSeconds"))
+			logsResp, err := k3sManager.GetPodLogs(r.Context(), engine.K3sLogsRequest{
+				Namespace:    q.Get("namespace"),
+				Name:         q.Get("name"),
+				Resource:     q.Get("resource"),
+				Container:    q.Get("container"),
+				Tail:         tail,
+				Previous:     q.Get("previous") == "true" || q.Get("previous") == "1",
+				Timestamps:   q.Get("timestamps") == "true" || q.Get("timestamps") == "1",
+				SinceSeconds: since,
+			})
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(logsResp)
+		})
+		mux.HandleFunc("/v1/k3s/logs/stream", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			k3sManager.StreamPodLogsSSE(w, r)
+		})
+		mux.HandleFunc("/v1/k3s/action", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": "Method not allowed: expected POST"})
+				return
+			}
+			var req engine.K3sActionRequest
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*1024*1024))
+			if err := dec.Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": fmt.Sprintf("Invalid JSON request body: %v", err)})
+				return
+			}
+			resp, err := k3sManager.ExecuteK3sAction(r.Context(), req)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			if !resp.Success {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 		})
 
 		// Virt / Hypervisor APIs
@@ -3949,6 +5636,623 @@ func main() {
 
 		mux.HandleFunc("/v1/tasks/log", taskManager.HandleStreamTaskLogSSE)
 
+		// NetBox DCIM & IPAM APIs
+		mux.HandleFunc("/v1/netbox/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(netboxManager.GetStatus(r.Context()))
+		})
+
+		mux.HandleFunc("/v1/netbox/sync", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.NetBoxSyncRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			res, err := netboxManager.SyncInventory(r.Context(), &req)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"error":   err.Error(),
+					"result":  res,
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
+		mux.HandleFunc("/v1/netbox/credentials", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			reveal := r.URL.Query().Get("reveal") == "true"
+			creds, err := netboxManager.GetBootstrapCredentials(reveal)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(creds)
+		})
+
+		mux.HandleFunc("/v1/netbox/export", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(netboxManager.ExportInventory(r.Context(), r.URL.Query().Get("endpoint")))
+		})
+
+		mux.HandleFunc("/v1/netbox/cables-sync", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.NetBoxCablesSyncRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			res, err := netboxManager.UpsertCablesAndDevices(r.Context(), &req)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error(), "result": res})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
+		// LibreNMS SNMP, LLDP & Alerting APIs
+		mux.HandleFunc("/v1/librenms/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(librenmsManager.GetStatus(r.Context()))
+		})
+
+		mux.HandleFunc("/v1/librenms/sync", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.LibreNMSSyncRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			res, err := librenmsManager.SyncDevices(r.Context(), &req)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error(), "result": res})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
+		mux.HandleFunc("/v1/librenms/credentials", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			reveal := r.URL.Query().Get("reveal") == "true"
+			creds, err := librenmsManager.GetBootstrapCredentials(reveal)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(creds)
+		})
+
+		mux.HandleFunc("/v1/librenms/topology", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(librenmsManager.GetTopologySnapshot(r.Context(), r.URL.Query().Get("endpoint")))
+		})
+
+		mux.HandleFunc("/v1/librenms/netbox-sync", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.LibreNMSNetBoxSyncRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			res, err := librenmsManager.SyncWithNetBox(r.Context(), &req)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error(), "result": res})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
+		mux.HandleFunc("/v1/librenms/webhook", func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"alerts": librenmsManager.ListWebhookAlerts()})
+			case http.MethodPost:
+				secret := strings.TrimSpace(r.Header.Get("X-Axonwall-Webhook-Secret"))
+				if secret == "" {
+					authz := strings.TrimSpace(r.Header.Get("Authorization"))
+					if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
+						secret = strings.TrimSpace(authz[7:])
+					}
+				}
+				bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+				if err != nil {
+					http.Error(w, fmt.Sprintf("failed reading body: %v", err), http.StatusBadRequest)
+					return
+				}
+				alert, recErr := librenmsManager.RecordWebhookAlert(secret, bodyBytes)
+				if recErr != nil {
+					code := http.StatusBadRequest
+					if strings.Contains(recErr.Error(), "unauthorized") {
+						code = http.StatusUnauthorized
+					}
+					http.Error(w, recErr.Error(), code)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "alert": alert})
+			default:
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			}
+		})
+
+		// Topology Studio Fabric, Multi-Host Probe & Phased Apply APIs
+		mux.HandleFunc("/v1/topology/probe", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(topologyManager.ProbeLocal(r.Context()))
+		})
+
+		mux.HandleFunc("/v1/topology/fabric", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(topologyManager.ProbeFabric(r.Context()))
+		})
+
+		mux.HandleFunc("/v1/topology/apply", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.TopologyApplyRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			res, err := topologyManager.ApplyFabricPlan(r.Context(), &req, nil)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error(), "result": res})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
+		// NetFlow / IPFIX / sFlow Collector & Analytics APIs
+		mux.HandleFunc("/v1/netflow/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(netflowManager.GetStatus())
+		})
+
+		mux.HandleFunc("/v1/netflow/query", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.FlowQueryRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(netflowManager.QueryFlows(req))
+		})
+
+		mux.HandleFunc("/v1/netflow/stream", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			netflowManager.StreamSSE(w, r)
+		})
+
+		mux.HandleFunc("/v1/netflow/exporters", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"timestamp": time.Now().UTC().Format(time.RFC3339),
+				"exporters": netflowManager.GetExporters(),
+			})
+		})
+
+		mux.HandleFunc("/v1/netflow/templates", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"timestamp": time.Now().UTC().Format(time.RFC3339),
+				"templates": netflowManager.GetTemplates(),
+			})
+		})
+
+		mux.HandleFunc("/v1/netflow/alerts", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"timestamp": time.Now().UTC().Format(time.RFC3339),
+				"alerts":    netflowManager.ListAlerts(),
+			})
+		})
+
+		mux.HandleFunc("/v1/netflow/alerts/ack", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				ID string `json:"id"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			ok := netflowManager.AckAlert(req.ID)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": ok})
+		})
+
+		mux.HandleFunc("/v1/netflow/test-inject", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Protocol string `json:"protocol"`
+				Count    int    `json:"count"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			n, err := netflowManager.InjectTestBurst(req.Protocol, req.Count)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "injected": n})
+		})
+
+		mux.HandleFunc("/v1/netflow/metrics", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+			netflowManager.WritePrometheusMetrics(w)
+		})
+
+		mux.HandleFunc("/v1/netflow/reports", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			q := r.URL.Query()
+			days, _ := strconv.Atoi(q.Get("rangeDays"))
+			if days <= 0 {
+				days = 7
+			}
+			req := engine.NetFlowReportRequest{
+				RangeDays: days,
+				GroupBy:   q.Get("groupBy"),
+				Format:    q.Get("format"),
+			}
+			if req.Format == "" {
+				req.Format = "json"
+			}
+			rep := netflowManager.GetReport(req)
+			if q.Get("raw") == "1" && (req.Format == "csv" || req.Format == "markdown") {
+				if req.Format == "csv" {
+					w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+				} else {
+					w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+				}
+				_, _ = w.Write([]byte(rep.Rendered))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(rep)
+		})
+
+		mux.HandleFunc("/v1/netflow/reports/generate", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.NetFlowReportRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			rep, savedPath, err := netflowManager.GenerateAndSaveReport(req)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "savedPath": savedPath, "report": rep})
+		})
+
+		mux.HandleFunc("/v1/netflow/baselines", func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet:
+				limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+				entries := netflowManager.GetBaselines(limit)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"timestamp": time.Now().UTC().Format(time.RFC3339),
+					"count":     len(entries),
+					"entries":   entries,
+				})
+			case http.MethodDelete:
+				if err := netflowManager.ResetBaselines(); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			default:
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			}
+		})
+
+		mux.HandleFunc("/v1/netflow/geoip/update", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			err := netflowManager.TriggerGeoIPUpdate(r.Context())
+			w.Header().Set("Content-Type", "application/json")
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "status": netflowManager.GetStatus()})
+		})
+
+		mux.HandleFunc("/v1/observability/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(observabilityManager.GetStatus())
+		})
+
+		mux.HandleFunc("/v1/observability/metrics", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+			observabilityManager.WritePrometheusMetrics(w)
+		})
+
+		mux.HandleFunc("/v1/observability/mitigate", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.RemoteMitigateRequest
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "accepted": false, "error": err.Error()})
+				return
+			}
+			resp, err := observabilityManager.HandleRemoteMitigate(req)
+			w.Header().Set("Content-Type", "application/json")
+			if err != nil {
+				code := http.StatusForbidden
+				if strings.Contains(err.Error(), "invalid targetIp") {
+					code = http.StatusBadRequest
+				}
+				w.WriteHeader(code)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "accepted": false, "error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":  true,
+				"accepted": resp.Accepted,
+				"targetIp": resp.TargetIP,
+				"ttlSec":   resp.TTLSec,
+				"message":  resp.Message,
+			})
+		})
+
+		mux.HandleFunc("/v1/netflow/metadata-sync", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.RemoteNodeMetadataPayload
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			if strings.TrimSpace(req.ExporterIP) == "" {
+				if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+					parts := strings.Split(xff, ",")
+					req.ExporterIP = strings.TrimSpace(parts[0])
+				}
+			}
+			netflowManager.ApplyRemoteNodeMetadata(req)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "nodeId": req.NodeID})
+		})
+
+		mux.HandleFunc("/v1/netflow/ingest-batch", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				NodeID     string              `json:"nodeId"`
+				Hostname   string              `json:"hostname"`
+				ExporterIP string              `json:"exporterIp"`
+				Flows      []engine.FlowRecord `json:"flows"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&req); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			ingested := netflowManager.IngestExternalBatch(req.NodeID, req.Hostname, req.ExporterIP, req.Flows)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "ingested": ingested})
+		})
+
+		mux.HandleFunc("/v1/netflow/nodes", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"nodes": netflowManager.ListNodes()})
+		})
+
+		mux.HandleFunc("/v1/topology/sync/netbox", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Action          string                          `json:"action"` // "preview" | "push" | "pull"
+				DryRun          bool                            `json:"dryRun"`
+				OverwriteLabels bool                            `json:"overwriteLabels,omitempty"`
+				Devices         []engine.NetBoxUpsertDeviceSpec `json:"devices,omitempty"`
+				Cables          []engine.NetBoxUpsertCableSpec  `json:"cables,omitempty"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.EqualFold(req.Action, "pull") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":   true,
+					"action":    "pull",
+					"inventory": netboxManager.ExportInventory(r.Context()),
+				})
+				return
+			}
+			dry := req.DryRun || strings.EqualFold(req.Action, "preview") || req.Action == ""
+			res, err := netboxManager.UpsertCablesAndDevices(r.Context(), &engine.NetBoxCablesSyncRequest{
+				DryRun:          dry,
+				Devices:         req.Devices,
+				Cables:          req.Cables,
+				OverwriteLabels: req.OverwriteLabels,
+			})
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error(), "result": res})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
+		mux.HandleFunc("/v1/topology/sync/librenms", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Action          string `json:"action"` // "preview" | "push" | "pull" | "enroll"
+				DryRun          bool   `json:"dryRun"`
+				OverwriteLabels bool   `json:"overwriteLabels,omitempty"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.EqualFold(req.Action, "enroll") {
+				res, err := librenmsManager.SyncDevices(r.Context(), &engine.LibreNMSSyncRequest{DryRun: req.DryRun})
+				if err != nil {
+					w.WriteHeader(http.StatusBadGateway)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error(), "result": res})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(res)
+				return
+			}
+			res, err := librenmsManager.SyncWithNetBox(r.Context(), &engine.LibreNMSNetBoxSyncRequest{
+				Action:          req.Action,
+				DryRun:          req.DryRun,
+				OverwriteLabels: req.OverwriteLabels,
+			})
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error(), "result": res})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
 		// Vigilante Cyber Defense / SOAR APIs
 		mux.HandleFunc("/v1/vigilante/soar/block-ip", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
@@ -4054,10 +6358,61 @@ func main() {
 			})
 		})
 
+		// C-D14: real listing of the @incident-<id> snapshots of the
+		// evidence vault, from ZFS via the daemon. A daemon error is a
+		// 400, never a silent empty list — an empty "snapshots" means
+		// no incident snapshots exist.
+		mux.HandleFunc("/v1/vigilante/vault/snapshots", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			pool := strings.TrimSpace(r.URL.Query().Get("pool"))
+			dataset := strings.TrimSpace(r.URL.Query().Get("dataset"))
+			snaps, err := vigilanteManager.ListIncidentSnapshots(pool, dataset)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"snapshots": snaps,
+			})
+		})
+
+		// C-D14: real hash/immutability verification of one incident
+		// snapshot — it must exist and be read-only.
+		mux.HandleFunc("/v1/vigilante/vault/snapshots/verify", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Snapshot string `json:"snapshot"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			ver, err := vigilanteManager.VerifyIncidentSnapshot(req.Snapshot)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":      true,
+				"verification": ver,
+			})
+		})
+
 		mux.HandleFunc("/v1/vigilante/telemetry/stream", vigilanteManager.StreamLiveTelemetry)
 
 		// Etckeeper /etc change tracking & configuration APIs
 		mux.HandleFunc("/v1/system/etckeeper/status", func(w http.ResponseWriter, r *http.Request) {
+			if !requirePluginEnabled(w, "etckeeper-audit") {
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(etckeeperManager.GetStatus())
 		})
@@ -4065,6 +6420,9 @@ func main() {
 		mux.HandleFunc("/v1/system/etckeeper/init", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if !requirePluginEnabled(w, "etckeeper-audit") {
 				return
 			}
 			if err := etckeeperManager.Init(); err != nil {
@@ -4081,6 +6439,9 @@ func main() {
 		})
 
 		mux.HandleFunc("/v1/system/etckeeper/config", func(w http.ResponseWriter, r *http.Request) {
+			if !requirePluginEnabled(w, "etckeeper-audit") {
+				return
+			}
 			switch r.Method {
 			case http.MethodGet:
 				w.Header().Set("Content-Type", "application/json")
@@ -4112,6 +6473,9 @@ func main() {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
+			if !requirePluginEnabled(w, "etckeeper-audit") {
+				return
+			}
 			var req struct {
 				Message string `json:"message"`
 				Author  string `json:"author"`
@@ -4132,6 +6496,9 @@ func main() {
 		})
 
 		mux.HandleFunc("/v1/system/etckeeper/history", func(w http.ResponseWriter, r *http.Request) {
+			if !requirePluginEnabled(w, "etckeeper-audit") {
+				return
+			}
 			limit := 50
 			if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
 				if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 && parsed <= 200 {
@@ -4151,6 +6518,9 @@ func main() {
 		})
 
 		mux.HandleFunc("/v1/system/etckeeper/diff", func(w http.ResponseWriter, r *http.Request) {
+			if !requirePluginEnabled(w, "etckeeper-audit") {
+				return
+			}
 			commitHash := r.URL.Query().Get("commit")
 			diff, err := etckeeperManager.GetDiff(commitHash)
 			if err != nil {
@@ -4175,9 +6545,18 @@ func main() {
 		}
 
 		mux.HandleFunc("/v1/system/users", func(w http.ResponseWriter, r *http.Request) {
+			ldapEnabled := pluginManager != nil && pluginManager.IsPluginEnabled("directory-ldap")
 			switch r.Method {
 			case http.MethodGet:
-				users, err := directoryManager.ListUsers()
+				var (
+					users []engine.LocalUser
+					err   error
+				)
+				if ldapEnabled {
+					users, err = directoryManager.ListUsers()
+				} else {
+					users, err = userManager.ParsePasswd()
+				}
 				if err != nil {
 					writeDirError(w, err.Error(), http.StatusInternalServerError)
 					return
@@ -4190,14 +6569,20 @@ func main() {
 					writeDirError(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
 					return
 				}
-				if err := directoryManager.CreateUser(req); err != nil {
+				var err error
+				if ldapEnabled {
+					err = directoryManager.CreateUser(req)
+				} else {
+					err = userManager.CreateUser(req)
+				}
+				if err != nil {
 					writeDirError(w, err.Error(), http.StatusBadRequest)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"success": true,
-					"message": fmt.Sprintf("Created directory user %s successfully", req.Username),
+					"message": fmt.Sprintf("Created user %s successfully", req.Username),
 				})
 			default:
 				writeDirError(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -4214,12 +6599,61 @@ func main() {
 				writeDirError(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
 				return
 			}
-			resp := directoryManager.Authenticate(req)
+			var resp engine.AuthUserResponse
+			if pluginManager != nil && pluginManager.IsPluginEnabled("directory-ldap") {
+				resp = directoryManager.Authenticate(req)
+			} else {
+				resp = userManager.Authenticate(req)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if !resp.Success {
 				w.WriteHeader(http.StatusUnauthorized)
 			}
 			_ = json.NewEncoder(w).Encode(resp)
+		})
+
+		mux.HandleFunc("/v1/system/users/change-password", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				writeDirError(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Username        string `json:"username"`
+				CurrentPassword string `json:"currentPassword"`
+				NewPassword     string `json:"newPassword"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1024*1024)).Decode(&req); err != nil {
+				writeDirError(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			var chErr error
+			if pluginManager != nil && pluginManager.IsPluginEnabled("directory-ldap") {
+				chErr = directoryManager.ChangeOwnPassword(req.Username, req.CurrentPassword, req.NewPassword)
+			} else {
+				authResp := userManager.Authenticate(engine.AuthUserRequest{
+					Username: req.Username,
+					Password: req.CurrentPassword,
+				})
+				if !authResp.Success {
+					chErr = fmt.Errorf("invalid credentials: %s", authResp.Message)
+				} else {
+					chErr = userManager.SetPassword(req.Username, req.NewPassword)
+				}
+			}
+			if chErr != nil {
+				status := http.StatusBadRequest
+				msg := strings.ToLower(chErr.Error())
+				if strings.Contains(msg, "invalid credentials") || strings.Contains(msg, "verification failed") || strings.Contains(msg, "locked") {
+					status = http.StatusUnauthorized
+				}
+				writeDirError(w, chErr.Error(), status)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"message": "Password updated successfully",
+			})
 		})
 
 		mux.HandleFunc("/v1/system/users/", func(w http.ResponseWriter, r *http.Request) {
@@ -4229,6 +6663,7 @@ func main() {
 				writeDirError(w, "Username required in path", http.StatusBadRequest)
 				return
 			}
+			ldapEnabled := pluginManager != nil && pluginManager.IsPluginEnabled("directory-ldap")
 
 			switch r.Method {
 			case http.MethodPut:
@@ -4237,25 +6672,37 @@ func main() {
 					writeDirError(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
 					return
 				}
-				if err := directoryManager.UpdateUser(username, req); err != nil {
+				var err error
+				if ldapEnabled {
+					err = directoryManager.UpdateUser(username, req)
+				} else {
+					err = userManager.UpdateUser(username, req)
+				}
+				if err != nil {
 					writeDirError(w, err.Error(), http.StatusBadRequest)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"success": true,
-					"message": fmt.Sprintf("Updated directory user %s successfully", username),
+					"message": fmt.Sprintf("Updated user %s successfully", username),
 				})
 			case http.MethodDelete:
 				removeHome := r.URL.Query().Get("removeHome") == "true"
-				if err := directoryManager.DeleteUser(username, removeHome); err != nil {
+				var err error
+				if ldapEnabled {
+					err = directoryManager.DeleteUser(username, removeHome)
+				} else {
+					err = userManager.DeleteUser(username, removeHome)
+				}
+				if err != nil {
 					writeDirError(w, err.Error(), http.StatusBadRequest)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"success": true,
-					"message": fmt.Sprintf("Deleted directory user %s successfully", username),
+					"message": fmt.Sprintf("Deleted user %s successfully", username),
 				})
 			default:
 				writeDirError(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -4263,9 +6710,18 @@ func main() {
 		})
 
 		mux.HandleFunc("/v1/system/groups", func(w http.ResponseWriter, r *http.Request) {
+			ldapEnabled := pluginManager != nil && pluginManager.IsPluginEnabled("directory-ldap")
 			switch r.Method {
 			case http.MethodGet:
-				groups, err := directoryManager.ListGroups()
+				var (
+					groups []engine.LocalGroup
+					err    error
+				)
+				if ldapEnabled {
+					groups, err = directoryManager.ListGroups()
+				} else {
+					groups, err = userManager.ParseGroups()
+				}
 				if err != nil {
 					writeDirError(w, err.Error(), http.StatusInternalServerError)
 					return
@@ -4280,14 +6736,20 @@ func main() {
 					writeDirError(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
 					return
 				}
-				if _, err := directoryManager.EnsureLDAPGroupExists(req.Name, 0); err != nil {
+				var err error
+				if ldapEnabled {
+					_, err = directoryManager.EnsureLDAPGroupExists(req.Name, 0)
+				} else {
+					err = userManager.EnsureGroupExists(req.Name)
+				}
+				if err != nil {
 					writeDirError(w, err.Error(), http.StatusBadRequest)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"success": true,
-					"message": fmt.Sprintf("Directory group %s ensured successfully", req.Name),
+					"message": fmt.Sprintf("Group %s ensured successfully", req.Name),
 				})
 			default:
 				writeDirError(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -4295,11 +6757,17 @@ func main() {
 		})
 
 		mux.HandleFunc("/v1/system/directory/status", func(w http.ResponseWriter, r *http.Request) {
+			if !requirePluginEnabled(w, "directory-ldap") {
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(directoryManager.GetStatus())
 		})
 
 		mux.HandleFunc("/v1/system/directory/policy", func(w http.ResponseWriter, r *http.Request) {
+			if !requirePluginEnabled(w, "directory-ldap") {
+				return
+			}
 			if r.Method != http.MethodPut && r.Method != http.MethodPost {
 				writeDirError(w, "Method not allowed", http.StatusMethodNotAllowed)
 				return
@@ -4322,6 +6790,9 @@ func main() {
 		})
 
 		mux.HandleFunc("/v1/system/directory/migrate", func(w http.ResponseWriter, r *http.Request) {
+			if !requirePluginEnabled(w, "directory-ldap") {
+				return
+			}
 			if r.Method != http.MethodPost {
 				writeDirError(w, "Method not allowed", http.StatusMethodNotAllowed)
 				return
@@ -4357,8 +6828,13 @@ func main() {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
+			// R5-A-L4: bound the request body like the rest of the
+			// daemon API (e.g. 16 KiB for episodes/review) —
+			// PluginActionRequest is two short strings, so an
+			// unbounded body only lets a token-holder force the
+			// daemon to scan arbitrarily large input.
 			var req engine.PluginActionRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&req); err != nil {
 				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
 				return
 			}
@@ -4397,6 +6873,13 @@ func main() {
 		}
 
 		checkMcpEnabled := func(w http.ResponseWriter) bool {
+			if pluginManager != nil && !pluginManager.IsPluginEnabled("mcp-ai-control") {
+				writeMcpJSON(w, http.StatusForbidden, map[string]any{
+					"success": false,
+					"error":   "MCP Security AI Control plugin (mcp-ai-control) is disabled. Enable it in System -> Plugin Store & Roles first.",
+				})
+				return false
+			}
 			if enabled, reason := engine.IsMcpSubsystemEnabled(); !enabled {
 				writeMcpJSON(w, http.StatusServiceUnavailable, map[string]any{
 					"success": false,
@@ -4543,6 +7026,13 @@ func main() {
 			}
 			lease, err := mcpTrafficManager.RevertLease(req.LeaseID)
 			if err != nil {
+				// A-M6: a revert whose record was removed but whose
+				// tc/ip cleanup failed is a 500, not a 404 — the
+				// lease existed and was reverted.
+				if errors.Is(err, engine.ErrMcpKernelCleanupFailed) {
+					writeMcpJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+					return
+				}
 				writeMcpJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": err.Error()})
 				return
 			}
@@ -4612,6 +7102,9 @@ func main() {
 				return
 			}
 			if !checkMcpEnabled(w) {
+				return
+			}
+			if !requirePluginEnabled(w, "packet-diagnostics") {
 				return
 			}
 			var req struct {
@@ -4757,6 +7250,99 @@ func main() {
 			})
 		})
 
+		mux.HandleFunc("/v1/vpn/headscale/sync-config", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				ServerURL      string `json:"serverUrl"`
+				MagicDNSDomain string `json:"magicDnsDomain"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1024*1024)).Decode(&req); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": fmt.Sprintf("invalid json: %v", err)})
+				return
+			}
+			changed, err := engine.SyncHeadscaleConfig("/etc/headscale/config.yaml", req.ServerURL, req.MagicDNSDomain)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			reloaded := false
+			if changed {
+				headscaleActive := false
+				if hasSystemdOrFakeSystemctl() {
+					headscaleActive = exec.Command("systemctl", "is-active", "--quiet", "headscale").Run() == nil
+				} else if _, statErr := os.Stat("/run/headscale/headscale.sock"); statErr == nil {
+					headscaleActive = true
+				}
+				if headscaleActive {
+					if out, relErr := reloadOrRestartService("headscale"); relErr != nil {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusInternalServerError)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"success": false,
+							"changed": true,
+							"error":   fmt.Sprintf("updated /etc/headscale/config.yaml, but failed to restart headscale: %s (%v)", strings.TrimSpace(string(out)), relErr),
+						})
+						return
+					}
+					reloaded = true
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":  true,
+				"changed":  changed,
+				"reloaded": reloaded,
+				"message":  "Synced /etc/headscale/config.yaml",
+			})
+		})
+
+		mux.HandleFunc("/v1/vpn/headscale/wan-window/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data":    headscaleWanGateManager.Status(),
+			})
+		})
+
+		mux.HandleFunc("/v1/vpn/headscale/wan-window/sync", func(w http.ResponseWriter, r *http.Request) {
+			handleHeadscaleWanSyncHTTP(w, r, headscaleWanGateManager)
+		})
+
+		mux.HandleFunc("/v1/vpn/headscale/wan-window/arm", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				DurationSec int `json:"durationSec"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": fmt.Sprintf("invalid json: %v", err)})
+				return
+			}
+			st, err := headscaleWanGateManager.ArmManual(req.DurationSec)
+			w.Header().Set("Content-Type", "application/json")
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error(), "data": st})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": st})
+		})
+
 		// =====================================================================
 		// Host Malware, Rootkit & Ghost-in-the-Ring Kernel Telemetry APIs
 		// =====================================================================
@@ -4790,7 +7376,7 @@ func main() {
 			}
 			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 			if limit <= 0 {
-				limit = 50
+				limit = 100
 			}
 			lsmAttached, lsmHooks, lsmAllowlist, lsmEvents := lsmGuardManager.Snapshot()
 			tokMgr := engine.GetDefaultBpfTokenManager()
@@ -4809,10 +7395,216 @@ func main() {
 					"profiles":     tokMgr.ListProfiles(),
 					"activeMounts": engine.DiscoverDelegatedBpffsMounts(),
 				},
-				"virt": virtManager.GetEbpfTelemetry(),
-				"k3s":  k3sManager.GetEbpfTelemetry(),
-				"nas":  nasManager.GetDeepTelemetry(),
+				"bpfInventory":    engine.CollectKernelBpfInventory(),
+				"kernelRca":       engine.CollectKernelRcaTelemetry(),
+				"softnet":         engine.CollectSoftnetTelemetry(),
+				"sockets":         engine.CollectKernelSocketTelemetry(),
+				"virt":            virtManager.GetEbpfTelemetry(),
+				"k3s":             k3sManager.GetEbpfTelemetry(),
+				"nas":             nasManager.GetDeepTelemetry(),
+				"threatHarvester": threatHarvesterManager.GetCompactSummary(),
 			})
+		})
+
+		mux.HandleFunc("/v1/ebpf/bpf-stats", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Enabled bool `json:"enabled"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+				http.Error(w, "Invalid JSON body", http.StatusBadRequest)
+				return
+			}
+			if err := engine.SetKernelBpfStatsEnabled(req.Enabled); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success":      true,
+				"statsEnabled": req.Enabled,
+			})
+		})
+
+		// =====================================================================
+		// Axonwall Blackbox: eBPF Threat-LLM Harvester REST APIs
+		// =====================================================================
+		mux.HandleFunc("/v1/security/threat-harvester/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(threatHarvesterManager.SnapshotStatus())
+		})
+
+		mux.HandleFunc("/v1/security/threat-harvester/config", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
+			if err != nil {
+				http.Error(w, "Failed to read config body", http.StatusBadRequest)
+				return
+			}
+			// R5-A-M1: the config endpoint must not (re)start the
+			// Ring-0 harvester while its plugin is disabled — the
+			// same requirePluginEnabled gate the /v1/mcp/*
+			// endpoints use. A config that disables collection
+			// (enabled:false, or no enabled field) is still
+			// accepted: turning the collector OFF must never
+			// require the plugin to be on.
+			var enableCheck struct {
+				Enabled *bool `json:"enabled"`
+			}
+			if json.Unmarshal(bodyBytes, &enableCheck) == nil && enableCheck.Enabled != nil && *enableCheck.Enabled {
+				if !requirePluginEnabled(w, "ebpf-threat-harvester") {
+					return
+				}
+			}
+			if err := threatHarvesterManager.ApplyConfig(bodyBytes); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"status":  threatHarvesterManager.SnapshotStatus(),
+			})
+		})
+
+		mux.HandleFunc("/v1/security/threat-harvester/episodes", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			tier := r.URL.Query().Get("tier")
+			reviewStatus := r.URL.Query().Get("reviewStatus")
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			eps := threatHarvesterManager.ListEpisodes(tier, reviewStatus, limit)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"episodes": eps,
+				"total":    len(eps),
+			})
+		})
+
+		mux.HandleFunc("/v1/security/threat-harvester/episodes/review", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				ID           string `json:"id"`
+				Action       string `json:"action"`
+				ReviewStatus string `json:"reviewStatus"`
+				Delete       bool   `json:"delete"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&req); err != nil {
+				http.Error(w, "Invalid JSON body", http.StatusBadRequest)
+				return
+			}
+			act := strings.TrimSpace(req.Action)
+			if req.Delete {
+				act = "delete"
+			} else if act == "" {
+				act = strings.TrimSpace(req.ReviewStatus)
+			}
+			ep, err := threatHarvesterManager.ReviewEpisode(req.ID, act)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "episode": ep})
+		})
+
+		mux.HandleFunc("/v1/security/threat-harvester/episodes/annotate", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				ID string `json:"id"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+				http.Error(w, "Invalid JSON body", http.StatusBadRequest)
+				return
+			}
+			ep, err := threatHarvesterManager.AnnotateEpisodeWithTeacherLLM(r.Context(), req.ID)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "episode": ep})
+		})
+
+		mux.HandleFunc("/v1/security/threat-harvester/simulate", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Scenario string `json:"scenario"`
+			}
+			_ = json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req)
+			ep, err := threatHarvesterManager.InjectSimulatedEpisode(req.Scenario)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "episode": ep})
+		})
+
+		mux.HandleFunc("/v1/security/threat-harvester/export", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			anonParam := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("anonymize")))
+			anonymize := threatHarvesterManager.SnapshotStatus().Config.AnonymizeOnExport
+			if anonParam == "false" || anonParam == "0" {
+				anonymize = false
+			} else if anonParam == "true" || anonParam == "1" {
+				anonymize = true
+			}
+			w.Header().Set("Content-Type", "application/zstd")
+			w.Header().Set("Content-Disposition", `attachment; filename="axonwall-threat-corpus.tar.zst"`)
+			if err := threatHarvesterManager.ExportCorpusTarZst(w, anonymize); err != nil {
+				log.Printf("[ThreatHarvester] Export stream error: %v", err)
+			}
+		})
+
+		mux.HandleFunc("/v1/security/threat-harvester/ship", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			keyName, err := threatHarvesterManager.ShipCorpusToS3(r.Context())
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "objectKey": keyName})
 		})
 
 		mux.HandleFunc("/v1/ebpf/xdp/block", func(w http.ResponseWriter, r *http.Request) {
@@ -4939,11 +7731,18 @@ func main() {
 			case http.MethodDelete:
 				idParam := strings.TrimSpace(r.URL.Query().Get("id"))
 				if idParam == "" {
+					idParam = strings.TrimSpace(r.URL.Query().Get("name"))
+				}
+				if idParam == "" {
 					var req struct {
-						ID string `json:"id"`
+						ID   string `json:"id"`
+						Name string `json:"name"`
 					}
 					_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
 					idParam = strings.TrimSpace(req.ID)
+					if idParam == "" {
+						idParam = strings.TrimSpace(req.Name)
+					}
 				}
 				if err := tokMgr.DeleteProfile(idParam); err != nil {
 					w.Header().Set("Content-Type", "application/json")
@@ -5021,7 +7820,10 @@ func main() {
 			_ = json.NewEncoder(w).Encode(k3sManager.GetEbpfTelemetry())
 		})
 
-		apiServer = &http.Server{Handler: agentTokenHTTPMiddleware(agentToken, mux)}
+		apiServer = &http.Server{
+			Handler:           agentTokenHTTPMiddleware(agentToken, httpMaxBodyMiddleware(mux)),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
 		go func() {
 			log.Printf("[Agent] Listening on REST Unix socket: %s", apiSocketPath)
 			if err := apiServer.Serve(apiListener); err != nil && err != http.ErrServerClosed {
@@ -5044,7 +7846,11 @@ func main() {
 		iapManager.Stop()
 		haEngine.Stop()
 		sdwanProber.stop()
+		headscaleWanGateManager.Stop()
+		observabilityManager.Stop()
+		netflowManager.Stop()
 		lsmGuardManager.Stop()
+		threatHarvesterManager.Stop()
 		ebpfManager.Stop()
 		etckeeperManager.Close()
 		grpcServer.GracefulStop()

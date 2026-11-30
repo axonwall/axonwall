@@ -2,7 +2,10 @@ package engine
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -94,12 +98,20 @@ func writeFilesAtomic(writes []atomicFileWrite) error {
 			return fmt.Errorf("refusing to write %q: destination is a symlink", w.path)
 		}
 		prior, err := os.ReadFile(w.path)
-		existed := err == nil
+		existed := false
+		if err == nil {
+			existed = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			cleanup()
+			return fmt.Errorf("failed to read existing %q before atomic update: %w", w.path, err)
+		}
 		tmp, err := os.CreateTemp(filepath.Dir(w.path), ".axonwall-tmp-*")
 		if err != nil {
 			cleanup()
 			return fmt.Errorf("failed to create temp file for %q: %w", w.path, err)
 		}
+		tmpPath := tmp.Name()
+		stagedList = append(stagedList, staged{write: w, tmpPath: tmpPath, existed: existed, prior: prior})
 		if _, err := tmp.WriteString(w.content); err != nil {
 			_ = tmp.Close()
 			cleanup()
@@ -109,11 +121,10 @@ func writeFilesAtomic(writes []atomicFileWrite) error {
 			cleanup()
 			return fmt.Errorf("failed to close %q: %w", w.path, err)
 		}
-		if err := os.Chmod(tmp.Name(), w.perm); err != nil {
+		if err := os.Chmod(tmpPath, w.perm); err != nil {
 			cleanup()
 			return fmt.Errorf("failed to set permissions on %q: %w", w.path, err)
 		}
-		stagedList = append(stagedList, staged{write: w, tmpPath: tmp.Name(), existed: existed, prior: prior})
 	}
 	var renamed []staged
 	for _, s := range stagedList {
@@ -192,14 +203,29 @@ func ValidateIPOrCIDR(raw string) (string, string, error) {
 	return clean, "ipv6", nil
 }
 
+func (vm *VigilanteManager) pruneExpiredBlockedIPsLocked(now time.Time) {
+	for k, rec := range vm.blockedIPs {
+		if !rec.ExpiresAt.IsZero() && !rec.ExpiresAt.After(now) {
+			delete(vm.blockedIPs, k)
+		}
+	}
+}
+
 // BlockIP adds an offending IP address into the live nftables SOAR set
 func (vm *VigilanteManager) BlockIP(rawIP string, timeoutSec int) error {
 	cleanIP, family, err := ValidateIPOrCIDR(rawIP)
 	if err != nil {
 		return err
 	}
-	if _, _, _, err := ValidateTargetSafety(cleanIP, "", 0, 24, 64); err != nil {
+	normIP, isV6, _, err := ValidateTargetSafety(cleanIP, "", 0, 24, 64)
+	if err != nil {
 		return err
+	}
+	cleanIP = normIP
+	if isV6 {
+		family = "ipv6"
+	} else {
+		family = "ipv4"
 	}
 
 	if timeoutSec <= 0 {
@@ -225,6 +251,7 @@ func (vm *VigilanteManager) BlockIP(rawIP string, timeoutSec int) error {
 
 	vm.mu.Lock()
 	now := time.Now().UTC()
+	vm.pruneExpiredBlockedIPsLocked(now)
 	vm.blockedIPs[cleanIP] = BlockedIPRecord{
 		IP:        cleanIP,
 		Family:    family,
@@ -242,6 +269,14 @@ func (vm *VigilanteManager) UnblockIP(rawIP string) error {
 	cleanIP, family, err := ValidateIPOrCIDR(rawIP)
 	if err != nil {
 		return err
+	}
+	if _, _, isV6, _, canon, parseErr := ParseTargetIPOrCIDR(cleanIP); parseErr == nil {
+		cleanIP = canon
+		if isV6 {
+			family = "ipv6"
+		} else {
+			family = "ipv4"
+		}
 	}
 
 	setName := "vigilante_soar_blocklist_v4"
@@ -269,15 +304,14 @@ func (vm *VigilanteManager) UnblockIP(rawIP string) error {
 
 // ListBlockedIPs returns the list of currently active SOAR IP containments
 func (vm *VigilanteManager) ListBlockedIPs() []BlockedIPRecord {
-	vm.mu.RLock()
-	defer vm.mu.RUnlock()
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
 
 	now := time.Now().UTC()
+	vm.pruneExpiredBlockedIPsLocked(now)
 	res := make([]BlockedIPRecord, 0, len(vm.blockedIPs))
 	for _, rec := range vm.blockedIPs {
-		if rec.ExpiresAt.IsZero() || rec.ExpiresAt.After(now) {
-			res = append(res, rec)
-		}
+		res = append(res, rec)
 	}
 	return res
 }
@@ -427,6 +461,194 @@ func (vm *VigilanteManager) CreateIncidentSnapshot(pool, dataset, incidentID str
 	return fullSpec, nil
 }
 
+// IncidentSnapshotInfo describes one @incident-<id> ZFS snapshot of the
+// evidence vault, as listed from the daemon (C-D14). Creation is a unix
+// epoch (zfs list -p reports creation that way); callers convert it.
+type IncidentSnapshotInfo struct {
+	Name            string `json:"name"`
+	Dataset         string `json:"dataset"`
+	IncidentID      string `json:"incidentId"`
+	Guid            string `json:"guid"`
+	Creation        int64  `json:"creation"`
+	UsedBytes       uint64 `json:"usedBytes"`
+	ReferencedBytes uint64 `json:"referencedBytes"`
+}
+
+// IncidentSnapshotVerification is the result of a real hash/immutability
+// check against one snapshot (C-D14). The hash is SHA-256 over the stable
+// identity "name|guid|creation|used|referenced": a destroyed-and-recreated
+// snapshot with the same name gets a new guid, so the hash will not match.
+// Verified is true only when the snapshot exists and is read-only — ZFS
+// snapshots are read-only by construction, so a readonly value other than
+// "on" means the snapshot is not the immutable object it claims to be.
+type IncidentSnapshotVerification struct {
+	Verified        bool   `json:"verified"`
+	Name            string `json:"name"`
+	Guid            string `json:"guid"`
+	Creation        int64  `json:"creation"`
+	UsedBytes       uint64 `json:"usedBytes"`
+	ReferencedBytes uint64 `json:"referencedBytes"`
+	Readonly        bool   `json:"readonly"`
+	Hash            string `json:"hash"`
+	Reason          string `json:"reason,omitempty"`
+}
+
+// parseIncidentSnapshotLine parses one tab-separated `zfs list -p -t
+// snapshot -o name,guid,creation,used,referenced` line. It returns
+// isIncident=false (with a nil error) for snapshots that are not
+// @incident-<id> snapshots of dataset — those are real snapshots, just
+// not forensic evidence, so they are skipped rather than reported.
+func parseIncidentSnapshotLine(line, dataset string) (IncidentSnapshotInfo, bool, error) {
+	var info IncidentSnapshotInfo
+	fields := strings.Split(line, "\t")
+	if len(fields) < 5 {
+		return info, false, fmt.Errorf("malformed zfs snapshot line: %q", line)
+	}
+	name := fields[0]
+	prefix := dataset + "@incident-"
+	if !strings.HasPrefix(name, prefix) {
+		return info, false, nil
+	}
+	incidentID := strings.TrimPrefix(name, prefix)
+	if incidentID == "" || !validIncidentIDRegex.MatchString(incidentID) {
+		return info, false, fmt.Errorf("malformed incident snapshot name: %q", name)
+	}
+	guid := fields[1]
+	creation, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil {
+		return info, false, fmt.Errorf("malformed creation epoch in zfs snapshot line %q: %w", line, err)
+	}
+	used, err := strconv.ParseUint(fields[3], 10, 64)
+	if err != nil {
+		return info, false, fmt.Errorf("malformed used bytes in zfs snapshot line %q: %w", line, err)
+	}
+	referenced, err := strconv.ParseUint(fields[4], 10, 64)
+	if err != nil {
+		return info, false, fmt.Errorf("malformed referenced bytes in zfs snapshot line %q: %w", line, err)
+	}
+	return IncidentSnapshotInfo{
+		Name:            name,
+		Dataset:         dataset,
+		IncidentID:      incidentID,
+		Guid:            guid,
+		Creation:        creation,
+		UsedBytes:       used,
+		ReferencedBytes: referenced,
+	}, true, nil
+}
+
+// parseIncidentSnapshotList parses the full output of `zfs list -p -t
+// snapshot` for one dataset, keeping only @incident-<id> snapshots.
+func parseIncidentSnapshotList(output, dataset string) ([]IncidentSnapshotInfo, error) {
+	var snaps []IncidentSnapshotInfo
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		if line == "" {
+			continue
+		}
+		info, isIncident, err := parseIncidentSnapshotLine(line, dataset)
+		if err != nil {
+			return nil, err
+		}
+		if isIncident {
+			snaps = append(snaps, info)
+		}
+	}
+	return snaps, nil
+}
+
+// ListIncidentSnapshots lists the @incident-<id> snapshots of the evidence
+// vault dataset from ZFS (C-D14). A zfs failure — dataset missing, zfs
+// binary absent — is an error, never a silent empty list: an empty result
+// must mean "no incident snapshots exist", not "the list could not be
+// loaded".
+func (vm *VigilanteManager) ListIncidentSnapshots(pool, dataset string) ([]IncidentSnapshotInfo, error) {
+	if pool == "" {
+		pool = "tank"
+	}
+	if dataset == "" {
+		dataset = "vigilante-evidence"
+	}
+	targetDataset := fmt.Sprintf("%s/%s", pool, dataset)
+	if !validPoolDatasetRegex.MatchString(targetDataset) {
+		return nil, fmt.Errorf("invalid pool or dataset name: %q", targetDataset)
+	}
+	out, err := exec.Command("zfs", "list", "-H", "-p", "-t", "snapshot", "-r", "-o", "name,guid,creation,used,referenced", targetDataset).Output()
+	if err != nil {
+		return nil, fmt.Errorf("zfs list snapshots failed for %s: %w", targetDataset, err)
+	}
+	snaps, err := parseIncidentSnapshotList(string(out), targetDataset)
+	if err != nil {
+		return nil, err
+	}
+	if snaps == nil {
+		snaps = []IncidentSnapshotInfo{}
+	}
+	return snaps, nil
+}
+
+// incidentSnapshotHash computes the integrity hash for a snapshot from
+// its stable identity fields.
+func incidentSnapshotHash(info IncidentSnapshotInfo) string {
+	identity := fmt.Sprintf("%s|%s|%d|%d|%d", info.Name, info.Guid, info.Creation, info.UsedBytes, info.ReferencedBytes)
+	sum := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(sum[:])
+}
+
+// VerifyIncidentSnapshot runs a real hash/immutability check against one
+// @incident-<id> snapshot (C-D14): the snapshot must exist, and its
+// readonly property must be "on". A missing snapshot is an error; a
+// present-but-writable snapshot verifies false with a reason.
+func (vm *VigilanteManager) VerifyIncidentSnapshot(snapshot string) (IncidentSnapshotVerification, error) {
+	var ver IncidentSnapshotVerification
+	parts := strings.Split(snapshot, "@")
+	if len(parts) != 2 {
+		return ver, fmt.Errorf("invalid snapshot name: %q", snapshot)
+	}
+	if !validPoolDatasetRegex.MatchString(parts[0]) {
+		return ver, fmt.Errorf("invalid pool or dataset in snapshot name: %q", snapshot)
+	}
+	if !strings.HasPrefix(parts[1], "incident-") {
+		return ver, fmt.Errorf("not an incident snapshot: %q", snapshot)
+	}
+	if id := strings.TrimPrefix(parts[1], "incident-"); id == "" || !validIncidentIDRegex.MatchString(id) {
+		return ver, fmt.Errorf("invalid incident id in snapshot name: %q", snapshot)
+	}
+
+	out, err := exec.Command("zfs", "list", "-H", "-p", "-t", "snapshot", "-o", "name,guid,creation,used,referenced", snapshot).Output()
+	if err != nil {
+		return ver, fmt.Errorf("snapshot not found: %s: %w", snapshot, err)
+	}
+	snaps, err := parseIncidentSnapshotList(string(out), parts[0])
+	if err != nil {
+		return ver, err
+	}
+	if len(snaps) == 0 {
+		return ver, fmt.Errorf("snapshot not found: %s", snapshot)
+	}
+	info := snaps[0]
+
+	readonlyOut, err := exec.Command("zfs", "get", "-H", "-o", "value", "readonly", snapshot).Output()
+	if err != nil {
+		return ver, fmt.Errorf("could not read readonly property of %s: %w", snapshot, err)
+	}
+	readonly := strings.TrimSpace(string(readonlyOut)) == "on"
+
+	ver = IncidentSnapshotVerification{
+		Verified:        readonly,
+		Name:            info.Name,
+		Guid:            info.Guid,
+		Creation:        info.Creation,
+		UsedBytes:       info.UsedBytes,
+		ReferencedBytes: info.ReferencedBytes,
+		Readonly:        readonly,
+		Hash:            incidentSnapshotHash(info),
+	}
+	if !readonly {
+		ver.Reason = fmt.Sprintf("snapshot %s is not read-only (readonly=%q)", snapshot, strings.TrimSpace(string(readonlyOut)))
+	}
+	return ver, nil
+}
+
 // ApplyConfig reconciles the Vigilante runtime config.yaml, OpenLDAP SSO environment,
 // and in-house K3s manifests (/var/lib/rancher/k3s/server/manifests/axonwall-vigilante.yaml).
 func (vm *VigilanteManager) ApplyConfig(rawJSON []byte) error {
@@ -566,14 +788,24 @@ func (vm *VigilanteManager) StreamLiveTelemetry(w http.ResponseWriter, r *http.R
 
 	logFile, err := os.Open(vm.telemetryLog)
 	if err != nil {
-		// If suricata eve.json is missing (e.g. fresh boot), emit heartbeat
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-		for {
+		// If suricata eve.json is missing (e.g. fresh boot), emit heartbeats while retrying open.
+		retryTicker := time.NewTicker(1 * time.Second)
+		hbTicker := time.NewTicker(3 * time.Second)
+		defer retryTicker.Stop()
+		defer hbTicker.Stop()
+		for logFile == nil {
 			select {
 			case <-r.Context().Done():
 				return
-			case t := <-ticker.C:
+			case <-retryTicker.C:
+				if f, openErr := os.Open(vm.telemetryLog); openErr == nil {
+					logFile = f
+				}
+			case t := <-hbTicker.C:
+				if f, openErr := os.Open(vm.telemetryLog); openErr == nil {
+					logFile = f
+					continue
+				}
 				sample := map[string]any{
 					"source":    "axonwall-sensor",
 					"severity":  "INFO",
@@ -583,17 +815,26 @@ func (vm *VigilanteManager) StreamLiveTelemetry(w http.ResponseWriter, r *http.R
 					"timestamp": t.UnixMilli(),
 				}
 				data, _ := json.Marshal(sample)
-				_, _ = fmt.Fprintf(w, "event: telemetry\ndata: %s\n\n", data)
+				if _, wErr := fmt.Fprintf(w, "event: telemetry\ndata: %s\n\n", data); wErr != nil {
+					return
+				}
 				flusher.Flush()
 			}
 		}
+		_, _ = logFile.Seek(0, io.SeekStart)
+	} else {
+		// Seek to end of pre-existing file to stream only new alerts
+		_, _ = logFile.Seek(0, io.SeekEnd)
 	}
-	defer logFile.Close()
+	defer func() {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+	}()
 
-	// Seek to end of file to stream only new alerts
-	_, _ = logFile.Seek(0, os.SEEK_END)
 	reader := bufio.NewReader(logFile)
 	var pendingLine string
+	const maxPendingTelemetryLine = 256 * 1024
 
 	for {
 		select {
@@ -602,7 +843,12 @@ func (vm *VigilanteManager) StreamLiveTelemetry(w http.ResponseWriter, r *http.R
 		default:
 			chunk, err := reader.ReadString('\n')
 			if len(chunk) > 0 {
-				pendingLine += chunk
+				if len(pendingLine)+len(chunk) > maxPendingTelemetryLine {
+					log.Printf("[VigilanteManager] discarding oversized telemetry log line (>%d bytes)", maxPendingTelemetryLine)
+					pendingLine = ""
+				} else {
+					pendingLine += chunk
+				}
 			}
 			if err == nil {
 				line := strings.TrimSpace(pendingLine)
@@ -655,7 +901,7 @@ func (vm *VigilanteManager) StreamLiveTelemetry(w http.ResponseWriter, r *http.R
 						if reopened, err := os.Open(vm.telemetryLog); err == nil {
 							_ = logFile.Close()
 							logFile = reopened
-							_, _ = logFile.Seek(0, io.SeekEnd)
+							_, _ = logFile.Seek(0, io.SeekStart)
 							reader = bufio.NewReader(logFile)
 							pendingLine = ""
 							log.Printf("[VigilanteManager] Telemetry log rotated; reopened %s", vm.telemetryLog)

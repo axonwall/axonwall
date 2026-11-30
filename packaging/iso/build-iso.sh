@@ -8,9 +8,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="${WORK_DIR:-${SCRIPT_DIR}/build}"
 OUTPUT_DIR="${OUTPUT_DIR:-${SCRIPT_DIR}/output}"
 
-# Appliance flavor: "axonwall" (the firewall, default), "vault"
-# (Vault Edition: SeaweedFS immutable-backup appliance), or "k3s-storage"
-# (Barebones K3s + OpenZFS + OpenEBS Storage Host; firewall/UI stack absent).
+# Appliance flavor: "axonwall" (the firewall, default), "minimal"
+# (Reduced Attack Surface Host), "vault" (Vault Edition: SeaweedFS
+# immutable-backup appliance), or "k3s-storage" (Barebones K3s + OpenZFS
+# + OpenEBS Storage Host; firewall/UI stack absent).
 FLAVOR="${AXONWALL_FLAVOR:-axonwall}"
 case "${FLAVOR}" in
   axonwall)
@@ -18,6 +19,12 @@ case "${FLAVOR}" in
     ISO_APPLICATION="Axonwall Firewall & Router Appliance"
     ISO_VOLUME="AXONWALL_D13"
     LIVE_HOSTNAME="axonwall"
+    ;;
+  minimal)
+    ISO_NAME="axonwall-minimal-debian13-amd64.iso"
+    ISO_APPLICATION="Axonwall Minimal Appliance"
+    ISO_VOLUME="AXONWALL_MIN"
+    LIVE_HOSTNAME="axonwall-minimal"
     ;;
   vault)
     ISO_NAME="axonwall-vault-debian13-amd64.iso"
@@ -32,7 +39,7 @@ case "${FLAVOR}" in
     LIVE_HOSTNAME="axonwall-storage"
     ;;
   *)
-    echo "[!] Unknown AXONWALL_FLAVOR '${FLAVOR}' (expected axonwall, vault, or k3s-storage)" >&2
+    echo "[!] Unknown AXONWALL_FLAVOR '${FLAVOR}' (expected axonwall, minimal, vault, or k3s-storage)" >&2
     exit 1
     ;;
 esac
@@ -92,7 +99,7 @@ lb config \
   --chroot-squashfs-compression-type xz \
   --binary-images iso-hybrid \
   --bootloaders "syslinux,grub-efi" \
-  --bootappend-live "boot=live components quiet loglevel=3 systemd.show_status=0 lsm=landlock,lockdown,yama,integrity,apparmor,bpf hostname=${LIVE_HOSTNAME} username=axonwall live-config.user-default-groups=sudo,adm,dialout live-config.nottyautologin console=ttyS0,115200 console=tty0" \
+  --bootappend-live "boot=live components quiet splash plymouth.ignore-serial-consoles loglevel=3 systemd.show_status=0 lsm=landlock,lockdown,yama,integrity,apparmor,bpf hostname=${LIVE_HOSTNAME} username=axonwall live-config.user-default-groups=sudo,adm,dialout live-config.nottyautologin console=ttyS0,9600 console=tty0" \
   --bootappend-install "auto=true priority=critical preseed/file=/preseed.cfg" \
   --debian-installer live \
   --debian-installer-distribution trixie \
@@ -156,6 +163,10 @@ if [[ -f "${SCRIPT_DIR}/config/bootloaders/grub-pc/live-theme/theme.txt" ]]; the
   cp "${SCRIPT_DIR}/config/bootloaders/grub-pc/live-theme/theme.txt" config/includes.chroot/boot/grub/themes/axonwall/theme.txt
   cp "${SCRIPT_DIR}/config/bootloaders/grub-pc/live-theme/theme.txt" config/includes.chroot/etc/axonwall/branding/theme.txt
 fi
+if [[ -d "${SCRIPT_DIR}/branding/plymouth/axonwall" ]]; then
+  mkdir -p config/includes.chroot/usr/share/plymouth/themes/axonwall
+  cp -a "${SCRIPT_DIR}/branding/plymouth/axonwall/." config/includes.chroot/usr/share/plymouth/themes/axonwall/
+fi
 
 # Stage detect-cloudinit into Live chroot so unattended/live installer can discover NoCloud seeds
 if [[ -f "${SCRIPT_DIR}/config/includes.installer/usr/lib/axonwall/detect-cloudinit" ]]; then
@@ -177,7 +188,14 @@ if [[ "${FLAVOR}" == "vault" ]]; then
         config/includes.chroot/usr/local/bin/axonwall-cloud-init \
         config/includes.chroot/usr/local/bin/axonwall-import \
         config/includes.chroot/etc/headscale/config.yaml
+  # No k3s on a vault image, in either location: the chroot tree
+  # persists across builds, so a staged core-k3s plugin dir left by
+  # an earlier axonwall-flavor build must go, not just the binaries
+  # the vault branch never downloads.
+  rm -rf config/includes.chroot/var/lib/axonwall/core-k3s
   rm -rf config/includes.chroot/etc/systemd/system/suricata.service.d
+  rm -f config/includes.chroot/usr/lib/sysusers.d/axonwall.conf \
+        config/includes.chroot/usr/lib/tmpfiles.d/axonwall.conf
   rmdir config/includes.chroot/etc/headscale 2>/dev/null || true
   # Vault markers: .vault-edition tells shared hooks (e.g. the
   # installer's credentials step) to stand down; .vault-firstboot
@@ -200,6 +218,8 @@ elif [[ "${FLAVOR}" == "k3s-storage" ]]; then
         config/includes.chroot/usr/local/bin/axonwall-import \
         config/includes.chroot/etc/headscale/config.yaml
   rm -rf config/includes.chroot/etc/systemd/system/suricata.service.d
+  rm -f config/includes.chroot/usr/lib/sysusers.d/axonwall.conf \
+        config/includes.chroot/usr/lib/tmpfiles.d/axonwall.conf
   rmdir config/includes.chroot/etc/headscale 2>/dev/null || true
   mkdir -p config/includes.chroot/etc/axonwall/ \
            config/includes.chroot/etc/sysctl.d/ \
@@ -213,11 +233,55 @@ elif [[ "${FLAVOR}" == "k3s-storage" ]]; then
   cp "${SCRIPT_DIR}/../k3s-storage/zfs-operator.yaml" config/includes.chroot/usr/share/axonwall/k3s/zfs-operator.yaml
   cp "${SCRIPT_DIR}/../k3s-storage/preseed-k3s-storage.cfg" config/includes.installer/preseed.cfg
   cp "${SCRIPT_DIR}/../k3s-storage/preseed-k3s-storage-binary.cfg" config/includes.binary/preseed.cfg
+elif [[ "${FLAVOR}" == "minimal" ]]; then
+  echo "[+] Applying Minimal Edition overlay (stripping optional payloads)..."
+  rm -rf config/includes.chroot/usr/local/bin/axonwall-ha-notify \
+         config/includes.chroot/usr/local/bin/axonwall-import \
+         config/includes.chroot/usr/local/bin/axonwall-hunt-rootkits \
+         config/includes.chroot/usr/local/bin/hunt-io-uring-implants.sh \
+         config/includes.chroot/usr/local/bin/hunt-ebpf-rootkits.sh \
+         config/includes.chroot/usr/local/bin/audit_hidden_bpf_prog_idr.py \
+         config/includes.chroot/etc/headscale \
+         config/includes.chroot/etc/systemd/system/suricata.service.d \
+         config/includes.chroot/etc/rkhunter.conf.local \
+         config/includes.chroot/etc/axonwall/starship.toml \
+         config/includes.chroot/etc/axonwall/yara \
+         config/includes.chroot/etc/zsh \
+         config/includes.chroot/etc/skel/.zshrc \
+         config/includes.chroot/etc/vim/vimrc.local \
+         config/includes.chroot/etc/tmux.conf \
+         config/includes.chroot/usr/share/oh-my-zsh \
+         config/includes.chroot/usr/share/dns/root.key \
+         config/includes.chroot/var/lib/unbound \
+         config/includes.chroot/var/lib/axonwall/core-k3s \
+         config/includes.chroot/var/lib/axonwall/cli-workstation
+  if [[ -f config/includes.chroot/usr/lib/sysusers.d/axonwall.conf ]]; then
+    sed -i '/headscale/d' config/includes.chroot/usr/lib/sysusers.d/axonwall.conf
+  fi
+  if [[ -f config/includes.chroot/usr/lib/tmpfiles.d/axonwall.conf ]]; then
+    sed -i '/headscale/d' config/includes.chroot/usr/lib/tmpfiles.d/axonwall.conf
+  fi
+  if [[ -f config/includes.chroot/etc/cloud/cloud.cfg.d/90_axonwall.cfg ]]; then
+    sed -i 's|shell:[[:space:]]*/usr/bin/zsh|shell: /bin/bash|g' config/includes.chroot/etc/cloud/cloud.cfg.d/90_axonwall.cfg
+  fi
+  cp "${SCRIPT_DIR}/config/includes.installer/preseed-minimal.cfg" config/includes.installer/preseed.cfg
+  cp "${SCRIPT_DIR}/config/includes.installer/preseed-minimal.cfg" config/includes.binary/preseed.cfg
+  mkdir -p config/includes.chroot/etc/axonwall config/includes.chroot/var/lib/axonwall
+  touch config/includes.chroot/etc/axonwall/.minimal-edition
+  touch config/includes.chroot/etc/axonwall/.firstboot
+  printf 'disabled=true\n' > config/includes.chroot/etc/axonwall/workstation.disabled
+  printf '{"core-firewall":true,"core-nas":true,"core-k3s":true,"core-virt":true,"core-vigilante":true,"cli-workstation":true,"host-malware-rootkit":true,"coroot-ebpf-apm":true}\n' > config/includes.chroot/var/lib/axonwall/plugins-disabled.json
 fi
 
-# Ensure firstboot marker directory and service enable symlink exist
+# D-M9 (marker): the canonical edition file for the live installer
+# environment (and, via this chroot, for the cloud image and every
+# install the TUI/d-i paths perform from this ISO). FLAVOR is the
+# builder's edition axis, validated to axonwall|minimal|vault|k3s-storage.
 mkdir -p config/includes.chroot/etc/axonwall/
-if [[ "${FLAVOR}" == "axonwall" ]]; then
+printf '%s\n' "${FLAVOR}" > config/includes.chroot/etc/axonwall/edition
+
+# Ensure firstboot marker directory and service enable symlink exist
+if [[ "${FLAVOR}" == "axonwall" || "${FLAVOR}" == "minimal" ]]; then
   touch config/includes.chroot/etc/axonwall/.firstboot
 fi
 mkdir -p config/includes.chroot/etc/systemd/system/multi-user.target.wants/
@@ -226,28 +290,43 @@ if [[ -f config/includes.chroot/etc/systemd/system/axonwall-firstboot.service ]]
 fi
 
 # Copy systemd units for the flavor
+# R4-D-L1: these are core payloads, not optional ones -- a failed copy
+# must fail the build, not ship an ISO with a dangling enable symlink.
+# Each copy below is bare (no `|| true`); the enable symlink that
+# follows it is only created when its target file actually landed.
 mkdir -p config/includes.chroot/etc/systemd/system/multi-user.target.wants/
 # Appliance console & Next-Gen TUI Installer unit ships in BOTH flavors
-cp "${SCRIPT_DIR}/../debian/axonwall-console.service" config/includes.chroot/etc/systemd/system/ || true
+cp "${SCRIPT_DIR}/../debian/axonwall-console.service" config/includes.chroot/etc/systemd/system/
 ln -sf /etc/systemd/system/axonwall-console.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-console.service
 if [[ "${FLAVOR}" == "axonwall" ]]; then
-  cp "${SCRIPT_DIR}/../debian/axonwalld.service" config/includes.chroot/etc/systemd/system/ || true
+  cp "${SCRIPT_DIR}/../debian/axonwalld.service" config/includes.chroot/etc/systemd/system/
   ln -sf /etc/systemd/system/axonwalld.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwalld.service
-  cp "${SCRIPT_DIR}/../debian/axonwall-controller.service" config/includes.chroot/etc/systemd/system/ || true
+  cp "${SCRIPT_DIR}/../debian/axonwall-controller.service" config/includes.chroot/etc/systemd/system/
   ln -sf /etc/systemd/system/axonwall-controller.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-controller.service
-  cp "${SCRIPT_DIR}/../debian/axonwall-ui.service" config/includes.chroot/etc/systemd/system/ || true
+  cp "${SCRIPT_DIR}/../debian/axonwall-ui.service" config/includes.chroot/etc/systemd/system/
   ln -sf /etc/systemd/system/axonwall-ui.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-ui.service
-  cp "${SCRIPT_DIR}/../debian/headscale.service" config/includes.chroot/etc/systemd/system/ || true
-  ln -sf /etc/systemd/system/headscale.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/headscale.service
-  cp "${SCRIPT_DIR}/../debian/k3s.service" config/includes.chroot/etc/systemd/system/ || true
-  ln -sf /etc/systemd/system/k3s.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/k3s.service
+  cp "${SCRIPT_DIR}/../debian/headscale.service" config/includes.chroot/etc/systemd/system/
+  cp "${SCRIPT_DIR}/../debian/k3s.service" config/includes.chroot/etc/systemd/system/
+  rm -f config/includes.chroot/etc/systemd/system/multi-user.target.wants/headscale.service \
+        config/includes.chroot/etc/systemd/system/multi-user.target.wants/k3s.service
 
   mkdir -p config/includes.chroot/etc/headscale
-  cp "${SCRIPT_DIR}/../debian/headscale-config.yaml" config/includes.chroot/etc/headscale/config.yaml || true
+  cp "${SCRIPT_DIR}/../debian/headscale-config.yaml" config/includes.chroot/etc/headscale/config.yaml
 
   # Copy default baseline lockdown ruleset
   mkdir -p config/includes.chroot/usr/share/axonwall/
-  cp "${SCRIPT_DIR}/../debian/lockdown.nft" config/includes.chroot/usr/share/axonwall/ || true
+  cp "${SCRIPT_DIR}/../debian/lockdown.nft" config/includes.chroot/usr/share/axonwall/
+elif [[ "${FLAVOR}" == "minimal" ]]; then
+  cp "${SCRIPT_DIR}/../debian/axonwalld.service" config/includes.chroot/etc/systemd/system/
+  ln -sf /etc/systemd/system/axonwalld.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwalld.service
+  cp "${SCRIPT_DIR}/../debian/axonwall-controller.service" config/includes.chroot/etc/systemd/system/
+  ln -sf /etc/systemd/system/axonwall-controller.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-controller.service
+  cp "${SCRIPT_DIR}/../debian/axonwall-ui.service" config/includes.chroot/etc/systemd/system/
+  ln -sf /etc/systemd/system/axonwall-ui.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/axonwall-ui.service
+
+  # Copy default baseline lockdown ruleset
+  mkdir -p config/includes.chroot/usr/share/axonwall/
+  cp "${SCRIPT_DIR}/../debian/lockdown.nft" config/includes.chroot/usr/share/axonwall/
 elif [[ "${FLAVOR}" == "k3s-storage" ]]; then
   # K3s + OpenZFS Storage Host units & CLI helpers
   for kunit in k3s.service k3s-agent.service axonwall-k3s-firstboot.service axonwall-k3s-verify.service; do
@@ -286,8 +365,9 @@ fi
 
 # Hub certificate renewal (B-14) ships in BOTH flavors: the vault's S3
 # endpoint serves the same CA-issued hub leaf and renews it the same way.
-cp "${SCRIPT_DIR}/../debian/axonwall-hub-cert-renew.service" config/includes.chroot/etc/systemd/system/ || true
-cp "${SCRIPT_DIR}/../debian/axonwall-hub-cert-renew.timer" config/includes.chroot/etc/systemd/system/ || true
+# R4-D-L1: core payloads -- a failed copy fails the build (no `|| true`).
+cp "${SCRIPT_DIR}/../debian/axonwall-hub-cert-renew.service" config/includes.chroot/etc/systemd/system/
+cp "${SCRIPT_DIR}/../debian/axonwall-hub-cert-renew.timer" config/includes.chroot/etc/systemd/system/
 mkdir -p config/includes.chroot/etc/systemd/system/timers.target.wants/
 ln -sf /etc/systemd/system/axonwall-hub-cert-renew.timer config/includes.chroot/etc/systemd/system/timers.target.wants/axonwall-hub-cert-renew.timer
 
@@ -325,6 +405,10 @@ if [[ -f config/includes.chroot/usr/local/bin/axonwall-zbm-theme ]]; then
   ln -sf axonwall-zbm-theme config/includes.chroot/usr/local/bin/zbm-kcl
 fi
 
+if [[ -f config/includes.chroot/usr/local/bin/axonwall-btrfs-grub ]]; then
+  chmod +x config/includes.chroot/usr/local/bin/axonwall-btrfs-grub
+fi
+
 for rk_script in axonwall-hunt-rootkits hunt-io-uring-implants.sh hunt-ebpf-rootkits.sh audit_hidden_bpf_prog_idr.py; do
   if [[ -f "config/includes.chroot/usr/local/bin/${rk_script}" ]]; then
     chmod +x "config/includes.chroot/usr/local/bin/${rk_script}"
@@ -337,7 +421,11 @@ fi
 
 chmod +x config/includes.chroot/usr/local/bin/axonwall-import || true
 
-VERSION=$(node -p "require('${SCRIPT_DIR}/../../package.json').version" 2>/dev/null || grep -m1 '"version"' "${SCRIPT_DIR}/../../package.json" 2>/dev/null | sed -E 's/.*"version": *"([^"]+)".*/\1/' || echo "0.9.2")
+VERSION=$(node -p "require('${SCRIPT_DIR}/../../package.json').version" 2>/dev/null || grep -m1 '"version"' "${SCRIPT_DIR}/../../package.json" 2>/dev/null | sed -E 's/.*"version": *"([^"]+)".*/\1/' || true)
+if [ -z "$VERSION" ]; then
+  echo "[-] ERROR: cannot determine release version (package.json missing or unreadable); refusing to stamp a hardcoded fallback version." >&2
+  exit 1
+fi
 echo "${VERSION}" > config/includes.chroot/etc/axonwall/version
 
 # Copy compiled daemon binaries if present
@@ -371,6 +459,104 @@ if [[ -f "${SCRIPT_DIR}/branding/theme-zbm-uki.py" ]]; then
   cp -f "${SCRIPT_DIR}/branding/theme-zbm-uki.py" config/includes.chroot/usr/lib/axonwall/theme-zbm-uki.py
   chmod +x config/includes.chroot/usr/lib/axonwall/theme-zbm-uki.py
 fi
+
+# Plugin-bundled binaries (core-k3s): k3s + k9s live in the plugin
+# dir <root>/var/lib/axonwall/core-k3s/bin/ now, not /usr/local/bin.
+# This chroot tree persists in the repo across builds, so drop any
+# pre-migration copies at the old location: a stale /usr/local/bin
+# binary would otherwise ship alongside the plugin dir, unreferenced
+# by every unit/script but still shadowing it on PATH.
+rm -f config/includes.chroot/usr/local/bin/k3s config/includes.chroot/usr/local/bin/k9s
+
+# write_core_k3s_bundled_json writes the bundled.json verification
+# record next to the pre-staged plugin binaries, in exactly the
+# format axonwalld's installBundledBinaries writes (relative path +
+# sha256 of the bytes on disk + manifest entry + kind), so the
+# daemon's verifyBundledBinaries passes on the staged tree without
+# a re-download. $1 = plugin dir. It records whichever of bin/k3s
+# and bin/k9s are staged and executable, and fails the build when
+# neither is — a plugin dir with no binaries must never ship a
+# record blessing an empty tree.
+write_core_k3s_bundled_json() {
+  local _dir="$1"
+  local _k3s_src_sum="${2:-${K3S_SHA256:-}}"
+  local _k9s_src_sum="${3:-${K9S_SHA256:-}}"
+  local _k3s_sum="" _k9s_sum="" _n=0
+  if [[ -x "${_dir}/bin/k3s" ]]; then
+    _k3s_sum="$(sha256sum "${_dir}/bin/k3s" | awk '{print $1}')"
+    _k3s_src_sum="${_k3s_src_sum:-${_k3s_sum}}"
+    _n=$((_n + 1))
+  fi
+  if [[ -x "${_dir}/bin/k9s" ]]; then
+    _k9s_sum="$(sha256sum "${_dir}/bin/k9s" | awk '{print $1}')"
+    if [[ -z "${_k9s_src_sum}" ]]; then
+      echo "[!] ERROR: core-k3s plugin dir ${_dir} stages bin/k9s without pinned archive checksum K9S_SHA256." >&2
+      return 1
+    fi
+    _n=$((_n + 1))
+  fi
+  if [[ "${_n}" -eq 0 ]]; then
+    echo "[!] ERROR: core-k3s plugin dir ${_dir} has no staged binaries; cannot write bundled.json." >&2
+    return 1
+  fi
+  {
+    printf '{\n  "pluginId": "core-k3s",\n  "sources": {\n'
+    if [[ -n "${_k3s_sum}" ]]; then
+      printf '    "k3s": "%s"' "${_k3s_src_sum}"
+      if [[ -n "${_k9s_sum}" ]]; then printf ',\n'; fi
+    fi
+    if [[ -n "${_k9s_sum}" ]]; then
+      printf '    "k9s": "%s"' "${_k9s_src_sum}"
+    fi
+    printf '\n  },\n  "files": [\n'
+    if [[ -n "${_k3s_sum}" ]]; then
+      printf '    {\n      "path": "bin/k3s",\n      "sha256": "%s",\n      "entry": "k3s",\n      "kind": "binary"\n    }' "${_k3s_sum}"
+      if [[ -n "${_k9s_sum}" ]]; then printf ',\n'; fi
+    fi
+    if [[ -n "${_k9s_sum}" ]]; then
+      printf '    {\n      "path": "bin/k9s",\n      "sha256": "%s",\n      "entry": "k9s",\n      "kind": "archive"\n    }' "${_k9s_sum}"
+    fi
+    printf '\n  ]\n}\n'
+  } > "${_dir}/bundled.json"
+  chmod 0644 "${_dir}/bundled.json"
+}
+
+stage_pinned_k3s() {
+  local dest_bin="$1"
+  K3S_VERSION="${K3S_VERSION:-v1.32.3+k3s1}"
+  local k3s_url_version="${K3S_VERSION//+/%2B}"
+  case "${K3S_VERSION}" in
+    v1.31.5+k3s1) K3S_SHA256="${K3S_SHA256:-399b87b432ce55013fa81adad572a8e4ecf56e0df97369cf02d4b8a41f039091}" ;;
+    v1.32.3+k3s1) K3S_SHA256="${K3S_SHA256:-b19216803650b567bf980888dec39035edaf664339c55bc4462f7a003edbef83}" ;;
+    *) K3S_SHA256="${K3S_SHA256:-}" ;;
+  esac
+  if [[ -z "${K3S_SHA256}" ]]; then
+    echo "[!] ERROR: K3S_VERSION '${K3S_VERSION}' is not pinned; set an explicit K3S_SHA256 checksum (refusing same-origin TOFU sha256sum-amd64.txt)." >&2
+    exit 1
+  fi
+  if [[ ! "${K3S_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "[!] ERROR: Invalid K3S_SHA256 '${K3S_SHA256}' (expected 64-character hex SHA-256)." >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "${dest_bin}")"
+  if [[ -f "${dest_bin}" ]] && echo "${K3S_SHA256}  ${dest_bin}" | sha256sum -c - >/dev/null 2>&1; then
+    echo "[+] K3s ${K3S_VERSION} already staged at ${dest_bin} and verified; keeping."
+  else
+    local tmp_bin
+    tmp_bin="$(mktemp "$(dirname "${dest_bin}")/.k3s.XXXXXX")"
+    echo "[+] Fetching K3s ${K3S_VERSION} -> ${dest_bin}..."
+    if ! curl -fsSL --proto '=https' --tlsv1.2 -o "${tmp_bin}" "https://github.com/k3s-io/k3s/releases/download/${k3s_url_version}/k3s"; then
+      rm -f "${tmp_bin}"
+      exit 1
+    fi
+    if ! echo "${K3S_SHA256}  ${tmp_bin}" | sha256sum -c -; then
+      rm -f "${tmp_bin}"
+      exit 1
+    fi
+    chmod 0755 "${tmp_bin}"
+    mv -f "${tmp_bin}" "${dest_bin}"
+  fi
+}
 
 if [[ "${FLAVOR}" == "axonwall" ]]; then
 # Fetch Headscale binary
@@ -417,26 +603,9 @@ if [[ ! -f config/includes.chroot/usr/local/bin/helm ]]; then
   rm -f "${HELM_TAR}"
 fi
 
-# Fetch kubectl binary for Kubernetes cluster administration
-KUBECTL_VERSION="1.32.3"
-KUBECTL_SHA256="ab209d0c5134b61486a0486585604a616a5bb2fc07df46d304b3c95817b2d79f"
-if [[ ! -f config/includes.chroot/usr/local/bin/kubectl ]]; then
-  echo "[+] Fetching kubectl v${KUBECTL_VERSION}..."
-  curl -fsSL -o config/includes.chroot/usr/local/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
-  echo "${KUBECTL_SHA256}  config/includes.chroot/usr/local/bin/kubectl" | sha256sum -c -
-  chmod 0755 config/includes.chroot/usr/local/bin/kubectl
-fi
-
-# Fetch K3s binary for in-house Kubernetes control plane & worker engine (core-k3s plugin)
-K3S_VERSION="v1.32.3+k3s1"
-K3S_URL_VERSION="v1.32.3%2Bk3s1"
-K3S_SHA256="b19216803650b567bf980888dec39035edaf664339c55bc4462f7a003edbef83"
-if [[ ! -f config/includes.chroot/usr/local/bin/k3s ]]; then
-  echo "[+] Fetching K3s ${K3S_VERSION}..."
-  curl -fsSL -o config/includes.chroot/usr/local/bin/k3s "https://github.com/k3s-io/k3s/releases/download/${K3S_URL_VERSION}/k3s"
-  echo "${K3S_SHA256}  config/includes.chroot/usr/local/bin/k3s" | sha256sum -c -
-  chmod 0755 config/includes.chroot/usr/local/bin/k3s
-fi
+# Lean Core omits pre-staged kubectl/k3s/k9s (installed on demand when core-k3s is activated).
+rm -rf config/includes.chroot/var/lib/axonwall/core-k3s \
+       config/includes.chroot/usr/local/bin/kubectl
 
 # Stage Vault Edition payload into /usr/share/axonwall/vault/ so the unified
 # main ISO can install EITHER Axonwall NGFW OR Axonwall Vault Edition.
@@ -469,9 +638,13 @@ chmod +x config/includes.chroot/usr/share/axonwall/vault/axonwall-vault-provisio
     cp "${SCRIPT_DIR}/branding/splash-vault.png" config/includes.chroot/usr/share/axonwall/vault/splash-vault.png
   fi
 
-  # Stage K3s + ZFS Storage Host payload into /usr/share/axonwall/k3s-storage/
-  # and OpenEBS manifest into /usr/share/axonwall/k3s/zfs-operator.yaml so the
-  # unified ISO can install axonwall, vault, OR k3s-storage offline.
+  # Stage K3s + ZFS Storage Host payload (units/configs, but NO k3s
+  # binary since 812155692) into /usr/share/axonwall/k3s-storage/
+  # and OpenEBS manifest into /usr/share/axonwall/k3s/zfs-operator.yaml
+  # while keeping NGFW Lean Core clean and staying under the 1.9 GiB
+  # release asset limit. R5-C-M5: the unified ISO can NO LONGER install
+  # k3s-storage — axonwall-install fails closed when the binary is
+  # absent; use the dedicated k3s-storage flavor ISO for that edition.
   mkdir -p config/includes.chroot/usr/share/axonwall/k3s-storage \
            config/includes.chroot/usr/share/axonwall/k3s
   cp "${SCRIPT_DIR}/../k3s-storage/nftables.conf" \
@@ -492,30 +665,34 @@ chmod +x config/includes.chroot/usr/share/axonwall/vault/axonwall-vault-provisio
   cp "${SCRIPT_DIR}/../k3s-storage/zfs-operator.yaml" config/includes.chroot/usr/share/axonwall/k3s/zfs-operator.yaml
 elif [[ "${FLAVOR}" == "k3s-storage" ]]; then
   # Fetch K3s binary for Barebones K3s + OpenZFS Storage Host
-  K3S_VERSION="${K3S_VERSION:-v1.31.5+k3s1}"
-  K3S_URL_VERSION="${K3S_VERSION//+/%2B}"
-  case "${K3S_VERSION}" in
-    v1.31.5+k3s1) K3S_SHA256="${K3S_SHA256:-399b87b432ce55013fa81adad572a8e4ecf56e0df97369cf02d4b8a41f039091}" ;;
-    v1.32.3+k3s1) K3S_SHA256="${K3S_SHA256:-b19216803650b567bf980888dec39035edaf664339c55bc4462f7a003edbef83}" ;;
-    *) K3S_SHA256="${K3S_SHA256:-}" ;;
-  esac
-  mkdir -p config/includes.chroot/usr/local/bin
-  if [[ ! -f config/includes.chroot/usr/local/bin/k3s ]]; then
-    echo "[+] Fetching K3s ${K3S_VERSION}..."
-    curl -fsSL -o config/includes.chroot/usr/local/bin/k3s "https://github.com/k3s-io/k3s/releases/download/${K3S_URL_VERSION}/k3s"
-    if [[ -z "${K3S_SHA256}" ]]; then
-      K3S_SHA256="$(curl -fsSL "https://github.com/k3s-io/k3s/releases/download/${K3S_URL_VERSION}/sha256sum-amd64.txt" | awk '$2 == "k3s" {print $1; exit}')"
-    fi
-    if [[ -z "${K3S_SHA256}" ]]; then
-      echo "[!] ERROR: Unable to determine SHA-256 checksum for K3s ${K3S_VERSION}" >&2
-      exit 1
-    fi
-    echo "${K3S_SHA256}  config/includes.chroot/usr/local/bin/k3s" | sha256sum -c -
-    chmod 0755 config/includes.chroot/usr/local/bin/k3s
-  fi
-  ln -sf k3s config/includes.chroot/usr/local/bin/crictl
-  ln -sf k3s config/includes.chroot/usr/local/bin/ctr
-else
+  # Staged into the plugin dir, not /usr/local/bin (see the
+  # axonwall-flavor block above for the layout). A pre-existing
+  # staged binary is kept only if its sha256 still matches the
+  # resolved pin.
+  stage_pinned_k3s "config/includes.chroot/var/lib/axonwall/core-k3s/bin/k3s"
+  # A pre-existing staged k9s is always re-downloaded and
+  # re-extracted: the pinned sha256 covers the tarball, not the
+  # extracted binary, so there is no digest a staged binary could
+  # be verified against.
+  K9S_VERSION="0.51.0"
+  K9S_SHA256="c3752ad51a5a4015a113819c4eeb6e55a4d0e4b8e652494797532f6fc8161dd7"
+  rm -f config/includes.chroot/var/lib/axonwall/core-k3s/bin/k9s
+  echo "[+] Fetching K9s v${K9S_VERSION}..."
+  K9S_TAR="$(mktemp -t k9s-XXXXXX.tar.gz)"
+  curl -fsSL -o "${K9S_TAR}" "https://github.com/derailed/k9s/releases/download/v${K9S_VERSION}/k9s_Linux_amd64.tar.gz"
+  echo "${K9S_SHA256}  ${K9S_TAR}" | sha256sum -c -
+  tar -xzf "${K9S_TAR}" -C config/includes.chroot/var/lib/axonwall/core-k3s/bin/ k9s
+  chmod 0755 config/includes.chroot/var/lib/axonwall/core-k3s/bin/k9s
+  rm -f "${K9S_TAR}"
+  # k3s multicall symlinks in the plugin bin dir (kubectl, crictl,
+  # ctr -> k3s). The daemon recreates them on core-k3s reconfigure
+  # if they are ever deleted; nothing is linked into /usr/local/bin.
+  for _klink in kubectl crictl ctr; do
+    ln -sf k3s "config/includes.chroot/var/lib/axonwall/core-k3s/bin/${_klink}"
+  done
+  # Verification record for the staged tree (see the helper above).
+  write_core_k3s_bundled_json config/includes.chroot/var/lib/axonwall/core-k3s "${K3S_SHA256:-}" "${K9S_SHA256:-}"
+elif [[ "${FLAVOR}" == "vault" ]]; then
 # Fetch SeaweedFS binary (Vault Edition storage engine)
 WEED_VERSION="4.48"
 # Pinned SHA-256 of the upstream release tarball (verified from the
@@ -536,7 +713,7 @@ if [[ ! -f config/includes.chroot/usr/sbin/weed ]]; then
 fi
 fi
 
-if [[ "${FLAVOR}" == "axonwall" ]]; then
+if [[ "${FLAVOR}" == "axonwall" || "${FLAVOR}" == "minimal" ]]; then
   if [[ -f "${SCRIPT_DIR}/../../apps/axonwalld/bin/axonwalld" ]]; then
     cp "${SCRIPT_DIR}/../../apps/axonwalld/bin/axonwalld" config/includes.chroot/usr/sbin/
     chmod +x config/includes.chroot/usr/sbin/axonwalld
@@ -586,7 +763,7 @@ if [[ -f "${SCRIPT_DIR}/../edge-uki/output/axonwall-edge-sku-vm-virtio.efi" ]]; 
 fi
 fi
 
-if [[ "${FLAVOR}" == "axonwall" ]]; then
+if [[ "${FLAVOR}" == "axonwall" || "${FLAVOR}" == "minimal" ]]; then
 # Bundle Axonwall Web Console (Next.js standalone) and Controller into /opt/axonwall/
 echo "[+] Bundling Axonwall Web Console & Controller into /opt/axonwall..."
 mkdir -p config/includes.chroot/opt/axonwall/apps/axonwall
@@ -639,27 +816,44 @@ find config/includes.installer/ -type f -path "*.d/*" -exec chmod +x {} + 2>/dev
 chmod +x config/includes.installer/usr/lib/axonwall/* 2>/dev/null || true
 
 # Pre-cache bootloader packages so debian-installer offline installations succeed without network/disc prompts
+# R4-D-M5: this block exists so offline d-i installs have GRUB cached. A
+# failed apt-get or an empty copy used to be swallowed (`|| true` +
+# stderr to /dev/null), so the ISO still printed "[✓] Successfully
+# built…" with no cached GRUB packages and the failure only surfaced at
+# install time. Fail the build loudly instead, and verify the expected
+# bootloader .debs actually landed before continuing.
 echo "[+] Pre-caching offline bootloader packages for BIOS & UEFI..."
 mkdir -p config/includes.chroot/var/cache/apt/archives/
-apt-get update -qq || true
-apt-get install -d -y --no-install-recommends \
+apt-get update -qq || { echo "[!] ERROR: apt-get update failed; cannot pre-cache offline bootloader packages." >&2; exit 1; }
+apt-get install -d --reinstall -y --no-install-recommends \
   grub-pc \
   grub-pc-bin \
   grub2-common \
   grub-common \
   ucf \
-  os-prober 2>/dev/null || true
-apt-get install -d -y --no-install-recommends \
-  grub-efi-amd64 \
-  grub-efi-amd64-bin \
-  grub-efi-amd64-signed \
-  shim-signed \
-  shim-helpers-amd64-signed \
-  shim-unsigned \
-  efibootmgr 2>/dev/null || true
-cp /var/cache/apt/archives/*.deb config/includes.chroot/var/cache/apt/archives/ 2>/dev/null || true
+  os-prober || { echo "[!] ERROR: failed to download BIOS bootloader packages (grub-pc set) for the offline pre-cache." >&2; exit 1; }
+_uefi_pkgs=(
+  grub-efi-amd64
+  grub-efi-amd64-bin
+  grub-efi-amd64-signed
+  shim-signed
+  efibootmgr
+)
+for _opt_uefi_pkg in shim-helpers-amd64-signed shim-unsigned; do
+  if apt-cache show "${_opt_uefi_pkg}" >/dev/null 2>&1; then
+    _uefi_pkgs+=("${_opt_uefi_pkg}")
+  fi
+done
+apt-get install -d --reinstall -y --no-install-recommends "${_uefi_pkgs[@]}" || { echo "[!] ERROR: failed to download UEFI bootloader packages (grub-efi-amd64 set) for the offline pre-cache." >&2; exit 1; }
+cp /var/cache/apt/archives/*.deb config/includes.chroot/var/cache/apt/archives/ || { echo "[!] ERROR: failed to copy downloaded bootloader .debs into config/includes.chroot/var/cache/apt/archives/." >&2; exit 1; }
+for _req_boot_deb in "grub-pc_" "grub-efi-amd64_"; do
+  if ! compgen -G "config/includes.chroot/var/cache/apt/archives/${_req_boot_deb}*.deb" >/dev/null; then
+    echo "[!] ERROR: expected bootloader package '${_req_boot_deb}*.deb' is missing from config/includes.chroot/var/cache/apt/archives/ -- offline d-i installs would have no GRUB cached." >&2
+    exit 1
+  fi
+done
 
-if [[ "${FLAVOR}" == "axonwall" ]]; then
+if [[ "${FLAVOR}" == "axonwall" || "${FLAVOR}" == "minimal" ]]; then
 # Preseed slapd in live-build chroot so package installation does not prompt or create unconfigured DB
 mkdir -p config/preseed
 cat << 'PRESEED_EOF' > config/preseed/slapd.cfg.chroot
@@ -692,6 +886,11 @@ intel-microcode
 amd64-microcode
 systemd
 systemd-sysv
+plymouth
+plymouth-label
+fontconfig
+fontconfig-config
+fonts-dejavu-core
 grub-pc
 grub-pc-bin
 grub-efi-amd64-bin
@@ -766,6 +965,8 @@ cryptsetup
 systemd-cryptsetup
 tpm2-tools
 xfsprogs
+btrfs-progs
+snapper
 etckeeper
 git
 openssh-server
@@ -803,6 +1004,11 @@ intel-microcode
 amd64-microcode
 systemd
 systemd-sysv
+plymouth
+plymouth-label
+fontconfig
+fontconfig-config
+fonts-dejavu-core
 grub-pc
 grub-pc-bin
 grub-efi-amd64-bin
@@ -882,6 +1088,8 @@ cryptsetup
 systemd-cryptsetup
 tpm2-tools
 xfsprogs
+btrfs-progs
+snapper
 etckeeper
 git
 openssh-server
@@ -897,6 +1105,92 @@ debsums
 bpftool
 python3-drgn
 linux-perf
+EOF
+elif [[ "${FLAVOR}" == "minimal" ]]; then
+# Minimal Edition package set: zero-role control plane + OpenZFS +
+# Axonwall control plane, Web UI, local POSIX auth, and base system tooling.
+cat << 'EOF' > config/package-lists/axonwall.list.chroot
+linux-image-amd64
+live-boot
+live-boot-initramfs-tools
+live-config
+live-config-systemd
+user-setup
+sudo
+firmware-linux-free
+firmware-realtek
+firmware-atheros
+firmware-bnx2
+firmware-bnx2x
+firmware-iwlwifi
+intel-microcode
+amd64-microcode
+systemd
+systemd-sysv
+plymouth
+plymouth-label
+fontconfig
+fontconfig-config
+fonts-dejavu-core
+grub-pc
+grub-pc-bin
+grub-efi-amd64-bin
+efibootmgr
+dosfstools
+mtools
+e2fsprogs
+squashfs-tools
+ucf
+os-prober
+isolinux
+syslinux
+syslinux-common
+extlinux
+nftables
+iproute2
+sqlite3
+conntrack
+ethtool
+pciutils
+curl
+wget
+jq
+ca-certificates
+nodejs
+less
+binutils
+zstd
+xz-utils
+bzip2
+unzip
+openssl
+kmod
+procps
+iputils-ping
+nano
+locales
+rsync
+python3
+mdadm
+gdisk
+parted
+smartmontools
+linux-headers-amd64
+zfs-dkms
+zfsutils-linux
+zfs-initramfs
+cloud-init
+cloud-guest-utils
+cryptsetup
+systemd-cryptsetup
+tpm2-tools
+xfsprogs
+btrfs-progs
+snapper
+openssh-server
+openssh-client
+libpam-modules
+chrony
 EOF
 else
 cat << 'EOF' > config/package-lists/axonwall.list.chroot
@@ -917,6 +1211,11 @@ intel-microcode
 amd64-microcode
 systemd
 systemd-sysv
+plymouth
+plymouth-label
+fontconfig
+fontconfig-config
+fonts-dejavu-core
 grub-pc
 grub-pc-bin
 grub-efi-amd64-bin
@@ -935,55 +1234,23 @@ nftables
 iproute2
 wireguard-tools
 sqlite3
-suricata
 kea-dhcp4-server
 unbound
 dns-root-data
-frr
-strongswan
-openvpn
 conntrack
-conntrackd
-keepalived
 ethtool
 pciutils
-tcpdump
 curl
 wget
 jq
 ca-certificates
 nodejs
-net-tools
-dnsutils
-bind9-host
-nmap
-kubectl
-mkcert
-zsh
-vim
-neovim
 less
 binutils
 zstd
 xz-utils
 bzip2
 unzip
-btop
-htop
-sysstat
-iotop
-iftop
-slurm
-starship
-zoxide
-zsh-autosuggestions
-zsh-syntax-highlighting
-tmux
-fzf
-ripgrep
-fd-find
-bat
-mtr-tiny
 openssl
 kmod
 procps
@@ -1002,43 +1269,47 @@ zfsutils-linux
 zfs-initramfs
 cloud-init
 cloud-guest-utils
-qemu-system-x86
-qemu-utils
-ovmf
-xorriso
-bridge-utils
-libvirt-clients
-lxc
 cryptsetup
 systemd-cryptsetup
 tpm2-tools
 xfsprogs
-samba
-nfs-kernel-server
-open-iscsi
-tgt
-etckeeper
-git
+btrfs-progs
+snapper
 openssh-server
 openssh-client
-slapd
-ldap-utils
-sssd-ldap
-sssd-tools
-libnss-sss
-libpam-sss
 libpam-modules
 chrony
-rkhunter
-chkrootkit
-yara
-unhide
-lynis
-debsums
-bpftool
-python3-drgn
-linux-perf
 EOF
+fi
+
+# Stage Axonwall Custom Hardened Kernel Builder onto deployed hosts
+if [[ "${FLAVOR}" == "axonwall" || "${FLAVOR}" == "k3s-storage" ]]; then
+  if [[ -d "${SCRIPT_DIR}/../kernel/fragments" && -f "${SCRIPT_DIR}/../kernel/build-kernel.sh" ]]; then
+    echo "[+] Staging Axonwall Hardened Kernel Builder (/usr/share/axonwall/kernel-builder)..."
+    mkdir -p config/includes.chroot/usr/share/axonwall/kernel-builder/fragments
+    cp "${SCRIPT_DIR}/../kernel/build-kernel.sh" config/includes.chroot/usr/share/axonwall/kernel-builder/build-kernel.sh
+    cp "${SCRIPT_DIR}/../kernel/README.md" config/includes.chroot/usr/share/axonwall/kernel-builder/README.md || true
+    cp "${SCRIPT_DIR}/../kernel/fragments/"* config/includes.chroot/usr/share/axonwall/kernel-builder/fragments/
+    chmod 0755 config/includes.chroot/usr/share/axonwall/kernel-builder/build-kernel.sh
+  fi
+fi
+
+# Include prebuilt Axonwall custom hardened kernel .deb packages when available
+# R4-D-M3: refuse to stage a host-CPU-locked (--march native) kernel .deb.
+# build-kernel.sh refuses --march native outright; this is the second line
+# of defence for a .deb built by an older builder version, whose manifest
+# records "march": "native".
+if [[ -f "${SCRIPT_DIR}/../kernel/output/build-manifest.json" ]] && grep -q '"march": "native"' "${SCRIPT_DIR}/../kernel/output/build-manifest.json"; then
+  echo "[!] ERROR: packaging/kernel/output/build-manifest.json records \"march\": \"native\" -- the prebuilt kernel .deb is locked to the build host's CPU and must not be staged into the ISO. Rebuild it with a named baseline (e.g. --march x86-64-v3)." >&2
+  exit 1
+fi
+if compgen -G "${SCRIPT_DIR}/../kernel/output/linux-image-*axonwall*.deb" >/dev/null; then
+  echo "[+] Installing prebuilt Axonwall custom hardened kernel .deb packages into chroot..."
+  mkdir -p config/packages.chroot
+  cp "${SCRIPT_DIR}/../kernel/output/linux-image-"*axonwall*.deb config/packages.chroot/
+  if compgen -G "${SCRIPT_DIR}/../kernel/output/linux-headers-*axonwall*.deb" >/dev/null; then
+    cp "${SCRIPT_DIR}/../kernel/output/linux-headers-"*axonwall*.deb config/packages.chroot/
+  fi
 fi
 
 # 5. Build ISO
@@ -1048,6 +1319,8 @@ lb build
 # 6. Move output image
 if [[ -f live-image-amd64.hybrid.iso ]]; then
   mv live-image-amd64.hybrid.iso "${OUTPUT_DIR}/${ISO_NAME}"
+  chmod 0755 "${OUTPUT_DIR}"
+  chmod 0644 "${OUTPUT_DIR}/${ISO_NAME}"
   (cd "${OUTPUT_DIR}" && sha256sum "${ISO_NAME}" > "${ISO_NAME}.sha256")
   echo "=================================================="
   echo "[✓] Successfully built Axonwall Appliance ISO:"

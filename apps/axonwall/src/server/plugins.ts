@@ -2,8 +2,8 @@
 
 import { getSession } from './auth';
 import { assertActionPermitted } from './auth-guard';
-import { callAgentApi } from './agent-client';
-import { invalidateDesiredStateCache } from './agent';
+import { callAgentApi, callAgentApiResponse } from './agent-client';
+import { invalidateDesiredStateCacheInternal } from './desired-state-internal';
 
 export interface ExtensionPluginLiveStatus {
   id: string;
@@ -20,6 +20,7 @@ export interface ExtensionPluginLiveStatus {
   dependencies?: string[];
   requiredBinaries: string[];
   missingBinaries: string[];
+  bundledBinaries?: string[];
   packages: string[];
   installedAt?: string;
   systemdUnits?: string[];
@@ -28,7 +29,7 @@ export interface ExtensionPluginLiveStatus {
 
 export interface PluginsApiResponse {
   plugins: ExtensionPluginLiveStatus[];
-  osFamily: 'alpine' | 'debian';
+  osFamily: 'alpine' | 'debian' | 'arch';
 }
 
 export interface PluginActionResult {
@@ -66,7 +67,7 @@ export async function executePluginAction(
     };
   }
 
-  const res = await callAgentApi<PluginActionResult>(
+  const res = await callAgentApiResponse<PluginActionResult>(
     '/v1/system/plugins/action',
     'POST',
     { pluginId, action },
@@ -80,6 +81,6 @@ export async function executePluginAction(
     };
   }
 
-  await invalidateDesiredStateCache();
+  invalidateDesiredStateCacheInternal();
   return res;
 }

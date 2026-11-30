@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { PluginDisabledGate } from '@/components/PluginDisabledGate';
+import { PluginAwareLink } from '@/components/PluginAwareLink';
 import Link from 'next/link';
 import {
   ShieldAlert,
@@ -20,8 +22,12 @@ import {
 } from 'lucide-react';
 import { getCurrentDesiredState, getHASyncTrustStatus, getSystemServicesStatus, type HASyncTrustStatus, type SystemServiceInfo } from '@/server/agent';
 import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
+import {
+  mergeHaConntrackSync,
+  mergeHaVrrpFirstInstance,
+} from '@/lib/state-preservation';
 
-export default function HighAvailabilityPage() {
+function HighAvailabilityPageContent() {
   const { applyState } = useDesiredStateApply();
   const [enabled, setEnabled] = useState(false);
   const [role, setRole] = useState<'primary' | 'secondary'>('primary');
@@ -231,15 +237,11 @@ export default function HighAvailabilityPage() {
         existingVrrp.length > 0
           ? existingVrrp.map((v, idx) =>
               idx === 0
-                ? {
-                    ...v,
+                ? mergeHaVrrpFirstInstance(v, {
                     vrid,
                     authPassword: syncPassword,
-                    // C-A6: apply an edited, CIDR-valid VIP to the first
-                    // instance instead of carrying the old one over
-                    // untouched; an empty or unchanged value keeps it.
-                    virtualIps: isValidCidr(virtualIp) ? [virtualIp.trim()] : v.virtualIps,
-                  }
+                    primaryVip: isValidCidr(virtualIp) ? virtualIp.trim() : undefined,
+                  })
                 : v
             )
           : enabled
@@ -266,13 +268,11 @@ export default function HighAvailabilityPage() {
           peerIp,
           peerPort: state.ha?.peerPort ?? 2966,
           vrrpInstances,
-          conntrackSync: {
+          conntrackSync: mergeHaConntrackSync(state.ha?.conntrackSync, {
             enabled,
-            interface: syncInterface || state.ha?.conntrackSync?.interface || 'eth0',
-            protocol: state.ha?.conntrackSync?.protocol ?? 'unicast',
-            peerAddress: peerIp || state.ha?.conntrackSync?.peerAddress,
-            port: state.ha?.conntrackSync?.port ?? 3780,
-          },
+            syncInterface,
+            peerIp,
+          }),
           syncSections: state.ha?.syncSections ?? {
             interfaces: false,
             firewall: true,
@@ -385,13 +385,14 @@ export default function HighAvailabilityPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <Link
+          <PluginAwareLink
+            pluginId="docs-portal"
             href="/docs/high-availability#two-host-setup"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 text-xs font-semibold transition"
           >
             <BookOpen className="w-4 h-4 text-emerald-400" />
             <span>2-Host Setup Guide</span>
-          </Link>
+          </PluginAwareLink>
 
           {enabled ? (
             <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm">
@@ -910,5 +911,13 @@ export default function HighAvailabilityPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+export default function HighAvailabilityPage() {
+  return (
+    <PluginDisabledGate pluginId="high-availability">
+      <HighAvailabilityPageContent />
+    </PluginDisabledGate>
   );
 }

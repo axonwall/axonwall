@@ -3,12 +3,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -16,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -28,27 +31,60 @@ const (
 	colorBgDark    = "\033[48;5;235m"
 )
 
+// DiskContentKind classifies the detected contents of a candidate storage disk.
+type DiskContentKind string
+
+const (
+	DiskContentEmpty    DiskContentKind = "empty"
+	DiskContentAxonwall DiskContentKind = "axonwall"
+	DiskContentOtherOS  DiskContentKind = "other_os"
+	DiskContentData     DiskContentKind = "data"
+)
+
 // DiskDevice represents a candidate block storage device discovered on the host.
 type DiskDevice struct {
-	Name       string // e.g. "nvme0n1", "vda", "sda"
-	Path       string // e.g. "/dev/nvme0n1"
-	Model      string
-	Transport  string // "NVMe", "VirtIO", "SATA/SAS"
-	SizeBytes  uint64
-	SizeMB     int
-	SizeGB     float64
-	Removable  bool
-	Mounted    bool
-	Role       string // "system", "zfs-data", "zfs-slog", "zfs-l2arc", "zfs-spare", "none"
-	SystemDisk bool
-	ZfsExtra   bool
+	Name           string // e.g. "nvme0n1", "vda", "sda"
+	Path           string // e.g. "/dev/nvme0n1"
+	Model          string
+	Transport      string // "NVMe", "VirtIO", "SATA/SAS"
+	SizeBytes      uint64
+	SizeMB         int
+	SizeGB         float64
+	Removable      bool
+	Mounted        bool
+	Role           string // "system", "zfs-data", "zfs-slog", "zfs-l2arc", "zfs-spare", "none"
+	SystemDisk     bool
+	ZfsExtra       bool
+	ContentKind    DiskContentKind // "empty", "axonwall", "other_os", "data"
+	ContentSummary string          // Human-readable summary of detected OS / Axonwall / data / empty
+	ContentDetails []string        // Per-partition / signature diagnostic lines
+}
+
+// PartitionProbe captures filesystem and partition table metadata for one partition or signature.
+type PartitionProbe struct {
+	Name      string
+	Path      string
+	FSType    string
+	Label     string
+	PartLabel string
+	PartType  string // lowercase GPT Partition Type GUID or MBR hex type (e.g. "0x83")
+}
+
+// DiskProbeInput holds all raw and OS-reported metadata collected from a block device.
+type DiskProbeInput struct {
+	DiskPath      string
+	PTType        string // "gpt", "dos", or ""
+	HasBootSector bool
+	WholeFSType   string
+	WholeLabel    string
+	Partitions    []PartitionProbe
 }
 
 // InstallerConfig holds all user choices for the Next-Gen Appliance Installer.
 type InstallerConfig struct {
-	Edition        string   // "axonwall", "vault", or "k3s-storage"
+	Edition        string   // "axonwall", "minimal", "vault", or "k3s-storage"
 	OSFamily       string   // "debian" or "alpine"
-	InstallMode    string   // "ab", "zbm", "rolling"
+	InstallMode    string   // "ab", "zbm", "btrfs", "rolling"
 	SlotMB         int      // 2048, 4096, 8192, 16384
 	RootFSType     string   // "ext4" or "xfs"
 	DataFSType     string   // "ext4" or "xfs"
@@ -74,6 +110,57 @@ type InstallerConfig struct {
 	K3sServerURL   string   // control plane URL (e.g. https://10.0.0.1:6443) when K3sRole == "agent" or HA join
 	K3sJoinToken   string   // cluster join token
 	ZfsArcMaxMB    int      // 0 = auto-tuned from host RAM
+	StarterPacks   []string // optional starter pack IDs seeded on first boot (axonwall edition only)
+}
+
+type installerStarterPack struct {
+	ID          string
+	Name        string
+	Description string
+}
+
+var canonicalInstallerStarterPacks = []installerStarterPack{
+	{ID: "enterprise-ngfw", Name: "Enterprise NGFW Pack", Description: "Suricata IDS/IPS + CrowdSec Bouncer + FRRouting + High Availability + OpenLDAP/SSSD + Etckeeper"},
+	{ID: "remote-access-vpn", Name: "Remote Access & PQ VPN Pack", Description: "OpenVPN 2.6 DCO + strongSwan IKEv2 IPsec + Headscale Mesh + Rosenpass Post-Quantum"},
+	{ID: "operator-diagnostics", Name: "Operator Workstation & Diagnostics Pack", Description: "ZSH/Neovim Workstation + Packet Capture/Tracer + Web Terminal + Etckeeper GitOps"},
+	{ID: "ai-observability", Name: "Sovereign AI & Observability Pack", Description: "AI Copilot + MCP Control + Coroot eBPF APM + NetFlow Collector + Topology Studio"},
+}
+
+func normalizeStarterPacks(packs []string) []string {
+	if len(packs) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(packs))
+	for _, p := range packs {
+		clean := strings.TrimSpace(p)
+		if clean != "" {
+			want[clean] = true
+		}
+	}
+	var out []string
+	for _, def := range canonicalInstallerStarterPacks {
+		if want[def.ID] {
+			out = append(out, def.ID)
+		}
+	}
+	return out
+}
+
+func toggleStarterPack(packs []string, id string) []string {
+	current := normalizeStarterPacks(packs)
+	var next []string
+	removed := false
+	for _, p := range current {
+		if p == id {
+			removed = true
+			continue
+		}
+		next = append(next, p)
+	}
+	if !removed {
+		next = append(next, id)
+	}
+	return normalizeStarterPacks(next)
 }
 
 // ComputeDefaultZfsArcMaxMB returns the recommended OpenZFS ARC memory cap in MiB for the given total host RAM.
@@ -99,38 +186,97 @@ type PartitionLayout struct {
 	LogsMB  int
 	DataMB  int
 	ZfsMB   int
+	BtrfsMB int
+}
+
+// readEditionFile returns the canonical edition from /etc/axonwall/edition,
+// or "" when the file is absent, empty, or does not name a known edition.
+// The updater trusts this file first (D-M9 marker); the installer reads it
+// the same way. Enforcement (failing closed on a garbage value) lives in
+// the shell installer, the updater, and postinst — this reader only
+// agrees with the file when it is valid, and otherwise falls through to
+// the legacy signals.
+func readEditionFile() string {
+	data, err := os.ReadFile("/etc/axonwall/edition")
+	if err != nil {
+		return ""
+	}
+	switch strings.TrimSpace(string(data)) {
+	case "axonwall", "minimal", "vault", "k3s-storage":
+		return strings.TrimSpace(string(data))
+	default:
+		return ""
+	}
 }
 
 // DefaultInstallerConfig returns the recommended factory defaults for the current runtime.
 func DefaultInstallerConfig() InstallerConfig {
+	return defaultInstallerConfigFrom("/etc/axonwall/edition", "/etc/axonwall", "/proc/cmdline")
+}
+
+func defaultInstallerConfigFrom(editionPath, markerDir, cmdlinePath string) InstallerConfig {
 	edition := "axonwall"
 	hostname := "axonwall"
 	k3sRole := "server"
-	if _, err := os.Stat("/etc/axonwall/.k3s-edition"); err == nil {
-		edition = "k3s-storage"
-		hostname = "axonwall-storage"
-	} else if _, err := os.Stat("/etc/axonwall/.vault-edition"); err == nil {
-		edition = "vault"
-		hostname = "axonwall-vault"
+	// D-M9 / C-M12: the canonical edition file first — when it names a known
+	// edition (including "axonwall"), that explicit file wins and legacy
+	// markers or /proc/cmdline must NOT override it.
+	editionFromFile := false
+	markerFound := false
+	if data, err := os.ReadFile(editionPath); err == nil {
+		switch strings.TrimSpace(string(data)) {
+		case "axonwall", "minimal", "vault", "k3s-storage":
+			edition = strings.TrimSpace(string(data))
+			editionFromFile = true
+		}
 	}
-	if data, err := os.ReadFile("/proc/cmdline"); err == nil {
-		cmd := string(data)
-		if edition == "axonwall" {
-			if strings.Contains(cmd, "axonwall_edition=k3s-storage") || strings.Contains(cmd, "axonwall.edition=k3s-storage") {
-				edition = "k3s-storage"
-				hostname = "axonwall-storage"
-			} else if strings.Contains(cmd, "axonwall_edition=vault") || strings.Contains(cmd, "axonwall.edition=vault") {
-				edition = "vault"
-				hostname = "axonwall-vault"
+	if !editionFromFile {
+		if _, err := os.Stat(filepath.Join(markerDir, ".k3s-edition")); err == nil {
+			edition = "k3s-storage"
+			markerFound = true
+		} else if _, err := os.Stat(filepath.Join(markerDir, ".vault-edition")); err == nil {
+			edition = "vault"
+			markerFound = true
+		} else if _, err := os.Stat(filepath.Join(markerDir, ".minimal-edition")); err == nil {
+			edition = "minimal"
+			markerFound = true
+		}
+	}
+	if data, err := os.ReadFile(cmdlinePath); err == nil {
+		tokens := strings.Fields(string(data))
+		if !editionFromFile && !markerFound && edition == "axonwall" {
+			for _, tok := range tokens {
+				switch tok {
+				case "axonwall_edition=k3s-storage", "axonwall.edition=k3s-storage":
+					edition = "k3s-storage"
+				case "axonwall_edition=vault", "axonwall.edition=vault":
+					edition = "vault"
+				case "axonwall_edition=minimal", "axonwall.edition=minimal":
+					edition = "minimal"
+				case "axonwall_edition=axonwall", "axonwall.edition=axonwall":
+					edition = "axonwall"
+				}
 			}
 		}
-		if strings.Contains(cmd, "axonwall.k3s_role=agent") || strings.Contains(cmd, "axonwall_k3s_role=agent") {
-			k3sRole = "agent"
+		for _, tok := range tokens {
+			if tok == "axonwall.k3s_role=agent" || tok == "axonwall_k3s_role=agent" {
+				k3sRole = "agent"
+			}
 		}
+	}
+	switch edition {
+	case "minimal":
+		hostname = "axonwall-minimal"
+	case "k3s-storage":
+		hostname = "axonwall-storage"
+	case "vault":
+		hostname = "axonwall-vault"
 	}
 	osFamily := "debian"
 	if _, err := os.Stat("/etc/alpine-release"); err == nil {
 		osFamily = "alpine"
+	} else if data, err := os.ReadFile("/etc/os-release"); err == nil {
+		osFamily = DetectInstallerOSFamily(string(data))
 	}
 	tpmPresent := hasTPM2Device()
 	adminPass := ""
@@ -163,7 +309,7 @@ func DefaultInstallerConfig() InstallerConfig {
 	}
 }
 
-// cycleEdition cycles cfg.Edition through "axonwall" -> "vault" -> "k3s-storage" -> "axonwall",
+// cycleEdition cycles cfg.Edition through "axonwall" -> "minimal" -> "vault" -> "k3s-storage" -> "axonwall",
 // updating cfg.Hostname when empty or matching one of the factory default hostnames.
 func cycleEdition(cfg *InstallerConfig) {
 	if cfg == nil {
@@ -171,9 +317,15 @@ func cycleEdition(cfg *InstallerConfig) {
 	}
 	isDefaultHostname := cfg.Hostname == "" ||
 		cfg.Hostname == "axonwall" ||
+		cfg.Hostname == "axonwall-minimal" ||
 		cfg.Hostname == "axonwall-vault" ||
 		cfg.Hostname == "axonwall-storage"
 	switch cfg.Edition {
+	case "minimal":
+		cfg.Edition = "vault"
+		if isDefaultHostname {
+			cfg.Hostname = "axonwall-vault"
+		}
 	case "vault":
 		cfg.Edition = "k3s-storage"
 		if isDefaultHostname {
@@ -188,10 +340,13 @@ func cycleEdition(cfg *InstallerConfig) {
 			cfg.Hostname = "axonwall"
 		}
 	default:
-		cfg.Edition = "vault"
+		cfg.Edition = "minimal"
 		if isDefaultHostname {
-			cfg.Hostname = "axonwall-vault"
+			cfg.Hostname = "axonwall-minimal"
 		}
+	}
+	if cfg.Edition != "axonwall" {
+		cfg.StarterPacks = nil
 	}
 }
 
@@ -223,7 +378,7 @@ func diskHasPrecreatedAxonwallPartitions(diskPath string) bool {
 		return false
 	}
 	for _, dir := range []string{"/dev/disk/by-label", "/dev/disk/by-partlabel"} {
-		for _, lbl := range []string{"axon_root_a", "axon_root", "AXON_EFI", "axon_data", "axon_zfs_1", "axon_zfs"} {
+		for _, lbl := range []string{"axon_root_a", "axon_root", "AXON_EFI", "axon_data", "axon_zfs_1", "axon_zfs", "axon_btrfs_1", "axon_btrfs"} {
 			if target, err := filepath.EvalSymlinks(filepath.Join(dir, lbl)); err == nil {
 				if target == diskPath || isPartitionOfDisk(target, diskPath) {
 					return true
@@ -313,7 +468,7 @@ func detectCloudInitSeed() string {
 	return ""
 }
 
-// DiscoverDisks scans /sys/block and returns candidate block storage devices.
+// DiscoverDisks scans /sys/block and returns candidate block storage devices with content metadata.
 func DiscoverDisks() []DiskDevice {
 	entries, err := os.ReadDir("/sys/block")
 	if err != nil {
@@ -321,6 +476,12 @@ func DiscoverDisks() []DiskDevice {
 	}
 	mountsBytes, _ := os.ReadFile("/proc/mounts")
 	mountsStr := string(mountsBytes)
+	swapsBytes, _ := os.ReadFile("/proc/swaps")
+	swapsStr := string(swapsBytes)
+	var zpoolStatusStr string
+	if zOut, zErr := exec.Command("zpool", "status", "-P").Output(); zErr == nil {
+		zpoolStatusStr = string(zOut)
+	}
 
 	var raw []DiskDevice
 	for _, entry := range entries {
@@ -364,17 +525,7 @@ func DiscoverDisks() []DiskDevice {
 			transport = "eMMC"
 		}
 
-		mounted := false
-		for _, line := range strings.Split(mountsStr, "\n") {
-			fields := strings.Fields(line)
-			if len(fields) > 0 {
-				mDev := fields[0]
-				if mDev == devPath || isPartitionOfDisk(mDev, devPath) {
-					mounted = true
-					break
-				}
-			}
-		}
+		mounted := isDiskBusyOrHeld(devPath, name, mountsStr, swapsStr, zpoolStatusStr, "/sys/block")
 
 		raw = append(raw, DiskDevice{
 			Name:      name,
@@ -389,7 +540,833 @@ func DiscoverDisks() []DiskDevice {
 		})
 	}
 
-	return FilterCandidateDisks(raw)
+	candidates := FilterCandidateDisks(raw)
+	if len(candidates) > 0 {
+		blkidMap := collectBlkidMap()
+		byLabelMap := collectSymlinkLabelMap("/dev/disk/by-label")
+		byPartLabelMap := collectSymlinkLabelMap("/dev/disk/by-partlabel")
+		for i := range candidates {
+			kind, summary, details := probeDiskContentWithMaps(candidates[i].Path, blkidMap, byLabelMap, byPartLabelMap)
+			candidates[i].ContentKind = kind
+			candidates[i].ContentSummary = summary
+			candidates[i].ContentDetails = details
+		}
+	}
+	return candidates
+}
+
+// ProbeDiskContent inspects a block device and classifies its existing OS, Axonwall, data, or empty status.
+func ProbeDiskContent(devPath string) (DiskContentKind, string, []string) {
+	return probeDiskContentWithMaps(devPath, collectBlkidMap(), collectSymlinkLabelMap("/dev/disk/by-label"), collectSymlinkLabelMap("/dev/disk/by-partlabel"))
+}
+
+func probeDiskContentWithMaps(devPath string, blkidMap map[string]map[string]string, byLabelMap, byPartLabelMap map[string]string) (DiskContentKind, string, []string) {
+	in := DiskProbeInput{
+		DiskPath: devPath,
+	}
+
+	rawHeader := readRawDiskHeader(devPath)
+	rawProbe := inspectRawDiskHeader(devPath, rawHeader)
+	in.PTType = rawProbe.PTType
+	in.HasBootSector = rawProbe.HasBootSector
+	in.WholeFSType = rawProbe.WholeFSType
+	in.WholeLabel = rawProbe.WholeLabel
+
+	partMap := make(map[string]PartitionProbe)
+	var partOrder []string
+	addOrMergePart := func(p PartitionProbe) {
+		if p.Path == "" {
+			return
+		}
+		if p.Name == "" {
+			p.Name = filepath.Base(p.Path)
+		}
+		existing, exists := partMap[p.Path]
+		if !exists {
+			partOrder = append(partOrder, p.Path)
+			partMap[p.Path] = p
+			return
+		}
+		if existing.FSType == "" {
+			existing.FSType = p.FSType
+		}
+		if existing.Label == "" {
+			existing.Label = p.Label
+		}
+		if existing.PartLabel == "" {
+			existing.PartLabel = p.PartLabel
+		}
+		if existing.PartType == "" {
+			existing.PartType = p.PartType
+		}
+		partMap[p.Path] = existing
+	}
+
+	for _, rp := range rawProbe.Partitions {
+		addOrMergePart(rp)
+	}
+
+	// Enumerate kernel-recognized child partitions from /sys/block/<base>/
+	base := filepath.Base(devPath)
+	if sysEntries, err := os.ReadDir(filepath.Join("/sys/block", base)); err == nil {
+		for _, se := range sysEntries {
+			pName := se.Name()
+			if !strings.HasPrefix(pName, base) {
+				continue
+			}
+			pPath := "/dev/" + pName
+			if isPartitionOfDisk(pPath, devPath) {
+				addOrMergePart(PartitionProbe{Name: pName, Path: pPath})
+			}
+		}
+	}
+
+	// Merge whole-disk and partition metadata from blkid output
+	if wholeMeta, ok := blkidMap[devPath]; ok {
+		if in.WholeFSType == "" {
+			in.WholeFSType = wholeMeta["TYPE"]
+		}
+		if in.WholeLabel == "" {
+			in.WholeLabel = wholeMeta["LABEL"]
+		}
+		if in.PTType == "" {
+			in.PTType = strings.ToLower(wholeMeta["PTTYPE"])
+		}
+	}
+	if in.WholeLabel == "" {
+		if lbl, ok := byLabelMap[devPath]; ok {
+			in.WholeLabel = lbl
+		}
+	}
+
+	for bDev, meta := range blkidMap {
+		if !isPartitionOfDisk(bDev, devPath) {
+			continue
+		}
+		addOrMergePart(PartitionProbe{
+			Name:      filepath.Base(bDev),
+			Path:      bDev,
+			FSType:    meta["TYPE"],
+			Label:     meta["LABEL"],
+			PartLabel: meta["PARTLABEL"],
+			PartType:  strings.ToLower(meta["PARTTYPE"]),
+		})
+	}
+
+	for devNode, lbl := range byLabelMap {
+		if isPartitionOfDisk(devNode, devPath) {
+			addOrMergePart(PartitionProbe{Name: filepath.Base(devNode), Path: devNode, Label: lbl})
+		}
+	}
+	for devNode, plbl := range byPartLabelMap {
+		if isPartitionOfDisk(devNode, devPath) {
+			addOrMergePart(PartitionProbe{Name: filepath.Base(devNode), Path: devNode, PartLabel: plbl})
+		}
+	}
+
+	sort.Strings(partOrder)
+	for _, pPath := range partOrder {
+		in.Partitions = append(in.Partitions, partMap[pPath])
+	}
+
+	return ClassifyDiskContent(in)
+}
+
+func readRawDiskHeader(devPath string) []byte {
+	f, err := os.Open(devPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	// Read 256 KiB to cover GPT/MBR/filesystem signatures plus ZFS vdev L0 uberblocks (128..256 KiB).
+	buf := make([]byte, 262144)
+	n, _ := io.ReadFull(f, buf)
+	if n <= 0 {
+		return nil
+	}
+	return buf[:n]
+}
+
+func partPathForIndex(diskPath string, idx int) string {
+	if diskPath == "" {
+		return fmt.Sprintf("p%d", idx)
+	}
+	last := diskPath[len(diskPath)-1]
+	if last >= '0' && last <= '9' {
+		return fmt.Sprintf("%sp%d", diskPath, idx)
+	}
+	return fmt.Sprintf("%s%d", diskPath, idx)
+}
+
+func formatGPTGUID(b []byte) string {
+	if len(b) < 16 {
+		return ""
+	}
+	d1 := binary.LittleEndian.Uint32(b[0:4])
+	d2 := binary.LittleEndian.Uint16(b[4:6])
+	d3 := binary.LittleEndian.Uint16(b[6:8])
+	return fmt.Sprintf("%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		d1, d2, d3, b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
+}
+
+func decodeUTF16LELabel(b []byte) string {
+	if len(b) < 2 {
+		return ""
+	}
+	var units []uint16
+	for i := 0; i+1 < len(b); i += 2 {
+		u := binary.LittleEndian.Uint16(b[i : i+2])
+		if u == 0 {
+			break
+		}
+		units = append(units, u)
+	}
+	return strings.TrimSpace(string(utf16.Decode(units)))
+}
+
+// inspectRawDiskHeader extracts partition tables, GPT type GUIDs/labels, MBR entries, and raw whole-disk signatures from up to 256 KiB.
+func inspectRawDiskHeader(diskPath string, buf []byte) DiskProbeInput {
+	res := DiskProbeInput{DiskPath: diskPath}
+	if len(buf) == 0 {
+		return res
+	}
+
+	if len(buf) >= 6 && string(buf[0:6]) == "LUKS\xba\xbe" {
+		res.WholeFSType = "crypto_luks"
+	} else if len(buf) >= 4 && string(buf[0:4]) == "XFSB" {
+		res.WholeFSType = "xfs"
+	} else if len(buf) >= 1082 && binary.LittleEndian.Uint16(buf[1080:1082]) == 0xEF53 {
+		res.WholeFSType = "ext4"
+	} else if len(buf) >= 520 && string(buf[512:520]) == "LABELONE" {
+		res.WholeFSType = "LVM2_member"
+	} else if hasZfsUberblock(buf) {
+		res.WholeFSType = "zfs_member"
+	}
+
+	// Check GPT header at LBA 1 (byte offset 512)
+	if len(buf) >= 512+92 && string(buf[512:520]) == "EFI PART" {
+		res.PTType = "gpt"
+		partEntryLBA := binary.LittleEndian.Uint64(buf[512+72 : 512+80])
+		numEntries := binary.LittleEndian.Uint32(buf[512+80 : 512+84])
+		entrySize := binary.LittleEndian.Uint32(buf[512+84 : 512+88])
+		if partEntryLBA >= 2 && partEntryLBA < 64 && entrySize >= 128 && entrySize <= 512 {
+			tableStart := int(partEntryLBA) * 512
+			for idx := uint32(0); idx < numEntries; idx++ {
+				off := tableStart + int(idx)*int(entrySize)
+				if off+int(entrySize) > len(buf) {
+					break
+				}
+				entry := buf[off : off+int(entrySize)]
+				allZero := true
+				for j := 0; j < 16; j++ {
+					if entry[j] != 0 {
+						allZero = false
+						break
+					}
+				}
+				if allZero {
+					continue
+				}
+				pPath := partPathForIndex(diskPath, int(idx)+1)
+				res.Partitions = append(res.Partitions, PartitionProbe{
+					Name:      filepath.Base(pPath),
+					Path:      pPath,
+					PartType:  formatGPTGUID(entry[0:16]),
+					PartLabel: decodeUTF16LELabel(entry[56:128]),
+				})
+			}
+		}
+		return res
+	}
+
+	// Check MBR signature at bytes 510..511
+	if len(buf) >= 512 && buf[510] == 0x55 && buf[511] == 0xAA {
+		hasMBRParts := false
+		for i := 0; i < 4; i++ {
+			off := 446 + i*16
+			partType := buf[off+4]
+			if partType != 0 && partType != 0xEE {
+				hasMBRParts = true
+				pPath := partPathForIndex(diskPath, i+1)
+				res.Partitions = append(res.Partitions, PartitionProbe{
+					Name:     filepath.Base(pPath),
+					Path:     pPath,
+					PartType: fmt.Sprintf("0x%02x", partType),
+				})
+			}
+		}
+		if hasMBRParts {
+			res.PTType = "dos"
+		} else {
+			res.HasBootSector = true
+		}
+		return res
+	}
+
+	limit := len(buf)
+	if limit > 4096 {
+		limit = 4096
+	}
+	for i := 0; i < limit; i++ {
+		if buf[i] != 0 {
+			res.HasBootSector = true
+			break
+		}
+	}
+	return res
+}
+
+func collectBlkidMap() map[string]map[string]string {
+	out, err := exec.Command("blkid").Output()
+	if err != nil {
+		return nil
+	}
+	return parseBlkidOutput(string(out))
+}
+
+// parseBlkidOutput parses plain BusyBox or util-linux blkid output lines into a device -> key/value map.
+func parseBlkidOutput(out string) map[string]map[string]string {
+	result := make(map[string]map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		colonIdx := strings.IndexByte(line, ':')
+		if colonIdx <= 0 {
+			continue
+		}
+		dev := strings.TrimSpace(line[:colonIdx])
+		rest := strings.TrimSpace(line[colonIdx+1:])
+		if dev == "" || rest == "" {
+			continue
+		}
+		kv := make(map[string]string)
+		i := 0
+		for i < len(rest) {
+			for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+				i++
+			}
+			if i >= len(rest) {
+				break
+			}
+			eqIdx := strings.IndexByte(rest[i:], '=')
+			if eqIdx < 0 {
+				break
+			}
+			key := strings.ToUpper(strings.TrimSpace(rest[i : i+eqIdx]))
+			i += eqIdx + 1
+			if i >= len(rest) {
+				break
+			}
+			var val string
+			if rest[i] == '"' {
+				i++
+				start := i
+				for i < len(rest) {
+					if rest[i] == '\\' && i+1 < len(rest) {
+						i += 2
+						continue
+					}
+					if rest[i] == '"' {
+						break
+					}
+					i++
+				}
+				val = strings.ReplaceAll(rest[start:i], `\"`, `"`)
+				if i < len(rest) && rest[i] == '"' {
+					i++
+				}
+			} else {
+				start := i
+				for i < len(rest) && rest[i] != ' ' && rest[i] != '\t' {
+					i++
+				}
+				val = rest[start:i]
+			}
+			if key != "" && val != "" {
+				kv[key] = val
+			}
+		}
+		if len(kv) > 0 {
+			result[dev] = kv
+		}
+	}
+	return result
+}
+
+func hasZfsUberblock(buf []byte) bool {
+	const zfsUberblockMagic = 0x00bab10c
+	const start = 0x20000 // 128 KiB: ZFS vdev label L0 uberblock array start
+	const end = 0x40000   // 256 KiB: ZFS vdev label L0 uberblock array end
+	for off := start; off+8 <= len(buf) && off < end; off += 1024 {
+		if binary.LittleEndian.Uint64(buf[off:off+8]) == zfsUberblockMagic ||
+			binary.BigEndian.Uint64(buf[off:off+8]) == zfsUberblockMagic {
+			return true
+		}
+	}
+	return false
+}
+
+func isDiskBusyOrHeld(devPath, base, mountsStr, swapsStr, zpoolStatusStr, sysBlockRoot string) bool {
+	for _, line := range strings.Split(mountsStr, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && (fields[0] == devPath || isPartitionOfDisk(fields[0], devPath)) {
+			return true
+		}
+	}
+	for _, line := range strings.Split(swapsStr, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && strings.HasPrefix(fields[0], "/dev/") && (fields[0] == devPath || isPartitionOfDisk(fields[0], devPath)) {
+			return true
+		}
+	}
+	for _, tok := range strings.Fields(zpoolStatusStr) {
+		if !strings.HasPrefix(tok, "/dev/") {
+			continue
+		}
+		if tok == devPath || isPartitionOfDisk(tok, devPath) {
+			return true
+		}
+		if resolved, err := filepath.EvalSymlinks(tok); err == nil {
+			if resolved == devPath || isPartitionOfDisk(resolved, devPath) {
+				return true
+			}
+		}
+	}
+	if sysBlockRoot == "" {
+		sysBlockRoot = "/sys/block"
+	}
+	if base != "" {
+		if holders, err := os.ReadDir(filepath.Join(sysBlockRoot, base, "holders")); err == nil && len(holders) > 0 {
+			return true
+		}
+		if entries, err := os.ReadDir(filepath.Join(sysBlockRoot, base)); err == nil {
+			for _, se := range entries {
+				pName := se.Name()
+				if !strings.HasPrefix(pName, base) {
+					continue
+				}
+				if holders, err := os.ReadDir(filepath.Join(sysBlockRoot, base, pName, "holders")); err == nil && len(holders) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func decodeUdevEscapedLabel(s string) string {
+	if !strings.Contains(s, `\x`) {
+		return s
+	}
+	var out bytes.Buffer
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if i+3 < len(s) && s[i] == '\\' && s[i+1] == 'x' {
+			if b, err := strconv.ParseUint(s[i+2:i+4], 16, 8); err == nil {
+				out.WriteByte(byte(b))
+				i += 3
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
+}
+
+func collectSymlinkLabelMap(dir string) map[string]string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	res := make(map[string]string)
+	for _, e := range entries {
+		full := filepath.Join(dir, e.Name())
+		target, err := filepath.EvalSymlinks(full)
+		if err != nil || target == "" {
+			continue
+		}
+		if _, exists := res[target]; !exists {
+			res[target] = decodeUdevEscapedLabel(e.Name())
+		}
+	}
+	return res
+}
+
+func isAxonwallDiskLabel(lbl string) bool {
+	low := strings.ToLower(strings.TrimSpace(lbl))
+	return strings.HasPrefix(low, "axon_") || low == "zbm_esp" || low == "axon_efi"
+}
+
+func hasAxonwallRaidMemberLabel(lbl string) bool {
+	low := strings.ToLower(strings.TrimSpace(lbl))
+	for _, prefix := range []string{"axon_root_a_", "axon_root_b_", "axon_root_", "axon_btrfs_", "axon_data_", "axon_logs_"} {
+		if strings.HasPrefix(low, prefix) {
+			suffix := low[len(prefix):]
+			if _, err := strconv.Atoi(suffix); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ClassifyDiskContent classifies probed block device metadata into Empty, Existing Axonwall, Other OS, or Non-Empty Data.
+func ClassifyDiskContent(in DiskProbeInput) (DiskContentKind, string, []string) {
+	var details []string
+	var allLabels []string
+	fsSet := make(map[string]bool)
+	partTypeSet := make(map[string]bool)
+	zfsPools := make(map[string]bool)
+
+	addFS := func(fs string) {
+		low := strings.ToLower(strings.TrimSpace(fs))
+		if low != "" {
+			fsSet[low] = true
+		}
+	}
+
+	if in.WholeFSType != "" || in.WholeLabel != "" {
+		addFS(in.WholeFSType)
+		if in.WholeLabel != "" {
+			allLabels = append(allLabels, in.WholeLabel)
+			if strings.EqualFold(in.WholeFSType, "zfs_member") {
+				zfsPools[strings.ToLower(strings.TrimSpace(in.WholeLabel))] = true
+			}
+		}
+		var sigParts []string
+		if in.WholeFSType != "" {
+			sigParts = append(sigParts, in.WholeFSType)
+		}
+		if in.WholeLabel != "" {
+			sigParts = append(sigParts, fmt.Sprintf("label=%q", in.WholeLabel))
+		}
+		details = append(details, fmt.Sprintf("%s (whole disk): %s", filepath.Base(in.DiskPath), strings.Join(sigParts, " ")))
+	}
+
+	for _, p := range in.Partitions {
+		addFS(p.FSType)
+		if p.PartType != "" {
+			partTypeSet[strings.ToLower(strings.TrimSpace(p.PartType))] = true
+		}
+		if p.Label != "" {
+			allLabels = append(allLabels, p.Label)
+			if strings.EqualFold(p.FSType, "zfs_member") {
+				zfsPools[strings.ToLower(strings.TrimSpace(p.Label))] = true
+			}
+		}
+		if p.PartLabel != "" {
+			allLabels = append(allLabels, p.PartLabel)
+		}
+		pName := p.Name
+		if pName == "" {
+			pName = filepath.Base(p.Path)
+		}
+		if pName == "" {
+			pName = "part"
+		}
+		var desc []string
+		if p.FSType != "" {
+			desc = append(desc, p.FSType)
+		}
+		if p.Label != "" {
+			desc = append(desc, fmt.Sprintf("label=%q", p.Label))
+		}
+		if p.PartLabel != "" && !strings.EqualFold(p.PartLabel, p.Label) {
+			desc = append(desc, fmt.Sprintf("part=%q", p.PartLabel))
+		}
+		if p.PartType != "" && len(desc) == 0 {
+			desc = append(desc, "type="+p.PartType)
+		}
+		if len(desc) > 0 {
+			details = append(details, fmt.Sprintf("%s: %s", pName, strings.Join(desc, " ")))
+		} else {
+			details = append(details, fmt.Sprintf("%s: unformatted partition", pName))
+		}
+	}
+
+	if in.PTType != "" {
+		details = append([]string{fmt.Sprintf("partition table: %s (%d partition(s))", strings.ToUpper(in.PTType), len(in.Partitions))}, details...)
+	} else if in.HasBootSector {
+		details = append(details, "raw boot sector or non-zero header data present")
+	}
+
+	// Priority 1: Existing Axonwall Installation
+	axonMatch := false
+	hasRootAB := false
+	hasZbmEsp := false
+	hasRollingRoot := false
+	hasBtrfsRoot := false
+	hasRaidLabel := false
+	hasAxonCrypt := false
+	hasAxonZfs := false
+	for _, lbl := range allLabels {
+		low := strings.ToLower(strings.TrimSpace(lbl))
+		if isAxonwallDiskLabel(low) {
+			axonMatch = true
+		}
+		switch {
+		case strings.HasPrefix(low, "axon_root_a") || strings.HasPrefix(low, "axon_root_b"):
+			hasRootAB = true
+		case low == "zbm_esp":
+			hasZbmEsp = true
+		case low == "axon_btrfs" || hasAxonwallRaidMemberLabel(low) && strings.HasPrefix(low, "axon_btrfs_"):
+			hasBtrfsRoot = true
+		case low == "axon_root" || hasAxonwallRaidMemberLabel(low) && strings.HasPrefix(low, "axon_root_"):
+			hasRollingRoot = true
+		case strings.HasPrefix(low, "axon_crypt"):
+			hasAxonCrypt = true
+		case strings.HasPrefix(low, "axon_zfs"):
+			hasAxonZfs = true
+		}
+		if hasAxonwallRaidMemberLabel(low) {
+			hasRaidLabel = true
+		}
+	}
+	if zfsPools["zroot"] && (hasAxonZfs || hasZbmEsp || axonMatch) {
+		axonMatch = true
+	}
+
+	if axonMatch {
+		arch := "Axonwall Storage/Data Layout"
+		switch {
+		case hasRootAB:
+			arch = "Dual-Root A/B"
+		case hasZbmEsp || zfsPools["zroot"]:
+			arch = "ZFSBootMenu Root-on-ZFS"
+		case hasBtrfsRoot:
+			arch = "Btrfs + Snapper Root"
+		case hasRollingRoot:
+			arch = "Rolling Single-Root"
+		}
+		var mods []string
+		if fsSet["linux_raid_member"] || partTypeSet["a19d880f-05fc-4d3b-a006-743f0f84911e"] || partTypeSet["0xfd"] || hasRaidLabel {
+			mods = append(mods, "RAID-1")
+		}
+		if fsSet["crypto_luks"] || hasAxonCrypt || partTypeSet["ca7d7ccb-63ed-4c53-861c-1742536059cc"] {
+			mods = append(mods, "LUKS2")
+		}
+		if len(mods) > 0 {
+			arch += " + " + strings.Join(mods, " + ")
+		}
+		return DiskContentAxonwall, fmt.Sprintf("Axonwall Installation (%s)", arch), details
+	}
+
+	// Priority 2: Other Operating Systems (Windows, macOS, BSD/TrueNAS, ESXi, ZFS Root, Linux)
+	hasLabelSubstr := func(subs ...string) bool {
+		for _, lbl := range allLabels {
+			low := strings.ToLower(lbl)
+			for _, sub := range subs {
+				if strings.Contains(low, sub) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	hasESP := partTypeSet["c12a7328-f81f-11d2-ba4b-00a0c93ec93b"] || partTypeSet["0xef"] || fsSet["vfat"]
+	hasMSR := partTypeSet["e3c9e316-0b5c-4db8-817d-f92df00215ae"]
+	hasWinRE := partTypeSet["de94bba4-06d1-4d40-a16a-bfd50179d6ac"]
+
+	if fsSet["bitlocker"] {
+		return DiskContentOtherOS, "Windows OS (BitLocker)", details
+	}
+	if hasMSR || hasWinRE || (fsSet["ntfs"] && (hasESP || strings.EqualFold(in.PTType, "dos") || partTypeSet["0x07"] || hasLabelSubstr("windows", "microsoft", "winre", "system reserved", "recovery"))) {
+		return DiskContentOtherOS, "Windows OS (NTFS/Boot)", details
+	}
+
+	if fsSet["apfs"] || fsSet["hfsplus"] || fsSet["hfs+"] || partTypeSet["7c3457ef-0000-11aa-aa11-00306543ecac"] || partTypeSet["48465300-0000-11aa-aa11-00306543ecac"] {
+		return DiskContentOtherOS, "macOS Installation (APFS/HFS+)", details
+	}
+
+	if fsSet["ufs"] || partTypeSet["516e7cb4-6ecf-11d6-8ff8-00022d09712b"] || partTypeSet["516e7cb6-6ecf-11d6-8ff8-00022d09712b"] || partTypeSet["516e7cba-6ecf-11d6-8ff8-00022d09712b"] || zfsPools["boot-pool"] || hasLabelSubstr("freebsd", "pfsense", "opnsense", "truenas") {
+		return DiskContentOtherOS, "BSD / TrueNAS OS", details
+	}
+
+	if fsSet["vmfs_volume_member"] || partTypeSet["aa31e02a-400f-11db-9590-000c2911d1b8"] {
+		return DiskContentOtherOS, "VMware ESXi (VMFS)", details
+	}
+
+	for _, rootPool := range []string{"rpool", "bpool", "zroot"} {
+		if zfsPools[rootPool] {
+			return DiskContentOtherOS, fmt.Sprintf("ZFS Root OS (%s)", rootPool), details
+		}
+	}
+
+	hasLinuxBoot := hasESP ||
+		partTypeSet["21686148-6449-6e6f-744e-656564454649"] || // BIOS boot
+		partTypeSet["bc13c2ff-59e6-4262-a352-b275fd6f7172"] || // Linux extended boot /boot
+		partTypeSet["4f68bce3-e8cd-4db1-96e7-fbcaf984b709"] || // Linux root x86_64
+		partTypeSet["b921b045-1df0-41c3-af44-4c6f280d3fae"] || // Linux root arm64
+		partTypeSet["0x83"] ||
+		fsSet["swap"] ||
+		hasLabelSubstr("boot", "ubuntu", "debian", "fedora", "proxmox", "alpine", "rocky", "alma")
+
+	var linuxRootFS []string
+	for _, cand := range []string{"ext4", "ext3", "ext2", "xfs", "btrfs", "f2fs", "lvm2_member", "crypto_luks", "linux_raid_member", "squashfs"} {
+		if fsSet[cand] {
+			linuxRootFS = append(linuxRootFS, cand)
+		}
+	}
+	if hasLinuxBoot && (len(linuxRootFS) > 0 || partTypeSet["4f68bce3-e8cd-4db1-96e7-fbcaf984b709"] || partTypeSet["b921b045-1df0-41c3-af44-4c6f280d3fae"]) {
+		fsDesc := strings.Join(linuxRootFS, "/")
+		if fsDesc == "" {
+			fsDesc = "GPT Linux Root"
+		}
+		return DiskContentOtherOS, fmt.Sprintf("Linux OS Installation (%s)", fsDesc), details
+	}
+
+	// Priority 3: Any other non-empty disk (existing ZFS data pool, RAID, LVM, LUKS, filesystems, or partition table)
+	if len(in.Partitions) > 0 || in.WholeFSType != "" || in.WholeLabel != "" || in.PTType != "" || in.HasBootSector {
+		if fsSet["zfs_member"] && len(zfsPools) > 0 {
+			var poolNames []string
+			for k := range zfsPools {
+				poolNames = append(poolNames, k)
+			}
+			sort.Strings(poolNames)
+			return DiskContentData, fmt.Sprintf("Existing ZFS Pool (%s)", strings.Join(poolNames, ", ")), details
+		}
+		if len(fsSet) == 1 && fsSet["crypto_luks"] {
+			return DiskContentData, "Existing LUKS2 Encrypted Volume", details
+		}
+		var fsNames []string
+		for k := range fsSet {
+			fsNames = append(fsNames, k)
+		}
+		sort.Strings(fsNames)
+		if len(in.Partitions) > 0 {
+			if len(fsNames) > 0 {
+				return DiskContentData, fmt.Sprintf("Existing Partitions / Data (%d partition(s), %s)", len(in.Partitions), strings.Join(fsNames, "/")), details
+			}
+			return DiskContentData, fmt.Sprintf("Existing Partitions (%d partition(s))", len(in.Partitions)), details
+		}
+		if in.WholeFSType != "" {
+			return DiskContentData, fmt.Sprintf("Existing Filesystem (%s)", in.WholeFSType), details
+		}
+		if in.PTType != "" {
+			return DiskContentData, fmt.Sprintf("Existing Partition Table (%s)", strings.ToUpper(in.PTType)), details
+		}
+		return DiskContentData, "Non-Empty Disk (Raw Data / Boot Sector)", details
+	}
+
+	return DiskContentEmpty, "Empty Disk", nil
+}
+
+// DetectInstallerOSFamily maps /etc/os-release content to "arch", "alpine", or "debian".
+func DetectInstallerOSFamily(osReleaseContent string) string {
+	var idVal, idLikeVal string
+	for _, rawLine := range strings.Split(osReleaseContent, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "ID=") {
+			idVal = strings.ToLower(strings.Trim(strings.TrimPrefix(line, "ID="), "\"'"))
+		} else if strings.HasPrefix(line, "ID_LIKE=") {
+			idLikeVal = strings.ToLower(strings.Trim(strings.TrimPrefix(line, "ID_LIKE="), "\"'"))
+		}
+	}
+	tokens := append([]string{idVal}, strings.Fields(idLikeVal)...)
+	for _, tok := range tokens {
+		switch tok {
+		case "arch", "omarchy", "manjaro", "endeavouros", "cachyos":
+			return "arch"
+		case "alpine":
+			return "alpine"
+		case "debian", "ubuntu":
+			return "debian"
+		}
+	}
+	return "debian"
+}
+
+func isDiskNonEmpty(d DiskDevice) bool {
+	if d.ContentKind == DiskContentEmpty {
+		return false
+	}
+	return d.ContentKind != "" ||
+		strings.TrimSpace(d.ContentSummary) != "" ||
+		len(d.ContentDetails) > 0
+}
+
+func collectTargetDiskPaths(disks []DiskDevice, cfg InstallerConfig) []string {
+	seen := make(map[string]bool)
+	var ordered []string
+	addPath := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		ordered = append(ordered, p)
+	}
+	for _, group := range [][]string{cfg.SystemDisks, cfg.ZfsExtraDisks, cfg.ZfsSlogDisks, cfg.ZfsL2arcDisks, cfg.ZfsSpareDisks} {
+		for _, p := range group {
+			addPath(p)
+		}
+	}
+	if len(cfg.SystemDisks) == 0 {
+		for _, d := range disks {
+			if d.SystemDisk || d.Role == "system" || d.ZfsExtra || strings.HasPrefix(d.Role, "zfs-") {
+				addPath(d.Path)
+			}
+		}
+		if len(ordered) == 0 && len(disks) == 1 && (disks[0].Role == "" || disks[0].Role == "none") {
+			addPath(disks[0].Path)
+		}
+	}
+	return ordered
+}
+
+// SummarizeTargetDiskWarnings inspects all assigned target disks in cfg and reports any non-empty disks.
+func SummarizeTargetDiskWarnings(disks []DiskDevice, cfg InstallerConfig) (hasNonEmpty, hasAxonwall, hasOtherOS bool, warnings []string) {
+	byPath := make(map[string]DiskDevice, len(disks))
+	for _, d := range disks {
+		byPath[d.Path] = d
+	}
+	orderedTargets := collectTargetDiskPaths(disks, cfg)
+	for _, p := range orderedTargets {
+		d, ok := byPath[p]
+		if !ok || !isDiskNonEmpty(d) {
+			continue
+		}
+		hasNonEmpty = true
+		switch d.ContentKind {
+		case DiskContentAxonwall:
+			hasAxonwall = true
+		case DiskContentOtherOS:
+			hasOtherOS = true
+		}
+		summary := d.ContentSummary
+		if summary == "" {
+			summary = "Existing Data"
+		}
+		warnings = append(warnings, fmt.Sprintf("%s: %s", d.Path, summary))
+	}
+	return hasNonEmpty, hasAxonwall, hasOtherOS, warnings
+}
+
+func formatDiskContentBadge(d DiskDevice) string {
+	switch d.ContentKind {
+	case DiskContentAxonwall:
+		summary := d.ContentSummary
+		if summary == "" {
+			summary = "Axonwall Installation"
+		}
+		return colorYellow + colorBold + "[" + summary + "]" + colorReset
+	case DiskContentOtherOS:
+		summary := d.ContentSummary
+		if summary == "" {
+			summary = "Other OS"
+		}
+		return colorRed + colorBold + "[" + summary + "]" + colorReset
+	case DiskContentData:
+		summary := d.ContentSummary
+		if summary == "" {
+			summary = "Existing Data"
+		}
+		return colorYellow + "[" + summary + "]" + colorReset
+	default:
+		return colorDim + "[Empty]" + colorReset
+	}
 }
 
 // FilterCandidateDisks filters out pseudo-devices, optical drives, tiny disks (<2 GiB), and mounted live media.
@@ -622,7 +1599,7 @@ func normalizeSlotMBForMode(cfg *InstallerConfig, recommendedSlotGB int, primary
 		diskMB = primaryMB[0]
 	}
 	switch cfg.InstallMode {
-	case "zbm":
+	case "zbm", "btrfs":
 		cfg.SlotMB = 0
 	case "rolling":
 		minRollingMB := 8192
@@ -656,7 +1633,7 @@ func RefreshHardwareEval(disks []DiskDevice, cfg *InstallerConfig) HardwareEvalu
 	tpm := hasTPM2Device()
 
 	if cfg.ZfsAllocMode == "" {
-		if len(cfg.ZfsExtraDisks) > 0 && cfg.InstallMode != "zbm" {
+		if len(cfg.ZfsExtraDisks) > 0 && cfg.InstallMode != "zbm" && cfg.InstallMode != "btrfs" {
 			cfg.ZfsAllocMode = "none"
 		} else {
 			cfg.ZfsAllocMode = "remainder"
@@ -685,10 +1662,16 @@ func RefreshHardwareEval(disks []DiskDevice, cfg *InstallerConfig) HardwareEvalu
 
 	sysSummary := "No target disk detected"
 	if len(cfg.SystemDisks) == 1 {
-		sysSummary = fmt.Sprintf("Single Disk (%s — %.1f GB)", cfg.SystemDisks[0], float64(primaryMB)/1024.0)
+		if cfg.InstallMode == "btrfs" {
+			sysSummary = fmt.Sprintf("Single-disk Btrfs + Snapper (%s — %.1f GB)", cfg.SystemDisks[0], float64(primaryMB)/1024.0)
+		} else {
+			sysSummary = fmt.Sprintf("Single Disk (%s — %.1f GB)", cfg.SystemDisks[0], float64(primaryMB)/1024.0)
+		}
 	} else if len(cfg.SystemDisks) >= 2 {
 		if cfg.InstallMode == "zbm" {
 			sysSummary = fmt.Sprintf("ZFS Mirror across %d Disks (%s)", len(cfg.SystemDisks), strings.Join(cfg.SystemDisks, ", "))
+		} else if cfg.InstallMode == "btrfs" {
+			sysSummary = fmt.Sprintf("Btrfs RAID-1 Mirror across %d Disks (%s)", len(cfg.SystemDisks), strings.Join(cfg.SystemDisks, ", "))
 		} else {
 			sysSummary = fmt.Sprintf("RAID-1 Mirror across %d Disks (%s)", len(cfg.SystemDisks), strings.Join(cfg.SystemDisks, ", "))
 		}
@@ -703,6 +1686,13 @@ func RefreshHardwareEval(disks []DiskDevice, cfg *InstallerConfig) HardwareEvalu
 		} else {
 			zfsSummary = fmt.Sprintf("All-in-ZFS 'zroot' Pool (%.1f GB, %s, lz4)",
 				float64(layout.ZfsMB)/1024.0, strings.ToUpper(resolvedTopo))
+		}
+	} else if cfg.InstallMode == "btrfs" {
+		if len(cfg.ZfsExtraDisks) > 0 {
+			zfsSummary = fmt.Sprintf("Dedicated 'tank' Pool (%s across %s)",
+				strings.ToUpper(resolvedTopo), strings.Join(cfg.ZfsExtraDisks, ", "))
+		} else {
+			zfsSummary = "Not used (unified Btrfs + Snapper root volume)"
 		}
 	} else {
 		if len(cfg.ZfsExtraDisks) > 0 {
@@ -719,6 +1709,8 @@ func RefreshHardwareEval(disks []DiskDevice, cfg *InstallerConfig) HardwareEvalu
 	slotNote := fmt.Sprintf("%d GB per A/B Slot (%s)", cfg.SlotMB/1024, cfg.RootFSType)
 	if cfg.InstallMode == "zbm" {
 		slotNote = "ZFS Boot Environments (Copy-on-Write Snapshots, No GRUB)"
+	} else if cfg.InstallMode == "btrfs" {
+		slotNote = fmt.Sprintf("Btrfs + Snapper Subvolumes (@, @snapshots, @var_log — %.1f GB, zstd:1)", float64(layout.BtrfsMB)/1024.0)
 	} else if cfg.InstallMode == "rolling" {
 		slotNote = fmt.Sprintf("Single Root Partition (%s)", cfg.RootFSType)
 	}
@@ -736,6 +1728,17 @@ func RefreshHardwareEval(disks []DiskDevice, cfg *InstallerConfig) HardwareEvalu
 	}
 	if len(cfg.SystemDisks) > 0 && diskHasPrecreatedAxonwallPartitions(cfg.SystemDisks[0]) {
 		notes = append(notes, fmt.Sprintf("Pre-partitioned Axonwall layout detected on %s (press [X] to preserve existing partitions)", cfg.SystemDisks[0]))
+	}
+	if hasNonEmpty, hasAxonwall, hasOtherOS, diskWarnings := SummarizeTargetDiskWarnings(disks, *cfg); hasNonEmpty {
+		prefix := "NON-EMPTY DISK"
+		if hasAxonwall {
+			prefix = "EXISTING AXONWALL DETECTED"
+		} else if hasOtherOS {
+			prefix = "EXISTING OS DETECTED"
+		}
+		for _, w := range diskWarnings {
+			notes = append(notes, fmt.Sprintf("%s: %s", prefix, w))
+		}
 	}
 	if cfg.Edition == "k3s-storage" {
 		effArc := cfg.ZfsArcMaxMB
@@ -773,7 +1776,7 @@ func EvaluateHardwareProfile(disks []DiskDevice, cfg *InstallerConfig) ([]DiskDe
 	if cfg.Edition == "k3s-storage" && primaryMB < 102400 && recGB > 4 {
 		recGB = 4
 	}
-	if cfg.InstallMode == "zbm" {
+	if cfg.InstallMode == "zbm" || cfg.InstallMode == "btrfs" {
 		cfg.SlotMB = 0
 	} else {
 		cfg.SlotMB = recGB * 1024
@@ -784,9 +1787,9 @@ func EvaluateHardwareProfile(disks []DiskDevice, cfg *InstallerConfig) ([]DiskDe
 	}
 
 	// Evaluate ZFS allocation and topology
-	if len(cfg.ZfsExtraDisks) > 0 && cfg.InstallMode != "zbm" {
+	if len(cfg.ZfsExtraDisks) > 0 && cfg.InstallMode != "zbm" && cfg.InstallMode != "btrfs" {
 		cfg.ZfsAllocMode = "none"
-	} else if cfg.Edition == "k3s-storage" && len(cfg.ZfsExtraDisks) == 0 && cfg.InstallMode != "zbm" {
+	} else if cfg.Edition == "k3s-storage" && len(cfg.ZfsExtraDisks) == 0 && cfg.InstallMode != "zbm" && cfg.InstallMode != "btrfs" {
 		cfg.ZfsAllocMode = "remainder"
 	} else if cfg.ZfsAllocMode == "" {
 		cfg.ZfsAllocMode = "remainder"
@@ -843,6 +1846,66 @@ func syncDiskRolesAndConfig(disks []DiskDevice, cfg *InstallerConfig) (primaryMB
 	return primaryMB
 }
 
+// ValidatePartitionLayoutFit ensures the requested EFI + A/B slot + log
+// partitions do not overflow the target disk before leaving at least 1024 MiB
+// for persistent data.
+func ValidatePartitionLayoutFit(diskMB int, cfg InstallerConfig) error {
+	if diskMB <= 0 {
+		return fmt.Errorf("no valid primary system disk size (%d MiB)", diskMB)
+	}
+	if cfg.InstallMode == "btrfs" {
+		efiMB := 512
+		dataMB := 0
+		if cfg.LuksEnabled {
+			dataMB = 4096
+		}
+		btrfsMB := diskMB - efiMB - dataMB - 16
+		if btrfsMB < 6144 {
+			return fmt.Errorf(
+				"partition layout overflows disk capacity: EFI (%d MiB) + LUKS data (%d MiB) + 6144 MiB min Btrfs root requires >= %d MiB, disk has %d MiB",
+				efiMB, dataMB, efiMB+dataMB+16+6144, diskMB,
+			)
+		}
+		return nil
+	}
+	if cfg.InstallMode == "zbm" {
+		efiMB := 512
+		dataMB := 0
+		if cfg.LuksEnabled {
+			dataMB = 4096
+		}
+		zfsMB := diskMB - efiMB - dataMB - 16
+		if zfsMB < 4096 {
+			return fmt.Errorf(
+				"partition layout overflows disk capacity: EFI (%d MiB) + LUKS data (%d MiB) + 4096 MiB min ZFS zroot requires >= %d MiB, disk has %d MiB",
+				efiMB, dataMB, efiMB+dataMB+16+4096, diskMB,
+			)
+		}
+		return nil
+	}
+	efiMB := 260
+	slotAMB := cfg.SlotMB
+	if slotAMB < 2048 {
+		slotAMB = 4096
+	}
+	slotBMB := 0
+	if cfg.InstallMode == "ab" {
+		slotBMB = slotAMB
+	}
+	logsMB := 0
+	if cfg.LogsEnabled && cfg.LogsGB >= 1 {
+		logsMB = cfg.LogsGB * 1024
+	}
+	usedBeforeData := efiMB + slotAMB + slotBMB + logsMB + 16
+	if usedBeforeData+1024 > diskMB {
+		return fmt.Errorf(
+			"partition layout overflows disk capacity: EFI (%d MiB) + OS slots (%d MiB) + logs (%d MiB) + 1024 MiB min data requires >= %d MiB, disk has %d MiB",
+			efiMB, slotAMB+slotBMB, logsMB, usedBeforeData+1024, diskMB,
+		)
+	}
+	return nil
+}
+
 // ComputePartitionLayout calculates the exact partition sizes in MiB for the given disk capacity and config.
 func ComputePartitionLayout(diskMB int, cfg InstallerConfig) PartitionLayout {
 	if diskMB <= 0 {
@@ -851,10 +1914,7 @@ func ComputePartitionLayout(diskMB int, cfg InstallerConfig) PartitionLayout {
 	if cfg.InstallMode == "zbm" {
 		efiMB := 512
 		logsMB := 0
-		if cfg.LogsEnabled && cfg.LogsGB >= 1 {
-			logsMB = cfg.LogsGB * 1024
-		}
-		remMB := diskMB - efiMB - logsMB - 16
+		remMB := diskMB - efiMB - 16
 		if remMB < 1024 {
 			remMB = 1024
 		}
@@ -877,6 +1937,34 @@ func ComputePartitionLayout(diskMB int, cfg InstallerConfig) PartitionLayout {
 			LogsMB:  logsMB,
 			DataMB:  dataMB,
 			ZfsMB:   zfsMB,
+		}
+	}
+	if cfg.InstallMode == "btrfs" {
+		efiMB := 512
+		remMB := diskMB - efiMB - 16
+		if remMB < 1024 {
+			remMB = 1024
+		}
+		dataMB := 0
+		btrfsMB := remMB
+		if cfg.LuksEnabled {
+			dataMB = 4096
+			if remMB > 6144 {
+				btrfsMB = remMB - dataMB
+			} else {
+				dataMB = remMB / 2
+				btrfsMB = remMB - dataMB
+			}
+		}
+		return PartitionLayout{
+			TotalMB: diskMB,
+			EfiMB:   efiMB,
+			SlotAMB: 0,
+			SlotBMB: 0,
+			LogsMB:  0,
+			DataMB:  dataMB,
+			ZfsMB:   0,
+			BtrfsMB: btrfsMB,
 		}
 	}
 
@@ -954,7 +2042,7 @@ func RenderPartitionBar(layout PartitionLayout, cfg InstallerConfig, width int) 
 	if width < 24 {
 		width = 60
 	}
-	total := layout.EfiMB + layout.SlotAMB + layout.SlotBMB + layout.LogsMB + layout.DataMB + layout.ZfsMB
+	total := layout.EfiMB + layout.SlotAMB + layout.SlotBMB + layout.LogsMB + layout.DataMB + layout.ZfsMB + layout.BtrfsMB
 	if total <= 0 {
 		total = 1
 	}
@@ -983,7 +2071,7 @@ func RenderPartitionBar(layout PartitionLayout, cfg InstallerConfig, width int) 
 	if layout.SlotBMB > 0 {
 		segments = append(segments, seg{label: "Slot B", mb: layout.SlotBMB, color: colorCyan + colorBold, char: "█"})
 	}
-	if layout.LogsMB > 0 && cfg.InstallMode != "zbm" {
+	if layout.LogsMB > 0 && cfg.InstallMode != "zbm" && cfg.InstallMode != "btrfs" {
 		segments = append(segments, seg{label: "Logs", mb: layout.LogsMB, color: colorYellow + colorBold, char: "█"})
 	}
 	if layout.DataMB > 0 {
@@ -992,6 +2080,9 @@ func RenderPartitionBar(layout PartitionLayout, cfg InstallerConfig, width int) 
 			dataLabel = "Data[LUKS2]"
 		}
 		segments = append(segments, seg{label: dataLabel, mb: layout.DataMB, color: colorMagenta + colorBold, char: "█"})
+	}
+	if layout.BtrfsMB > 0 {
+		segments = append(segments, seg{label: "Btrfs:@+Snapper", mb: layout.BtrfsMB, color: colorCyan + colorBold, char: "█"})
 	}
 	if layout.ZfsMB > 0 {
 		poolName := "ZFS:tank"
@@ -1123,6 +2214,11 @@ func FormatInstallerConfig(cfg InstallerConfig) string {
 		fmt.Sprintf("K3S_JOIN_TOKEN=%s", shellQuote(cfg.K3sJoinToken)),
 		fmt.Sprintf("ZFS_ARC_MAX_MB=%d", cfg.ZfsArcMaxMB),
 	}
+	if edition == "axonwall" {
+		if normalized := normalizeStarterPacks(cfg.StarterPacks); len(normalized) > 0 {
+			lines = append(lines, fmt.Sprintf("INSTALL_STARTER_PACKS=%s", shellQuote(strings.Join(normalized, ","))))
+		}
+	}
 	return strings.Join(lines, "\n") + "\n"
 }
 
@@ -1139,20 +2235,42 @@ func redactDiagnosticsSecrets(s string, cfg InstallerConfig) string {
 }
 
 // readRawKey reads a single keypress or ANSI arrow escape sequence using non-canonical stty mode.
+// C-H11: restores stty on SIGINT/SIGTERM (mirroring readPassword) and returns "EOF" on io.EOF /
+// read error so TUI event loops exit cleanly instead of busy-looping on a closed PTY.
 func readRawKey() string {
 	rawCmd := exec.Command("stty", "-icanon", "-echo", "min", "1", "time", "0")
 	rawCmd.Stdin = os.Stdin
 	_ = rawCmd.Run()
-	defer func() {
+
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	stopSig := make(chan struct{})
+	restoreStty := func() {
 		saneCmd := exec.Command("stty", "icanon", "echo")
 		saneCmd.Stdin = os.Stdin
 		_ = saneCmd.Run()
+	}
+	defer func() {
+		close(stopSig)
+		signal.Stop(sigChan)
+		restoreStty()
+	}()
+
+	go func() {
+		select {
+		case <-sigChan:
+			restoreStty()
+			fmt.Println()
+			os.Exit(130)
+		case <-stopSig:
+			return
+		}
 	}()
 
 	buf := make([]byte, 8)
 	n, err := os.Stdin.Read(buf)
 	if err != nil || n == 0 {
-		return ""
+		return "EOF"
 	}
 	s := string(buf[:n])
 	switch {
@@ -1219,7 +2337,43 @@ func openLinuxPTY() (*os.File, *os.File, error) {
 // background systemd services, udev, and kernel printk) via the Linux TIOCCONS ioctl
 // onto a hidden capture PTY, and drains every byte into /var/log/axonwall-console-capture.log.
 // This guarantees zero raw garbage output ever bleeds onto /dev/tty1 while the TUI runs.
+func isPhysicalConsoleTTYPath(ttyPath string) bool {
+	ttyPath = strings.TrimSpace(ttyPath)
+	if ttyPath == "/dev/console" {
+		return true
+	}
+	for _, pfx := range []string{"/dev/ttyS", "/dev/ttyAMA", "/dev/ttyUSB"} {
+		if strings.HasPrefix(ttyPath, pfx) && len(ttyPath) > len(pfx) {
+			return true
+		}
+	}
+	if strings.HasPrefix(ttyPath, "/dev/tty") {
+		rest := strings.TrimPrefix(ttyPath, "/dev/tty")
+		if rest == "" {
+			return false
+		}
+		for i := 0; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isPhysicalConsoleTTY() bool {
+	ttyPath, err := os.Readlink("/proc/self/fd/0")
+	if err != nil {
+		return false
+	}
+	return isPhysicalConsoleTTYPath(ttyPath)
+}
+
 func suppressConsoleNoise() {
+	if !isPhysicalConsoleTTY() {
+		return
+	}
 	_ = os.WriteFile("/proc/sys/kernel/printk", []byte("1\t4\t1\t7\n"), 0644)
 	_ = exec.Command("dmesg", "-n", "1").Run()
 	if os.Geteuid() == 0 {
@@ -1476,6 +2630,13 @@ func collectHardwareAndStorageProbeLines(cfg InstallerConfig, eval HardwareEvalu
 	var lines []string
 	lines = append(lines, "=== Hardware Self-Evaluation & Selected Installer Profile ===")
 	lines = append(lines, fmt.Sprintf("  Appliance Edition : %s (%s)", strings.ToUpper(cfg.Edition), cfg.OSFamily))
+	if cfg.Edition == "axonwall" {
+		if normalized := normalizeStarterPacks(cfg.StarterPacks); len(normalized) > 0 {
+			lines = append(lines, fmt.Sprintf("  Starter Packs     : %s", strings.Join(normalized, ", ")))
+		} else {
+			lines = append(lines, "  Starter Packs     : (none — Lean Router/NGFW Core only)")
+		}
+	}
 	lines = append(lines, fmt.Sprintf("  Install Mode      : %s", strings.ToUpper(cfg.InstallMode)))
 	lines = append(lines, fmt.Sprintf("  Firmware & RAM    : %s | %d MB RAM | TPM 2.0: %v", eval.FirmwareMode, eval.TotalRAMMB, eval.HasTPM2))
 	lines = append(lines, fmt.Sprintf("  System OS Disks   : %s", eval.SystemDiskSummary))
@@ -1785,13 +2946,13 @@ func runInstallerLogsScreen(cfg InstallerConfig, eval HardwareEvaluation, rawLin
 				statusBanner = fmt.Sprintf("%s[✓] Shipped diagnostics bundle via %s%s", colorEmerald+colorBold, shippedTo, colorReset)
 			}
 		case "C":
-			_ = exec.Command("systemctl", "reset-failed").Run()
+			_ = exec.Command("systemctl", "--no-ask-password", "reset-failed").Run()
 			suppressConsoleNoise()
 			statusBanner = fmt.Sprintf("%s[✓] Cleared failed systemd unit states and refreshed console capture.%s", colorEmerald+colorBold, colorReset)
 		case "R", "REDRAW":
 			suppressConsoleNoise()
 			statusBanner = fmt.Sprintf("%s[✓] Refreshed logs and console capture.%s", colorCyan+colorBold, colorReset)
-		case "B", "ESC", "Q", "BACKSPACE":
+		case "B", "ESC", "Q", "BACKSPACE", "EOF":
 			return
 		}
 	}
@@ -1813,6 +2974,10 @@ func renderInstallerBanner(cfg InstallerConfig, step int) {
 	subtitle := "Enterprise Linux Next-Generation Firewall & SD-WAN Platform"
 	accent := colorEmerald
 	switch cfg.Edition {
+	case "minimal":
+		title = "AXONWALL MINIMAL EDITION INSTALLER"
+		subtitle = "Hardened Minimal Appliance (Reduced Attack Surface — Plugins on Demand)"
+		accent = colorEmerald
 	case "vault":
 		title = "AXONWALL VAULT EDITION INSTALLER"
 		subtitle = "Hardened Immutable S3 Object-Lock Backup Appliance (SeaweedFS)"
@@ -1879,6 +3044,196 @@ func renderInstallerBanner(cfg InstallerConfig, step int) {
 	fmt.Println("────────────────────────────────────────────────────────────────────────────────")
 }
 
+func renderTargetDiskWarningsLine(disks []DiskDevice, cfg InstallerConfig) string {
+	hasNonEmpty, hasAxonwall, hasOtherOS, warnings := SummarizeTargetDiskWarnings(disks, cfg)
+	if !hasNonEmpty || len(warnings) == 0 {
+		return ""
+	}
+	joined := strings.Join(warnings, " | ")
+	switch {
+	case hasAxonwall:
+		return fmt.Sprintf(" %s⚠️  EXISTING AXONWALL INSTALLATION DETECTED: %s%s\n", colorYellow+colorBold, joined, colorReset)
+	case hasOtherOS:
+		return fmt.Sprintf(" %s⚠️  EXISTING OPERATING SYSTEM DETECTED: %s%s\n", colorRed+colorBold, joined, colorReset)
+	default:
+		return fmt.Sprintf(" %s⚠️  NON-EMPTY TARGET DISK(S) DETECTED: %s%s\n", colorYellow+colorBold, joined, colorReset)
+	}
+}
+
+func confirmReinstallFromInstalledSystem(reader *bufio.Reader, out io.Writer) bool {
+	if out == nil {
+		out = os.Stdout
+	}
+	hostname, _, _, _, _, _ := getSystemInfo()
+	edition := detectInstalledEdition()
+	mode := readInstalledMode()
+
+	fmt.Fprintf(out, "%s%s╔══════════════════════════════════════════════════════════════════════════════╗%s\n", colorRed, colorBold, colorReset)
+	fmt.Fprintf(out, "%s%s║  ⚠️   WARNING: SYSTEM IS BOOTED INTO AN ACTIVE AXONWALL INSTALLATION         ║%s\n", colorRed, colorBold, colorReset)
+	fmt.Fprintf(out, "%s%s╚══════════════════════════════════════════════════════════════════════════════╝%s\n\n", colorRed, colorBold, colorReset)
+	fmt.Fprintf(out, "  Host: %s%s%s | Edition: %s%s%s | Active Mode: %s%s%s\n\n",
+		colorBold, hostname, colorReset,
+		colorCyan+colorBold, edition, colorReset,
+		colorYellow+colorBold, mode, colorReset)
+	fmt.Fprintf(out, "  You are launching the Disk Installer Utility from a running, installed system.\n")
+	fmt.Fprintf(out, "  Installing onto active or previously configured disks can overwrite live\n")
+	fmt.Fprintf(out, "  partitions, keys, and ZFS pools. Only proceed for recovery or dedicated\n")
+	fmt.Fprintf(out, "  secondary-disk imaging.\n\n")
+	fmt.Fprintf(out, "  %sType 'yes' to enter the Disk Installer Utility (or press [Enter] to cancel): %s", colorYellow+colorBold, colorReset)
+
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(line), "yes")
+}
+
+func confirmTargetDiskOverwrite(disks []DiskDevice, cfg InstallerConfig, reader *bufio.Reader, out io.Writer) bool {
+	hasNonEmpty, hasAxonwall, hasOtherOS, _ := SummarizeTargetDiskWarnings(disks, cfg)
+	if !hasNonEmpty {
+		return true
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+
+	byPath := make(map[string]DiskDevice, len(disks))
+	for _, d := range disks {
+		byPath[d.Path] = d
+	}
+	var nonEmptyTargets []DiskDevice
+	for _, p := range collectTargetDiskPaths(disks, cfg) {
+		if d, ok := byPath[p]; ok && isDiskNonEmpty(d) {
+			nonEmptyTargets = append(nonEmptyTargets, d)
+		}
+	}
+
+	hdrColor := colorYellow
+	hdrTitle := "⚠️   WARNING: TARGET STORAGE DISK(S) ARE NOT EMPTY"
+	leadText := "Existing partitions, filesystems, or volume headers were detected on target storage:"
+	switch {
+	case hasAxonwall:
+		hdrColor = colorYellow
+		hdrTitle = "⚠️   EXISTING AXONWALL INSTALLATION DETECTED ON TARGET STORAGE"
+		leadText = "We detected an existing Axonwall installation on the target disk(s). Continuing will overwrite it:"
+	case hasOtherOS:
+		hdrColor = colorRed
+		hdrTitle = "⚠️   EXISTING OPERATING SYSTEM DETECTED ON TARGET STORAGE"
+		leadText = "An existing non-Axonwall operating system was detected on the target disk(s). Continuing will erase it:"
+	}
+
+	fmt.Fprintf(out, "%s%s╔══════════════════════════════════════════════════════════════════════════════╗%s\n", hdrColor, colorBold, colorReset)
+	fmt.Fprintf(out, "%s%s║  %-74s  ║%s\n", hdrColor, colorBold, hdrTitle, colorReset)
+	fmt.Fprintf(out, "%s%s╚══════════════════════════════════════════════════════════════════════════════╝%s\n\n", hdrColor, colorBold, colorReset)
+	fmt.Fprintf(out, "  %s\n\n", leadText)
+
+	for _, d := range nonEmptyTargets {
+		fmt.Fprintf(out, "   • %s%s%s (%.1f GB) — %s%s%s\n",
+			colorBold, d.Path, colorReset, d.SizeGB, hdrColor+colorBold, d.ContentSummary, colorReset)
+		limit := len(d.ContentDetails)
+		if limit > 4 {
+			limit = 4
+		}
+		for i := 0; i < limit; i++ {
+			fmt.Fprintf(out, "       - %s\n", d.ContentDetails[i])
+		}
+		if len(d.ContentDetails) > 4 {
+			fmt.Fprintf(out, "       - ... (%d more)\n", len(d.ContentDetails)-4)
+		}
+	}
+
+	fmt.Fprintln(out)
+	if cfg.KeepPartitions {
+		fmt.Fprintf(out, "  %sMode:%s KeepPartitions=true (existing GPT table preserved; target filesystems formatted).\n", colorYellow+colorBold, colorReset)
+	} else {
+		fmt.Fprintf(out, "  %sAction:%s Target partition tables, bootloaders, and existing data will be PERMANENTLY ERASED.\n", colorRed+colorBold, colorReset)
+	}
+	fmt.Fprintf(out, "\n  %sType 'yes' to confirm overwriting target disk(s) (or press [Enter] to go back): %s", colorYellow+colorBold, colorReset)
+
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(line), "yes")
+}
+
+// printInstallerEditionSelector renders the 4-edition radio row for Step 0 and Step 1.
+func printInstallerEditionSelector(edition string, withDescription bool) {
+	ngfwBadge := colorDim + "( ) Axonwall NGFW" + colorReset
+	minimalBadge := colorDim + "( ) Minimal" + colorReset
+	vaultBadge := colorDim + "( ) Vault S3" + colorReset
+	k3sBadge := colorDim + "( ) K3s+ZFS" + colorReset
+	editionDesc := "Lean Router/NGFW Core (nftables, WireGuard, Kea DHCP, Unbound DNS) — opt-in plugins & starter packs"
+	switch edition {
+	case "minimal":
+		minimalBadge = colorEmerald + colorBold + "(●) Minimal" + colorReset
+		editionDesc = "Zero-role minimal attack surface: Core Web UI, Local RBAC & /bin/bash fallback — all roles on demand"
+	case "vault":
+		vaultBadge = colorBrightCya + colorBold + "(●) Vault S3" + colorReset
+		editionDesc = "Immutable S3 Object-Lock Backup Appliance (SeaweedFS; firewall stack stripped)"
+	case "k3s-storage":
+		k3sBadge = colorCyan + colorBold + "(●) K3s+ZFS" + colorReset
+		editionDesc = "Barebones K3s + OpenZFS + OpenEBS ZFS-LocalPV Host (NGFW/UI bloat stripped)"
+	default:
+		ngfwBadge = colorEmerald + colorBold + "(●) Axonwall NGFW" + colorReset
+	}
+	fmt.Printf(" %s[E] Edition:%s %s  %s  %s  %s\n", colorBold, colorReset, ngfwBadge, minimalBadge, vaultBadge, k3sBadge)
+	if withDescription {
+		fmt.Printf("     %s%s%s\n", colorDim, editionDesc, colorReset)
+	}
+}
+
+func formatStarterPacksSummary(packs []string) string {
+	normalized := normalizeStarterPacks(packs)
+	if len(normalized) == 0 {
+		return "None (Lean Router/NGFW Core only — install packs later via Plugin Store)"
+	}
+	return strings.Join(normalized, ", ")
+}
+
+func runStarterPacksSelector(cfg *InstallerConfig) {
+	if cfg == nil || cfg.Edition != "axonwall" {
+		return
+	}
+	for {
+		clearScreen()
+		fmt.Printf("%s=== Optional Starter Packs (Axonwall NGFW Edition) ===%s\n", colorBold+colorEmerald, colorReset)
+		fmt.Printf("%sSeed curated plugin bundles on first boot. Base install remains Lean Router/NGFW Core.%s\n\n", colorDim, colorReset)
+
+		active := make(map[string]bool)
+		for _, id := range normalizeStarterPacks(cfg.StarterPacks) {
+			active[id] = true
+		}
+
+		for i, pack := range canonicalInstallerStarterPacks {
+			mark := "[ ]"
+			col := colorDim
+			if active[pack.ID] {
+				mark = "[✓]"
+				col = colorEmerald + colorBold
+			}
+			fmt.Printf("  [%d] %s%s %-20s%s — %s%s%s\n", i+1, col, mark, pack.ID, colorReset, colorBold, pack.Name, colorReset)
+			fmt.Printf("      %s%s%s\n\n", colorDim, pack.Description, colorReset)
+		}
+
+		fmt.Printf("%sControls:%s [1-4] Toggle Pack  [C] Clear All  [Enter/Esc/Q] Done\n", colorDim, colorReset)
+		switch readRawKey() {
+		case "1":
+			cfg.StarterPacks = toggleStarterPack(cfg.StarterPacks, canonicalInstallerStarterPacks[0].ID)
+		case "2":
+			cfg.StarterPacks = toggleStarterPack(cfg.StarterPacks, canonicalInstallerStarterPacks[1].ID)
+		case "3":
+			cfg.StarterPacks = toggleStarterPack(cfg.StarterPacks, canonicalInstallerStarterPacks[2].ID)
+		case "4":
+			cfg.StarterPacks = toggleStarterPack(cfg.StarterPacks, canonicalInstallerStarterPacks[3].ID)
+		case "C":
+			cfg.StarterPacks = nil
+		case "ENTER", "ESC", "Q", "EOF":
+			return
+		}
+	}
+}
+
 // RunNextGenInstallerTUI launches the interactive multi-step Axonwall Next-Gen Installer TUI.
 func RunNextGenInstallerTUI(reader *bufio.Reader) {
 	suppressConsoleNoise()
@@ -1888,6 +3243,15 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 		fmt.Printf("%s[!] Installer utility '%s' not found on this system.%s\n", colorRed, installerPath, colorReset)
 		pause(reader)
 		return
+	}
+
+	reinstallConfirmed := false
+	if !isLiveMode() {
+		clearScreen()
+		if !confirmReinstallFromInstalledSystem(reader, os.Stdout) {
+			return
+		}
+		reinstallConfirmed = true
 	}
 
 	cfg := DefaultInstallerConfig()
@@ -1909,18 +3273,8 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			eval = RefreshHardwareEval(disks, &cfg)
 			layout := ComputePartitionLayout(primaryMB, cfg)
 
-			ngfwBadge := colorDim + "( ) Axonwall NGFW & Router" + colorReset
-			vaultBadge := colorDim + "( ) Axonwall Vault S3" + colorReset
-			k3sBadge := colorDim + "( ) K3s + ZFS Storage Host" + colorReset
-			switch cfg.Edition {
-			case "vault":
-				vaultBadge = colorBrightCya + colorBold + "(●) Axonwall Vault S3" + colorReset
-			case "k3s-storage":
-				k3sBadge = colorCyan + colorBold + "(●) K3s + ZFS Storage Host" + colorReset
-			default:
-				ngfwBadge = colorEmerald + colorBold + "(●) Axonwall NGFW & Router" + colorReset
-			}
-			fmt.Printf(" %s[E] Edition:%s %s  %s  %s\n\n", colorBold, colorReset, ngfwBadge, vaultBadge, k3sBadge)
+			printInstallerEditionSelector(cfg.Edition, true)
+			fmt.Println()
 
 			fmt.Printf(" %sSelect Installation Architecture (Hardware-Evaluated):%s\n", colorBold, colorReset)
 			archOptions := []struct {
@@ -1937,6 +3291,11 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 					mode:  "zbm",
 					title: "ZFSBootMenu Root-on-ZFS (All-in-ZFS zroot)",
 					desc:  "Copy-on-write ZFS Boot Environments, atomic snapshots & pure ZFSBootMenu boot",
+				},
+				{
+					mode:  "btrfs",
+					title: "Btrfs + Snapper Root (CoW Subvolumes & Snapshots)",
+					desc:  "Btrfs subvolumes (@, @snapshots, @var_log), Snapper pre/post snapshots & GRUB bootable rollback",
 				},
 				{
 					mode:  "rolling",
@@ -1996,7 +3355,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 							roleDesc += " (" + cfg.K3sServerURL + ")"
 						}
 					}
-					fmt.Printf("   • %-22s : %s%s | ARC Cap: %d MiB%s\n", "K3s Role & ARC [K]", colorCyan+colorBold, roleDesc, effArc, colorReset)
+					fmt.Printf("   • %-22s : %s%s | ARC Cap: %d MiB%s\n", "K3s Role & ARC [G]", colorCyan+colorBold, roleDesc, effArc, colorReset)
 				}
 				fmt.Printf("   • %-22s : %s\n", "Data Encryption [L]", luksSummary)
 				fmt.Printf("   • %-22s : %s\n\n", "Admin Password  [P]", pwSummary)
@@ -2006,7 +3365,20 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			var allTargetDisks []string
 			allTargetDisks = append(allTargetDisks, cfg.SystemDisks...)
 			allTargetDisks = append(allTargetDisks, cfg.ZfsExtraDisks...)
+			allTargetDisks = append(allTargetDisks, cfg.ZfsSlogDisks...)
+			allTargetDisks = append(allTargetDisks, cfg.ZfsL2arcDisks...)
+			allTargetDisks = append(allTargetDisks, cfg.ZfsSpareDisks...)
 			fmt.Println("────────────────────────────────────────────────────────────────────────────────")
+			if wLine := renderTargetDiskWarningsLine(disks, cfg); wLine != "" {
+				fmt.Print(wLine)
+			}
+			var layoutFitErr error
+			if !cfg.KeepPartitions {
+				layoutFitErr = ValidatePartitionLayoutFit(primaryMB, cfg)
+				if layoutFitErr != nil {
+					fmt.Printf(" %s[!] %v%s\n", colorRed+colorBold, layoutFitErr, colorReset)
+				}
+			}
 			if len(allTargetDisks) > 0 {
 				if cfg.KeepPartitions {
 					fmt.Printf(" %sReady to install onto pre-partitioned [%s] (preserving existing partition table).%s\n",
@@ -2017,10 +3389,10 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 				}
 			}
 			if cfg.Edition == "k3s-storage" {
-				fmt.Printf(" %sControls:%s %s[Enter / I] Express Install%s  [E] Ed  [K] K3s Role  [1-3/↑/↓] Arch  [P] Pass  [L] LUKS2  [C] Custom  %s[V] Logs%s  [Q] CLI\n",
+				fmt.Printf(" %sControls:%s %s[Enter / I] Express Install%s  [E] Ed  [G] K3s Role  [1-4/↑/↓] Arch  [P] Pass  [L] LUKS2  [C] Custom  %s[V] Logs%s  [Q] CLI\n",
 					colorDim, colorReset, colorEmerald+colorBold, colorReset, colorCyan+colorBold, colorReset)
 			} else {
-				fmt.Printf(" %sControls:%s %s[Enter / I] Express Install%s  [1-3/↑/↓] Arch  [P] Pass  [L] LUKS2  [X] KeepParts  [C] Custom  %s[V] Logs%s  [Q] CLI Menu\n",
+				fmt.Printf(" %sControls:%s %s[Enter / I] Express Install%s  [E] Ed  [1-4/↑/↓] Arch  [P] Pass  [L] LUKS2  [X] KeepParts  [C] Custom  %s[V] Logs%s  [Q] CLI\n",
 					colorDim, colorReset, colorEmerald+colorBold, colorReset, colorCyan+colorBold, colorReset)
 			}
 
@@ -2038,7 +3410,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 					cfg.InstallMode = archOptions[archCursor].mode
 					normalizeSlotMBForMode(&cfg, recommendedSlotGBForDiskMB(primaryMB), primaryMB)
 				}
-			case "1", "2", "3":
+			case "1", "2", "3", "4":
 				idx, _ := strconv.Atoi(key)
 				archCursor = idx - 1
 				cfg.InstallMode = archOptions[archCursor].mode
@@ -2048,8 +3420,8 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 				normalizeSlotMBForMode(&cfg, recommendedSlotGBForDiskMB(primaryMB), primaryMB)
 			case "E":
 				cycleEdition(&cfg)
-				disks, eval = EvaluateHardwareProfile(disks, &cfg)
-			case "K":
+				eval = RefreshHardwareEval(disks, &cfg)
+			case "G":
 				if cfg.Edition == "k3s-storage" {
 					if cfg.K3sRole == "agent" {
 						cfg.K3sRole = "server"
@@ -2067,7 +3439,9 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 							}
 						}
 					}
-				} else if archCursor > 0 {
+				}
+			case "K":
+				if archCursor > 0 {
 					archCursor--
 					cfg.InstallMode = archOptions[archCursor].mode
 					normalizeSlotMBForMode(&cfg, recommendedSlotGBForDiskMB(primaryMB), primaryMB)
@@ -2114,11 +3488,23 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			case "C":
 				step = 1
 			case "I", "ENTER":
+				primaryMB := syncDiskRolesAndConfig(disks, &cfg)
+				if !cfg.KeepPartitions {
+					if fitErr := ValidatePartitionLayoutFit(primaryMB, cfg); fitErr != nil {
+						fmt.Printf("\n %s[!] %v%s\n", colorRed+colorBold, fitErr, colorReset)
+						pause(reader)
+						continue
+					}
+				}
 				if len(cfg.SystemDisks) > 0 {
-					executeLiveInstallation(cfg, eval, installerPath, reader)
+					clearScreen()
+					if !confirmTargetDiskOverwrite(disks, cfg, reader, os.Stdout) {
+						continue
+					}
+					executeLiveInstallation(cfg, eval, installerPath, reader, reinstallConfirmed, true)
 					return
 				}
-			case "Q", "ESC":
+			case "Q", "ESC", "EOF":
 				return
 			}
 
@@ -2126,22 +3512,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			renderInstallerBanner(cfg, 1)
 			primaryMB := syncDiskRolesAndConfig(disks, &cfg)
 			normalizeSlotMBForMode(&cfg, recommendedSlotGBForDiskMB(primaryMB), primaryMB)
-			ngfwBadge := colorDim + "( ) Axonwall NGFW & Router" + colorReset
-			vaultBadge := colorDim + "( ) Axonwall Vault S3" + colorReset
-			k3sBadge := colorDim + "( ) K3s + ZFS Storage Host" + colorReset
-			editionDesc := "Full NGFW, SD-WAN, WireGuard/Headscale, IDS/IPS, BGP/OSPF, Web UI & Controller"
-			switch cfg.Edition {
-			case "vault":
-				vaultBadge = colorBrightCya + colorBold + "(●) Axonwall Vault S3" + colorReset
-				editionDesc = "Immutable S3 Object-Lock Backup Appliance (SeaweedFS; firewall stack stripped)"
-			case "k3s-storage":
-				k3sBadge = colorCyan + colorBold + "(●) K3s + ZFS Storage Host" + colorReset
-				editionDesc = "Barebones K3s + OpenZFS + OpenEBS ZFS-LocalPV Host (NGFW/UI bloat stripped)"
-			default:
-				ngfwBadge = colorEmerald + colorBold + "(●) Axonwall NGFW & Router" + colorReset
-			}
-			fmt.Printf(" %s[E] Edition:%s %s  %s  %s\n", colorBold, colorReset, ngfwBadge, vaultBadge, k3sBadge)
-			fmt.Printf("     %s%s%s\n", colorDim, editionDesc, colorReset)
+			printInstallerEditionSelector(cfg.Edition, true)
 			fmt.Println("────────────────────────────────────────────────────────────────────────────────")
 			fmt.Printf(" %sSelect Appliance Storage & Boot Architecture:%s\n\n", colorBold, colorReset)
 
@@ -2159,6 +3530,11 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 					mode:  "zbm",
 					title: "ZFSBootMenu Root-on-ZFS (All-in-ZFS zroot)",
 					desc:  "Copy-on-write ZFS Boot Environments, atomic pre-upgrade snapshots & 100% OpenZFS root pool boot",
+				},
+				{
+					mode:  "btrfs",
+					title: "Btrfs + Snapper Root (CoW Subvolumes & Snapshots)",
+					desc:  "Btrfs subvolumes (@, @snapshots, @var_log), Snapper pre/post snapshots & GRUB bootable rollback",
 				},
 				{
 					mode:  "rolling",
@@ -2186,16 +3562,27 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			if cfg.InstallMode == "zbm" {
 				fmt.Printf(" %sFilesystem Architecture:%s %s100%% OpenZFS (zroot Boot Environments + Datasets, lz4)%s\n",
 					colorBold, colorReset, colorEmerald+colorBold, colorReset)
+			} else if cfg.InstallMode == "btrfs" {
+				fmt.Printf(" %sFilesystem Architecture:%s %s100%% Btrfs + Snapper (@, @snapshots, @var_log, zstd:1 + GRUB Rollback)%s\n",
+					colorBold, colorReset, colorCyan+colorBold, colorReset)
 			} else {
 				fmt.Printf(" %s[S] Root Slot Size:%s %s%d GB%s    %s[F] Root/Data Filesystem:%s %s%s%s\n",
 					colorBold, colorReset, colorCyan+colorBold, slotGB, colorReset,
 					colorBold, colorReset, colorCyan+colorBold, strings.ToUpper(cfg.RootFSType), colorReset)
 			}
+			if cfg.Edition == "axonwall" {
+				fmt.Printf(" %s[P] Starter Packs:%s %s%s%s\n",
+					colorBold, colorReset, colorEmerald, formatStarterPacksSummary(cfg.StarterPacks), colorReset)
+			}
 			fmt.Println("────────────────────────────────────────────────────────────────────────────────")
-			if cfg.InstallMode == "zbm" {
-				fmt.Printf(" %sControls:%s [E] Edition  [↑/↓] Move  [Space/1-3] Arch  [V] Logs  [B] Express  [Enter] Next  [Q] Cancel\n", colorDim, colorReset)
+			packControl := ""
+			if cfg.Edition == "axonwall" {
+				packControl = "  [P] Packs"
+			}
+			if cfg.InstallMode == "zbm" || cfg.InstallMode == "btrfs" {
+				fmt.Printf(" %sControls:%s [E] Edition%s  [↑/↓] Move  [Space/1-4] Arch  [V] Logs  [B] Express  [Enter] Next  [Q] Cancel\n", colorDim, colorReset, packControl)
 			} else {
-				fmt.Printf(" %sControls:%s [E] Edition  [↑/↓] Move  [Space/1-3] Arch  [S] Slot Size  [F] ext4/xfs  [V] Logs  [B] Express  [Enter] Next\n", colorDim, colorReset)
+				fmt.Printf(" %sControls:%s [E] Edition%s  [↑/↓] Move  [Space/1-4] Arch  [S] Slot Size  [F] ext4/xfs  [V] Logs  [B] Express  [Enter] Next\n", colorDim, colorReset, packControl)
 			}
 
 			key := readRawKey()
@@ -2204,16 +3591,24 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 				runInstallerLogsScreen(cfg, eval, nil, reader)
 			case "E":
 				cycleEdition(&cfg)
-				disks, eval = EvaluateHardwareProfile(disks, &cfg)
+				eval = RefreshHardwareEval(disks, &cfg)
+			case "P":
+				if cfg.Edition == "axonwall" {
+					runStarterPacksSelector(&cfg)
+				}
 			case "UP", "K":
 				if archCursor > 0 {
 					archCursor--
+					cfg.InstallMode = archOptions[archCursor].mode
+					normalizeSlotMBForMode(&cfg, recommendedSlotGBForDiskMB(primaryMB), primaryMB)
 				}
 			case "DOWN", "J":
 				if archCursor < len(archOptions)-1 {
 					archCursor++
+					cfg.InstallMode = archOptions[archCursor].mode
+					normalizeSlotMBForMode(&cfg, recommendedSlotGBForDiskMB(primaryMB), primaryMB)
 				}
-			case "1", "2", "3":
+			case "1", "2", "3", "4":
 				idx, _ := strconv.Atoi(key)
 				archCursor = idx - 1
 				cfg.InstallMode = archOptions[archCursor].mode
@@ -2237,7 +3632,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 					} else {
 						cfg.SlotMB = 8192
 					}
-				} else if cfg.InstallMode != "zbm" {
+				} else if cfg.InstallMode != "zbm" && cfg.InstallMode != "btrfs" {
 					switch cfg.SlotMB {
 					case 2048:
 						cfg.SlotMB = 4096
@@ -2250,7 +3645,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 					}
 				}
 			case "F":
-				if cfg.InstallMode != "zbm" {
+				if cfg.InstallMode != "zbm" && cfg.InstallMode != "btrfs" {
 					if cfg.RootFSType == "ext4" {
 						cfg.RootFSType = "xfs"
 						cfg.DataFSType = "xfs"
@@ -2265,7 +3660,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 				cfg.InstallMode = archOptions[archCursor].mode
 				normalizeSlotMBForMode(&cfg, recommendedSlotGBForDiskMB(primaryMB), primaryMB)
 				step = 2
-			case "Q", "ESC":
+			case "Q", "ESC", "EOF":
 				return
 			}
 
@@ -2286,12 +3681,13 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 						cursor = colorEmerald + colorBold + "➜ " + colorReset
 					}
 					badge := formatDiskRoleBadge(d)
+					contentBadge := formatDiskContentBadge(d)
 					remTag := ""
 					if d.Removable {
 						remTag = colorYellow + " [Removable]" + colorReset
 					}
-					fmt.Printf(" %s%s  %s%-12s%s  %8.1f GB  %-8s  %s%s\n",
-						cursor, badge, colorBold, d.Path, colorReset, d.SizeGB, d.Transport, d.Model, remTag)
+					fmt.Printf(" %s%s  %s%-12s%s  %8.1f GB  %-8s  %s%s  %s\n",
+						cursor, badge, colorBold, d.Path, colorReset, d.SizeGB, d.Transport, d.Model, remTag, contentBadge)
 				}
 			}
 
@@ -2299,12 +3695,16 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			if len(cfg.SystemDisks) == 1 {
 				if cfg.InstallMode == "zbm" {
 					raidSummary = fmt.Sprintf("%sSingle-Disk ZFS Root Pool zroot (%s)%s", colorCyan+colorBold, cfg.SystemDisks[0], colorReset)
+				} else if cfg.InstallMode == "btrfs" {
+					raidSummary = fmt.Sprintf("%sSingle-Disk Btrfs + Snapper Root (%s)%s", colorCyan+colorBold, cfg.SystemDisks[0], colorReset)
 				} else {
 					raidSummary = fmt.Sprintf("%sSingle System Disk (%s)%s", colorCyan+colorBold, cfg.SystemDisks[0], colorReset)
 				}
 			} else if len(cfg.SystemDisks) >= 2 {
 				if cfg.InstallMode == "zbm" {
 					raidSummary = fmt.Sprintf("%sMirrored ZFS Root Pool zroot across %d disks (%s)%s", colorEmerald+colorBold, len(cfg.SystemDisks), strings.Join(cfg.SystemDisks, ", "), colorReset)
+				} else if cfg.InstallMode == "btrfs" {
+					raidSummary = fmt.Sprintf("%sBtrfs RAID-1 Mirror across %d disks (%s)%s", colorEmerald+colorBold, len(cfg.SystemDisks), strings.Join(cfg.SystemDisks, ", "), colorReset)
 				} else {
 					raidSummary = fmt.Sprintf("%smdadm RAID-1 System Mirror across %d disks (%s)%s", colorEmerald+colorBold, len(cfg.SystemDisks), strings.Join(cfg.SystemDisks, ", "), colorReset)
 				}
@@ -2440,6 +3840,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			case "W":
 				clearScreen()
 				cmd := exec.Command("/bin/sh", installerPath, "--shell-wizard")
+				cmd.Env = append(os.Environ(), "AXONWALL_REINSTALL_CONFIRMED=1")
 				cmd.Stdin = os.Stdin
 				cmd.Stdout = os.Stdout
 				cmd.Stderr = os.Stderr
@@ -2452,13 +3853,13 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 				syncDiskRolesAndConfig(disks, &cfg)
 				if len(cfg.SystemDisks) > 0 {
 					// If dedicated ZFS Data disks are assigned in A/B or Rolling mode, default System Disk to 100% OS & System Data
-					if len(cfg.ZfsExtraDisks) > 0 && cfg.InstallMode != "zbm" {
+					if len(cfg.ZfsExtraDisks) > 0 && cfg.InstallMode != "zbm" && cfg.InstallMode != "btrfs" {
 						cfg.ZfsAllocMode = "none"
 						zfsCursor = 3
 					}
 					step = 3
 				}
-			case "Q", "ESC":
+			case "Q", "ESC", "EOF":
 				return
 			}
 
@@ -2542,7 +3943,64 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 					step = 2
 				case "ENTER", "RIGHT":
 					step = 4
-				case "Q", "ESC":
+				case "Q", "ESC", "EOF":
+					return
+				}
+			} else if cfg.InstallMode == "btrfs" {
+				fmt.Printf(" %sBtrfs + Snapper Subvolume Architecture:%s\n\n", colorBold, colorReset)
+				fmt.Println(RenderPartitionBar(layout, cfg, 64))
+				fmt.Println()
+
+				btrfsTopo := "Single-Disk Btrfs (DUP metadata, zstd:1)"
+				if len(cfg.SystemDisks) >= 2 {
+					btrfsTopo = fmt.Sprintf("Native Btrfs RAID-1 Mirror (%d System Disks, -d raid1 -m raid1)", len(cfg.SystemDisks))
+				}
+				fmt.Printf(" %s%s[●] Btrfs Root Volume (LABEL=axon_btrfs):%s %.1f GB on [%s] (%s)\n",
+					colorCyan, colorBold, colorReset, float64(layout.BtrfsMB)/1024.0, strings.Join(cfg.SystemDisks, ", "), btrfsTopo)
+				if cfg.LuksEnabled {
+					fmt.Printf("     %sSubvolumes: @ (/), @snapshots (/.snapshots), @var_log (/var/log) | /var/lib/axonwall on LUKS2 axon_data%s\n\n", colorDim, colorReset)
+				} else {
+					fmt.Printf("     %sSubvolumes: @ (/), @snapshots (/.snapshots), @var_log (/var/log), @var_lib_axonwall (/var/lib/axonwall)%s\n\n", colorDim, colorReset)
+				}
+
+				if len(cfg.ZfsExtraDisks) > 0 {
+					fmt.Printf(" %s%s[●] Dedicated OpenZFS Pool (tank):%s %d Whole-Disk Data VDEV(s) [%s] mounted at /mnt/tank\n",
+						colorGreen, colorBold, colorReset, len(cfg.ZfsExtraDisks), strings.Join(cfg.ZfsExtraDisks, ", "))
+					fmt.Printf("     %sDatasets: tank/axonwall, tank/backups, tank/pcap, tank/logs (Topology: %s)%s\n",
+						colorDim, strings.ToUpper(cfg.ZfsTopology), colorReset)
+				} else {
+					fmt.Printf(" %s[i] Dedicated Storage Pool (tank):%s None — OS and persistent data reside on Btrfs subvolumes.\n",
+						colorCyan+colorBold, colorReset)
+					fmt.Printf("     %sTip: Press [D] to assign dedicated [ZFS DATA], [ZFS SLOG], or [ZFS L2ARC] disks in Step 2.%s\n",
+						colorDim, colorReset)
+				}
+
+				fmt.Println("────────────────────────────────────────────────────────────────────────────────")
+				fmt.Printf(" %s    Snapper Rollback Engine :%s %sActive (@ + @snapshots + GRUB2 Bootable Snapshot Submenu)%s\n",
+					colorBold, colorReset, colorEmerald+colorBold, colorReset)
+				if len(cfg.ZfsExtraDisks) > 0 {
+					fmt.Printf(" %s[T] Dedicated ZFS Topology  :%s %s%s%s\n", colorBold, colorReset, colorCyan+colorBold, strings.ToUpper(cfg.ZfsTopology), colorReset)
+				}
+				fmt.Println("────────────────────────────────────────────────────────────────────────────────")
+				fmt.Printf(" %sControls:%s [T] ZFS Topology  [D] Edit Disk Roles  [V] Logs  [B] Back  [Enter] Next\n", colorDim, colorReset)
+
+				key := readRawKey()
+				switch key {
+				case "V":
+					runInstallerLogsScreen(cfg, eval, nil, reader)
+				case "T":
+					topos := []string{"auto", "mirror", "raidz1", "raidz2", "raidz3", "stripe"}
+					for i, t := range topos {
+						if cfg.ZfsTopology == t {
+							cfg.ZfsTopology = topos[(i+1)%len(topos)]
+							break
+						}
+					}
+				case "D", "B", "BACKSPACE", "LEFT":
+					step = 2
+				case "ENTER", "RIGHT":
+					step = 4
+				case "Q", "ESC", "EOF":
 					return
 				}
 			} else {
@@ -2644,7 +4102,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 					step = 2
 				case "ENTER", "RIGHT":
 					step = 4
-				case "Q", "ESC":
+				case "Q", "ESC", "EOF":
 					return
 				}
 			}
@@ -2826,7 +4284,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 				step = 3
 			case "ENTER", "RIGHT":
 				step = 5
-			case "Q", "ESC":
+			case "Q", "ESC", "EOF":
 				return
 			}
 
@@ -2852,6 +4310,8 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			archSummary := fmt.Sprintf("%s (Slot=%d GB, FS=%s)", strings.ToUpper(cfg.InstallMode), cfg.SlotMB/1024, cfg.RootFSType)
 			if cfg.InstallMode == "zbm" {
 				archSummary = "ZBM All-in-ZFS Root (zroot Boot Environments, lz4)"
+			} else if cfg.InstallMode == "btrfs" {
+				archSummary = "Btrfs + Snapper Root (@, @snapshots, @var_log, zstd:1 + GRUB Rollback)"
 			}
 
 			zfsSummary := fmt.Sprintf("SysAlloc=%s, Topology=%s, DataDisks=%v", cfg.ZfsAllocMode, strings.ToUpper(cfg.ZfsTopology), cfg.ZfsExtraDisks)
@@ -2861,10 +4321,19 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 				} else {
 					zfsSummary = fmt.Sprintf("Unified 'zroot' Pool (100%% System Disks, Topology=%s)", strings.ToUpper(cfg.ZfsTopology))
 				}
+			} else if cfg.InstallMode == "btrfs" {
+				if len(cfg.ZfsExtraDisks) > 0 {
+					zfsSummary = fmt.Sprintf("Dedicated 'tank' (%s) on %v", strings.ToUpper(cfg.ZfsTopology), cfg.ZfsExtraDisks)
+				} else {
+					zfsSummary = "None (unified Btrfs + Snapper subvolume root)"
+				}
 			}
 
 			fmt.Printf(" %sInstallation Summary — Ready to Image Target Storage:%s\n\n", colorBold, colorReset)
 			fmt.Printf("   • %-24s : %s%s (%s)%s\n", "Appliance Edition", colorEmerald+colorBold, strings.ToUpper(cfg.Edition), cfg.OSFamily, colorReset)
+			if cfg.Edition == "axonwall" {
+				fmt.Printf("   • %-24s : %s%s%s\n", "Starter Packs", colorEmerald, formatStarterPacksSummary(cfg.StarterPacks), colorReset)
+			}
 			fmt.Printf("   • %-24s : %s%s%s\n", "Architecture", colorCyan+colorBold, archSummary, colorReset)
 			fmt.Printf("   • %-24s : %s%s — %s%s\n", "System OS Disk(s)", colorBold, raidMode, strings.Join(cfg.SystemDisks, ", "), colorReset)
 			fmt.Printf("   • %-24s : %s%s%s\n", "OpenZFS Storage Pool", colorGreen+colorBold, zfsSummary, colorReset)
@@ -2908,6 +4377,16 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			allTargetDisks = append(allTargetDisks, cfg.ZfsSpareDisks...)
 
 			fmt.Println("\n────────────────────────────────────────────────────────────────────────────────")
+			if wLine := renderTargetDiskWarningsLine(disks, cfg); wLine != "" {
+				fmt.Print(wLine)
+			}
+			var layoutFitErr error
+			if !cfg.KeepPartitions {
+				layoutFitErr = ValidatePartitionLayoutFit(primaryMB, cfg)
+				if layoutFitErr != nil {
+					fmt.Printf(" %s[!] %v%s\n", colorRed+colorBold, layoutFitErr, colorReset)
+				}
+			}
 			if cfg.KeepPartitions {
 				fmt.Printf(" %sNOTE: Existing partition table on [%s] will be PRESERVED (formatting target filesystems only).%s\n",
 					colorYellow+colorBold, strings.Join(allTargetDisks, ", "), colorReset)
@@ -2927,6 +4406,7 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 			case "W":
 				clearScreen()
 				cmd := exec.Command("/bin/sh", installerPath, "--shell-wizard")
+				cmd.Env = append(os.Environ(), "AXONWALL_REINSTALL_CONFIRMED=1")
 				cmd.Stdin = os.Stdin
 				cmd.Stdout = os.Stdout
 				cmd.Stderr = os.Stderr
@@ -2934,17 +4414,54 @@ func RunNextGenInstallerTUI(reader *bufio.Reader) {
 				pause(reader)
 				return
 			case "I", "ENTER":
-				executeLiveInstallation(cfg, eval, installerPath, reader)
+				if layoutFitErr != nil {
+					fmt.Printf("\n %s[!] Cannot start installation: %v%s\n", colorRed+colorBold, layoutFitErr, colorReset)
+					pause(reader)
+					continue
+				}
+				clearScreen()
+				if !confirmTargetDiskOverwrite(disks, cfg, reader, os.Stdout) {
+					continue
+				}
+				executeLiveInstallation(cfg, eval, installerPath, reader, reinstallConfirmed, true)
 				return
-			case "Q", "ESC":
+			case "Q", "ESC", "EOF":
 				return
 			}
 		}
 	}
 }
 
+// buildLiveInstallCommand builds the axonwall-install --apply-config command,
+// forwarding explicit operator reinstall/overwrite confirmations via env and flags.
+func buildLiveInstallCommand(installerPath, cfgPath string, reinstallConfirmed, overwriteConfirmed bool) *exec.Cmd {
+	args := []string{installerPath, "--apply-config", cfgPath}
+	if overwriteConfirmed {
+		args = append(args, "--force-wipe")
+	}
+	cmd := exec.Command("/bin/sh", args...)
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "AXONWALL_INSTALL_BACKEND=") ||
+			strings.HasPrefix(entry, "AXONWALL_REINSTALL_CONFIRMED=") ||
+			strings.HasPrefix(entry, "ALLOW_WIPE_EXISTING=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env, "AXONWALL_INSTALL_BACKEND=1")
+	if reinstallConfirmed {
+		env = append(env, "AXONWALL_REINSTALL_CONFIRMED=1")
+	}
+	if overwriteConfirmed {
+		env = append(env, "ALLOW_WIPE_EXISTING=1")
+	}
+	cmd.Env = env
+	return cmd
+}
+
 // executeLiveInstallation writes the config file, runs axonwall-install, and renders the live progress dashboard.
-func executeLiveInstallation(cfg InstallerConfig, eval HardwareEvaluation, installerPath string, reader *bufio.Reader) {
+func executeLiveInstallation(cfg InstallerConfig, eval HardwareEvaluation, installerPath string, reader *bufio.Reader, reinstallConfirmed, overwriteConfirmed bool) {
 	suppressConsoleNoise()
 	runDir := "/run/axonwall"
 	if err := os.MkdirAll(runDir, 0700); err != nil {
@@ -2991,6 +4508,17 @@ func executeLiveInstallation(cfg InstallerConfig, eval HardwareEvaluation, insta
 			"Installing ZFSBootMenu (UEFI UKI & Legacy BIOS Syslinux — No GRUB)",
 			"Configuring OpenZFS storage datasets & factory snapshot",
 			"Finalizing installation & exporting ZFS pools",
+		}
+	} else if cfg.InstallMode == "btrfs" {
+		phases = []string{
+			"Partitioning target disk(s) (GPT + BIOS Boot + UEFI ESP + Btrfs)",
+			"Formatting UEFI ESP & creating Btrfs volume (axon_btrfs)",
+			"Creating subvolumes (@, @snapshots, @var_log) & imaging Axonwall OS",
+			"Configuring fstab, Snapper root profile, TPM 2.0, Cloud-Init & credentials",
+			"Recording Btrfs + Snapper release metadata",
+			"Installing GRUB2, taking factory snapshot #1 & syncing rollback menu",
+			"Bootstrapping optional OpenZFS storage pool (tank)",
+			"Finalizing installation & flushing Btrfs subvolume caches",
 		}
 	}
 
@@ -3076,8 +4604,7 @@ func executeLiveInstallation(cfg InstallerConfig, eval HardwareEvaluation, insta
 
 	drawProgress("Starting installation backend...", false, false)
 
-	cmd := exec.Command("/bin/sh", installerPath, "--apply-config", cfgPath)
-	cmd.Env = append(os.Environ(), "AXONWALL_INSTALL_BACKEND=1")
+	cmd := buildLiveInstallCommand(installerPath, cfgPath, reinstallConfirmed, overwriteConfirmed)
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		fmt.Printf("%s[!] Failed to attach stdout pipe: %v%s\n", colorRed, err, colorReset)
@@ -3151,7 +4678,7 @@ func executeLiveInstallation(cfg InstallerConfig, eval HardwareEvaluation, insta
 		}
 		if key == "R" {
 			fmt.Println("\n  Rebooting appliance...")
-			_ = exec.Command("systemctl", "reboot").Run()
+			_ = exec.Command("systemctl", "--no-ask-password", "reboot").Run()
 			_ = exec.Command("/sbin/reboot").Run()
 			_ = exec.Command("reboot").Run()
 			for {
