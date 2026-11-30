@@ -1331,6 +1331,9 @@ export function prepareDesiredStateForCloudInit(
         if (entry.apiToken) {
           entry.apiToken = REDACTED_SECRET_PLACEHOLDER;
         }
+        if (entry.apiSecret) {
+          entry.apiSecret = REDACTED_SECRET_PLACEHOLDER;
+        }
       }
     }
     if (cloned.threatHarvester) {

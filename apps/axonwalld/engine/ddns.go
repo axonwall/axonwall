@@ -15,13 +15,18 @@ import (
 )
 
 type DdnsEntry struct {
-	ID                   string `json:"id,omitempty"`
-	Provider             string `json:"provider"`
-	Hostname             string `json:"hostname"`
-	Zone                 string `json:"zone,omitempty"`
-	Interface            string `json:"interface"`
-	IpVersion            string `json:"ipVersion"`
-	ApiToken             string `json:"apiToken,omitempty"`
+	ID        string `json:"id,omitempty"`
+	Provider  string `json:"provider"`
+	Hostname  string `json:"hostname"`
+	Zone      string `json:"zone,omitempty"`
+	Interface string `json:"interface"`
+	IpVersion string `json:"ipVersion"`
+	ApiToken  string `json:"apiToken,omitempty"`
+	// ApiSecret holds the second credential for providers that need
+	// one — for Route53, the AWS Secret Access Key (ApiToken is the
+	// Access Key ID). Same handling as ApiToken: stored only in
+	// ddns_config.json, never logged or echoed in status responses.
+	ApiSecret            string `json:"apiSecret,omitempty"`
 	CustomUpdateURL      string `json:"customUpdateUrl,omitempty"`
 	CheckIntervalSeconds int    `json:"checkIntervalSeconds"`
 	Proxied              bool   `json:"proxied"`
@@ -63,6 +68,7 @@ var allowedDdnsProviders = map[string]bool{
 // (A-H1, round 3).
 var ddnsImplementedProviders = map[string]bool{
 	"cloudflare": true,
+	"route53":    true,
 	"duckdns":    true,
 	"desec":      true,
 	"linode":     true,
@@ -110,6 +116,7 @@ type DdnsManager struct {
 	cloudflareBase string
 	desecBaseURL   string
 	linodeBaseURL  string
+	route53BaseURL string
 }
 
 func NewDdnsManager() *DdnsManager {
@@ -123,6 +130,7 @@ func NewDdnsManager() *DdnsManager {
 		cloudflareBase: "https://api.cloudflare.com/client/v4",
 		desecBaseURL:   "https://desec.io/api/v1",
 		linodeBaseURL:  "https://api.linode.com/v4",
+		route53BaseURL: "https://route53.amazonaws.com",
 	}
 }
 
@@ -325,6 +333,8 @@ func (m *DdnsManager) syncEntry(e DdnsEntry) (string, bool) {
 		return m.syncDuckDNS(e)
 	case "cloudflare":
 		return m.syncCloudflare(e)
+	case "route53":
+		return m.syncRoute53(e)
 	case "desec":
 		return m.syncDesec(e)
 	case "linode":
