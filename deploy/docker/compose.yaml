@@ -27,6 +27,14 @@ services:
       - /run/axonwalld:/run/axonwalld
       - /var/lib/axonwall:/var/lib/axonwall
       - /etc/nftables.d:/etc/nftables.d
+    healthcheck:
+      # Audit D16: the daemon exposes no HTTP endpoint; liveness is the
+      # agent socket it serves on.
+      test: ["CMD", "test", "-S", "/run/axonwalld/agent.sock"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
   axonwall-ui:
     build:
@@ -55,7 +63,8 @@ services:
       - LOCAL_ADMIN_PASSWORD=${LOCAL_ADMIN_PASSWORD:?LOCAL_ADMIN_PASSWORD must be set}
       - AGENT_SOCKET=/run/axonwalld/agent.sock
       - AGENT_API_SOCKET=/run/axonwalld/agent-api.sock
-      - LDAP_URL=ldaps://openldap:636
+      # Audit D8: v2 LDAPS listener is 6360, not 636 (see openldap below).
+      - LDAP_URL=ldaps://openldap:6360
       - LDAP_BASE_DN=dc=axonwall,dc=internal
       - LDAP_BIND_DN=cn=admin,dc=axonwall,dc=internal
       - LDAP_BIND_PASSWORD=${LDAP_ADMIN_PASSWORD:?LDAP_ADMIN_PASSWORD must be set}
@@ -70,13 +79,30 @@ services:
     volumes:
       - /run/axonwalld:/run/axonwalld
       - axonwall_certs:/etc/axonwall/certs:ro
+    healthcheck:
+      # Audit D16: no curl exists in this image; use Node's fetch.
+      # Next.js follows the login redirect, so a 200 means the app serves.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     depends_on:
-      - openldap
-      - supabase-db
-      - clickhouse
-      - victoriametrics
-      - victorialogs
-      - axonwall-controller
+      # Audit D16: wait for healthy dependencies; victoriametrics and
+      # victorialogs are scratch images with no shell/curl, so they
+      # cannot carry an in-container healthcheck (see PR plan).
+      openldap:
+        condition: service_healthy
+      supabase-db:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      victoriametrics:
+        condition: service_started
+      victorialogs:
+        condition: service_started
+      axonwall-controller:
+        condition: service_healthy
 
   axonwall-controller:
     build:
@@ -84,8 +110,12 @@ services:
       dockerfile: deploy/docker/Dockerfile.controller
     container_name: axonwall-controller
     restart: unless-stopped
+    # Audit D9: bind the controller to loopback only. It was "2966:2966"
+    # (all interfaces) while every other published service in this file is
+    # loopback-bound. Expose it on the LAN only deliberately, e.g. behind
+    # a reverse proxy — never by re-opening this port.
     ports:
-      - "2966:2966"
+      - "127.0.0.1:2966:2966"
     cap_drop:
       - ALL
     security_opt:
@@ -106,27 +136,62 @@ services:
     volumes:
       - /run/axonwalld:/run/axonwalld
       - axonwall_certs:/etc/axonwall/certs
+    healthcheck:
+      # Audit D16: TCP-only check — every controller HTTP endpoint
+      # requires auth, so there is no unauthenticated health endpoint
+      # to probe. A successful TCP connect means the process listens.
+      test: ["CMD", "node", "-e", "require('net').connect(2966,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     depends_on:
       - victoriametrics
       - victorialogs
 
   openldap:
+    # Audit D8: osixia/openldap v2 (image 2.6.15) configuration. The v1
+    # env vars (LDAP_ORGANISATION / LDAP_DOMAIN / LDAP_TLS /
+    # LDAP_ADMIN_PASSWORD), the v1 bootstrap path and the /var/lib/ldap
+    # + /etc/ldap/slapd.d volumes are ignored by v2 — see issue #166.
+    # v2 uses OPENLDAP_BOOTSTRAP_* vars, listeners 3890/6360, conf
+    # /etc/openldap/slapd.d and data /var/lib/openldap/openldap-data.
+    # FRESH-INSTALL config: existing v1 data is NOT picked up from the
+    # old paths; migrate it with slapcat/slapadd first (#166). Do not
+    # close #166 on this change alone.
     image: osixia/openldap:2.6.15@sha256:b804ae8b3f3e50be7315916e929ad7b21897a2f7eb3a482096967f509c61d264
     container_name: axonwall-ldap
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     ports:
-      - "127.0.0.1:636:636"
+      - "127.0.0.1:636:6360"
     environment:
-      - LDAP_ORGANISATION=Axonwall
-      - LDAP_DOMAIN=axonwall.internal
-      - LDAP_TLS=true
-      - LDAP_ADMIN_PASSWORD=${LDAP_ADMIN_PASSWORD:?LDAP_ADMIN_PASSWORD must be set}
+      - OPENLDAP_BOOTSTRAP_ORGANIZATION=Axonwall
+      - OPENLDAP_BOOTSTRAP_SUFFIX=dc=axonwall,dc=internal
+      - OPENLDAP_BOOTSTRAP_TLS=true
+      # v2 has no plaintext admin-password variable: supply a pre-hashed
+      # password, generated with:
+      #   docker run --rm osixia/openldap:2.6.15 run -- \
+      #     openldap-ctl password hash '<password>'
+      # and put the resulting {ARGON2}... value in
+      # LDAP_ADMIN_PASSWORD_HASHED. Required: bootstrap fails closed
+      # without it. (The UI bind DN cn=admin,dc=axonwall,dc=internal
+      # is unchanged: v2 data-root DN defaults to cn=admin,<suffix>.)
+      - OPENLDAP_BOOTSTRAP_DATA_ROOT_PASSWORD_HASHED=${LDAP_ADMIN_PASSWORD_HASHED:?}
     volumes:
-      - ../ldap/bootstrap.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-bootstrap.ldif:ro
-      - openldap_data:/var/lib/ldap
-      - openldap_config:/etc/ldap/slapd.d
+      - ../ldap/bootstrap.ldif:/container/services/openldap-bootstrap/assets/ldif/data/custom/50-bootstrap.ldif:ro
+      - openldap_data:/var/lib/openldap/openldap-data
+      - openldap_config:/etc/openldap/slapd.d
+    healthcheck:
+      # Audit D16: anonymous root-DSE search; slapd answering on 3890
+      # is the liveness signal. (Verify in a live test that the v2 ACLs
+      # allow the anonymous root-DSE read; if not, bind as the data root.)
+      test: ["CMD", "ldapsearch", "-x", "-H", "ldap://localhost:3890", "-b", "", "-s", "base"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   supabase-db:
     image: supabase/postgres:17.12.0.002@sha256:0b64586fb84124b9070525a6528616594a1aa84a75d84cd4c3d43acc8de3ba92
@@ -141,6 +206,13 @@ services:
       - POSTGRES_DB=postgres
     volumes:
       - supabase_data:/var/lib/postgresql/data
+    healthcheck:
+      # Audit D16.
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   clickhouse:
     image: clickhouse/clickhouse-server:26.7-alpine@sha256:6bbe0bff74fb1456b8113c30371aea860c5a8c7a84116b5b5508999ff838c474
@@ -157,6 +229,13 @@ services:
       - CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1
     volumes:
       - clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      # Audit D16.
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
 
   victoriametrics:
     image: victoriametrics/victoria-metrics:v1.157.0@sha256:322a7a92fdcc269280e9c38af94c83bc76827a31b792acbc60e44394e7f29c20

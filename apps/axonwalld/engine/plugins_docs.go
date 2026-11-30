@@ -200,7 +200,16 @@ func (pm *PluginManager) acquireVerifiedDocsArchive(tmpDir string, logOut *strin
 	// Path A: Explicit local bundle override, offline plugin-cache, or air-gapped drop-in file.
 	explicitPath := strings.TrimSpace(os.Getenv("AXONWALL_DOCS_BUNDLE_PATH"))
 	localPath := explicitPath
-	requiredLocalSHA := explicitPath != "" && strings.TrimSpace(os.Getenv("AXONWALL_DOCS_ALLOW_UNVERIFIED_LOCAL")) != "1"
+	// Audit D6: a checksum is now always required for a local bundle.
+	// AXONWALL_DOCS_ALLOW_UNVERIFIED_LOCAL=1 used to waive the hash
+	// (and, through requiredLocalSHA, the signature check) for an
+	// explicit local path; it no longer waives anything — a local
+	// bundle with no checksum, or with keys configured and no valid
+	// signature, is refused.
+	if strings.TrimSpace(os.Getenv("AXONWALL_DOCS_ALLOW_UNVERIFIED_LOCAL")) == "1" {
+		fmt.Fprintf(logOut, "WARNING: AXONWALL_DOCS_ALLOW_UNVERIFIED_LOCAL=1 is set but is ignored — local docs bundles always require a checksum and, when signing keys are configured, a valid signature (Audit D6)\n")
+	}
+	requiredLocalSHA := true
 	if localPath == "" {
 		cacheDocsPath := filepath.Join(pluginCacheDir(), "docs-portal", "axonwall-docs-latest.tar.gz")
 		if info, err := os.Stat(cacheDocsPath); err == nil && info.Mode().IsRegular() {
@@ -245,12 +254,11 @@ func (pm *PluginManager) acquireVerifiedDocsArchive(tmpDir string, logOut *strin
 		// .sig silently downgraded the install from signed to
 		// hash-only — and the .sha256 file itself is unauthenticated
 		// in that case, so anyone who can write the cache/drop-in
-		// dir can write a matching bundle + .sha256 pair. The
-		// AXONWALL_DOCS_ALLOW_UNVERIFIED_LOCAL=1 opt-in is
-		// unchanged: it is a deliberate, named choice to install
-		// with no hash at all (requiredLocalSHA == false), not
-		// this silent downgrade, so it still bypasses this check.
-		if len(pubkeys) > 0 && requiredLocalSHA {
+		// dir can write a matching bundle + .sha256 pair.
+		// Audit D6: the signature check now runs whenever keys are
+		// configured, unconditionally — AXONWALL_DOCS_ALLOW_UNVERIFIED_LOCAL
+		// no longer bypasses it.
+		if len(pubkeys) > 0 {
 			if len(shaBytes) == 0 {
 				return "", "", fmt.Errorf("release signing key configured but checksum file %s is unavailable; refusing to install a hash-only local docs bundle", localPath+".sha256")
 			}
@@ -267,6 +275,23 @@ func (pm *PluginManager) acquireVerifiedDocsArchive(tmpDir string, logOut *strin
 	}
 
 	// Path B: Download from configured base URL or official GitHub Releases.
+	// Audit D6: signature verification used to be inert unless a
+	// release signing key happened to be provisioned — and none is
+	// shipped — so downloaded bundles were trusted on a bare SHA-256.
+	// With no keys configured, refuse the download unless the
+	// operator explicitly opts into unsigned downloads
+	// (AXONWALL_DOCS_ALLOW_UNSIGNED=1, loudly logged). A local
+	// bundle (Path A above) is operator-supplied and is not gated
+	// by this check — it still always requires a checksum, and a
+	// valid signature whenever keys are configured. A real release
+	// signing key still has to be provisioned by the maintainer;
+	// see packaging/debian/release-signing.pub.placeholder.
+	if len(pubkeys) == 0 && strings.TrimSpace(os.Getenv("AXONWALL_DOCS_ALLOW_UNSIGNED")) != "1" {
+		return "", "", fmt.Errorf("no release signing key is configured; refusing to install an unsigned docs bundle (provision /etc/axonwall/release-signing.pub, or set AXONWALL_DOCS_ALLOW_UNSIGNED=1 to explicitly allow unsigned downloads)")
+	}
+	if len(pubkeys) == 0 {
+		fmt.Fprintf(logOut, "WARNING: AXONWALL_DOCS_ALLOW_UNSIGNED=1 is set — installing an UNSIGNED docs bundle with hash-only verification (Audit D6)\n")
+	}
 	version := readRunningAxonwallVersion()
 	candidates := pm.buildDocsCandidateURLs(version)
 	var notFoundErrs []string

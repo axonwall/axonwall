@@ -3,6 +3,9 @@
   "version": "0.16.4",
   "private": true,
   "license": "GPL-2.0-or-later",
+  "engines": {
+    "node": ">=22"
+  },
   "type": "module",
   "scripts": {
     "dev": "next dev --webpack -p 3000",

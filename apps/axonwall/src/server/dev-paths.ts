@@ -125,7 +125,20 @@ export function ensureDevRuntimeBootstrapped(): {
   const adminEnvFile = path.join(etcDir, 'admin.env');
   if (!fs.existsSync(adminEnvFile)) {
     const adminUser = process.env.LOCAL_ADMIN_USER || 'admin';
-    const rawPass = process.env.LOCAL_ADMIN_PASSWORD || 'axonwall';
+    // Audit D4: the dev runtime used to default the break-glass admin
+    // password to 'axonwall' when LOCAL_ADMIN_PASSWORD was unset — the
+    // same well-known default as production. Never do that: with no
+    // password supplied, generate a random one, store only its scrypt
+    // hash in admin.env, and write the plaintext once to
+    // initial-admin-password (mode 0600) so the developer can log in
+    // and change it. The change handler deletes that file and writes
+    // the .password_changed marker.
+    let rawPass = process.env.LOCAL_ADMIN_PASSWORD;
+    let generatedPassword: string | undefined;
+    if (!rawPass) {
+      generatedPassword = crypto.randomBytes(16).toString('base64url');
+      rawPass = generatedPassword;
+    }
     const storedSecret = rawPass.startsWith('scrypt$')
       ? rawPass
       : (() => {
@@ -141,12 +154,28 @@ export function ensureDevRuntimeBootstrapped(): {
     try {
       fs.chmodSync(adminEnvFile, 0o600);
     } catch {}
+    if (generatedPassword) {
+      // Audit D4: one-time plaintext copy of the generated password,
+      // same convention as the appliance's initial-admin-password
+      // file. It is deleted by the password-change handler.
+      const initialPasswordFile = path.join(etcDir, 'initial-admin-password');
+      try {
+        fs.writeFileSync(initialPasswordFile, `${generatedPassword}\n`, { mode: 0o600 });
+        fs.chmodSync(initialPasswordFile, 0o600);
+      } catch {}
+      console.log(
+        `[dev-runtime] Generated break-glass admin password (user: ${adminUser}) — ` +
+          `see ${initialPasswordFile}. Change it on first login; it will not be shown again.`
+      );
+    }
   }
 
-  const pwdMarker = path.join(stateDir, '.password_changed');
-  if (!fs.existsSync(pwdMarker) && process.env.FORCE_PASSWORD_CHANGE !== 'true') {
-    fs.writeFileSync(pwdMarker, 'dev-auto-bootstrapped\n', { mode: 0o600 });
-  }
+  // Audit D4: the dev bootstrap used to plant .password_changed
+  // automatically ("dev-auto-bootstrapped"), which told the rest of
+  // the app the default password had been changed when it had not.
+  // The marker is now written only by the password-change handler.
+  // Until it exists, passwordChangeRequiredNow() returns true in
+  // every environment (see auth-guard.ts).
 
   return { etcDir, stateDir, persistDir, runDir };
 }

@@ -178,8 +178,80 @@ func ParseDHCPv4Packet(pkt []byte, expectedXID uint32) (msgType byte, lease DHCP
 	return msgType, lease, nil
 }
 
+// ValidateDHCPv4Lease checks a parsed DHCP offer/ack for sanity before it is
+// trusted. Audit C7: a rogue DHCP server used to be able to supply any gateway
+// and DNS with no validation at all. There is no DHCP authentication (RFC 3118)
+// in this handshake, so validation is the defence: the offered address must be
+// a usable unicast IP, a supplied gateway must lie in the offered subnet, DNS
+// servers must be unicast IPs, and the lease time must be sane.
+func ValidateDHCPv4Lease(lease DHCPv4Lease) error {
+	if lease.IP == nil || lease.IP.IsUnspecified() || lease.IP.IsLoopback() || lease.IP.IsMulticast() {
+		return fmt.Errorf("DHCP lease has invalid offered IP %q", lease.IP.String())
+	}
+	if lease.Netmask == nil {
+		return fmt.Errorf("DHCP lease has no netmask")
+	}
+	ones, bits := lease.Netmask.Size()
+	if bits != 32 || ones == 0 || ones > 32 {
+		return fmt.Errorf("DHCP lease has invalid netmask %q", lease.Netmask.String())
+	}
+	if lease.Gateway != "" {
+		gw := net.ParseIP(lease.Gateway)
+		if gw == nil || gw.IsUnspecified() || gw.IsLoopback() || gw.IsMulticast() {
+			return fmt.Errorf("DHCP lease has invalid gateway %q", lease.Gateway)
+		}
+		// Gateway must be on-link in the offered subnet.
+		_, subnet, err := net.ParseCIDR(lease.CIDR)
+		if err != nil || !subnet.Contains(gw) {
+			return fmt.Errorf("DHCP gateway %q is not in offered subnet %q", lease.Gateway, lease.CIDR)
+		}
+	}
+	for _, dns := range lease.DNS {
+		ip := net.ParseIP(dns)
+		if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() {
+			return fmt.Errorf("DHCP lease has invalid DNS server %q", dns)
+		}
+	}
+	if lease.ServerIP != nil && (lease.ServerIP.IsUnspecified() || lease.ServerIP.IsLoopback() || lease.ServerIP.IsMulticast()) {
+		return fmt.Errorf("DHCP lease has invalid server identifier %q", lease.ServerIP.String())
+	}
+	if lease.LeaseTime <= 0 || lease.LeaseTime > 30*24*time.Hour {
+		return fmt.Errorf("DHCP lease time %s is out of range", lease.LeaseTime)
+	}
+	return nil
+}
+
+// validateDHCPSender checks the UDP source of a DHCP reply. Audit C7: the old
+// code discarded the sender entirely and accepted the first reply matching
+// xid/chaddr. The sender must be a unicast IPv4 address, and when a server is
+// pinned it must be that server. (Relays are not distinguished here: a pinned
+// server rejects relayed replies, which is the intended fail-closed behaviour
+// for a pinned interface; unpinned interfaces still accept relayed replies,
+// whose ServerID option is then checked by ValidateDHCPv4Lease.)
+func validateDHCPSender(from syscall.Sockaddr, expectedServer net.IP) error {
+	sa, ok := from.(*syscall.SockaddrInet4)
+	if !ok {
+		return fmt.Errorf("DHCP reply from non-IPv4 source")
+	}
+	sender := net.IPv4(sa.Addr[0], sa.Addr[1], sa.Addr[2], sa.Addr[3])
+	if sender.IsUnspecified() || sender.IsLoopback() || sender.IsMulticast() {
+		return fmt.Errorf("DHCP reply from invalid source %s", sender)
+	}
+	if expectedServer != nil && !sender.Equal(expectedServer) {
+		return fmt.Errorf("DHCP reply from unexpected server %s (expected %s)", sender, expectedServer)
+	}
+	return nil
+}
+
 // AcquireDHCPv4Lease performs a pure-Go RFC 2131 DORA handshake on `dev` without external binaries.
 func AcquireDHCPv4Lease(dev string, timeout time.Duration) (DHCPv4Lease, error) {
+	return AcquireDHCPv4LeaseWithServer(dev, timeout, nil)
+}
+
+// AcquireDHCPv4LeaseWithServer is AcquireDHCPv4Lease with an optional pinned
+// DHCP server (Audit C7). When expectedServer is non-nil, offers and acks from
+// any other server are rejected.
+func AcquireDHCPv4LeaseWithServer(dev string, timeout time.Duration, expectedServer net.IP) (DHCPv4Lease, error) {
 	var lease DHCPv4Lease
 	iface, err := net.InterfaceByName(dev)
 	if err != nil {
@@ -242,7 +314,7 @@ func AcquireDHCPv4Lease(dev string, timeout time.Duration) (DHCPv4Lease, error) 
 			}
 			remTv := syscall.NsecToTimeval(rem.Nanoseconds())
 			_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &remTv)
-			n, _, recvErr := syscall.Recvfrom(fd, buf, 0)
+			n, from, recvErr := syscall.Recvfrom(fd, buf, 0)
 			if recvErr != nil {
 				if recvErr == syscall.EINTR {
 					continue
@@ -253,7 +325,17 @@ func AcquireDHCPv4Lease(dev string, timeout time.Duration) (DHCPv4Lease, error) 
 				continue
 			}
 			mType, parsed, pErr := ParseDHCPv4Packet(bytes.Clone(buf[:n]), xid)
+			// Audit C7: validate the sender and the offer before trusting it.
 			if pErr == nil && mType == dhcpMsgOffer && parsed.IP != nil && !parsed.IP.IsUnspecified() {
+				if err := validateDHCPSender(from, expectedServer); err != nil {
+					continue
+				}
+				if expectedServer != nil && parsed.ServerIP != nil && !parsed.ServerIP.Equal(expectedServer) {
+					continue
+				}
+				if err := ValidateDHCPv4Lease(parsed); err != nil {
+					continue
+				}
 				offer = parsed
 				break
 			}
@@ -284,7 +366,7 @@ func AcquireDHCPv4Lease(dev string, timeout time.Duration) (DHCPv4Lease, error) 
 			}
 			remTv := syscall.NsecToTimeval(rem.Nanoseconds())
 			_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &remTv)
-			n, _, recvErr := syscall.Recvfrom(fd, buf, 0)
+			n, from, recvErr := syscall.Recvfrom(fd, buf, 0)
 			if recvErr != nil {
 				if recvErr == syscall.EINTR {
 					continue
@@ -296,7 +378,18 @@ func AcquireDHCPv4Lease(dev string, timeout time.Duration) (DHCPv4Lease, error) 
 			}
 			mType, parsed, pErr := ParseDHCPv4Packet(bytes.Clone(buf[:n]), xid)
 			if pErr == nil {
+				// Audit C7: validate sender, pinned server and lease before
+				// accepting the ACK.
+				if err := validateDHCPSender(from, expectedServer); err != nil {
+					continue
+				}
+				if expectedServer != nil && parsed.ServerIP != nil && !parsed.ServerIP.Equal(expectedServer) {
+					continue
+				}
 				if mType == dhcpMsgAck && parsed.IP != nil && !parsed.IP.IsUnspecified() {
+					if err := ValidateDHCPv4Lease(parsed); err != nil {
+						continue
+					}
 					return parsed, nil
 				}
 				if mType == dhcpMsgNak {

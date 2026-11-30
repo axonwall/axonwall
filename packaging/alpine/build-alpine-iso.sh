@@ -65,9 +65,26 @@ case "${EDITION}" in
     ;;
 esac
 
-# If not running inside Alpine Linux, automatically delegate to digest-pinned Alpine 3.21 Docker container (SEC-M36).
+# Audit D3: Alpine 3.21 is EOL, so the builder and base ISO move to
+# 3.23. The builder digest and the base-ISO SHA-256 pins below are
+# PLACEHOLDERS — the maintainer (or CI) must replace them with the
+# real digests from Alpine's release metadata before building; the
+# guards below fail the build closed while any placeholder remains.
+# If not running inside Alpine Linux, automatically delegate to digest-pinned Alpine 3.23 Docker container (SEC-M36).
 # Override ALPINE_BUILDER_IMAGE only when using a pre-cached offline or custom local Alpine image.
-ALPINE_BUILDER_IMAGE="${ALPINE_BUILDER_IMAGE:-alpine:3.21@sha256:ce64758a109eb420d874a118f87920e625e12d3634e03b4a5573fd9f6e5d3507}"
+ALPINE_BUILDER_IMAGE="${ALPINE_BUILDER_IMAGE:-alpine:3.23@sha256:PLACEHOLDER_ALPINE_323_BUILDER_DIGEST}"
+# Audit D3: this guard runs only on the host pass (IN_CONTAINER == 0),
+# where the builder image is actually consumed — the script re-runs
+# inside the container without ALPINE_BUILDER_IMAGE in its env, so an
+# unconditional check would fail a build whose host-side override was
+# valid. With the placeholder still in the script default, both passes
+# fail closed here.
+if [[ "${IN_CONTAINER:-0}" -eq 0 ]] && [[ "${ALPINE_BUILDER_IMAGE}" == *"PLACEHOLDER"* ]]; then
+  echo "[!] ERROR: ALPINE_BUILDER_IMAGE still carries a placeholder digest (Audit D3)." >&2
+  echo "    Pin the real alpine:3.23 image digest from Alpine's release metadata" >&2
+  echo "    (or set ALPINE_BUILDER_IMAGE to a pinned 3.23 image you have verified)." >&2
+  exit 1
+fi
 if [[ "$IN_CONTAINER" -eq 0 ]] && [[ ! -f /etc/alpine-release ]]; then
   echo "[+] Host is not Alpine Linux. Launching isolated ${ALPINE_BUILDER_IMAGE} build container..."
   exec docker run --rm \
@@ -81,7 +98,7 @@ if [[ "$IN_CONTAINER" -eq 0 ]] && [[ ! -f /etc/alpine-release ]]; then
     /bin/sh -c 'apk add --no-cache bash >/dev/null && exec /bin/bash /repo/packaging/alpine/build-alpine-iso.sh --in-container "$@"' -- "${ARGS[@]}"
 fi
 
-ALPINE_BRANCH="v3.21"
+ALPINE_BRANCH="v3.23"
 ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}"
 WORK_DIR="$(mktemp -d /tmp/axonwall-alpine-build.XXXXXX)"
 chmod 0700 "${WORK_DIR}"
@@ -141,11 +158,13 @@ fi
 # fails to find its kernel (the stock efi.img config is untouched, so
 # UEFI boot masked this). Verified against the real 3.21.9 standard
 # ISO, whose /boot holds vmlinuz-lts, not vmlinuz-standard.
+# Audit D3: re-verify this against the 3.23 ISO before shipping —
+# the lts kernel-flavour assumption may have changed between releases.
 ALPINE_KERNEL_FLAVOR="${ALPINE_FLAVOR}"
 if [[ "$ALPINE_FLAVOR" == "standard" ]]; then
   ALPINE_KERNEL_FLAVOR="lts"
 fi
-ALPINE_ISO_VERSION="${ALPINE_ISO_VERSION:-3.21.8}"
+ALPINE_ISO_VERSION="${ALPINE_ISO_VERSION:-3.23.0}"
 ISO_FILE="alpine-${ALPINE_FLAVOR}-${ALPINE_ISO_VERSION}-x86_64.iso"
 
 # Pinned SHA-256 for the stock Alpine base ISOs this build redistributes:
@@ -163,12 +182,27 @@ case "${ISO_FILE}" in
     EXPECTED_ISO_SHA256="478f6629181541a8c24ddcdf4c3f1810cf8deacb47f4e7e2ed367a7b2ef4d80e" ;;
   alpine-standard-3.21.8-x86_64.iso)
     EXPECTED_ISO_SHA256="290e9d0f708f60fcd5adeb08553408a0b9fd267e934633dc787c49657922a25b" ;;
+  # Audit D3: 3.23.0 pins — PLACEHOLDERS. Replace with the real SHA-256
+  # values from Alpine's 3.23.0 release metadata (and a full download)
+  # before building; the guard below refuses to proceed with a
+  # placeholder in place.
+  alpine-virt-3.23.0-x86_64.iso)
+    EXPECTED_ISO_SHA256="PLACEHOLDER_ALPINE_3230_VIRT_ISO_SHA256" ;;
+  alpine-standard-3.23.0-x86_64.iso)
+    EXPECTED_ISO_SHA256="PLACEHOLDER_ALPINE_3230_STANDARD_ISO_SHA256" ;;
   *)
     echo "[!] ERROR: no pinned SHA-256 for Alpine base ISO '${ISO_FILE}'." >&2
     echo "    Verify the new ISO against Alpine's release metadata and pin" >&2
     echo "    its SHA-256 in build-alpine-iso.sh before building with it." >&2
     exit 1 ;;
 esac
+
+if [[ "${EXPECTED_ISO_SHA256}" == *"PLACEHOLDER"* ]]; then
+  echo "[!] ERROR: no real SHA-256 pin for Alpine base ISO '${ISO_FILE}' (Audit D3)." >&2
+  echo "    Replace the PLACEHOLDER value in build-alpine-iso.sh with the" >&2
+  echo "    SHA-256 from Alpine's 3.23.0 release metadata before building." >&2
+  exit 1
+fi
 
 curl -fsSL --proto '=https' --tlsv1.2 -o "${WORK_DIR}/base.iso" "${ALPINE_MIRROR}/releases/x86_64/${ISO_FILE}"
 echo "${EXPECTED_ISO_SHA256}  ${WORK_DIR}/base.iso" | sha256sum -c -

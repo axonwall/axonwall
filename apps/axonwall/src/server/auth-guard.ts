@@ -85,10 +85,11 @@ export function passwordChangeRequiredNow(): boolean {
     }
   } catch {}
 
-  if (process.env.NODE_ENV !== 'production' && process.env.FORCE_PASSWORD_CHANGE !== 'true') {
-    return false;
-  }
-
+  // Audit D4: the old non-production bypass ("NODE_ENV != production
+  // means no password change required") let a dev runtime — and any
+  // deployment mislabelled as dev — serve the default admin password
+  // with no forced change. A missing .password_changed marker now
+  // means the password has never been changed, in every environment.
   return true;
 }
 

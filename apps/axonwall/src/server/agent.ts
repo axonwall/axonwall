@@ -381,7 +381,7 @@ function redactCredentialUri(value: string): string {
   }
 }
 
-function redactSecretsRecursively(node: unknown, visited = new Set<object>()): void {
+export function redactSecretsRecursively(node: unknown, visited = new Set<object>()): void {
   if (!node || typeof node !== 'object') {
     return;
   }

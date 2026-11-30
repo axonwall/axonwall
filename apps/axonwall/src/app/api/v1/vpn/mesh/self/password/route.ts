@@ -5,6 +5,7 @@ import { getSession } from '@/server/auth';
 import { getJwtSecret, SESSION_COOKIE } from '@/server/auth-constants';
 import { assertMeshSelfServicePermitted } from '@/server/auth-guard';
 import { callAgentApiResponse } from '@/server/agent-client';
+import { validateStrongPassword } from '@/server/auth-internal';
 import { bumpUserSessionEpoch, stampSessionEpoch } from '@/server/session-revocation';
 import { checkPluginApiGuard } from '@/server/plugin-guard';
 
@@ -45,13 +46,13 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
-    if (newPassword.length < 8) {
-      return NextResponse.json(
-        { status: 'error', error: 'New password must be at least 8 characters long' },
-        { status: 400 }
-      );
+    // Audit A7: same 12+ char / 3-of-4-classes / no-reuse policy as
+    // the break-glass admin password (auth-internal.ts).
+    const policyError = validateStrongPassword(newPassword, currentPassword);
+    if (policyError) {
+      return NextResponse.json({ status: 'error', error: policyError }, { status: 400 });
     }
-    if (/[\r\n\x00]/.test(currentPassword) || /[\r\n\x00]/.test(newPassword)) {
+    if (/[\r\n\x00]/.test(currentPassword)) {
       return NextResponse.json(
         { status: 'error', error: 'Password contains invalid control characters' },
         { status: 400 }
@@ -83,7 +84,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    bumpUserSessionEpoch(session.username);
+    // Audit A1: this route only serves 'local' sessions, so pass the
+    // session's source to revoke the right epoch key.
+    bumpUserSessionEpoch(session.username, session.source);
     const freshSession = { ...session };
     stampSessionEpoch(freshSession);
     const freshToken = await mintSupabaseToken(freshSession, getJwtSecret());

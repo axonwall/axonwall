@@ -42,8 +42,10 @@ func isIMDSDatasource(datasource string) bool {
 
 // MergeCloudInitIntoBootConfig merges parsed Cloud-Init metadata, network-config, and user-data
 // into an existing EdgeBootConfig. Values present in Cloud-Init override baked-in UKI defaults,
-// except unauthenticated IMDS payloads which cannot overwrite pre-populated HubURL, ZtpToken,
-// SatelliteID, existing CA/client certs, firewall policy, or enable InsecureBootstrap.
+// except unauthenticated IMDS payloads, which can never supply credential-bearing fields
+// (HubURL, ZtpToken, CA/client certs, WireGuard keys — Audit C1) and cannot overwrite
+// pre-populated HubURL, ZtpToken, SatelliteID, existing CA/client certs, firewall policy,
+// or enable InsecureBootstrap. At most, IMDS may set hostname / network configuration.
 func MergeCloudInitIntoBootConfig(base *EdgeBootConfig, payload CloudInitPayload, rootDir string) error {
 	if base == nil {
 		return fmt.Errorf("nil EdgeBootConfig")
@@ -886,7 +888,9 @@ func FetchIMDSCloudInit(ctx context.Context, baseURL string) (CloudInitPayload, 
 		}, true
 	}
 
-	// 2. AWS EC2 / Generic IMDSv2 (with automatic fallback to IMDSv1)
+	// 2. AWS EC2 / Generic IMDSv2 only. Audit C1: there is no IMDSv1
+	// fallback — user-data is fetched only with a valid IMDSv2 session
+	// token, so a link-local responder that cannot issue one gets nothing.
 	var awsHeaders map[string]string
 	if tokenReq, err := http.NewRequestWithContext(ctx, http.MethodPut, baseURL+"/latest/api/token", nil); err == nil {
 		tokenReq.Header.Set("X-aws-ec2-metadata-token-ttl-seconds", "60")
@@ -900,7 +904,9 @@ func FetchIMDSCloudInit(ctx context.Context, baseURL string) (CloudInitPayload, 
 			}
 		}
 	}
-	if userData, ok := httpGetString(ctx, client, baseURL+"/latest/user-data", awsHeaders); ok && strings.TrimSpace(userData) != "" {
+	if awsHeaders == nil {
+		// No IMDSv2 token: do not fall back to unauthenticated IMDSv1.
+	} else if userData, ok := httpGetString(ctx, client, baseURL+"/latest/user-data", awsHeaders); ok && strings.TrimSpace(userData) != "" {
 		instID, _ := httpGetString(ctx, client, baseURL+"/latest/meta-data/instance-id", awsHeaders)
 		localHost, _ := httpGetString(ctx, client, baseURL+"/latest/meta-data/local-hostname", awsHeaders)
 		metaCombined := fmt.Sprintf("instance-id: %s\nlocal-hostname: %s\n", strings.TrimSpace(instID), strings.TrimSpace(localHost))
@@ -1071,8 +1077,12 @@ func applyScalarConfigKVWithOpts(cfg *EdgeBootConfig, rawKey, val string, fromIM
 
 	switch key {
 	case "hub", "hub_url", "huburl", "core", "core_url", "controller_url", "controllerurl", "ztp_controller_url":
-		if fromIMDS && cfg.HubURL != "" {
-			slog.Warn("Ignoring IMDS attempt to overwrite pre-populated HubURL")
+		// Audit C1: IMDS is unauthenticated plaintext, so it may never
+		// supply the hub URL — even on a fresh boot with no pre-populated
+		// value. The hub must come from kernel cmdline, CLI flags, or a
+		// trusted (non-IMDS) cloud-init datasource.
+		if fromIMDS {
+			slog.Warn("Ignoring IMDS attempt to set HubURL")
 			return
 		}
 		cfg.HubURL = val
@@ -1095,8 +1105,11 @@ func applyScalarConfigKVWithOpts(cfg *EdgeBootConfig, rawKey, val string, fromIM
 			cfg.SatelliteID = cleanID
 		}
 	case "token", "ztp_token", "ztptoken", "enrollment_token", "enrollmenttoken", "ztp_enrollment_token":
-		if fromIMDS && cfg.ZtpToken != "" {
-			slog.Warn("Ignoring IMDS attempt to overwrite pre-populated ZtpToken")
+		// Audit C1: IMDS may never supply the ZTP token, even on a fresh
+		// boot. The token must come from kernel cmdline, CLI flags, or a
+		// trusted (non-IMDS) cloud-init datasource.
+		if fromIMDS {
+			slog.Warn("Ignoring IMDS attempt to set ZtpToken")
 			return
 		}
 		cfg.ZtpToken = val
@@ -1109,11 +1122,11 @@ func applyScalarConfigKVWithOpts(cfg *EdgeBootConfig, rawKey, val string, fromIM
 			cfg.WatchdogSec = sec
 		}
 	case "insecure_bootstrap", "insecurebootstrap":
-		if fromIMDS {
-			slog.Warn("Ignoring IMDS attempt to enable insecure_bootstrap")
-			return
-		}
-		cfg.InsecureBootstrap = (val == "1" || strings.EqualFold(val, "true") || strings.EqualFold(val, "yes"))
+		// Audit C2: insecure bootstrap may only be enabled from the kernel
+		// command line or the -insecure-bootstrap CLI flag. No cloud-init
+		// payload — IMDS or otherwise — may enable it.
+		slog.Warn("Ignoring cloud-init attempt to enable insecure_bootstrap")
+		return
 	case "wan", "lan", "mgmt":
 		if spec, ok := parseInterfaceBootArg(key, val); ok {
 			cfg.Interfaces = mergeInterfaceSpecs(cfg.Interfaces, []EdgeInterfaceSpec{spec})
@@ -1144,6 +1157,12 @@ func applyInterfaceKV(spec *EdgeInterfaceSpec, line string) {
 	case "mtu":
 		if mtu, err := strconv.Atoi(v); err == nil && mtu >= 576 && mtu <= 9216 {
 			spec.MTU = mtu
+		}
+	case "dhcp_server", "dhcpserver", "expected_dhcp_server":
+		// Audit C7: optional pin for the expected DHCP server. When set,
+		// offers/acks from any other server are rejected.
+		if ip := net.ParseIP(v); ip != nil {
+			spec.ExpectedDHCPServer = ip.String()
 		}
 	}
 }
@@ -1202,6 +1221,17 @@ func isProtectedIMDSCertPath(cleanRel string) bool {
 	}
 }
 
+// isCredentialPath reports whether a cloud-init write target can hold key
+// material: anything under the certs / WireGuard directories, or any
+// *.key / *.pem file. Audit C1/C8: IMDS may never write these paths, and
+// no cloud-init seed may leave them world-readable.
+func isCredentialPath(cleanRel string) bool {
+	if strings.HasPrefix(cleanRel, "/etc/axonwall/certs/") || strings.HasPrefix(cleanRel, "/etc/wireguard/") {
+		return true
+	}
+	return strings.HasSuffix(cleanRel, ".key") || strings.HasSuffix(cleanRel, ".pem")
+}
+
 func writeCloudInitFileWithOpts(cfg *EdgeBootConfig, wf CloudInitWriteFile, rootDir string, fromIMDS bool) error {
 	cleanRel := filepath.Clean("/" + strings.TrimSpace(wf.Path))
 	// Restrict cloud-init write_files to safe configuration paths in RAM
@@ -1235,6 +1265,12 @@ func writeCloudInitFileWithOpts(cfg *EdgeBootConfig, wf CloudInitWriteFile, root
 	if fromIMDS && cleanRel == "/etc/nftables.conf" {
 		return fmt.Errorf("refusing IMDS write to firewall policy %q", cleanRel)
 	}
+	// Audit C1: IMDS may never plant credentials — no CA/client certs and
+	// no WireGuard keys, even on a fresh boot where the file does not exist
+	// yet (the old guard only refused to overwrite an existing cert).
+	if fromIMDS && isCredentialPath(cleanRel) {
+		return fmt.Errorf("refusing IMDS write to credential path %q", cleanRel)
+	}
 
 	rawBytes := []byte(wf.Content)
 	switch wf.Encoding {
@@ -1266,6 +1302,12 @@ func writeCloudInitFileWithOpts(cfg *EdgeBootConfig, wf CloudInitWriteFile, root
 		if parsed, err := strconv.ParseUint(wf.Permissions, 8, 32); err == nil {
 			perm = os.FileMode(parsed) & 0777
 		}
+	}
+	// Audit C8: a seed must never be able to leave key material
+	// world-readable. Credential paths are always 0600, whatever the
+	// seed requested (e.g. 0777 or 0644 for satellite.key).
+	if isCredentialPath(cleanRel) {
+		perm = os.FileMode(0600)
 	}
 
 	rootClean := filepath.Clean(rootDir)

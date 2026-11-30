@@ -1,6 +1,9 @@
 module github.com/axonwall/terraform-provider-axonwall
 
-go 1.25.0
+// Audit D10: was `go 1.25.0` (support ended 2026-08-19). Bumped to match
+// the other Go modules (axonwalld, axonwall-console: go 1.26.0) and the CI
+// toolchain (setup-go 1.26.x). Go supports only the two most recent majors.
+go 1.26.0
 
 require (
 	github.com/hashicorp/terraform-plugin-framework v1.19.0

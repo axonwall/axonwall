@@ -125,19 +125,37 @@ export function currentUserSessionEpoch(username: string, source?: string): numb
 
 /** Invalidate outstanding sessions for a single user (e.g. self-service password reset/change). */
 export function bumpUserSessionEpoch(username: string, source?: string): number {
-  const key = normalizeEpochUserKey(username, source);
-  if (!key) return 0;
+  // Audit A1: sessions are stamped under a source-prefixed key
+  // (ldap:<user>, oidc:<user>), but most revocation call sites bumped
+  // the bare username and never touched the prefixed key, so a deleted
+  // LDAP user's session survived until JWT expiry. When the caller
+  // knows the source, bump exactly that key; when it does not (e.g.
+  // remove_person, which may delete a local or LDAP account), bump
+  // every key the user could hold a session under.
+  const keys =
+    source === undefined
+      ? [
+          normalizeEpochUserKey(username),
+          normalizeEpochUserKey(username, 'ldap'),
+          normalizeEpochUserKey(username, 'oidc'),
+        ].filter(Boolean)
+      : [normalizeEpochUserKey(username, source)].filter(Boolean);
+  if (keys.length === 0) return 0;
   const combined = readUserEpochMap();
-  const nextVal = Math.max(Date.now(), (combined.get(key) ?? 0) + 1);
-  combined.delete(key);
-  combined.set(key, nextVal);
+  let nextVal = 0;
+  for (const key of keys) {
+    const val = Math.max(Date.now(), (combined.get(key) ?? 0) + 1);
+    combined.delete(key);
+    combined.set(key, val);
+    memoryUserEpochs.delete(key);
+    memoryUserEpochs.set(key, val);
+    nextVal = Math.max(nextVal, val);
+  }
   while (combined.size > MAX_USER_EPOCHS) {
     const oldest = combined.keys().next().value;
     if (oldest === undefined) break;
     combined.delete(oldest);
   }
-  memoryUserEpochs.delete(key);
-  memoryUserEpochs.set(key, nextVal);
   const serialized = JSON.stringify(Object.fromEntries(combined)) + '\n';
   for (const p of getUserEpochPaths()) {
     try {

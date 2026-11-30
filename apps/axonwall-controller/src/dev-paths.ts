@@ -32,6 +32,75 @@ export interface ControllerDirs {
 let warnedWorkspaceRootMismatch = false;
 let warnedSystemAgentSocket = false;
 
+// Audit B7: env vars must not redirect security-critical paths to
+// attacker-chosen locations in production. In test mode, or in
+// explicitly opted-in dev mode (AXONWALL_DEV=1, see B26), an override
+// is honoured as-is. Otherwise the resolved path must live under
+// /etc/axonwall or /var/lib/axonwall, and an existing target must be
+// a real file/directory (never a symlink) owned by this process's
+// UID. A rejected override falls back to the default and is logged
+// loudly, once per env var per process. This validator is shared by
+// authz.ts / audit.ts, which import it from here.
+const SECURE_ENV_PATH_ALLOWLIST = ['/etc/axonwall', '/var/lib/axonwall'];
+const warnedRejectedEnvPaths = new Set<string>();
+
+export function isPathUnderSecureAllowlist(resolved: string): boolean {
+  return SECURE_ENV_PATH_ALLOWLIST.some(
+    (prefix) => resolved === prefix || resolved.startsWith(`${prefix}${path.sep}`)
+  );
+}
+
+/**
+ * Validate one env path override. Returns the resolved path when it
+ * is allowed, or null when the var is unset or the override is
+ * rejected (fail closed: callers fall back to their default).
+ */
+export function validateEnvPath(
+  envName: string,
+  rawValue: string | undefined,
+  kind: 'file' | 'dir' = 'file'
+): string | null {
+  if (!rawValue || !rawValue.trim()) return null;
+  const resolved = path.resolve(rawValue.trim());
+  const reject = (reason: string): null => {
+    if (!warnedRejectedEnvPaths.has(envName)) {
+      warnedRejectedEnvPaths.add(envName);
+      console.error(
+        `[Security B7] Ignoring ${envName}=${rawValue}: ${reason}; using the default path instead.`
+      );
+    }
+    return null;
+  };
+  // Test and explicitly opted-in dev runtimes may use arbitrary paths.
+  if (process.env.NODE_ENV === 'test' || isControllerDevRuntime()) return resolved;
+  if (!isPathUnderSecureAllowlist(resolved)) {
+    return reject('it is outside the allowed production paths (/etc/axonwall, /var/lib/axonwall)');
+  }
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink()) return reject('it is a symlink');
+    if (kind === 'file' && !st.isFile()) return reject('it is not a regular file');
+    if (kind === 'dir' && !st.isDirectory()) return reject('it is not a directory');
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      return reject('it is not owned by the controller UID');
+    }
+  } catch (err: any) {
+    if (err && err.code !== 'ENOENT') return reject(`it cannot be inspected (${err?.message || err})`);
+    // ENOENT: not created yet; the allowlist check above is the guard.
+  }
+  return resolved;
+}
+
+/** validateEnvPath with a fallback: rejected/unset overrides use `fallback`. */
+export function resolveValidatedEnvPath(
+  envName: string,
+  rawValue: string | undefined,
+  fallback: string,
+  kind: 'file' | 'dir' = 'file'
+): string {
+  return validateEnvPath(envName, rawValue, kind) ?? fallback;
+}
+
 function findWorkspaceRootFromModule(): string | null {
   let cur = path.dirname(fileURLToPath(import.meta.url));
   for (;;) {
@@ -74,6 +143,10 @@ export function findWorkspaceRoot(): string | null {
 }
 
 export function resolveDevRootDir(): string {
+  // Audit B7/B26: AXONWALL_DEV_DIR is only consulted in dev mode
+  // (resolveControllerDirs calls this only when isControllerDevRuntime()
+  // is true), so a stray DEV_DIR can no longer redirect a production
+  // controller's state root. In dev mode the explicit dir is honoured.
   const explicit = process.env.AXONWALL_DEV_DIR;
   if (explicit && explicit.trim()) {
     return path.resolve(explicit.trim());
@@ -90,22 +163,18 @@ export function isControllerDevRuntime(): boolean {
   } catch {
     return false;
   }
-  if (
-    process.env.AXONWALL_DEV === '1' ||
-    process.env.AXONWALL_DEV_MODE === '1' ||
-    Boolean(process.env.AXONWALL_DEV_DIR)
-  ) {
+  // Audit B26: dev mode now requires an explicit opt-in
+  // (AXONWALL_DEV=1 or AXONWALL_DEV_MODE=1). It is no longer
+  // inferred from AXONWALL_DEV_DIR, from a .axonwall-dev directory
+  // existing in the workspace, or from /etc/axonwall being absent —
+  // that inference let a plain checkout (or a missing system dir)
+  // silently run as a dev controller against production paths.
+  // Without the opt-in this is a production runtime, even on a dev
+  // machine: set AXONWALL_DEV=1 explicitly to get dev paths.
+  if (process.env.AXONWALL_DEV === '1' || process.env.AXONWALL_DEV_MODE === '1') {
     return true;
   }
-  if (process.env.NODE_ENV === 'test' || process.env.NODE_ENV === 'production') {
-    return false;
-  }
-  const wsRoot = findWorkspaceRoot();
-  if (!wsRoot) {
-    return false;
-  }
-  const devRoot = path.join(wsRoot, '.axonwall-dev');
-  return fs.existsSync(devRoot) || !fs.existsSync('/etc/axonwall');
+  return false;
 }
 
 export function detectHostOSFamily(): 'arch' | 'alpine' | 'debian' | 'linux' {
@@ -143,6 +212,13 @@ function resolveAgentSocket(runDir: string, devMode: boolean): string {
     if (fs.existsSync(primarySock)) {
       return primarySock;
     }
+    // Audit B26: the fallback to the live production daemon socket
+    // now requires an explicit opt-in (AXONWALL_ALLOW_SYSTEM_SOCKET=1).
+    // Without it a dev controller whose dev daemon is not running
+    // silently drives prod; the old loud warning was not consent.
+    if (process.env.AXONWALL_ALLOW_SYSTEM_SOCKET !== '1') {
+      return primarySock;
+    }
     const systemSock = '/run/axonwall/agent-api.sock';
     try {
       if (fs.existsSync(systemSock)) {
@@ -151,10 +227,11 @@ function resolveAgentSocket(runDir: string, devMode: boolean): string {
         // live production daemon through the system socket (with dev
         // DesiredState) is deliberate convenience, but it must not
         // happen without the operator knowing. Warn loudly, once.
+        // (Now gated on AXONWALL_ALLOW_SYSTEM_SOCKET=1, see B26.)
         if (!warnedSystemAgentSocket) {
           warnedSystemAgentSocket = true;
           console.warn(
-            `[Dev Paths] No dev daemon socket at ${primarySock}; falling back to the SYSTEM daemon socket ${systemSock}. ` +
+            `[Dev Paths] No dev daemon socket at ${primarySock}; falling back to the SYSTEM daemon socket ${systemSock} (AXONWALL_ALLOW_SYSTEM_SOCKET=1). ` +
               `This dev controller will talk to the live production daemon — intended only when the dev daemon is deliberately not running.`
           );
         }
@@ -169,12 +246,23 @@ export function resolveControllerDirs(): ControllerDirs {
   const devMode = isControllerDevRuntime();
   const devRoot = devMode ? resolveDevRootDir() : '';
 
-  const etcDir =
-    process.env.AXONWALL_ETC_DIR ||
-    process.env.AXONWALL_CONFIG_DIR ||
-    (devMode ? path.join(devRoot, 'etc') : '/etc/axonwall');
-  const varDir =
-    process.env.AXONWALL_STATE_DIR || (devMode ? path.join(devRoot, 'var') : '/var/lib/axonwall');
+  // Audit B7: AXONWALL_ETC_DIR / AXONWALL_CONFIG_DIR and
+  // AXONWALL_STATE_DIR are validated by resolveValidatedEnvPath —
+  // in production they must stay under /etc/axonwall or
+  // /var/lib/axonwall and be owned by the controller UID; a rejected
+  // override falls back to the default below, loudly.
+  const etcDir = resolveValidatedEnvPath(
+    process.env.AXONWALL_ETC_DIR ? 'AXONWALL_ETC_DIR' : 'AXONWALL_CONFIG_DIR',
+    process.env.AXONWALL_ETC_DIR || process.env.AXONWALL_CONFIG_DIR,
+    devMode ? path.join(devRoot, 'etc') : '/etc/axonwall',
+    'dir'
+  );
+  const varDir = resolveValidatedEnvPath(
+    'AXONWALL_STATE_DIR',
+    process.env.AXONWALL_STATE_DIR,
+    devMode ? path.join(devRoot, 'var') : '/var/lib/axonwall',
+    'dir'
+  );
   const persistYamlDir =
     process.env.AXONWALL_PERSIST_YAML_DIR || path.join(varDir, 'etc-axonwall');
   const logDir =

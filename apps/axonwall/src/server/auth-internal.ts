@@ -139,19 +139,90 @@ export function totpPlugins() {
   return { crypto: new NobleCryptoPlugin(), base32: new ScureBase32Plugin() };
 }
 
-export async function verifyTotpCode(secret: string, token: string): Promise<boolean> {
+// Audit A3: per-user MFA secrets for 'local' and 'ldap' accounts, stored
+// in mfa.env alongside the break-glass admin's LOCAL_ADMIN_MFA_SECRET.
+// Keys are derived from source + username so one user's enrolment can
+// never collide with another's. The break-glass admin keeps its legacy
+// key (getMfaSecret) so existing enrolments and console resets keep
+// working.
+function userMfaKey(username: string, source: string, kind: 'SECRET' | 'LAST_STEP'): string {
+  const safeUser = username
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '_')
+    .slice(0, 64);
+  return `MFA_${kind}_${source.toUpperCase()}_${safeUser}`;
+}
+
+export function userMfaLastStepKey(username: string, source: string): string {
+  return userMfaKey(username, source, 'LAST_STEP');
+}
+
+export function getUserMfaSecret(username: string, source: string): string | undefined {
+  if (source === 'local_admin') return getMfaSecret();
+  const secret = readMfaEnv().get(userMfaKey(username, source, 'SECRET'));
+  return secret && secret.trim() ? secret.trim() : undefined;
+}
+
+export function writeUserMfaSecret(username: string, source: string, secret: string): void {
+  if (source === 'local_admin') {
+    writeMfaEnv({ LOCAL_ADMIN_MFA_SECRET: secret, LOCAL_ADMIN_MFA_LAST_STEP: '0' });
+    return;
+  }
+  writeMfaEnv({
+    [userMfaKey(username, source, 'SECRET')]: secret,
+    [userMfaKey(username, source, 'LAST_STEP')]: '0',
+  });
+}
+
+export async function verifyTotpCode(
+  secret: string,
+  token: string,
+  lastStepKey = 'LOCAL_ADMIN_MFA_LAST_STEP'
+): Promise<boolean> {
   const { verify } = require('otplib');
-  const lastStep = Number(readMfaEnv().get('LOCAL_ADMIN_MFA_LAST_STEP') || 0);
+  const lastStep = Number(readMfaEnv().get(lastStepKey) || 0);
   const options: Record<string, unknown> = { secret, token, ...totpPlugins(), epochTolerance: 30 };
   if (lastStep > 0) options.afterTimeStep = lastStep;
   const result = await verify(options);
   if (!result.valid) return false;
   if (typeof result.timeStep === 'number' && result.timeStep > lastStep) {
     try {
-      writeMfaEnv({ LOCAL_ADMIN_MFA_LAST_STEP: String(result.timeStep) });
+      writeMfaEnv({ [lastStepKey]: String(result.timeStep) });
     } catch {}
   }
   return true;
+}
+
+// Audit A7: shared password-strength rule for the break-glass admin
+// (auth.ts) and self-service directory passwords (mesh/self/password).
+// Minimum 12 characters, at least 3 of 4 character classes, never the
+// current password again, never containing the default 'axonwall'.
+// There is no password-history store yet, so reuse is checked only
+// against the current password; a history store is a follow-up.
+export function validateStrongPassword(password: string, currentPassword?: string): string | null {
+  if (typeof password !== 'string' || password.length < 12) {
+    return 'New password must be at least 12 characters long';
+  }
+  if (/[\r\n\x00]/.test(password)) {
+    return 'Password contains invalid control characters';
+  }
+  const classes = [
+    /[a-z]/.test(password),
+    /[A-Z]/.test(password),
+    /[0-9]/.test(password),
+    /[^a-zA-Z0-9]/.test(password),
+  ].filter(Boolean).length;
+  if (classes < 3) {
+    return 'New password must use at least 3 of: lowercase, uppercase, digits, symbols';
+  }
+  if (password.toLowerCase().includes('axonwall')) {
+    return 'You cannot reuse the default password';
+  }
+  if (currentPassword && password === currentPassword) {
+    return 'New password must be different from the current password';
+  }
+  return null;
 }
 
 const LOGIN_MAX_FAILURES = 5;
@@ -161,10 +232,20 @@ const loginFailures = new Map<string, { count: number; lockedUntil: number; last
 const loginChains = new Map<string, Promise<void>>();
 const loginInFlightCounts = new Map<string, number>();
 
+// Audit A4: the same counter, keyed by client IP. A per-username lockout
+// alone lets an attacker spray one password across thousands of
+// usernames (and lets anyone lock the break-glass admin out at will);
+// a per-IP lockout throttles the spray itself. The IP is supplied by
+// the login route (last X-Forwarded-For hop, mirroring agent.ts's
+// enforceRateLimit); server actions pass undefined and rely on the
+// per-username lockout plus persistence below.
+const loginIpFailures = new Map<string, { count: number; lockedUntil: number; lastAttemptAt: number }>();
+
 export type AuthAttemptResult = AuthResult & { statusCode?: number };
 
 export function resetLoginFailuresForTests(): void {
   loginFailures.clear();
+  loginIpFailures.clear();
   loginInFlightCounts.clear();
   loginChains.clear();
 }
@@ -177,6 +258,78 @@ function pruneExpiredLoginFailures(now: number) {
       loginFailures.delete(k);
     }
   }
+  for (const [k, rec] of loginIpFailures) {
+    const expiredLockout = rec.lockedUntil > 0 && rec.lockedUntil <= now;
+    const staleUnlocked = rec.lockedUntil === 0 && now - rec.lastAttemptAt >= LOGIN_LOCKOUT_MS;
+    if (expiredLockout || staleUnlocked) {
+      loginIpFailures.delete(k);
+    }
+  }
+}
+
+// Audit A4: lockout state used to live only in a process-local Map, so
+// a restart cleared every lockout. Persist it (best-effort) to the
+// same state/etc dirs as the session-epoch files, mirroring the
+// appliance's other file-backed auth state. A disk failure must never
+// break login itself, so all of this swallows errors.
+type LoginFailureRecord = { count: number; lockedUntil: number; lastAttemptAt: number };
+
+function getLoginFailurePaths(): string[] {
+  return Array.from(
+    new Set([
+      path.join(getStateDir(), 'login-failures.json'),
+      path.join(getEtcConfigDir(), 'login-failures.json'),
+    ])
+  );
+}
+
+function loadLoginFailuresFromDisk(): void {
+  const now = Date.now();
+  for (const p of getLoginFailurePaths()) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf-8')) as {
+        users?: Record<string, LoginFailureRecord>;
+        ips?: Record<string, LoginFailureRecord>;
+      };
+      if (!parsed || typeof parsed !== 'object') continue;
+      for (const [mapName, target] of [
+        ['users', loginFailures],
+        ['ips', loginIpFailures],
+      ] as const) {
+        const records = parsed[mapName];
+        if (!records || typeof records !== 'object') continue;
+        for (const [k, rec] of Object.entries(records)) {
+          if (!rec || typeof rec.count !== 'number' || typeof rec.lockedUntil !== 'number') continue;
+          if (rec.lockedUntil > 0 && rec.lockedUntil <= now) continue;
+          const existing = target.get(k);
+          if (!existing || rec.lockedUntil > existing.lockedUntil || rec.count > existing.count) {
+            target.set(k, {
+              count: rec.count,
+              lockedUntil: rec.lockedUntil,
+              lastAttemptAt: rec.lastAttemptAt || now,
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+  pruneExpiredLoginFailures(now);
+}
+
+function persistLoginFailures(): void {
+  try {
+    pruneExpiredLoginFailures(Date.now());
+    const payload =
+      JSON.stringify({
+        users: Object.fromEntries(loginFailures),
+        ips: Object.fromEntries(loginIpFailures),
+      }) + '\n';
+    for (const p of getLoginFailurePaths()) {
+      try {
+        writeAuthFileSafe(p, payload, 0o660);
+      } catch {}
+    }
+  } catch {}
 }
 
 async function withSerializedAuthKey<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -204,17 +357,33 @@ async function withSerializedAuthKey<T>(key: string, fn: () => Promise<T>): Prom
 export async function performAuthentication(
   username: string,
   password: string,
-  totpCode?: string
+  totpCode?: string,
+  // Audit A4: client IP for the per-IP lockout (login route supplies
+  // it; server actions pass undefined). Never trust it for identity —
+  // it only throttles guessing.
+  clientIp?: string
 ): Promise<AuthAttemptResult> {
   if (typeof username !== 'string' || typeof password !== 'string') {
     return { success: false, error: 'Username and password are required' };
   }
   const key = username.toLowerCase();
+  const ipKey = typeof clientIp === 'string' && clientIp.trim() ? clientIp.trim() : undefined;
   const now = Date.now();
+  // Audit A4: reload persisted lockouts so a restart does not clear them.
+  loadLoginFailuresFromDisk();
   pruneExpiredLoginFailures(now);
 
   const initialRecord = loginFailures.get(key);
   if (initialRecord && initialRecord.lockedUntil > now) {
+    return {
+      success: false,
+      statusCode: 429,
+      error: 'Too many failed sign-in attempts. Try again in a few minutes.',
+    };
+  }
+  // Audit A4: per-IP lockout, checked alongside the per-username one.
+  const initialIpRecord = ipKey ? loginIpFailures.get(ipKey) : undefined;
+  if (initialIpRecord && initialIpRecord.lockedUntil > now) {
     return {
       success: false,
       statusCode: 429,
@@ -279,6 +448,11 @@ export async function performAuthentication(
       }
       if (result.success) {
         loginFailures.delete(key);
+        // Audit A4: a success clears the username lockout (existing
+        // behaviour) and persists that clearing; the per-IP record is
+        // deliberately NOT cleared — one valid login must not reset
+        // the spray throttle for every other username from that IP.
+        persistLoginFailures();
       } else {
         pruneExpiredLoginFailures(postNow);
         if (!loginFailures.has(key) && loginFailures.size >= LOGIN_FAILURE_MAX_ENTRIES) {
@@ -300,6 +474,23 @@ export async function performAuthentication(
           lockedUntil: count >= LOGIN_MAX_FAILURES ? postNow + LOGIN_LOCKOUT_MS : 0,
           lastAttemptAt: postNow,
         });
+        // Audit A4: the same failure counts against the client IP, so
+        // spraying many usernames from one IP trips the IP lockout
+        // even though no single username reaches 5 failures.
+        if (ipKey) {
+          const ipLatest = loginIpFailures.get(ipKey);
+          const ipActiveCount = ipLatest && ipLatest.lockedUntil === 0 ? ipLatest.count : 0;
+          const ipCount = ipActiveCount + 1;
+          loginIpFailures.delete(ipKey);
+          if (loginIpFailures.size < LOGIN_FAILURE_MAX_ENTRIES) {
+            loginIpFailures.set(ipKey, {
+              count: ipCount,
+              lockedUntil: ipCount >= LOGIN_MAX_FAILURES ? postNow + LOGIN_LOCKOUT_MS : 0,
+              lastAttemptAt: postNow,
+            });
+          }
+        }
+        persistLoginFailures();
       }
       return result;
     });
@@ -388,6 +579,21 @@ async function performAuthenticationInner(
       if (role === 'os_only') {
         return { success: false, error: 'Local Linux user does not have Web Console administrative privileges' };
       }
+      // Audit A3: MFA used to be checked only for the break-glass
+      // admin. Directory (daemon-local) admins/operators with an
+      // enrolled per-user TOTP secret must present it too; accounts
+      // with no enrolment are unaffected until they enrol.
+      if (role === 'admin' || role === 'operator') {
+        const userMfaSecret = getUserMfaSecret(username, 'local');
+        if (userMfaSecret) {
+          if (!totpCode) {
+            return { success: false, error: 'MFA Code (TOTP) is required for this account' };
+          }
+          if (!(await verifyTotpCode(userMfaSecret, totpCode, userMfaLastStepKey(username, 'local')))) {
+            return { success: false, error: 'Invalid MFA Code' };
+          }
+        }
+      }
       const roleDef = DEFAULT_ROLES[role];
       const privileges = roleDef ? Array.from(roleDef.privileges) : [];
       const session: UserSession = {
@@ -416,10 +622,32 @@ async function performAuthenticationInner(
     }
     try {
       const ldapRes = await authenticateLdap(LDAP_CONFIG, username, password);
-      if (ldapRes.session) stampSessionEpoch(ldapRes.session);
+      if (ldapRes.session) {
+        // Audit A3: same per-user MFA rule as daemon-local accounts —
+        // LDAP admins/operators with an enrolled TOTP secret must
+        // present it; unenrolled accounts are unaffected until enrolment.
+        const roles = ldapRes.session.roles || [];
+        if (roles.includes('admin') || roles.includes('operator')) {
+          const userMfaSecret = getUserMfaSecret(username, 'ldap');
+          if (userMfaSecret) {
+            if (!totpCode) {
+              return { success: false, error: 'MFA Code (TOTP) is required for this account' };
+            }
+            if (
+              !(await verifyTotpCode(userMfaSecret, totpCode, userMfaLastStepKey(username, 'ldap')))
+            ) {
+              return { success: false, error: 'Invalid MFA Code' };
+            }
+          }
+        }
+        stampSessionEpoch(ldapRes.session);
+      }
       return ldapRes;
     } catch (err: any) {
-      return { success: false, error: `LDAP authentication failed: ${err.message}` };
+      // Audit A5: never echo directory internals to the client — the
+      // specific reason is a server-side log line only.
+      console.error(`LDAP authentication failed for ${username}: ${err?.message || err}`);
+      return { success: false, error: 'Invalid username or password' };
     }
   }
 

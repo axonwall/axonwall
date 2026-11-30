@@ -1,0 +1,38 @@
+# PLACEHOLDER — NOT A REAL KEY (Audit D6)
+#
+# This file is documentation only. It must NEVER be copied to
+# /etc/axonwall/release-signing.pub or packaged as a trust anchor.
+#
+# Why it exists
+# ------------
+# axonwalld verifies detached Ed25519 signatures on docs-bundle
+# checksums (see apps/axonwalld/engine/plugins_docs.go,
+# collectReleaseSigningPubkeys / verifyDetachedReleaseSignature)
+# against the public key(s) in:
+#   /etc/axonwall/release-signing.pub
+#   /etc/axonwall/release-signing.d/*.pub
+# No real release signing key is shipped in the repo, so that
+# verification was inert on every install. The daemon now fails
+# closed on downloads with no key configured (unless the operator
+# explicitly sets AXONWALL_DOCS_ALLOW_UNSIGNED=1), and build-deb.sh
+# warns when it builds a .deb without a key.
+#
+# What the maintainer must do
+# ----------------------------
+# 1. Generate an Ed25519 release signing keypair OFFLINE and store
+#    the private key in the release-signing vault (never in git).
+# 2. Sign every docs-bundle checksum file (axonwall-docs-*.tar.gz.sha256)
+#    with the private key, publishing the detached signature as
+#    axonwall-docs-*.tar.gz.sha256.sig alongside it.
+# 3. Place the PUBLIC key (PEM, "-----BEGIN PUBLIC KEY-----") at
+#    packaging source includes.chroot/etc/axonwall/release-signing.pub
+#    (and/or additional keys in release-signing.d/) so build-deb.sh
+#    ships it in the .deb. See release-signing.d/README.md for the
+#    key-rotation procedure.
+# 4. Remove the placeholder markers in packaging/alpine/build-alpine-iso.sh
+#    only after the real digests are pinned — the two placeholders are
+#    independent, but both block a signed release.
+#
+# Key format: the daemon expects a PEM-encoded Ed25519 public key.
+# Verify a provisioned key with:
+#   openssl pkey -pubin -in /etc/axonwall/release-signing.pub -text -noout

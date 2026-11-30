@@ -32,7 +32,28 @@ export async function middleware(request: NextRequest) {
     }
     const origin = request.headers.get('origin');
     const referer = request.headers.get('referer');
-    const host = request.headers.get('x-forwarded-host') || request.headers.get('host');
+    // Audit A6: x-forwarded-host is attacker-controllable, so it must
+    // only be trusted behind an explicitly configured proxy — the same
+    // gate resolvePublicOrigin() in server/oidc.ts uses. Middleware
+    // runs in the edge runtime and cannot import oidc.ts (node:crypto),
+    // so the gate is mirrored here: AXONWALL_TRUST_PROXY=1/true, or
+    // the host is listed in AXONWALL_TRUSTED_HOSTS. Otherwise the
+    // Host header alone is the expected host.
+    const SAFE_HOST_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
+    const trustProxy =
+      process.env.AXONWALL_TRUST_PROXY === '1' || process.env.AXONWALL_TRUST_PROXY === 'true';
+    const trustedHosts = new Set(
+      (process.env.AXONWALL_TRUSTED_HOSTS || '')
+        .split(',')
+        .map((h) => h.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const rawFwdHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+    const fwdHostTrusted =
+      Boolean(rawFwdHost) &&
+      SAFE_HOST_RE.test(rawFwdHost!) &&
+      (trustProxy || trustedHosts.has(rawFwdHost!.toLowerCase()));
+    const host = fwdHostTrusted ? rawFwdHost! : request.headers.get('host');
     const expectedHost = host ? host.split(',')[0].trim().toLowerCase() : '';
     if (origin === 'null') {
       return NextResponse.json(

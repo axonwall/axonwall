@@ -3667,7 +3667,22 @@ func main() {
 	modeFlag := flag.String("mode", "auto", "Runtime mode: auto, appliance, host, dev, or collector")
 	devFlag := flag.Bool("dev", false, "Run in non-destructive local development mode (equivalent to --mode=dev)")
 	socketGroupFlag := flag.String("socket-group", "", "Group name or GID granted access to agent sockets and token")
+	verifyPluginFlag := flag.String("verify-plugin", "", "Verify a plugin's bundled binaries and systemd unit binaries, then exit (Audit D7; used as ExecStartPre by daemon-written units)")
 	flag.Parse()
+
+	// Audit D7: the ExecStartPre hook for plugin systemd units.
+	// Exits 0 only if the plugin's bundled record and every binary
+	// its units execute check out; a swapped or unrecorded binary
+	// exits 1, and systemd refuses to start the unit.
+	if *verifyPluginFlag != "" {
+		pm := engine.NewPluginManager(axonwallStateDir())
+		if err := pm.VerifyPluginBundledBinaries(*verifyPluginFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "axonwalld: plugin %q verification failed: %v\n", *verifyPluginFlag, err)
+			os.Exit(1)
+		}
+		fmt.Printf("axonwalld: plugin %q verified\n", *verifyPluginFlag)
+		os.Exit(0)
+	}
 
 	if *notifyState != "" {
 		if err := sendHANotification(*notifyState); err != nil {

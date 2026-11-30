@@ -21,6 +21,13 @@ export interface ServiceTokenRecord {
 
 export type PublicServiceTokenRecord = Omit<ServiceTokenRecord, 'secretHash'>;
 
+// Audit A2: service tokens used to be creatable without an expiry and
+// then never expired. New tokens default to 30 days and may not exceed
+// 90 days; pre-existing tokens without an expiry are capped at 90 days
+// from creation (see verifyServiceToken).
+const SERVICE_TOKEN_DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SERVICE_TOKEN_MAX_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
 const TOKEN_RE = /^axw_svc_([a-f0-9]{12})_([a-f0-9]{48})$/;
 const VALID_ROLES = new Set<ServiceTokenRole>(['admin', 'operator', 'readonly']);
 const LAST_USED_TOUCH_INTERVAL_MS = 60_000;
@@ -221,13 +228,21 @@ export function createServiceToken(input: {
     throw new Error('At least one non-empty scope is required.');
   }
 
-  let expiresAt: string | undefined;
+  // Audit A2: an expiry is mandatory. No expiry supplied means 30 days;
+  // anything beyond the 90-day server-side maximum is refused rather
+  // than silently clamped, so the caller knows the token they got.
+  let expiresAt: string;
   if (input.expiresAt && input.expiresAt.trim()) {
     const parsedMs = Date.parse(input.expiresAt.trim());
     if (Number.isNaN(parsedMs) || parsedMs <= Date.now()) {
       throw new Error('expiresAt must be a valid future ISO timestamp.');
     }
+    if (parsedMs > Date.now() + SERVICE_TOKEN_MAX_TTL_MS) {
+      throw new Error('expiresAt must be within 90 days (service token maximum lifetime).');
+    }
     expiresAt = new Date(parsedMs).toISOString();
+  } else {
+    expiresAt = new Date(Date.now() + SERVICE_TOKEN_DEFAULT_TTL_MS).toISOString();
   }
 
   const id = crypto.randomBytes(6).toString('hex');
@@ -239,7 +254,7 @@ export function createServiceToken(input: {
     scopes,
     secretHash: hashSecret(secret),
     createdAt: new Date().toISOString(),
-    ...(expiresAt ? { expiresAt } : {}),
+    expiresAt,
   };
 
   withServiceTokenLock(() => {
@@ -288,11 +303,18 @@ export function verifyServiceToken(rawToken: string): PublicServiceTokenRecord |
   if (rec.revokedAt) {
     return null;
   }
-  if (rec.expiresAt) {
-    const expMs = Date.parse(rec.expiresAt);
-    if (Number.isNaN(expMs) || expMs <= Date.now()) {
-      return null;
-    }
+  // Audit A2: enforce expiry for every token. Tokens created before
+  // expiry became mandatory have no expiresAt; cap those at 90 days
+  // from creation instead of letting them live forever. A token with
+  // no usable createdAt either is refused.
+  const effectiveExpMs = rec.expiresAt
+    ? Date.parse(rec.expiresAt)
+    : (() => {
+        const createdMs = Date.parse(rec.createdAt || '');
+        return Number.isNaN(createdMs) ? NaN : createdMs + SERVICE_TOKEN_MAX_TTL_MS;
+      })();
+  if (Number.isNaN(effectiveExpMs) || effectiveExpMs <= Date.now()) {
+    return null;
   }
   if (!verifySecretHash(secret, rec.secretHash)) {
     return null;
