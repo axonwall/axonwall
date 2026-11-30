@@ -42,6 +42,10 @@ type listenerRuntime struct {
 	tcpListener  net.Listener
 	allowedCidrs []netip.Prefix
 	stopCh       chan struct{}
+	// R5-C-S1: bounded ingest queue between the UDP readers and the
+	// decode workers (lazily created; see ingestQueue).
+	ingestMu sync.Mutex
+	ingest   *ingestQueue
 }
 
 type exporterCounterState struct {
@@ -87,6 +91,181 @@ type alertWindowTrack struct {
 // not added to the window (and alertWindowDropped counts it) instead
 // of growing collector memory for the whole window.
 const maxAlertWindowEntries = 4096
+
+// R5-C-S1: bounds for the per-listener UDP ingest queue. serveUDP
+// used to call processPacket inline, so one template-heavy flood
+// occupied every reader while legitimate datagrams sat in the socket
+// buffer and were dropped by the kernel. Readers now only enqueue;
+// a pool of workers drains the queue round-robin across exporters.
+//
+// Bounds, chosen so the queue stays small next to the store it feeds
+// (hot ring 50,000 flows) and the 8 MB default socket receive buffer:
+//   - 1024 datagrams per listener total: ~1.5 MB at typical ~1.5 KB
+//     NetFlow datagrams, 64 MB worst case (all 64 KB jumbos) —
+//     bounded either way, and deep enough that a legitimate burst
+//     is not shed by transient decode backlog.
+//   - 128 datagrams per exporter: one exporter can occupy at most
+//     1/8 of the queue, so a single flooder cannot fill it.
+//   - 256 distinct exporters tracked: bounds map growth from
+//     spoofed-source floods (in allow-all mode a new source IP per
+//     datagram could otherwise grow the map without bound); a
+//     257th concurrent exporter is shed until a slot frees.
+const (
+	maxIngestQueueDatagrams   = 1024
+	maxIngestQueuePerExporter = 128
+	maxIngestQueueExporters   = 256
+)
+
+// ingestShedLogInterval rate-limits the shed warning: a flood that
+// sheds thousands of datagrams per second must not turn the log
+// itself into a second denial-of-service.
+const ingestShedLogInterval = 10 * time.Second
+
+// ingestDatagram is one queued UDP datagram awaiting decode.
+type ingestDatagram struct {
+	exporterIP string
+	raw        []byte
+}
+
+// ingestQueue is a bounded, per-exporter-fair FIFO for one listener.
+// Each exporter has its own sub-queue (capped); dequeue walks the
+// exporters round-robin, one datagram per exporter per turn, so a
+// chatty exporter cannot starve the others. When full, the arriving
+// datagram is dropped (drop-newest: queued work is never evicted to
+// make room for the flooder) and the shed counter increments.
+type ingestQueue struct {
+	mu     sync.Mutex
+	notify chan struct{} // buffered 1: at least one datagram is queued
+	closed chan struct{}
+	once   sync.Once
+
+	queues map[string][]ingestDatagram
+	order  []string // exporters with pending datagrams, round-robin order
+	next   int      // index into order for the next dequeue
+	total  int
+
+	shed        atomic.Uint64
+	lastShedLog atomic.Int64 // unix millis of the last shed warning
+}
+
+func newIngestQueue() *ingestQueue {
+	return &ingestQueue{
+		notify: make(chan struct{}, 1),
+		closed: make(chan struct{}),
+		queues: make(map[string][]ingestDatagram),
+	}
+}
+
+// enqueue adds a datagram, or sheds it (drop-newest) when the queue
+// is full — globally, for this exporter, or because too many distinct
+// exporters are already tracked. It never blocks.
+func (q *ingestQueue) enqueue(exporterIP string, raw []byte) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.isClosedLocked() {
+		q.shed.Add(1)
+		return false
+	}
+	qs := q.queues[exporterIP]
+	if len(qs) >= maxIngestQueuePerExporter || q.total >= maxIngestQueueDatagrams {
+		q.shed.Add(1)
+		return false
+	}
+	if qs == nil {
+		if len(q.queues) >= maxIngestQueueExporters {
+			q.shed.Add(1)
+			return false
+		}
+		q.order = append(q.order, exporterIP)
+	}
+	q.queues[exporterIP] = append(qs, ingestDatagram{exporterIP: exporterIP, raw: raw})
+	q.total++
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// tryDequeue removes the next datagram in round-robin order, or
+// reports empty. It never blocks.
+func (q *ingestQueue) tryDequeue() (ingestDatagram, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.order) == 0 {
+		return ingestDatagram{}, false
+	}
+	idx := q.next % len(q.order)
+	ip := q.order[idx]
+	qs := q.queues[ip]
+	item := qs[0]
+	if len(qs) == 1 {
+		delete(q.queues, ip)
+		q.order = append(q.order[:idx], q.order[idx+1:]...)
+		if len(q.order) == 0 {
+			q.next = 0
+		} else if idx >= len(q.order) {
+			q.next = 0
+		} else {
+			// The exporter after the one just served slid into idx.
+			q.next = idx
+		}
+	} else {
+		q.queues[ip] = qs[1:]
+		q.next = (idx + 1) % len(q.order)
+	}
+	q.total--
+	return item, true
+}
+
+// dequeue blocks until a datagram is available or the queue is
+// closed. It returns false only on close with nothing left to drain
+// (pending datagrams are drained before returning).
+func (q *ingestQueue) dequeue() (ingestDatagram, bool) {
+	for {
+		if item, ok := q.tryDequeue(); ok {
+			// More may be queued: wake another waiter, if any.
+			select {
+			case q.notify <- struct{}{}:
+			default:
+			}
+			return item, true
+		}
+		select {
+		case <-q.notify:
+		case <-q.closed:
+		}
+		q.mu.Lock()
+		closed := q.isClosedLocked()
+		empty := len(q.order) == 0
+		q.mu.Unlock()
+		if closed && empty {
+			return ingestDatagram{}, false
+		}
+	}
+}
+
+// depth returns the number of datagrams currently queued.
+func (q *ingestQueue) depth() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.total
+}
+
+func (q *ingestQueue) isClosedLocked() bool {
+	select {
+	case <-q.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// close stops the queue: enqueues shed, and dequeue returns false
+// once pending datagrams are drained. Idempotent.
+func (q *ingestQueue) close() {
+	q.once.Do(func() { close(q.closed) })
+}
 
 // R5-C-L3: how long a replicator spoof target's DNS resolution is
 // cached before it is re-resolved.
@@ -163,6 +342,9 @@ type NetFlowManager struct {
 	totalDecodeErrs  atomic.Uint64
 	// R5-C-M3: flows skipped by the alert-window per-IP cap.
 	alertWindowDropped atomic.Uint64
+	// R5-C-S1: datagrams shed by the bounded ingest queue (queue
+	// full), summed across listeners.
+	totalIngestShed atomic.Uint64
 	// R5-C-L3: cached DNS resolutions + raw sockets for replicator
 	// spoof targets, keyed by replicator target ID.
 	spoofMu    sync.Mutex
@@ -424,6 +606,9 @@ func (m *NetFlowManager) Stop() {
 		if l.tcpListener != nil {
 			_ = l.tcpListener.Close()
 		}
+		// R5-C-S1: stop the ingest workers (they drain what is
+		// queued, then exit) so wg.Wait below can return.
+		l.closeIngest()
 	}
 	m.replMu.Lock()
 	for k, c := range m.replConns {
@@ -606,6 +791,10 @@ func (m *NetFlowManager) startListener(cfg NetFlowListenerPayload, stopCh chan s
 		m.wg.Add(1)
 		go m.serveUDP(rt, conn)
 	}
+	// R5-C-S1: decode workers drain the bounded ingest queue (see
+	// enqueueIngest). Readers stay cheap so the socket buffer is
+	// drained promptly; fairness across exporters lives in the queue.
+	m.startIngestWorkers(rt, workers)
 	return rt
 }
 
@@ -656,6 +845,94 @@ func (m *NetFlowManager) exporterBlockingAllowed(ip string) bool {
 	return false
 }
 
+// R5-C-S1: the listener's ingest queue, created lazily so
+// test-constructed runtimes (r5cListener) work without Start().
+func (rt *listenerRuntime) ingestQueue() *ingestQueue {
+	rt.ingestMu.Lock()
+	defer rt.ingestMu.Unlock()
+	if rt.ingest == nil {
+		rt.ingest = newIngestQueue()
+	}
+	return rt.ingest
+}
+
+// closeIngest stops the queue so the ingest workers drain and exit.
+// Idempotent; safe to call on a runtime whose queue was never created.
+func (rt *listenerRuntime) closeIngest() {
+	rt.ingestMu.Lock()
+	q := rt.ingest
+	rt.ingestMu.Unlock()
+	if q != nil {
+		q.close()
+	}
+}
+
+// ingestStats reports the queue depth and shed count without creating
+// the queue (0, 0 when it never existed).
+func (rt *listenerRuntime) ingestStats() (depth int, shed uint64) {
+	rt.ingestMu.Lock()
+	q := rt.ingest
+	rt.ingestMu.Unlock()
+	if q == nil {
+		return 0, 0
+	}
+	return q.depth(), q.shed.Load()
+}
+
+// enqueueIngest hands a datagram to the ingest queue. A shed datagram
+// (queue full) is counted on the listener and the manager, and a
+// warning is logged at most once per ingestShedLogInterval so the log
+// cannot be flooded by the flood. The allowlist check already ran in
+// serveUDP: only exporters allowed for collection ever reach the
+// queue, and blocking still requires an explicit allowlist (R5-C-H1)
+// — shedding never turns into enforcement against anyone.
+func (m *NetFlowManager) enqueueIngest(rt *listenerRuntime, exporterIP string, raw []byte) {
+	q := rt.ingestQueue()
+	if q.enqueue(exporterIP, raw) {
+		return
+	}
+	shed := q.shed.Load()
+	m.totalIngestShed.Add(1)
+	nowMs := time.Now().UnixMilli()
+	if last := q.lastShedLog.Load(); nowMs-last >= int64(ingestShedLogInterval/time.Millisecond) {
+		q.lastShedLog.Store(nowMs)
+		depth, _ := rt.ingestStats()
+		log.Printf("[NetFlow] listener %s: shedding ingress datagrams from exporter %s (ingest queue full, %d shed so far, %d queued)", rt.cfg.ID, displayExporterIP(exporterIP), shed, depth)
+	}
+}
+
+// serveIngest is one ingest worker: it drains the listener's queue
+// round-robin across exporters (fairness lives in the queue) and
+// decodes each datagram via processPacket. It exits when the queue
+// is closed and drained.
+func (m *NetFlowManager) serveIngest(rt *listenerRuntime) {
+	defer m.wg.Done()
+	q := rt.ingestQueue()
+	for {
+		item, ok := q.dequeue()
+		if !ok {
+			return
+		}
+		m.processPacket(rt, item.exporterIP, item.raw)
+	}
+}
+
+// startIngestWorkers starts the decode workers for a listener: one
+// per configured reader worker, so decode parallelism is unchanged
+// from the old inline loop — only where the work is scheduled moved.
+func (m *NetFlowManager) startIngestWorkers(rt *listenerRuntime, workers int) {
+	if workers <= 0 {
+		workers = 2
+	}
+	if workers > 16 {
+		workers = 16
+	}
+	for i := 0; i < workers; i++ {
+		m.wg.Add(1)
+		go m.serveIngest(rt)
+	}
+}
+
 func (m *NetFlowManager) serveUDP(rt *listenerRuntime, conn net.PacketConn) {
 	defer m.wg.Done()
 	buf := make([]byte, 65535)
@@ -682,7 +959,13 @@ func (m *NetFlowManager) serveUDP(rt *listenerRuntime, conn net.PacketConn) {
 		}
 		pktCopy := make([]byte, n)
 		copy(pktCopy, buf[:n])
-		m.processPacket(rt, exporterIP, pktCopy)
+		// R5-C-S1: readers only read + enqueue. Decode/enrich/store/
+		// alert runs on the ingest workers, round-robin across
+		// exporters, so one flooding exporter cannot occupy every
+		// reader while legitimate datagrams wait in the socket
+		// buffer. A full queue sheds the arriving datagram
+		// (drop-newest) instead of growing without bound.
+		m.enqueueIngest(rt, exporterIP, pktCopy)
 	}
 }
 
@@ -2461,17 +2744,21 @@ func (m *NetFlowManager) GetStatus() NetFlowStatusSnapshot {
 		rt.lastErrMu.Lock()
 		le := rt.lastError
 		rt.lastErrMu.Unlock()
+		// R5-C-S1: ingest-queue depth + shed count for this listener.
+		qDepth, qShed := rt.ingestStats()
 		lStatus = append(lStatus, NetFlowListenerStatus{
-			ID:              rt.cfg.ID,
-			Name:            rt.cfg.Name,
-			Protocol:        rt.cfg.Protocol,
-			Transport:       rt.cfg.Transport,
-			Address:         net.JoinHostPort(rt.cfg.BindAddress, strconv.Itoa(rt.cfg.Port)),
-			Listening:       rt.listening.Load(),
-			PacketsReceived: rt.pktsReceived.Load(),
-			DecodeErrors:    rt.decodeErrs.Load(),
-			DroppedUnknownT: rt.droppedUnkT.Load(),
-			LastError:       le,
+			ID:               rt.cfg.ID,
+			Name:             rt.cfg.Name,
+			Protocol:         rt.cfg.Protocol,
+			Transport:        rt.cfg.Transport,
+			Address:          net.JoinHostPort(rt.cfg.BindAddress, strconv.Itoa(rt.cfg.Port)),
+			Listening:        rt.listening.Load(),
+			PacketsReceived:  rt.pktsReceived.Load(),
+			DecodeErrors:     rt.decodeErrs.Load(),
+			DroppedUnknownT:  rt.droppedUnkT.Load(),
+			IngestQueueDepth: qDepth,
+			ShedDatagrams:    qShed,
+			LastError:        le,
 		})
 	}
 
@@ -2513,6 +2800,8 @@ func (m *NetFlowManager) GetStatus() NetFlowStatusSnapshot {
 		TemplatesCount:      len(m.decoder.GetTemplates()),
 		ActiveAlertsCount:   activeAlerts,
 		AlertWindowDropped:  m.alertWindowDropped.Load(),
+		// R5-C-S1: datagrams shed by the bounded ingest queue.
+		IngestShedDatagrams: m.totalIngestShed.Load(),
 		GeoIPCityLoaded:     cityLoaded,
 		GeoIPAsnLoaded:      asnLoaded,
 		GeoIPUpdatedAt:      geoUpdatedAt,

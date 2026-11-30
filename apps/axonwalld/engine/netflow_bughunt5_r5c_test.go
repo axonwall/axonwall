@@ -584,11 +584,17 @@ func TestR5C_S1_TemplateFloodStarvesLegitFlows(t *testing.T) {
 	// one 5000-definition flood datagram costs ~74ms of the
 	// single-threaded read loop before the O(1) template-count fix
 	// and ~14ms after it — still enough for a ~70 packets/sec flood
-	// to saturate the loop, so S1 stays OPEN. The full fix is a
-	// bounded ingest queue with per-exporter fairness and shedding
-	// (serveUDP enqueues, N workers decode, per-exporter queue caps
-	// shed the flooder first); it is not implemented here because it
-	// cannot be verified end-to-end in this sandbox.
+	// to saturate the loop. The fix (bounded ingest queue with
+	// per-exporter fairness and shedding — serveUDP enqueues, N
+	// workers decode, per-exporter queue caps shed the flooder
+	// first) is implemented and covered in-process, without a UDP
+	// socket, by TestR5C_S1_IngestQueueBound,
+	// TestR5C_S1_ShedCounterAndWarning,
+	// TestR5C_S1_PerExporterFairness and
+	// TestR5C_S1_FloodDoesNotStarveLegitIngest
+	// (netflow_bughunt5_r5c_s1_test.go). What remains unverified is
+	// the live behaviour: a real UDP flood against a live collector
+	// on a real box (see the PR body).
 	if err := r5cUDPProbe(); err != nil {
 		t.Skipf("UDP loopback is blocked in this sandbox (%v); S1 end-to-end repro cannot run here", err)
 	}
