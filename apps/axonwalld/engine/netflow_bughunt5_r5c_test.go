@@ -608,9 +608,16 @@ func TestR5C_S1_TemplateFloodStarvesLegitFlows(t *testing.T) {
 	defer func() {
 		close(rt.stopCh)
 		_ = conn.Close()
+		rt.closeIngest()
 	}()
 	mgr.wg.Add(1)
 	go mgr.serveUDP(rt, conn)
+	// The production listener path starts the ingest workers after
+	// serveUDP; without them, serveUDP enqueues datagrams nobody
+	// drains, so totalPktsRecv/totalFlowsIngest stay 0 and the
+	// control phase fails with 0/s. Same call as the in-process
+	// S1 tests (netflow_bughunt5_r5c_s1_test.go).
+	mgr.startIngestWorkers(rt, 2)
 	target := conn.LocalAddr().(*net.UDPAddr)
 	blackhole := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1}
 
