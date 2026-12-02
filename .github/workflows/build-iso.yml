@@ -68,8 +68,9 @@ jobs:
             ~/.pnpm-store
             node_modules/.pnpm
           key: ${{ runner.os }}-pnpm-${{ steps.pnpm-lock-hash.outputs.hash }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-
+          # Audit D17: no restore-keys. A bare "${{ runner.os }}-pnpm-"
+          # prefix can restore a stale/poisoned cache on a lockfile
+          # change. A cache miss now just rebuilds the pnpm store.
 
       - name: Install JS deps
         run: pnpm install --frozen-lockfile
@@ -162,6 +163,12 @@ jobs:
             fi
           done
 
+          # Audit D17: these apt packages are intentionally NOT
+          # version-pinned here. Exact ubuntu-24.04 (noble) versions must
+          # be captured from a live runner (apt-cache policy <pkg>) and
+          # pinned as pkg=version, or the install moved to a Debian
+          # snapshot. Pinning invented versions would break the build;
+          # see the Slice D PR plan.
           # Install basic dependencies first (including Linux kernel UKI build deps)
           pkgs=(
             bc
@@ -562,8 +569,14 @@ jobs:
           fi
           umask 077
           key_file="$(mktemp)"
-          trap 'rm -f "$key_file"' EXIT
+          pub_file="$(mktemp)"
+          trap 'rm -f "$key_file" "$pub_file"' EXIT
           printf '%s' "$AXONWALL_RELEASE_SIGNING_KEY" > "$key_file"
+          # Audit C3: derive the public key from the signing key so every
+          # signature below is actually verified, not just checked for
+          # non-emptiness. (Trust in the key itself comes from the
+          # AXONWALL_RELEASE_SIGNING_KEY secret, held in `environment: release`.)
+          openssl pkey -in "$key_file" -pubout -out "$pub_file"
 
           signed_count=0
           for sha in \
@@ -602,9 +615,16 @@ jobs:
               exit 1
             fi
           done
+          # Audit C3: actually verify every signature. The old code only
+          # checked that each .sig file was non-empty, so a garbage or
+          # mismatched signature would have shipped as "verified".
+          verified_count=0
           for sha in release-assets/*.sha256; do
             test -s "${sha}.sig" || { echo "::error::Unsigned checksum file in release-assets/: $sha"; exit 1; }
+            openssl dgst -sha256 -verify "$pub_file" -signature "${sha}.sig" "$sha" || { echo "::error::Signature verification failed for $sha"; exit 1; }
+            verified_count=$((verified_count + 1))
           done
+          echo "Verified $verified_count release checksum signatures."
 
       - name: Release Distribution Artifacts (on tag)
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
@@ -618,6 +638,13 @@ jobs:
     name: Publish Rolling Latest Pre-Release (main)
     needs: build-iso
     if: github.ref == 'refs/heads/main'
+    # Audit C3: rolling releases are signed with the same release key as
+    # tagged releases, so this job needs the same `environment: release`
+    # access to AXONWALL_RELEASE_SIGNING_KEY. If the environment has
+    # required reviewers, every main push will wait for approval — that
+    # is the intended fail-closed behaviour; use a separate rolling-only
+    # environment/key if unattended rolling publishes are wanted instead.
+    environment: release
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -707,6 +734,41 @@ jobs:
               exit 1
             fi
           done
+
+      # Audit C3: rolling releases were previously published unsigned, with
+      # only self-generated .sha256 files. Sign them exactly like tagged
+      # releases (and verify every signature) before publishing.
+      - name: Sign Rolling Checksums & Verify Signatures
+        env:
+          AXONWALL_RELEASE_SIGNING_KEY: ${{ secrets.AXONWALL_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [ -z "${AXONWALL_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error::AXONWALL_RELEASE_SIGNING_KEY secret is missing or empty; refusing to publish unsigned rolling release."
+            exit 1
+          fi
+          umask 077
+          key_file="$(mktemp)"
+          pub_file="$(mktemp)"
+          trap 'rm -f "$key_file" "$pub_file"' EXIT
+          printf '%s' "$AXONWALL_RELEASE_SIGNING_KEY" > "$key_file"
+          openssl pkey -in "$key_file" -pubout -out "$pub_file"
+          signed_count=0
+          for sha in release-assets/*.sha256; do
+            openssl dgst -sha256 -sign "$key_file" -out "${sha}.sig" "$sha"
+            signed_count=$((signed_count + 1))
+          done
+          if [ "$signed_count" -eq 0 ]; then
+            echo "::error::No .sha256 files were signed in release-assets/."
+            exit 1
+          fi
+          verified_count=0
+          for sha in release-assets/*.sha256; do
+            openssl dgst -sha256 -verify "$pub_file" -signature "${sha}.sig" "$sha" || { echo "::error::Signature verification failed for $sha"; exit 1; }
+            verified_count=$((verified_count + 1))
+          done
+          echo "Signed and verified $verified_count rolling checksum signatures."
 
       - name: Publish Rolling Latest Pre-Release (on main)
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
