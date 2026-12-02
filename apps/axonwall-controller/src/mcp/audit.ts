@@ -186,15 +186,20 @@ function isSensitiveAuditKey(key: string): boolean {
   return /(?:^|[-_.])key$/.test(lower) || lower.endsWith('key');
 }
 
-function redactSensitiveAuditValue(value: unknown, depth = 0): unknown {
-  if (depth > 10) return '[redacted]';
-  if (Array.isArray(value)) return value.map((v) => redactSensitiveAuditValue(v, depth + 1));
+// Shape-preserving redaction: objects come back as objects, arrays as
+// arrays, primitives unchanged (sensitive values replaced by the
+// '[redacted]' marker). The `as T` casts below are sound for that
+// contract — the top-level value always keeps its input shape; only
+// nested values may be replaced by the marker string.
+function redactSensitiveAuditValue<T>(value: T, depth = 0): T {
+  if (depth > 10) return '[redacted]' as T;
+  if (Array.isArray(value)) return value.map((v) => redactSensitiveAuditValue(v, depth + 1)) as T;
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       out[k] = isSensitiveAuditKey(k) ? '[redacted]' : redactSensitiveAuditValue(v, depth + 1);
     }
-    return out;
+    return out as T;
   }
   return value;
 }
@@ -493,7 +498,7 @@ function buildAuditEntry(input: RecordAuditInput, prevHash: string): McpAuditLog
     auditMetadata:
       input.auditMetadata === undefined
         ? undefined
-        : (redactSensitiveAuditValue(input.auditMetadata) as McpAuditMetadata),
+        : redactSensitiveAuditValue(input.auditMetadata),
     leaseId: input.leaseId !== undefined ? capField(String(input.leaseId), MAX_FIELD_CHARS) : undefined,
     prevHash,
   };

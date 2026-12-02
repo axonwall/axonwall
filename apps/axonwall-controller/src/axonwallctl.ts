@@ -1628,7 +1628,7 @@ async function cmdCloudInitExport(userArgs: string[]) {
   if (isoFile) {
     const isoBytes = buildNoCloudIso(yamlText, metaData);
     fs.mkdirSync(path.dirname(path.resolve(isoFile)), { recursive: true });
-    writeFileNoFollow(isoFile, isoBytes, 0o600);
+    writeFileNoFollow(isoFile, Buffer.from(isoBytes), 0o600);
     console.error(
       `${cGreen}[✓] Generated bootable NoCloud seed ISO (label='cidata', ${isoBytes.byteLength} bytes) at ${isoFile}${cReset}`
     );
@@ -3702,7 +3702,7 @@ function readPassphraseFromStdinTty(): string {
     for (;;) {
       let n: number;
       try {
-        n = fs.readSync(0, buf, 0, 1);
+        n = fs.readSync(0, buf, 0, 1, null); // null position: read from the current offset
       } catch {
         break;
       }
