@@ -2992,15 +2992,21 @@ except Exception:
   shred -u "$PW_TMP" 2>/dev/null || rm -f "$PW_TMP"
   PW_TMP=""
 
+  # Fail closed: admin.env must never carry the password in recoverable
+  # form. If neither scrypt path produced a hash (no node, no python3,
+  # or both errored), abort the install instead of writing the plaintext
+  # password — the console accepts a plaintext stored value, so the old
+  # fallback silently stored a recoverable admin credential on disk.
+  if [ -z "$SCRYPT_HASH" ]; then
+    ui_echo "[-] ERROR: could not hash the administrator password (scrypt unavailable); refusing to store it in plaintext."
+    exit 1
+  fi
+
   # Provision admin credentials for ALL editions (axonwall, k3s-storage, vault)
   mkdir -p /mnt/slot_a/etc/axonwall /mnt/data/etc-axonwall 2>/dev/null || true
   (
     umask 077
-    if [ -n "$SCRYPT_HASH" ]; then
-      printf 'LOCAL_ADMIN_USER=%s\nLOCAL_ADMIN_PASSWORD=%s\n' "${ADMIN_USER:-admin}" "$SCRYPT_HASH" > /mnt/slot_a/etc/axonwall/admin.env
-    else
-      printf 'LOCAL_ADMIN_USER=%s\nLOCAL_ADMIN_PASSWORD=%s\n' "${ADMIN_USER:-admin}" "$ADMIN_PASSWORD" > /mnt/slot_a/etc/axonwall/admin.env
-    fi
+    printf 'LOCAL_ADMIN_USER=%s\nLOCAL_ADMIN_PASSWORD=%s\n' "${ADMIN_USER:-admin}" "$SCRYPT_HASH" > /mnt/slot_a/etc/axonwall/admin.env
     chmod 0600 /mnt/slot_a/etc/axonwall/admin.env 2>/dev/null || true
     chroot /mnt/slot_a chown axonwall:axonwall /etc/axonwall/admin.env 2>/dev/null || true
     cp -a /mnt/slot_a/etc/axonwall/admin.env /mnt/data/etc-axonwall/admin.env 2>/dev/null || true

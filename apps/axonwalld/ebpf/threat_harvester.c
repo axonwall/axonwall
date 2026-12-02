@@ -81,6 +81,7 @@ struct harvester_flow_key {
 
 struct harvester_flow_val {
 	__u64 socket_cookie;
+	__u64 cgroup_id;
 	__u64 first_seen_ns;
 	__u64 last_seen_ns;
 	__u64 byte_count;
@@ -255,12 +256,24 @@ struct {
 	__type(value, __u64);
 } harvester_suspicious_pids SEC(".maps");
 
+struct harvester_sock_meta {
+	__u64 cgroup_id;
+	__u64 socket_cookie;
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 256);
 	__type(key, struct harvester_exe_id);
 	__type(value, __u8);
 } harvester_uprobe_allowlist SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 32768);
+	__type(key, struct harvester_flow_key);
+	__type(value, struct harvester_sock_meta);
+} harvester_sock_cgroup SEC(".maps");
 
 static __always_inline int read_current_harvester_exe_id(struct harvester_exe_id *out_id)
 {
@@ -324,7 +337,7 @@ static __always_inline void parse_tcp_options(struct __sk_buff *skb, __u32 opt_o
 		if (bpf_skb_load_bytes(skb, opt_off, optbuf, 32) != 0)
 			return;
 		__u32 rem = load_len & 0x07;
-		asm volatile("" : "+r"(rem));
+		barrier_var(rem);
 		rem &= 0x07;
 		if (rem > 0) {
 			if (bpf_skb_load_bytes(skb, opt_off + 32, optbuf + 32, rem) != 0)
@@ -332,7 +345,7 @@ static __always_inline void parse_tcp_options(struct __sk_buff *skb, __u32 opt_o
 		}
 	} else {
 		__u32 bounded = load_len & 0x1F;
-		asm volatile("" : "+r"(bounded));
+		barrier_var(bounded);
 		bounded &= 0x1F;
 		if (bounded == 0)
 			return;
@@ -402,6 +415,11 @@ static __always_inline int process_tc_packet(struct __sk_buff *skb, __u8 directi
 		return TC_ACT_OK;
 	if (iph.version != 4 || iph.ihl < 5)
 		return TC_ACT_OK;
+	if (iph.protocol != IPPROTO_TCP && iph.protocol != IPPROTO_UDP && iph.protocol != IPPROTO_ICMP)
+		return TC_ACT_OK;
+
+	/* Pre-reassembly IPv4 fragment gating: count L3 bytes, skip L4 header parsing on trailing fragments */
+	__u8 is_noninitial_frag4 = (iph.frag_off & bpf_htons(0x1FFF)) != 0 ? 1 : 0;
 
 	__u32 l4_off = l3_off + ((__u32)iph.ihl * 4U);
 	__u16 src_port = 0;
@@ -412,39 +430,40 @@ static __always_inline int process_tc_packet(struct __sk_buff *skb, __u8 directi
 	__u8 tcp_wscale = 0;
 	__u32 l7_off = l4_off;
 
-	if (iph.protocol == IPPROTO_TCP) {
-		struct tcphdr tcph = {};
-		if (bpf_skb_load_bytes(skb, l4_off, &tcph, sizeof(tcph)) != 0)
-			return TC_ACT_OK;
-		if (tcph.doff < 5)
-			return TC_ACT_OK;
-		src_port = bpf_ntohs(tcph.source);
-		dst_port = bpf_ntohs(tcph.dest);
-		tcp_win = bpf_ntohs(tcph.window);
-		tcp_flags = (((__u8)tcph.fin) << 0) |
-			    (((__u8)tcph.syn) << 1) |
-			    (((__u8)tcph.rst) << 2) |
-			    (((__u8)tcph.psh) << 3) |
-			    (((__u8)tcph.ack) << 4) |
-			    (((__u8)tcph.urg) << 5);
-		__u32 tcp_hdr_len = (__u32)tcph.doff * 4U;
-		if (tcp_hdr_len > sizeof(tcph) && tcph.syn) {
-			parse_tcp_options(skb, l4_off + sizeof(tcph), tcp_hdr_len - sizeof(tcph),
-					  &tcp_mss, &tcp_wscale);
+	if (!is_noninitial_frag4) {
+		if (iph.protocol == IPPROTO_TCP) {
+			struct tcphdr tcph = {};
+			if (bpf_skb_load_bytes(skb, l4_off, &tcph, sizeof(tcph)) != 0)
+				return TC_ACT_OK;
+			if (tcph.doff < 5)
+				return TC_ACT_OK;
+			src_port = bpf_ntohs(tcph.source);
+			dst_port = bpf_ntohs(tcph.dest);
+			tcp_win = bpf_ntohs(tcph.window);
+			tcp_flags = (((__u8)tcph.fin) << 0) |
+				    (((__u8)tcph.syn) << 1) |
+				    (((__u8)tcph.rst) << 2) |
+				    (((__u8)tcph.psh) << 3) |
+				    (((__u8)tcph.ack) << 4) |
+				    (((__u8)tcph.urg) << 5);
+			__u32 tcp_hdr_len = (__u32)tcph.doff * 4U;
+			if (tcp_hdr_len > sizeof(tcph) && tcph.syn) {
+				parse_tcp_options(skb, l4_off + sizeof(tcph), tcp_hdr_len - sizeof(tcph),
+						  &tcp_mss, &tcp_wscale);
+			}
+			l7_off = l4_off + tcp_hdr_len;
+		} else if (iph.protocol == IPPROTO_UDP) {
+			struct udphdr udph = {};
+			if (bpf_skb_load_bytes(skb, l4_off, &udph, sizeof(udph)) != 0)
+				return TC_ACT_OK;
+			src_port = bpf_ntohs(udph.source);
+			dst_port = bpf_ntohs(udph.dest);
+			l7_off = l4_off + sizeof(udph);
 		}
-		l7_off = l4_off + tcp_hdr_len;
-	} else if (iph.protocol == IPPROTO_UDP) {
-		struct udphdr udph = {};
-		if (bpf_skb_load_bytes(skb, l4_off, &udph, sizeof(udph)) != 0)
-			return TC_ACT_OK;
-		src_port = bpf_ntohs(udph.source);
-		dst_port = bpf_ntohs(udph.dest);
-		l7_off = l4_off + sizeof(udph);
-	} else if (iph.protocol != IPPROTO_ICMP) {
-		return TC_ACT_OK;
 	}
 
 	__u64 now_ns = bpf_ktime_get_ns();
+	__u64 cgroup_id = bpf_skb_cgroup_id(skb);
 	__u64 cookie = bpf_get_socket_cookie(skb);
 
 	struct harvester_flow_key fkey = {};
@@ -455,10 +474,38 @@ static __always_inline int process_tc_packet(struct __sk_buff *skb, __u8 directi
 	fkey.proto = iph.protocol;
 	fkey.family = 4;
 
+	/* Correlate TC egress socket metadata to reverse-tuple TC ingress (where skb->sk == NULL) */
+	if (!is_noninitial_frag4 && (iph.protocol == IPPROTO_TCP || iph.protocol == IPPROTO_UDP)) {
+		if (direction == HARVESTER_DIR_EGRESS && (cgroup_id != 0 || cookie != 0)) {
+			struct harvester_sock_meta smeta = {
+				.cgroup_id = cgroup_id,
+				.socket_cookie = cookie,
+			};
+			bpf_map_update_elem(&harvester_sock_cgroup, &fkey, &smeta, BPF_ANY);
+		} else if (direction == HARVESTER_DIR_INGRESS && (cgroup_id == 0 || cookie == 0)) {
+			struct harvester_flow_key rkey = {
+				.src_v4 = iph.daddr,
+				.dst_v4 = iph.saddr,
+				.src_port = dst_port,
+				.dst_port = src_port,
+				.proto = iph.protocol,
+				.family = 4,
+			};
+			struct harvester_sock_meta *smeta = bpf_map_lookup_elem(&harvester_sock_cgroup, &rkey);
+			if (smeta) {
+				if (cgroup_id == 0)
+					cgroup_id = smeta->cgroup_id;
+				if (cookie == 0)
+					cookie = smeta->socket_cookie;
+			}
+		}
+	}
+
 	struct harvester_flow_val *fval = bpf_map_lookup_elem(&harvester_flow_state, &fkey);
 	if (!fval) {
 		struct harvester_flow_val init_val = {};
 		init_val.socket_cookie = cookie;
+		init_val.cgroup_id = cgroup_id;
 		init_val.first_seen_ns = now_ns;
 		init_val.last_seen_ns = now_ns;
 		if (cfg->firehose_mode)
@@ -471,6 +518,8 @@ static __always_inline int process_tc_packet(struct __sk_buff *skb, __u8 directi
 
 	if (fval->socket_cookie == 0 && cookie != 0)
 		fval->socket_cookie = cookie;
+	if (fval->cgroup_id == 0 && cgroup_id != 0)
+		fval->cgroup_id = cgroup_id;
 
 	__u64 delta_us = 0;
 	if (now_ns > fval->last_seen_ns)
@@ -502,18 +551,20 @@ static __always_inline int process_tc_packet(struct __sk_buff *skb, __u8 directi
 		fval->tier1_escalated = 1;
 	}
 
-	/* Dark-port / honeypot trigger check */
-	__u8 *is_dark = bpf_map_lookup_elem(&harvester_dark_ports, &dst_port);
-	if (is_dark) {
-		anom |= HARVESTER_ANOM_DARK_PORT;
-		fval->tier1_escalated = 1;
-		if (cnt)
-			__sync_fetch_and_add(&cnt->dark_port_hits, 1);
+	/* Dark-port / honeypot trigger check (skip non-initial IPv4 fragments to avoid spoofed ports) */
+	if (!is_noninitial_frag4 && dst_port != 0) {
+		__u8 *is_dark = bpf_map_lookup_elem(&harvester_dark_ports, &dst_port);
+		if (is_dark) {
+			anom |= HARVESTER_ANOM_DARK_PORT;
+			fval->tier1_escalated = 1;
+			if (cnt)
+				__sync_fetch_and_add(&cnt->dark_port_hits, 1);
 
-		struct harvester_watch_entry w = {};
-		w.expires_ns = now_ns + HARVESTER_WATCH_TTL_NS;
-		w.reason_code = 1;
-		bpf_map_update_elem(&harvester_watchlist_v4, &iph.saddr, &w, BPF_ANY);
+			struct harvester_watch_entry w = {};
+			w.expires_ns = now_ns + HARVESTER_WATCH_TTL_NS;
+			w.reason_code = 1;
+			bpf_map_update_elem(&harvester_watchlist_v4, &iph.saddr, &w, BPF_ANY);
+		}
 	}
 
 	/* Watchlist match on src or dst IP */
@@ -527,7 +578,7 @@ static __always_inline int process_tc_packet(struct __sk_buff *skb, __u8 directi
 		fval->tier1_escalated = 1;
 	}
 
-	__u32 l7_avail = skb->len > l7_off ? (skb->len - l7_off) : 0;
+	__u32 l7_avail = (!is_noninitial_frag4 && skb->len > l7_off) ? (skb->len - l7_off) : 0;
 
 	/* Lightweight L7 DNS entropy & TLS ClientHello inspection on first payload packet */
 	if (l7_avail >= 16 && fval->pkt_count <= 4) {
@@ -576,7 +627,7 @@ static __always_inline int process_tc_packet(struct __sk_buff *skb, __u8 directi
 
 	ev->ts_ns = now_ns;
 	ev->socket_cookie = fval->socket_cookie;
-	ev->cgroup_id = bpf_skb_cgroup_id(skb);
+	ev->cgroup_id = fval->cgroup_id ? fval->cgroup_id : cgroup_id;
 	ev->byte_count = fval->byte_count;
 	ev->ifindex = skb->ifindex;
 	ev->pid = 0;
@@ -615,6 +666,8 @@ static __always_inline int process_tc_packet(struct __sk_buff *skb, __u8 directi
 			}
 		} else {
 			__u32 clen = l7_avail & 0xFF;
+			barrier_var(clen);
+			clen &= 0xFF;
 			if (clen > 0 && bpf_skb_load_bytes(skb, l7_off, ev->payload, clen) == 0) {
 				ev->payload_len = (__u16)clen;
 				fval->tier1_bytes_sent += clen;
@@ -816,6 +869,8 @@ int uprobe_harvester_ssl_write(struct harvester_pt_regs *ctx)
 		}
 	} else {
 		__u32 clen = write_len & 0xFF;
+		barrier_var(clen);
+		clen &= 0xFF;
 		if (clen > 0 && bpf_probe_read_user(ev->payload, clen, buf_ptr) == 0) {
 			ev->payload_len = (__u16)clen;
 		} else {

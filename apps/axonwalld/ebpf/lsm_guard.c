@@ -30,6 +30,10 @@
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 
+#ifndef barrier_var
+#define barrier_var(var) asm volatile("" : "+r"(var))
+#endif
+
 #define EPERM 1
 #define AF_ALG 38
 #define COMM_LEN 16
@@ -410,10 +414,10 @@ static __always_inline void emit_lsm_event(__u32 hook_id, __u32 blocked,
 static __always_inline long clamp_lsm_ret(int ret)
 {
 	long r = (long)ret;
-	asm volatile("" : "+r"(r));
+	barrier_var(r);
 	if (r > -1)
 		return -EPERM;
-	asm volatile("" : "+r"(r));
+	barrier_var(r);
 	if (r < -4095)
 		return -EPERM;
 	return r;
@@ -452,7 +456,7 @@ long BPF_PROG(copyfail_guard, struct socket *sock, struct sockaddr *address, int
 	__u32 name_len = (__u32)(addrlen - 24);
 	if (name_len > SALG_NAME_LEN - 1)
 		name_len = SALG_NAME_LEN - 1;
-	asm volatile("" : "+r"(name_len));
+	barrier_var(name_len);
 	if (name_len > 0 && name_len < SALG_NAME_LEN)
 		bpf_probe_read_kernel(alg.name, name_len, (const char *)address + 24);
 	alg.name[SALG_NAME_LEN - 1] = '\0';
@@ -460,7 +464,7 @@ long BPF_PROG(copyfail_guard, struct socket *sock, struct sockaddr *address, int
 	int enforce = is_policy_enabled(POLICY_IDX_ENFORCE_COPYFAIL, 1);
 	emit_lsm_event(HOOK_ID_SOCKET_BIND_AEAD, enforce ? 1 : 0, &id, alg.name, 1);
 
-	asm volatile("" : "+r"(enforce));
+	barrier_var(enforce);
 	if (enforce)
 		return -EPERM;
 	return 0;
@@ -529,7 +533,7 @@ long BPF_PROG(restrict_bpf_load, int cmd, union bpf_attr *attr, unsigned int siz
 		const char tok_deny[SALG_NAME_LEN] = "BPF_TOKEN_FORBIDDEN_RING0_PROG";
 		int enforce_tok = is_policy_enabled(POLICY_IDX_ENFORCE_BPF_LOAD, 1);
 		emit_lsm_event(HOOK_ID_BPF_TOKEN_BLOCKED, enforce_tok ? 1 : 0, &id, tok_deny, 1);
-		asm volatile("" : "+r"(enforce_tok));
+		barrier_var(enforce_tok);
 		if (enforce_tok)
 			return -EPERM;
 		return 0;
@@ -539,7 +543,7 @@ long BPF_PROG(restrict_bpf_load, int cmd, union bpf_attr *attr, unsigned int siz
 	int enforce = is_policy_enabled(POLICY_IDX_ENFORCE_BPF_LOAD, 1);
 	emit_lsm_event(HOOK_ID_BPF_PROG_LOAD, enforce ? 1 : 0, &id, detail, 1);
 
-	asm volatile("" : "+r"(enforce));
+	barrier_var(enforce);
 	if (enforce)
 		return -EPERM;
 	return 0;
@@ -562,7 +566,7 @@ long BPF_PROG(block_uring_sqpoll, int ret)
 	int enforce = is_policy_enabled(POLICY_IDX_ENFORCE_URING_SQPOLL, 1);
 	emit_lsm_event(HOOK_ID_URING_SQPOLL, enforce ? 1 : 0, &id, detail, 1);
 
-	asm volatile("" : "+r"(enforce));
+	barrier_var(enforce);
 	if (enforce)
 		return -EPERM;
 	return 0;

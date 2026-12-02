@@ -8,7 +8,10 @@
 # network. -s3.* and -filer.* flags are the Phase 0 bench-mandated
 # settings (findings doc in the repo history): the filer HTTP surface
 # can delete compliance-locked data, so it is disabled outright, and
-# bucket deletion is closed. Do not relax them here.
+# bucket deletion is closed. Admin listeners (master/volume/filer) bind
+# 127.0.0.1 and the Iceberg/Lance auxiliary listeners are disabled,
+# mirroring the Debian seaweedfs.service unit: nftables is the first
+# control, loopback binding is the second. Do not relax them here.
 #
 # The service user/group and data dir are ensured in start_pre: the
 # live image's overlay must never be trusted to carry the right
@@ -19,7 +22,7 @@
 name="seaweedfs"
 description="Axonwall Vault storage (SeaweedFS)"
 command="/usr/sbin/weed"
-command_args="server -dir=/var/lib/axonwall/vault -ip.bind=0.0.0.0 -master.port=9333 -volume.port=8080 -master.volumeSizeLimitMB=5120 -filer.port=8888 -filer.disableHttp=true -s3 -s3.port=8333 -s3.config=/etc/axonwall/seaweedfs-s3.json -s3.allowDeleteBucketNotEmpty=false -s3.autoCreateBucket=false -s3.cert.file=/etc/axonwall/certs/hub.crt -s3.key.file=/etc/axonwall/certs/hub.key"
+command_args="server -dir=/var/lib/axonwall/vault -ip=127.0.0.1 -ip.bind=127.0.0.1 -master.port=9333 -volume.port=8080 -master.volumeSizeLimitMB=5120 -filer.port=8888 -filer.disableHttp=true -s3 -s3.ip.bind=0.0.0.0 -s3.port=8333 -s3.port.iceberg=0 -s3.port.lance=0 -s3.config=/etc/axonwall/seaweedfs-s3.json -s3.allowDeleteBucketNotEmpty=false -s3.autoCreateBucket=false -s3.cert.file=/etc/axonwall/certs/hub.crt -s3.key.file=/etc/axonwall/certs/hub.key"
 command_user="axonwall-vault:axonwall-vault"
 command_background="yes"
 pidfile="/run/seaweedfs.pid"

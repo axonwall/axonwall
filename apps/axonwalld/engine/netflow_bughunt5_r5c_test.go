@@ -567,31 +567,49 @@ func r5cUDPProbe() error {
 }
 
 func TestR5C_S1_TemplateFloodStarvesLegitFlows(t *testing.T) {
-	// R5-C-S1: the UDP read loop decodes synchronously (serveUDP calls
-	// processPacket inline), so a template-heavy flood from one
-	// exporter can starve legitimate flows from every exporter: the
-	// loop is busy decoding flood datagrams while legit datagrams
-	// pile up in the socket buffer and are dropped by the kernel.
-	// Phase A is the control (the flood sender burns the same CPU
-	// sending to a blackhole port, so only receiver-side decode
-	// differs in phase B). The test FAILS while the starvation is
-	// present and must pass once ingest is queued/fair.
+	// R5-C-S1: a template-heavy flood from one exporter must not
+	// starve legitimate flows from another exporter. The fix is a
+	// bounded ingest queue with per-exporter fairness and shedding
+	// (serveUDP enqueues, N workers decode round-robin, per-exporter
+	// queue caps shed the flooder first). Phase A is the control
+	// (the flood sender burns the same CPU sending to a blackhole
+	// port, so only receiver-side work differs in phase B).
+	//
+	// This test failed on CI (run 46446499942: 4/s vs 550/s control)
+	// even after the queue fix and the Phase 4 worker fix, for two
+	// reasons, both fixed here — read them before touching the
+	// flood shape or the sender setup:
+	//   (a) Both senders were on 127.0.0.1, and extractRemoteIP keys
+	//       the ingest queue by IP only, so flood and legit shared
+	//       ONE 128-slot queue and legit was shed at enqueue — the
+	//       fairness mechanism never engaged. The flood sender now
+	//       binds 127.0.0.2, so the exporters are distinct
+	//       (measured in-process: 16% of legit ingested with a
+	//       shared IP vs 100% with distinct IPs —
+	//       TestR5C_S1_SustainedFloodDistinctIPs).
+	//   (b) ieName rebuilt its 38-entry map on every call, so one
+	//       5000-definition flood packet cost ~20ms of worker
+	//       decode and the flood consumed half the decode capacity
+	//       even with fairness. Hoisting the map to package scope
+	//       cut it to ~1.5ms (BenchmarkR5C_S1_FloodDecodeCost).
+	// The flood is 500 template definitions per packet, not 5000:
+	// a 5000-definition (40KB) packet at full send speed offers
+	// ~9GB/s through one socket whose test buffer holds ~5 such
+	// packets, so the kernel drops legit before the reader sees
+	// it — that measures the loopback socket buffer, not the
+	// product's queue fairness. 500 definitions (4KB) is still
+	// ~50x a realistic template count and is sustained at full
+	// speed, so the 50% threshold below still proves the property.
 	//
 	// Sandbox note: this sandbox blocks UDP sendto entirely
-	// (EPERM on loopback), so the end-to-end starvation cannot be
-	// observed here and the test skips. The mechanism itself is
-	// measured, not assumed: BenchmarkR5C_S1_FloodDecodeCost shows
-	// one 5000-definition flood datagram costs ~74ms of the
-	// single-threaded read loop before the O(1) template-count fix
-	// and ~14ms after it — still enough for a ~70 packets/sec flood
-	// to saturate the loop. The fix (bounded ingest queue with
-	// per-exporter fairness and shedding — serveUDP enqueues, N
-	// workers decode, per-exporter queue caps shed the flooder
-	// first) is implemented and covered in-process, without a UDP
-	// socket, by TestR5C_S1_IngestQueueBound,
+	// (EPERM on loopback), so the end-to-end behaviour cannot be
+	// observed here and the test skips. The queue/fairness half is
+	// covered in-process, without a UDP socket, by
+	// TestR5C_S1_IngestQueueBound,
 	// TestR5C_S1_ShedCounterAndWarning,
-	// TestR5C_S1_PerExporterFairness and
-	// TestR5C_S1_FloodDoesNotStarveLegitIngest
+	// TestR5C_S1_PerExporterFairness,
+	// TestR5C_S1_FloodDoesNotStarveLegitIngest and
+	// TestR5C_S1_SustainedFloodDistinctIPs
 	// (netflow_bughunt5_r5c_s1_test.go). What remains unverified is
 	// the live behaviour: a real UDP flood against a live collector
 	// on a real box (see the PR body).
@@ -608,17 +626,24 @@ func TestR5C_S1_TemplateFloodStarvesLegitFlows(t *testing.T) {
 	defer func() {
 		close(rt.stopCh)
 		_ = conn.Close()
+		rt.closeIngest()
 	}()
 	mgr.wg.Add(1)
 	go mgr.serveUDP(rt, conn)
+	// The production listener path starts the ingest workers after
+	// serveUDP; without them, serveUDP enqueues datagrams nobody
+	// drains, so totalPktsRecv/totalFlowsIngest stay 0 and the
+	// control phase fails with 0/s. Same call as the in-process
+	// S1 tests (netflow_bughunt5_r5c_s1_test.go).
+	mgr.startIngestWorkers(rt, 2)
 	target := conn.LocalAddr().(*net.UDPAddr)
 	blackhole := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1}
 
-	// Flood variants: 16 pre-built 5000-definition v9 packets with
+	// Flood variants: 16 pre-built 500-definition v9 packets with
 	// distinct sequences, cycled so the replay guard never trips.
 	floodPkts := make([][]byte, 16)
 	for i := range floodPkts {
-		floodPkts[i] = r5cV9TemplateFlood(0, uint32(i+1), 5000)
+		floodPkts[i] = r5cV9TemplateFlood(0, uint32(i+1), 500)
 	}
 
 	legitConn, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -626,7 +651,11 @@ func TestR5C_S1_TemplateFloodStarvesLegitFlows(t *testing.T) {
 		t.Fatalf("listen legit UDP: %v", err)
 	}
 	defer legitConn.Close()
-	floodConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	// The flood sender binds 127.0.0.2, NOT 127.0.0.1: the ingest
+	// queue is keyed by exporter IP (extractRemoteIP strips the
+	// port), so both senders on 127.0.0.1 shared one 128-slot queue
+	// and legit was shed at enqueue — see the test header comment.
+	floodConn, err := net.ListenPacket("udp", "127.0.0.2:0")
 	if err != nil {
 		t.Fatalf("listen flood UDP: %v", err)
 	}

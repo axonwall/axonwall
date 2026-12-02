@@ -17,7 +17,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -38,8 +40,9 @@ func r5s1V5Packet(seq uint32) []byte {
 
 // r5s1FloodPacket builds one 5000-definition v9 template-flood
 // datagram with the given sequence number. Measured cost on this
-// machine: ~18 ms of decode per datagram (BenchmarkR5C_S1_FloodDecodeCost),
-// so 400 of them occupy the old inline read loop for ~6-7 s.
+// machine: ~1.5 ms of decode per datagram after the ieName map hoist
+// (was ~20 ms — BenchmarkR5C_S1_FloodDecodeCost), so 400 of them
+// occupy two workers for ~0.3 s.
 func r5s1FloodPacket(seq uint32) []byte {
 	return r5cV9TemplateFlood(0, seq, 5000)
 }
@@ -282,4 +285,104 @@ func TestR5C_S1_FloodDoesNotStarveLegitIngest(t *testing.T) {
 	if snap.IngestShedDatagrams != floodN-maxIngestQueuePerExporter {
 		t.Fatalf("expected status IngestShedDatagrams %d, got %d", floodN-maxIngestQueuePerExporter, snap.IngestShedDatagrams)
 	}
+}
+
+// TestR5C_S1_SustainedFloodDistinctIPs is the in-process companion
+// to TestR5C_S1_TemplateFloodStarvesLegitFlows: a SUSTAINED template
+// flood from one exporter plus a sustained legit stream from another,
+// both offered continuously for 2 s through the ingest queue (no UDP
+// socket involved, so it runs in the sandbox). It guards the two
+// things the e2e test's CI failure exposed:
+//   - the exporters must be DISTINCT IPs. The e2e test originally
+//     put both senders on 127.0.0.1; extractRemoteIP keys the queue
+//     by IP only, so flood and legit shared one 128-slot queue and
+//     legit was shed at enqueue — the fairness mechanism never
+//     engaged (measured in-process: 16% of legit ingested with a
+//     shared IP vs 100% with distinct IPs).
+//   - a 5000-definition flood packet must be cheap to decode.
+//     ieName rebuilt its 38-entry map on every call, so one flood
+//     packet cost ~20ms of worker time and the flood consumed half
+//     the decode capacity even with fairness. Hoisting the map
+//     (netflow_decoders.go) cut it to ~1.5ms
+//     (BenchmarkR5C_S1_FloodDecodeCost).
+//
+// The 50% threshold mirrors the e2e test's: legit must keep flowing
+// at at least half its offered rate under a sustained flood.
+func TestR5C_S1_SustainedFloodDistinctIPs(t *testing.T) {
+	mgr := NewNetFlowManager(t.TempDir(), nil, nil, nil, nil, nil)
+	rt := r5cListener(t)
+	rt.stopCh = make(chan struct{})
+	defer func() {
+		close(rt.stopCh)
+		rt.closeIngest()
+		mgr.wg.Wait()
+	}()
+	mgr.startIngestWorkers(rt, 2)
+
+	floodPkts := make([][]byte, 16)
+	for i := range floodPkts {
+		floodPkts[i] = r5s1FloodPacket(uint32(i + 1))
+	}
+
+	stop := make(chan struct{})
+	go func() {
+		i := 0
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			mgr.enqueueIngest(rt, "10.9.9.9", floodPkts[i%len(floodPkts)])
+			i++
+			if i%128 == 0 {
+				runtime.Gosched()
+			}
+		}
+	}()
+
+	var legitOffered atomic.Int64
+	go func() {
+		seq := uint32(0)
+		tick := time.NewTicker(2 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				seq++
+				mgr.enqueueIngest(rt, "10.0.0.5", r5s1V5Packet(seq))
+				legitOffered.Add(1)
+			}
+		}
+	}()
+
+	before := mgr.totalFlowsIngest.Load()
+	time.Sleep(2 * time.Second)
+	close(stop)
+	// Drain: let the workers finish what is queued before judging.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if d, _ := rt.ingestStats(); d == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	offered := legitOffered.Load()
+	ingested := mgr.totalFlowsIngest.Load() - before
+	// The flood must actually have pressured the queue (otherwise
+	// this test proves nothing): the flooder's queue is capped at
+	// 128 and the flood is offered continuously, so shedding must
+	// have happened.
+	if _, shed := rt.ingestStats(); shed == 0 {
+		t.Fatalf("expected the flood to shed at the per-exporter cap, got 0 shed")
+	}
+	if offered < 100 {
+		t.Fatalf("legit sender offered too few datagrams to judge (%d); sender or scheduler starved", offered)
+	}
+	if ingested*2 < uint64(offered) {
+		t.Fatalf("legit throughput collapsed under the sustained template flood: %d of %d offered ingested (%.0f%%)", ingested, offered, 100*float64(ingested)/float64(offered))
+	}
+	t.Logf("sustained flood: legit offered=%d ingested=%d (%.0f%%)", offered, ingested, 100*float64(ingested)/float64(offered))
 }

@@ -1683,6 +1683,53 @@ func formatTCPFlags(flags uint8) string {
 	return strings.Join(parts, "|")
 }
 
+// ieNames is the standard (enterprise 0) Information Element table,
+// built once. ieName is called once per template field, so building
+// this 38-entry map on every call made one 5000-definition flood
+// datagram cost ~20ms of decode (R5-C-S1). The map is never written
+// after init, so concurrent reads are safe.
+var ieNames = map[uint16]string{
+	1:   "octetDeltaCount",
+	2:   "packetDeltaCount",
+	4:   "protocolIdentifier",
+	5:   "ipClassOfService",
+	6:   "tcpControlBits",
+	7:   "sourceTransportPort",
+	8:   "sourceIPv4Address",
+	10:  "ingressInterface",
+	11:  "destinationTransportPort",
+	12:  "destinationIPv4Address",
+	14:  "egressInterface",
+	16:  "bgpSourceAsNumber",
+	17:  "bgpDestinationAsNumber",
+	21:  "flowEndSysUpTime",
+	22:  "flowStartSysUpTime",
+	27:  "sourceIPv6Address",
+	28:  "destinationIPv6Address",
+	34:  "samplingInterval",
+	48:  "flowSamplerID",
+	50:  "flowSamplerRandomInterval",
+	56:  "sourceMacAddress",
+	57:  "postDestinationMacAddress",
+	58:  "vlanId",
+	80:  "destinationMacAddress",
+	85:  "octetTotalCount",
+	86:  "packetTotalCount",
+	96:  "applicationName",
+	150: "flowStartSeconds",
+	151: "flowEndSeconds",
+	152: "flowStartMilliseconds",
+	153: "flowEndMilliseconds",
+	225: "postNATSourceIPv4Address",
+	226: "postNATDestinationIPv4Address",
+	227: "postNAPTSourceTransportPort",
+	228: "postNAPTDestinationTransportPort",
+	233: "firewallEvent",
+	243: "dot1qVlanId",
+	281: "postNATSourceIPv6Address",
+	282: "postNATDestinationIPv6Address",
+}
+
 func ieName(entID uint32, ft uint16) string {
 	if entID != 0 {
 		switch ft {
@@ -1702,48 +1749,7 @@ func ieName(entID uint32, ft uint16) string {
 			return fmt.Sprintf("ent(%d).%d", entID, ft)
 		}
 	}
-	names := map[uint16]string{
-		1:   "octetDeltaCount",
-		2:   "packetDeltaCount",
-		4:   "protocolIdentifier",
-		5:   "ipClassOfService",
-		6:   "tcpControlBits",
-		7:   "sourceTransportPort",
-		8:   "sourceIPv4Address",
-		10:  "ingressInterface",
-		11:  "destinationTransportPort",
-		12:  "destinationIPv4Address",
-		14:  "egressInterface",
-		16:  "bgpSourceAsNumber",
-		17:  "bgpDestinationAsNumber",
-		21:  "flowEndSysUpTime",
-		22:  "flowStartSysUpTime",
-		27:  "sourceIPv6Address",
-		28:  "destinationIPv6Address",
-		34:  "samplingInterval",
-		48:  "flowSamplerID",
-		50:  "flowSamplerRandomInterval",
-		56:  "sourceMacAddress",
-		57:  "postDestinationMacAddress",
-		58:  "vlanId",
-		80:  "destinationMacAddress",
-		85:  "octetTotalCount",
-		86:  "packetTotalCount",
-		96:  "applicationName",
-		150: "flowStartSeconds",
-		151: "flowEndSeconds",
-		152: "flowStartMilliseconds",
-		153: "flowEndMilliseconds",
-		225: "postNATSourceIPv4Address",
-		226: "postNATDestinationIPv4Address",
-		227: "postNAPTSourceTransportPort",
-		228: "postNAPTDestinationTransportPort",
-		233: "firewallEvent",
-		243: "dot1qVlanId",
-		281: "postNATSourceIPv6Address",
-		282: "postNATDestinationIPv6Address",
-	}
-	if n, ok := names[ft]; ok {
+	if n, ok := ieNames[ft]; ok {
 		return n
 	}
 	return fmt.Sprintf("ie_%d", ft)
