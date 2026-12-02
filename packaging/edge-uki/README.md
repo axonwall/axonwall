@@ -18,6 +18,7 @@ Instead of shipping a traditional Linux distribution (Debian, Alpine, or OpenWrt
 - **Total LKM Rootkit Immunity (`CONFIG_MODULES=n`)**: Loadable kernel module support is compiled out of the kernel; `init_module` / `finit_module` syscalls do not exist.
 - **Zero Storage Wear**: Runs 100% in RAM (`initramfs`). Conntrack flows (`/proc/net/nf_conntrack`) and `nftables` packet logs (`/dev/kmsg`) are harvested in memory and streamed over mTLS WebSockets (`EDGE_FLOW_BATCH`) to the internal Axonwall Hub.
 - **Wire-Speed Fastpath (`CONFIG_NF_FLOW_TABLE_INET=y`)**: Established TCP/UDP connections are offloaded to the kernel/hardware flowtable, bypassing per-packet rule traversal.
+- **Sub-Second Signed `kexec_file_load` Swaps (`CONFIG_KEXEC=n`, `CONFIG_KEXEC_FILE=y`, `CONFIG_KEXEC_SIG_FORCE=y`)**: Legacy unsigned `kexec_load(2)` stays permanently disabled, while signature-enforced `kexec_file_load(2)` lets `axonwall-satellite` jump directly from old kernel to new signed UKI via Hub command (`KEXEC_UPDATE` / `POST /api/v1/fleet/kexec`) without waiting for BIOS/UEFI POST.
 
 ---
 
@@ -38,10 +39,12 @@ Instead of shipping a traditional Linux distribution (Debian, Alpine, or OpenWrt
 # 1. Build the default minimalist Virtualization SKU (sku-vm-virtio) initramfs + kernel config (< 5 seconds):
 ./packaging/edge-uki/build-edge-uki.sh
 
-# 2. Full UEFI Unified Kernel Image (.efi) compilation with Linux 6.12 LTS:
+# 2. Full UEFI Unified Kernel Image (.efi) compilation with Linux 6.12 LTS (and optional kexec signing key):
 ./packaging/edge-uki/build-edge-uki.sh \
   --sku sku-vm-virtio \
   --mode full-uki \
+  --kexec-sign-cert /etc/axonwall/certs/uki-sign.pem \
+  --kexec-sign-key /etc/axonwall/certs/uki-sign.key \
   --hub wss://10.0.0.2:2966/ws/satellite \
   --cmdline "axonwall.id=edge-vm-01 axonwall.token=ztp_axon_... axonwall.wan=eth0:dhcp axonwall.lan=eth1:10.0.0.1/24"
 ```

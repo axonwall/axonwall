@@ -732,6 +732,76 @@ export function validateHaTransition(payload: HaTransitionRequest, fleetLanVip?:
   };
 }
 
+export type KexecUpdateValidation =
+  | {
+      ok: true;
+      satelliteId: string;
+      imageUrl: string;
+      sha256: string;
+      cmdline?: string;
+      signatureBase64?: string;
+      dryRun: boolean;
+    }
+  | { ok: false; status: 400; error: string };
+
+export function validateKexecUpdatePayload(payload: any): KexecUpdateValidation {
+  const satelliteId = typeof payload?.satelliteId === 'string' ? payload.satelliteId.trim() : '';
+  if (!satelliteId || !isValidSatelliteId(satelliteId)) {
+    return { ok: false, status: 400, error: 'Valid satelliteId is required for KEXEC_UPDATE' };
+  }
+
+  const rawUrl = typeof payload?.imageUrl === 'string' ? payload.imageUrl.trim() : '';
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return { ok: false, status: 400, error: 'imageUrl must be a valid https:// URL' };
+  }
+  if (parsedUrl.protocol !== 'https:' || !parsedUrl.hostname || parsedUrl.username || parsedUrl.password) {
+    return { ok: false, status: 400, error: 'imageUrl must use https:// with a valid host and no embedded credentials' };
+  }
+
+  const sha256 = typeof payload?.sha256 === 'string' ? payload.sha256.trim().toLowerCase() : '';
+  if (!/^[a-f0-9]{64}$/.test(sha256)) {
+    return { ok: false, status: 400, error: 'sha256 must be a 64-character hex digest' };
+  }
+
+  let cmdline: string | undefined;
+  if (payload?.cmdline !== undefined) {
+    if (typeof payload.cmdline !== 'string') {
+      return { ok: false, status: 400, error: 'cmdline must be a string' };
+    }
+    if (/[\x00\r\n]/.test(payload.cmdline) || payload.cmdline.length > 4096) {
+      return { ok: false, status: 400, error: 'cmdline must be <= 4096 bytes without control characters' };
+    }
+    const normalized = payload.cmdline.trim().replace(/\s+/g, ' ');
+    if (normalized) cmdline = normalized;
+  }
+
+  let signatureBase64: string | undefined;
+  if (payload?.signatureBase64 !== undefined) {
+    if (typeof payload.signatureBase64 !== 'string' || payload.signatureBase64.length > 4096) {
+      return { ok: false, status: 400, error: 'signatureBase64 must be a string <= 4096 chars' };
+    }
+    const trimmed = payload.signatureBase64.trim();
+    if (trimmed) signatureBase64 = trimmed;
+  }
+
+  if (payload?.dryRun !== undefined && typeof payload.dryRun !== 'boolean') {
+    return { ok: false, status: 400, error: 'dryRun must be a boolean' };
+  }
+
+  return {
+    ok: true,
+    satelliteId,
+    imageUrl: parsedUrl.toString(),
+    sha256,
+    ...(cmdline !== undefined ? { cmdline } : {}),
+    ...(signatureBase64 !== undefined ? { signatureBase64 } : {}),
+    dryRun: Boolean(payload?.dryRun),
+  };
+}
+
 export type FleetBlockTargetValidation =
   | { ok: true; target: string; isMac: boolean }
   | { ok: false; status: 400; error: string };
@@ -1088,7 +1158,7 @@ export const PENDING_COMMAND_STALE_MS = 5 * 60 * 1000;
 // threshold.
 export const PENDING_COMMAND_SHORT_STALE_MS = 60 * 1000;
 
-const SHORT_STALE_COMMANDS = new Set(['PROMOTE', 'DEMOTE', 'BLOCK_TARGET', 'UNBLOCK_TARGET']);
+const SHORT_STALE_COMMANDS = new Set(['PROMOTE', 'DEMOTE', 'BLOCK_TARGET', 'UNBLOCK_TARGET', 'KEXEC_UPDATE']);
 
 export function pendingCommandStaleMsFor(command: string): number {
   return SHORT_STALE_COMMANDS.has(command) ? PENDING_COMMAND_SHORT_STALE_MS : PENDING_COMMAND_STALE_MS;
@@ -2551,6 +2621,71 @@ const fleetAuthFailureLimiter = createMcpAuthFailureLimiter();
           if (msgType === 'DEMOTE') setActiveHaEdge(null);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ success: true, transition: msgType, role: normalizedRole, notifiedEdges: notified }));
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid JSON' }));
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/fleet/kexec' && req.method === 'POST') {
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
+      let body = '';
+      let aborted = false;
+      req.on('data', (chunk: any) => {
+        if (aborted) return;
+        body += chunk.toString();
+        if (body.length > 65536) {
+          aborted = true;
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Payload too large' }));
+          req.destroy();
+          return;
+        }
+      });
+      req.on('end', () => {
+        if (aborted) return;
+        try {
+          const payload = body ? JSON.parse(body) : {};
+          const validation = validateKexecUpdatePayload(payload);
+          if (!validation.ok) {
+            res.writeHead(validation.status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: validation.error }));
+            return;
+          }
+          const target = activeSatellites.get(validation.satelliteId);
+          if (!target || !target.ws || target.ws.readyState !== WebSocket.OPEN) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: `No connected satellite matches satelliteId "${validation.satelliteId}"`,
+              })
+            );
+            return;
+          }
+          const commandId = sendToSatellite(target, 'KEXEC_UPDATE', {
+            imageUrl: validation.imageUrl,
+            sha256: validation.sha256,
+            ...(validation.cmdline !== undefined ? { cmdline: validation.cmdline } : {}),
+            ...(validation.signatureBase64 !== undefined ? { signatureBase64: validation.signatureBase64 } : {}),
+            dryRun: validation.dryRun,
+          });
+          if (!commandId) {
+            res.writeHead(502, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: 'Failed to send KEXEC_UPDATE to satellite socket' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: true,
+              satelliteId: validation.satelliteId,
+              commandId,
+              dryRun: validation.dryRun,
+            })
+          );
         } catch {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Invalid JSON' }));

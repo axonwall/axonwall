@@ -865,6 +865,19 @@ function CustomKernelStudioPageContent() {
                   <span className="text-slate-400">Enforces CONFIG_MODULE_SIG_FORCE=y (requires signed OpenZFS kmods).</span>
                 </span>
               </label>
+
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={spec.enableSignedKexec}
+                  onChange={(e) => refreshPreview({ ...spec, enableSignedKexec: e.target.checked })}
+                  className="mt-0.5 accent-emerald-500"
+                />
+                <span>
+                  <strong className="text-white block">Enable Signed Fast Reboot (kexec_file_load)</strong>
+                  <span className="text-slate-400">Allows sub-second signed kernel-to-kernel swaps via CONFIG_KEXEC_FILE=y + CONFIG_KEXEC_SIG_FORCE=y while keeping legacy CONFIG_KEXEC=n.</span>
+                </span>
+              </label>
             </div>
 
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-4 flex flex-col justify-between">

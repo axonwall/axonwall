@@ -44,6 +44,9 @@ defence, `build-iso.sh` also refuses to stage a kernel `.deb` whose
 `build-manifest.json` records `"march": "native"` (e.g. one built by an
 older builder version).
 
+## Signed Fast Reboots (`kexec_file_load`)
+`01-kspp-hardening.config` keeps legacy unsigned `kexec_load(2)` disabled (`# CONFIG_KEXEC is not set`) while enabling signature-enforced `kexec_file_load(2)` (`CONFIG_KEXEC_FILE=y`, `CONFIG_KEXEC_SIG=y`, `CONFIG_KEXEC_SIG_FORCE=y`, `CONFIG_SIGNED_PE_FILE_VERIFICATION=y`, and `CONFIG_KEXEC_BZIMAGE_VERIFY_SIG=y` on `amd64`). This lets `axonwalld` and `axonwallctl reboot --mode kexec` jump straight into newly staged kernels without waiting on slow BIOS/UEFI POST. Pass `--disable-signed-kexec` to `build-kernel.sh` (or uncheck **Enable Signed Fast Reboot** in Kernel Studio) to compile without `CONFIG_KEXEC_FILE`.
+
 ## Build Prerequisites (Debian 13 Trixie)
 ```bash
 apt-get update && apt-get install -y \

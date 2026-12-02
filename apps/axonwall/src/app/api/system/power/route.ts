@@ -30,9 +30,20 @@ export async function POST(req: NextRequest) {
       );
     }
     const slot: 'A' | 'B' | undefined = body?.slot === 'A' || body?.slot === 'B' ? body.slot : undefined;
+    const rawMode = body?.mode;
+    if (rawMode !== undefined && rawMode !== 'auto' && rawMode !== 'kexec' && rawMode !== 'cold') {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Invalid reboot mode ${JSON.stringify(rawMode)}. Expected 'auto', 'kexec', or 'cold'.`,
+        },
+        { status: 400 }
+      );
+    }
+    const mode: 'auto' | 'kexec' | 'cold' = rawMode || 'auto';
 
     if (action === 'reboot') {
-      const result = await rebootSystemAction(slot);
+      const result = await rebootSystemAction(slot, mode);
       return NextResponse.json(result, { status: result.success ? 200 : 400 });
     }
 

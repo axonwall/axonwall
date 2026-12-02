@@ -324,7 +324,7 @@ func TestR5AM4_EnableDisablePluginUnitsUseSystemctl(t *testing.T) {
 	if !ok {
 		t.Fatal("core-k3s definition not found")
 	}
-	if err := enablePluginUnits(def); err != nil {
+	if err := NewPluginManager(t.TempDir()).enablePluginUnits(def); err != nil {
 		t.Fatalf("enablePluginUnits(core-k3s): %v", err)
 	}
 	if _, err := os.Stat(statePath); err != nil {
@@ -774,7 +774,7 @@ func TestR5AL7_NoInitReportsHonestly(t *testing.T) {
 	if !ok {
 		t.Fatal("core-k3s definition not found")
 	}
-	if err := enablePluginUnits(def); err == nil || !strings.Contains(err.Error(), "neither systemctl nor rc-service") {
+	if err := NewPluginManager(t.TempDir()).enablePluginUnits(def); err == nil || !strings.Contains(err.Error(), "neither systemctl nor rc-service") {
 		t.Fatalf("enable without any init must fail honestly, got err=%v", err)
 	}
 	if err := disablePluginUnits(def); err == nil || !strings.Contains(err.Error(), "neither systemctl nor rc-service") {

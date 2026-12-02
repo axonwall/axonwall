@@ -20,6 +20,8 @@ KERNEL_VERSION="6.12.15"
 KERNEL_SHA256="5ff5bd84ea0e22c53437302db5d394d0a92d8b8b1a88ce20d1098298e9f7630a"
 EXTRA_CMDLINE=""
 HUB_URL="wss://axonwall.local:2966/ws/satellite"
+KEXEC_SIGN_CERT="${AXONWALL_UKI_SIGN_CERT:-}"
+KEXEC_SIGN_KEY="${AXONWALL_UKI_SIGN_KEY:-}"
 
 usage() {
   cat <<EOF
@@ -35,6 +37,8 @@ Options:
   --mode <mode>           Build mode: 'initramfs-only' (fast) or 'full-uki' (compiles kernel)
   --hub <wss-url>         Default Axonwall Core Hub WebSocket URL
   --cmdline <args>        Additional kernel command-line arguments baked into UKI
+  --kexec-sign-cert <pem> X.509 PEM cert embedded in CONFIG_SYSTEM_TRUSTED_KEYS for signed kexec_file_load
+  --kexec-sign-key <key>  Private key PEM paired with --kexec-sign-cert to PE-sign full-uki with sbsign
   --list-skus             List available hardware manufacturing SKU profiles
   -h, --help              Show this help message
 EOF
@@ -56,6 +60,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --cmdline)
       EXTRA_CMDLINE="${2:-}"
+      shift 2
+      ;;
+    --kexec-sign-cert)
+      KEXEC_SIGN_CERT="${2:-}"
+      shift 2
+      ;;
+    --kexec-sign-key)
+      KEXEC_SIGN_KEY="${2:-}"
       shift 2
       ;;
     --list-skus)
@@ -211,6 +223,15 @@ CONFIG_CMDLINE_BOOL=y
 CONFIG_CMDLINE="${DEFAULT_CMDLINE}"
 EOF
 
+if [[ -n "${KEXEC_SIGN_CERT}" ]]; then
+  if [[ ! -f "${KEXEC_SIGN_CERT}" ]]; then
+    echo "[!] ERROR: Missing kexec signing certificate: ${KEXEC_SIGN_CERT}" >&2
+    exit 1
+  fi
+  KEXEC_SIGN_CERT="$(readlink -f "${KEXEC_SIGN_CERT}")"
+  echo "CONFIG_SYSTEM_TRUSTED_KEYS=\"${KEXEC_SIGN_CERT}\"" >> "${MERGED_KCONFIG}"
+fi
+
 echo "[✓] Generated merged monolithic kernel config: ${MERGED_KCONFIG}"
 (cd "${OUTPUT_DIR}" && sha256sum "$(basename "${INITRAMFS_OUT}")" > "$(basename "${INITRAMFS_OUT}").sha256")
 
@@ -221,6 +242,14 @@ if ! grep -q "^CONFIG_MODULES=n$" "${MERGED_KCONFIG}"; then
 fi
 if ! grep -q "^CONFIG_EFI_STUB=y$" "${MERGED_KCONFIG}"; then
   echo "[!] ERROR: CONFIG_EFI_STUB=y missing from merged kernel config!" >&2
+  exit 1
+fi
+if ! grep -q "^CONFIG_KEXEC_FILE=y$" "${MERGED_KCONFIG}"; then
+  echo "[!] ERROR: CONFIG_KEXEC_FILE=y missing from merged kernel config!" >&2
+  exit 1
+fi
+if grep -q "^CONFIG_KEXEC=y$" "${MERGED_KCONFIG}"; then
+  echo "[!] SECURITY VIOLATION: Legacy unsigned CONFIG_KEXEC=y must never be enabled!" >&2
   exit 1
 fi
 
@@ -256,7 +285,7 @@ if [[ "${MODE}" == "full-uki" ]]; then
 
   # D-M10: the 64-bit symbol is arch-specific (CONFIG_64BIT on x86_64,
   # CONFIG_ARM64 on arm64); the rest are arch-neutral.
-  _required_syms=(CONFIG_EFI_STUB=y CONFIG_BLK_DEV_INITRD=y CONFIG_NF_TABLES=y CONFIG_WIREGUARD=y)
+  _required_syms=(CONFIG_EFI_STUB=y CONFIG_BLK_DEV_INITRD=y CONFIG_NF_TABLES=y CONFIG_WIREGUARD=y CONFIG_KEXEC_FILE=y)
   if [[ "${KERNEL_ARCH}" == "arm64" ]]; then
     _required_syms+=(CONFIG_ARM64=y)
   else
@@ -274,6 +303,23 @@ if [[ "${MODE}" == "full-uki" ]]; then
 
   UKI_OUT="${OUTPUT_DIR}/axonwall-edge-${SKU}.efi"
   cp "${KSRC}/${KERNEL_IMAGE_PATH}" "${UKI_OUT}"
+  if [[ -n "${KEXEC_SIGN_CERT}" && -n "${KEXEC_SIGN_KEY}" ]]; then
+    if [[ ! -f "${KEXEC_SIGN_KEY}" ]]; then
+      echo "[!] ERROR: Missing kexec signing key: ${KEXEC_SIGN_KEY}" >&2
+      exit 1
+    fi
+    if ! command -v sbsign >/dev/null 2>&1; then
+      echo "[!] ERROR: sbsign is required to sign ${UKI_OUT} when --kexec-sign-key is set!" >&2
+      exit 1
+    fi
+    echo "[+] PE-signing UKI with ${KEXEC_SIGN_CERT} for signed kexec_file_load..."
+    SIGNED_TMP="${WORK_DIR}/$(basename "${UKI_OUT}").signed"
+    sbsign --key "${KEXEC_SIGN_KEY}" --cert "${KEXEC_SIGN_CERT}" --output "${SIGNED_TMP}" "${UKI_OUT}"
+    if command -v sbverify >/dev/null 2>&1; then
+      sbverify --cert "${KEXEC_SIGN_CERT}" "${SIGNED_TMP}"
+    fi
+    mv -f "${SIGNED_TMP}" "${UKI_OUT}"
+  fi
   (cd "${OUTPUT_DIR}" && sha256sum "$(basename "${UKI_OUT}")" > "$(basename "${UKI_OUT}").sha256")
   (cd "${OUTPUT_DIR}" && sha256sum "$(basename "${INITRAMFS_OUT}")" > "$(basename "${INITRAMFS_OUT}").sha256")
   echo "[✓] Built Single-File UEFI Unified Kernel Image: ${UKI_OUT} ($(du -sh "${UKI_OUT}" | awk '{print $1}'))"

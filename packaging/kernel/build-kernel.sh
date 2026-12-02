@@ -40,6 +40,7 @@ DISABLE_IA32=0
 NO_USERNS=0
 FORCE_MODULE_SIG=0
 DISABLE_KCORE=0
+DISABLE_SIGNED_KEXEC=0
 
 usage() {
   cat <<EOF
@@ -63,6 +64,7 @@ Options:
   --no-userns                 Disable unprivileged user namespaces (breaks rootless containers!)
   --force-module-sig          Enforce CONFIG_MODULE_SIG_FORCE=y (requires signed ZFS/OOT kmods)
   --disable-kcore             Disable /proc/kcore exposure (overrides CONFIG_PROC_KCORE=y)
+  --disable-signed-kexec      Disable CONFIG_KEXEC_FILE fast reboot (keeps legacy CONFIG_KEXEC=n)
   --output-dir <dir>          Output directory (default: ${OUTPUT_DIR})
   -h, --help                  Show this help message
 EOF
@@ -120,6 +122,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --disable-kcore)
       DISABLE_KCORE=1
+      shift
+      ;;
+    --disable-signed-kexec)
+      DISABLE_SIGNED_KEXEC=1
       shift
       ;;
     --output-dir)
@@ -306,6 +312,16 @@ fi
 
 if [[ "${DISABLE_KCORE}" -eq 1 ]]; then
   echo "# CONFIG_PROC_KCORE is not set" >> "${OVERRIDE_FRAGMENT}"
+fi
+
+if [[ "${DISABLE_SIGNED_KEXEC}" -eq 1 ]]; then
+  cat >> "${OVERRIDE_FRAGMENT}" <<'EOF'
+# CONFIG_KEXEC_FILE is not set
+# CONFIG_KEXEC_SIG is not set
+# CONFIG_KEXEC_SIG_FORCE is not set
+EOF
+elif [[ "${TARGET_ARCH}" == "amd64" ]]; then
+  echo "CONFIG_KEXEC_BZIMAGE_VERIFY_SIG=y" >> "${OVERRIDE_FRAGMENT}"
 fi
 
 if has_cap "kvm"; then

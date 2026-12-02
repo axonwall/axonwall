@@ -4551,6 +4551,82 @@ async function cmdKernel(subArgs: string[]) {
   process.exit(1);
 }
 
+async function cmdKexecStatus() {
+  const st = await sendAgentSocketRequest<{
+    supported: boolean;
+    loaded: boolean;
+    signedOnly: boolean;
+    lockdownMode: string;
+    installMode: string;
+    activeRoot: string;
+  }>('/v1/system/kexec/status', 'GET', undefined, 5000);
+  console.log(`${cCyan}${cBold}Axonwall kexec_file_load Status${cReset}`);
+  console.log(`  Supported     : ${st.supported ? `${cGreen}yes${cReset}` : `${cYellow}no${cReset}`}`);
+  console.log(`  Image Loaded  : ${st.loaded ? `${cGreen}yes${cReset}` : 'no'}`);
+  console.log(`  Signed Only   : ${st.signedOnly ? `${cGreen}enforced (CONFIG_KEXEC_SIG_FORCE=y)${cReset}` : 'optional / unforced'}`);
+  console.log(`  Lockdown LSM  : ${st.lockdownMode || 'unknown'}`);
+  console.log(`  Install Mode  : ${st.installMode || 'unknown'} (${st.activeRoot || '-'})`);
+}
+
+async function cmdReboot(args: string[]) {
+  let mode: 'auto' | 'kexec' | 'cold' = 'auto';
+  let slot: 'A' | 'B' | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if ((arg === '--mode' || arg === '-m') && args[i + 1]) {
+      const m = args[++i]!.toLowerCase();
+      if (m !== 'auto' && m !== 'kexec' && m !== 'cold') {
+        console.error(`${cRed}Invalid --mode '${m}' (expected auto | kexec | cold)${cReset}`);
+        process.exit(1);
+      }
+      mode = m;
+    } else if (arg.startsWith('--mode=')) {
+      const m = arg.slice('--mode='.length).toLowerCase();
+      if (m !== 'auto' && m !== 'kexec' && m !== 'cold') {
+        console.error(`${cRed}Invalid --mode '${m}' (expected auto | kexec | cold)${cReset}`);
+        process.exit(1);
+      }
+      mode = m;
+    } else if ((arg === '--slot' || arg === '-s') && args[i + 1]) {
+      const s = args[++i]!.toUpperCase();
+      if (s !== 'A' && s !== 'B') {
+        console.error(`${cRed}Invalid --slot '${s}' (expected A | B)${cReset}`);
+        process.exit(1);
+      }
+      slot = s;
+    } else if (arg.startsWith('--slot=')) {
+      const s = arg.slice('--slot='.length).toUpperCase();
+      if (s !== 'A' && s !== 'B') {
+        console.error(`${cRed}Invalid --slot '${s}' (expected A | B)${cReset}`);
+        process.exit(1);
+      }
+      slot = s;
+    } else {
+      console.error(`${cRed}Usage: axonwallctl reboot [--mode auto|kexec|cold] [--slot A|B]${cReset}`);
+      process.exit(1);
+    }
+  }
+
+  const res = await sendAgentSocketRequest<{
+    success: boolean;
+    message: string;
+    mode?: string;
+    kernel?: string;
+    target?: string;
+  }>(
+    '/v1/system/power',
+    'POST',
+    { action: 'reboot', mode, ...(slot ? { slot } : {}) },
+    30000
+  );
+  if (res.success) {
+    console.log(`${cGreen}${cBold}[✓] ${res.message}${cReset}`);
+  } else {
+    console.error(`${cRed}[✗] ${res.message || 'Reboot failed'}${cReset}`);
+    process.exit(1);
+  }
+}
+
 function showHelp() {
   console.log(`${cCyan}${cBold}axonwallctl — Axonwall Declarative YAML CLI (/etc/axonwall/*.yaml)${cReset}
 
@@ -4566,6 +4642,8 @@ ${cBold}COMMANDS:${cReset}
   rollback            Immediately abort pending commit and revert to last-known-good configuration
   reload              Alias for 'apply' — reload all services and Web GUI state from /etc/axonwall/*.yaml
   zbm <cmd> [args]    Manage ZFSBootMenu Boot Environments & Snapshots (list, snapshot, clone, activate, delete, delete-snapshot)
+  reboot [options]    Reboot appliance (--mode auto|kexec|cold, --slot A|B) using signed kexec_file_load when available
+  kexec-status        Show kernel kexec_file_load capability, lockdown posture, and staged image status
   update [options]    Update Axonwall packages in-place (ZBM / Rolling) or flash standby slot (A/B mode)
                       Options: [--pkg-upgrade|--apt|--pacman|--apk] [--version <ver>] [--slot <A|B>]
                       (--version defaults to the installed version; the updater is always invoked with an explicit --version)
@@ -4623,6 +4701,12 @@ async function main() {
     case 'be':
     case 'bootenv':
       await cmdZbm(args.slice(1));
+      break;
+    case 'reboot':
+      await cmdReboot(args.slice(1));
+      break;
+    case 'kexec-status':
+      await cmdKexecStatus();
       break;
     case 'update':
     case 'upgrade':

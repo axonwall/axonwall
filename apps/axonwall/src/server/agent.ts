@@ -4496,9 +4496,30 @@ export interface PowerActionResult {
   message: string;
   action: 'reboot' | 'poweroff';
   slot?: 'A' | 'B';
+  mode?: 'auto' | 'kexec' | 'cold';
 }
 
-export async function rebootSystemAction(slot?: 'A' | 'B'): Promise<PowerActionResult> {
+export interface KexecStatusInfo {
+  supported: boolean;
+  loaded: boolean;
+  signedOnly: boolean;
+  lockdownMode: string;
+  installMode: string;
+  activeRoot: string;
+}
+
+export async function getKexecStatusAction(): Promise<KexecStatusInfo | null> {
+  const session = await getSession();
+  if (!session || !isAdminSession(session)) {
+    return null;
+  }
+  return await callAgentApi<KexecStatusInfo>('/v1/system/kexec/status', 'GET', undefined, 4000);
+}
+
+export async function rebootSystemAction(
+  slot?: 'A' | 'B',
+  mode: 'auto' | 'kexec' | 'cold' = 'auto'
+): Promise<PowerActionResult> {
   const session = await getSession();
   assertInteractiveSession(session);
   if (!isAdminSession(session)) {
@@ -4510,6 +4531,7 @@ export async function rebootSystemAction(slot?: 'A' | 'B'): Promise<PowerActionR
   }
 
   const cleanSlot = slot === 'A' || slot === 'B' ? slot : undefined;
+  const cleanMode = mode === 'kexec' || mode === 'cold' ? mode : 'auto';
 
   // 1. Try privileged daemon API
   const daemonResp = await callAgentApiResponse<any>(
@@ -4518,15 +4540,18 @@ export async function rebootSystemAction(slot?: 'A' | 'B'): Promise<PowerActionR
     {
       action: 'reboot',
       slot: cleanSlot,
+      mode: cleanMode,
     },
     60_000
   );
   if (daemonResp && daemonResp.success) {
+    const respMode = daemonResp.mode === 'kexec' || daemonResp.mode === 'cold' ? daemonResp.mode : cleanMode;
     return {
       success: true,
       message: daemonResp.message || `System reboot initiated${cleanSlot ? ` into Slot ${cleanSlot}` : ''}.`,
       action: 'reboot',
       slot: cleanSlot,
+      mode: respMode,
     };
   }
 
@@ -4542,6 +4567,17 @@ export async function rebootSystemAction(slot?: 'A' | 'B'): Promise<PowerActionR
         `Daemon refused reboot${cleanSlot ? ` into Slot ${cleanSlot}` : ''}.`,
       action: 'reboot',
       slot: cleanSlot,
+      mode: cleanMode,
+    };
+  }
+
+  if (cleanMode === 'kexec') {
+    return {
+      success: false,
+      message: 'Reboot aborted: axonwalld daemon is required for signed kexec staging.',
+      action: 'reboot',
+      slot: cleanSlot,
+      mode: cleanMode,
     };
   }
 
@@ -4578,6 +4614,7 @@ export async function rebootSystemAction(slot?: 'A' | 'B'): Promise<PowerActionR
       message: `System reboot initiated${cleanSlot ? ` into Slot ${cleanSlot}` : ''}. Cleanly unmounting storage...`,
       action: 'reboot',
       slot: cleanSlot,
+      mode: 'cold',
     };
   } catch (err: any) {
     return {

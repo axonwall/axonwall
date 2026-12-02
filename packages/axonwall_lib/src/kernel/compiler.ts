@@ -366,15 +366,27 @@ const AUDIT_RULES: AuditRuleSpec[] = [
   {
     id: 'surface-kexec-off',
     pillar: 'attack_surface',
-    label: 'kexec Kernel Replacement Disabled',
+    label: 'Legacy kexec Disabled (Signed kexec_file_load Only)',
     symbol: 'CONFIG_KEXEC',
-    expected: 'n',
+    expected: 'n (or signed KEXEC_FILE)',
     severityOnFail: 'WARN',
     check: (cfg) => {
-      const val = cfg.CONFIG_KEXEC;
-      return { ok: val === 'n' || val === undefined || val === 'not set', actual: val || 'unset (disabled)' };
+      const legacy = cfg.CONFIG_KEXEC;
+      const legacyOff = legacy === 'n' || legacy === undefined || legacy === 'not set';
+      if (!legacyOff) {
+        return { ok: false, actual: `KEXEC=${legacy}` };
+      }
+      const kexecFile = cfg.CONFIG_KEXEC_FILE;
+      if (kexecFile === 'y') {
+        const sigForce = cfg.CONFIG_KEXEC_SIG === 'y' && cfg.CONFIG_KEXEC_SIG_FORCE === 'y';
+        return {
+          ok: sigForce,
+          actual: sigForce ? 'KEXEC=n, KEXEC_FILE=y (signed-only)' : 'KEXEC=n, KEXEC_FILE=y (unsigned!)',
+        };
+      }
+      return { ok: true, actual: legacy || 'unset (disabled)' };
     },
-    rationale: 'Prevents runtime replacement of the running signed kernel from root userspace.',
+    rationale: 'Keeps legacy unsigned kexec_load(2) disabled while allowing signature-enforced kexec_file_load(2) for sub-second kernel swaps.',
   },
   {
     id: 'surface-dccp-rds-off',
@@ -772,7 +784,15 @@ export function compileCustomKernelArtifacts(
     CONFIG_MODULE_SIG_FORCE: spec.enforceModuleSig ? 'y' : 'n',
     CONFIG_IA32_EMULATION: spec.disableIa32Emulation ? 'n' : 'y',
     CONFIG_KEXEC: 'n',
-    CONFIG_KEXEC_FILE: 'n',
+    CONFIG_KEXEC_FILE: spec.enableSignedKexec ? 'y' : 'n',
+    CONFIG_KEXEC_SIG: spec.enableSignedKexec ? 'y' : 'n',
+    CONFIG_KEXEC_SIG_FORCE: spec.enableSignedKexec ? 'y' : 'n',
+    ...(spec.enableSignedKexec
+      ? {
+          CONFIG_SIGNED_PE_FILE_VERIFICATION: 'y',
+          ...(spec.arch === 'amd64' ? { CONFIG_KEXEC_BZIMAGE_VERIFY_SIG: 'y' } : {}),
+        }
+      : {}),
     CONFIG_HIBERNATION: 'n',
     CONFIG_DEVKMEM: 'n',
     CONFIG_IP_DCCP: 'n',
@@ -1023,6 +1043,7 @@ export function compileCustomKernelArtifacts(
   if (!spec.enableRootlessUserNs) cliFlags.push('--no-userns');
   if (spec.enforceModuleSig) cliFlags.push('--force-module-sig');
   if (!spec.enableProcKcore) cliFlags.push('--disable-kcore');
+  if (!spec.enableSignedKexec) cliFlags.push('--disable-signed-kexec');
   const cliCommand = cliFlags.join(' \\\n  ');
 
   // 8. Compute Module Reduction Metrics & Simulated Audit

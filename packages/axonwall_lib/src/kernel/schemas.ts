@@ -129,6 +129,7 @@ export const CustomKernelBuildSpecSchema = z.object({
   disableIa32Emulation: z.boolean().default(true),
   enforceModuleSig: z.boolean().default(false),
   enableProcKcore: z.boolean().default(true),
+  enableSignedKexec: z.boolean().default(true),
   extraDriverSymbols: z
     .array(z.string().regex(/^CONFIG_[A-Z0-9_]{2,64}$/, 'Invalid Kconfig symbol'))
     .default([]),

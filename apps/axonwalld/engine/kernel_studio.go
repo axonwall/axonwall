@@ -134,6 +134,7 @@ type KernelBuildRequest struct {
 	DisableIa32Emulation bool     `json:"disableIa32Emulation"`
 	EnforceModuleSig     bool     `json:"enforceModuleSig"`
 	EnableProcKcore      bool     `json:"enableProcKcore"`
+	EnableSignedKexec    *bool    `json:"enableSignedKexec,omitempty"`
 	HardwareFragment     string   `json:"hardwareFragment"`
 	KernelSha256         string   `json:"kernelSha256,omitempty"`
 }
@@ -914,6 +915,9 @@ func (m *KernelStudioManager) StartBuild(taskMgr *TaskManager, req KernelBuildRe
 	}
 	if !req.EnableProcKcore {
 		args = append(args, "--disable-kcore")
+	}
+	if req.EnableSignedKexec != nil && !*req.EnableSignedKexec {
+		args = append(args, "--disable-signed-kexec")
 	}
 
 	startedTask = true

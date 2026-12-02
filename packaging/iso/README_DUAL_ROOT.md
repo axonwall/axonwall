@@ -157,6 +157,8 @@ In addition to traditional ext4 A/B dual-root slots, Axonwall provides first-cla
      ```
 - **ZBM Pre-Boot Watchdog (`20-axonwall-watchdog.sh`):**
   Runs inside the ZFSBootMenu pre-boot hook prior to `kexec`. It checks `org.axonwall:bootcount`. If 3 consecutive boot attempts fail before `axonwalld` marks the system healthy, ZBM automatically reverts `bootfs` to `fallback_be` and boots the previously working environment.
+- **Zero-POST Signed `kexec_file_load` Reboots (`axonwalld` + `axonwallctl reboot`):**
+  `axonwalld` supports direct signed `kexec_file_load(2)` fast reboots into the armed ZFS Boot Environment (`axonwallctl reboot --mode kexec`, `axonwallctl kexec-status`, or **Fast Reboot (kexec)** in the Web Console), bypassing BIOS/UEFI POST while mounting the target BE read-only to extract its kernel/initrd, incrementing `org.axonwall:bootcount` before handoff, and refusing kexec if `bootcount >= bootlimit` so a cold reset lets ZBM perform automatic fallback.
 - **Web Console & CLI Management:**
   Under **System > Updates** (`/system/updates`), `axonwall-tui` (Tab `[u]` ZBM/Boot), or `axonwallctl`, administrators can inspect pool health, create arbitrary snapshots, clone historical snapshots into new boot environments, switch active boot environments, customize ZFSBootMenu visual palettes (`cyber-cyan`, `emerald-ops`, `amber-tactical`, `crimson-soc`, `mono-stealth`), and stage cryptographically signed updates:
   ```bash

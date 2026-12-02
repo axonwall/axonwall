@@ -311,6 +311,8 @@ func main() {
 		TLSClientConfig:  tlsConfig,
 		HandshakeTimeout: 10 * time.Second,
 	}
+	kexecEngine := engine.NewKexecEngine(tlsConfig)
+	var kexecInProgress atomic.Bool
 
 	u, err := url.Parse(*coreURL)
 	if err != nil {
@@ -712,6 +714,40 @@ func main() {
 						sendAck(env.Type, env.CommandID, err)
 					} else {
 						sendAck(env.Type, env.CommandID, nil)
+					}
+
+				case "KEXEC_UPDATE":
+					var kp engine.KexecUpdatePayload
+					if err := json.Unmarshal(env.Payload, &kp); err != nil {
+						slog.Error("Malformed KEXEC_UPDATE payload", "error", err)
+						sendAck(env.Type, env.CommandID, err)
+					} else if !kexecInProgress.CompareAndSwap(false, true) {
+						sendAck(env.Type, env.CommandID, errors.New("kexec update already in progress"))
+					} else {
+						go func(payload engine.KexecUpdatePayload, cmdID string) {
+							defer kexecInProgress.Store(false)
+							kctx, kcancel := context.WithTimeout(context.Background(), 120*time.Second)
+							defer kcancel()
+							resolvedCmdline, err := kexecEngine.StageUpdate(kctx, payload)
+							if err != nil {
+								slog.Error("KEXEC_UPDATE staging failed", "error", err)
+								sendAck("KEXEC_UPDATE", cmdID, err)
+								return
+							}
+							if payload.DryRun {
+								slog.Info("KEXEC_UPDATE dry-run passed", "cmdline", resolvedCmdline)
+								sendAck("KEXEC_UPDATE", cmdID, nil)
+								return
+							}
+							slog.Info("KEXEC_UPDATE staged signed kernel; executing kexec jump", "cmdline", resolvedCmdline)
+							sendAck("KEXEC_UPDATE", cmdID, nil)
+							_ = writeWS(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "kexec rebooting"))
+							time.Sleep(250 * time.Millisecond)
+							if err := kexecEngine.ExecuteKexec(); err != nil {
+								slog.Error("ExecuteKexec failed; unloading staged image", "error", err)
+								_ = kexecEngine.Unload()
+							}
+						}(kp, env.CommandID)
 					}
 
 				case "PING":

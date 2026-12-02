@@ -482,10 +482,11 @@ export default function SystemUpdatesPage() {
     }
   };
 
-  const handleRebootIntoSlot = async (slot: 'A' | 'B') => {
+  const handleRebootIntoSlot = async (slot: 'A' | 'B', mode: 'auto' | 'kexec' | 'cold' = 'auto') => {
+    const modeLabel = mode === 'cold' ? 'Cold BIOS/UEFI Reboot' : 'Fast kexec Reboot';
     if (
       !confirm(
-        `Reboot the appliance now into Slot ${slot}? Active connections will briefly reset while the new partition boots.`
+        `${modeLabel} into Slot ${slot}? Active connections will briefly reset while the new partition boots.`
       )
     ) {
       return;
@@ -497,11 +498,11 @@ export default function SystemUpdatesPage() {
         const resp = await fetch('/api/system/power', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'reboot', slot }),
+          body: JSON.stringify({ action: 'reboot', slot, mode }),
         });
         res = await resp.json();
       } catch {
-        res = await rebootSystemAction(slot);
+        res = await rebootSystemAction(slot, mode);
       }
       if (res.success === false) {
         alert(`Reboot request failed: ${res.message || 'Operation failed'}`);
@@ -949,14 +950,23 @@ export default function SystemUpdatesPage() {
           </div>
           <div className="flex items-center gap-3 shrink-0">
             {pendingRebootSlot && (
-              <button
-                onClick={() => handleRebootIntoSlot(pendingRebootSlot)}
-                disabled={isRebooting}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition cursor-pointer disabled:opacity-50"
-              >
-                <Power className="w-3.5 h-3.5" />
-                <span>{isRebooting ? 'Rebooting...' : `Reboot into Slot ${pendingRebootSlot} Now`}</span>
-              </button>
+              <>
+                <button
+                  onClick={() => handleRebootIntoSlot(pendingRebootSlot, 'auto')}
+                  disabled={isRebooting}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition cursor-pointer disabled:opacity-50"
+                >
+                  <Power className="w-3.5 h-3.5" />
+                  <span>{isRebooting ? 'Rebooting...' : `Fast Reboot (kexec) into Slot ${pendingRebootSlot}`}</span>
+                </button>
+                <button
+                  onClick={() => handleRebootIntoSlot(pendingRebootSlot, 'cold')}
+                  disabled={isRebooting}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold text-xs transition cursor-pointer disabled:opacity-50"
+                >
+                  <span>Cold Reboot</span>
+                </button>
+              </>
             )}
             <button onClick={() => setAlertMessage(null)} className="text-slate-400 hover:text-white text-xs">
               ✕

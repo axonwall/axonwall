@@ -188,15 +188,16 @@ func (e *NftablesEngine) Rollback() error {
 // re-applying policy believed the old ruleset was gone while stale allow rules
 // were still enforced. Flush now returns an error unless a delete succeeds.
 func (e *NftablesEngine) Flush() error {
-	if err := DeleteTableNetlink("axonwall"); err == nil {
+	netlinkErr := DeleteTableNetlink("axonwall")
+	if netlinkErr == nil {
 		return nil
 	}
-	netlinkErr := err
-	if nftBin, err := exec.LookPath("nft"); err == nil {
-		if err := exec.Command(nftBin, "delete", "table", "inet", "axonwall").Run(); err == nil {
+	if nftBin, lookErr := exec.LookPath("nft"); lookErr == nil {
+		if cmdErr := exec.Command(nftBin, "delete", "table", "inet", "axonwall").Run(); cmdErr == nil {
 			return nil
+		} else {
+			return fmt.Errorf("nftables flush failed: netlink delete: %w; nft fallback: %v", netlinkErr, cmdErr)
 		}
-		return fmt.Errorf("nftables flush failed: netlink delete: %w; nft fallback: %v", netlinkErr, err)
 	}
 	return fmt.Errorf("nftables flush failed: netlink delete: %w (no nft binary available for fallback)", netlinkErr)
 }

@@ -313,6 +313,23 @@ func (h *EdgeHAEngine) ApplySyncedInterface(netEngine *EdgeNetworkEngine, iface 
 	return netEngine.ConfigureInterface(filtered)
 }
 
+var (
+	watchdogMu   sync.Mutex
+	watchdogFile *os.File
+)
+
+// PetHardwareWatchdog refreshes the open /dev/watchdog handle without closing it,
+// giving a kexec-booted replacement kernel the full watchdog window to come up.
+func PetHardwareWatchdog() bool {
+	watchdogMu.Lock()
+	defer watchdogMu.Unlock()
+	if watchdogFile == nil {
+		return false
+	}
+	_, err := watchdogFile.Write([]byte("1"))
+	return err == nil
+}
+
 // StartHardwareWatchdog pets /dev/watchdog (e.g. QEMU i6300esb or Intel iTCO_wdt) every 10s.
 // If the device does not exist, it returns cleanly without error.
 func StartHardwareWatchdog(stopCh <-chan struct{}) {
@@ -329,22 +346,31 @@ func StartHardwareWatchdog(stopCh <-chan struct{}) {
 		return
 	}
 
+	watchdogMu.Lock()
+	watchdogFile = wdFile
+	_, _ = wdFile.Write([]byte("1"))
+	watchdogMu.Unlock()
+
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		defer func() {
-			// Write 'V' magic close character only on intentional shutdown
-			_, _ = wdFile.Write([]byte("V"))
+			watchdogMu.Lock()
+			if watchdogFile == wdFile {
+				// Write 'V' magic close character only on intentional shutdown
+				_, _ = wdFile.Write([]byte("V"))
+				watchdogFile = nil
+			}
 			_ = wdFile.Close()
+			watchdogMu.Unlock()
 		}()
 
-		_, _ = wdFile.Write([]byte("1"))
 		for {
 			select {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				_, _ = wdFile.Write([]byte("1"))
+				PetHardwareWatchdog()
 			}
 		}
 	}()

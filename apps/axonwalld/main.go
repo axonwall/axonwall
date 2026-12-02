@@ -3837,6 +3837,7 @@ func main() {
 	vfioManager := engine.NewVFIOManager()
 	consoleProxy := engine.NewConsoleProxy()
 	watchdog := engine.NewWatchdogEngine()
+	kexecMgr := engine.NewKexecManager(watchdog)
 	if runtimeMode == engine.ModeAppliance {
 		watchdog.Start()
 	} else {
@@ -4510,6 +4511,14 @@ func main() {
 				"newVersion": strings.TrimSpace(strings.TrimPrefix(req.Version, "v")),
 			})
 		})
+		mux.HandleFunc("/v1/system/kexec/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(kexecMgr.InspectStatus())
+		})
 		mux.HandleFunc("/v1/system/power", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -4518,6 +4527,7 @@ func main() {
 			var req struct {
 				Action string `json:"action"` // "reboot" | "poweroff" | "shutdown"
 				Slot   string `json:"slot"`   // optional "A" | "B"
+				Mode   string `json:"mode"`   // optional "auto" | "kexec" | "cold"
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
@@ -4526,6 +4536,19 @@ func main() {
 			action := strings.ToLower(strings.TrimSpace(req.Action))
 			if action != "reboot" && action != "poweroff" && action != "shutdown" {
 				http.Error(w, "invalid power action, must be 'reboot' or 'poweroff'", http.StatusBadRequest)
+				return
+			}
+			mode := strings.ToLower(strings.TrimSpace(req.Mode))
+			if mode == "" {
+				mode = "auto"
+			}
+			if mode != "auto" && mode != "kexec" && mode != "cold" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"message": fmt.Sprintf("invalid reboot mode %q, must be 'auto', 'kexec', or 'cold'", mode),
+				})
 				return
 			}
 
@@ -4561,13 +4584,61 @@ func main() {
 				return
 			}
 
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			usedKexec := false
+			var stageRes *engine.KexecStageResult
+			if action == "reboot" && (mode == "kexec" || mode == "auto") {
+				if _, err := exec.LookPath("systemctl"); err != nil {
+					if mode == "kexec" {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"success": false,
+							"message": "systemctl is required for safe kexec teardown on full appliances",
+						})
+						return
+					}
+					log.Printf("[Agent] Kexec unavailable (systemctl missing); falling back to cold reboot")
+				} else {
+					res, kerr := kexecMgr.StageForReboot(targetSlot)
+					if kerr != nil {
+						if mode == "kexec" {
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusBadRequest)
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"success": false,
+								"message": fmt.Sprintf("kexec staging failed: %v", kerr),
+							})
+							return
+						}
+						log.Printf("[Agent] Kexec staging unavailable (%v); falling back to cold reboot", kerr)
+					} else {
+						usedKexec = true
+						stageRes = res
+						log.Printf("[Agent] Staged signed kexec kernel %s for %s", filepath.Base(res.KernelPath), res.Target)
+					}
+				}
+			}
+
+			effectiveMode := "cold"
+			msg := fmt.Sprintf("System %s command accepted. Performing clean shutdown...", action)
+			if action == "reboot" && usedKexec && stageRes != nil {
+				effectiveMode = "kexec"
+				msg = fmt.Sprintf("Fast kexec reboot armed (%s -> %s). Skipping BIOS POST after clean unit teardown...", filepath.Base(stageRes.KernelPath), stageRes.Target)
+			}
+
+			respPayload := map[string]any{
 				"success": true,
-				"message": fmt.Sprintf("System %s command accepted. Performing clean shutdown...", action),
+				"message": msg,
 				"action":  action,
 				"slot":    targetSlot,
-			})
+				"mode":    effectiveMode,
+			}
+			if stageRes != nil {
+				respPayload["kernel"] = filepath.Base(stageRes.KernelPath)
+				respPayload["target"] = stageRes.Target
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(respPayload)
 
 			go func() {
 				time.Sleep(500 * time.Millisecond)
@@ -4583,6 +4654,14 @@ func main() {
 					return true
 				}
 				if action == "reboot" {
+					if usedKexec {
+						log.Printf("[Agent] System kexec reboot initiated via API")
+						if runPower("systemctl", "--no-ask-password", "kexec") {
+							return
+						}
+						log.Printf("[Agent] systemctl kexec failed; unloading kexec image and falling back to cold reboot")
+						_ = kexecMgr.Unload()
+					}
 					log.Printf("[Agent] System reboot initiated via API")
 					if runPower("systemctl", "--no-ask-password", "reboot") {
 						return

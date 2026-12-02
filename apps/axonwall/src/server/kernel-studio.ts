@@ -356,6 +356,7 @@ export async function getKernelStudioTelemetry(): Promise<KernelStudioPayload> {
     disableIa32Emulation: true,
     enforceModuleSig: false,
     enableProcKcore: true,
+    enableSignedKexec: true,
   });
 
   const compiled = compileCustomKernelArtifacts(defaultSpec, state.hardware);
@@ -414,6 +415,7 @@ export async function triggerCustomKernelBuild(rawSpec: unknown, configOnly = fa
       disableIa32Emulation: spec.disableIa32Emulation,
       enforceModuleSig: spec.enforceModuleSig,
       enableProcKcore: spec.enableProcKcore,
+      enableSignedKexec: spec.enableSignedKexec,
       hardwareFragment: compiled.kconfigFragment,
     },
     30000

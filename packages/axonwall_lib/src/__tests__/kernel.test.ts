@@ -104,11 +104,35 @@ describe('Axonwall Custom Kernel Schema, Hardware Resolver & Auditor', () => {
     expect(bundle.kconfigFragment).toContain('CONFIG_DEBUG_INFO_BTF=y');
     expect(bundle.kconfigFragment).toContain('CONFIG_NF_TABLES=y');
     expect(bundle.kconfigFragment).toContain('# CONFIG_TRIM_UNUSED_KSYMS is not set');
+    expect(bundle.kconfigFragment).toContain('# CONFIG_KEXEC is not set');
+    expect(bundle.kconfigFragment).toContain('CONFIG_KEXEC_FILE=y');
+    expect(bundle.kconfigFragment).toContain('CONFIG_KEXEC_SIG_FORCE=y');
     expect(bundle.sysctlConfig).toContain('-kernel.unprivileged_userns_clone = 1');
     expect(bundle.simulatedAudit.totalCount).toBe(25);
     expect(bundle.simulatedAudit.score).toBe(100);
     expect(bundle.simulatedAudit.failCount).toBe(0);
     expect(bundle.simulatedAudit.checks.find((c) => c.id === 'ebpf-tcx-uprobe-harvester')?.status).toBe('PASS');
+    expect(bundle.simulatedAudit.checks.find((c) => c.id === 'surface-kexec-off')?.status).toBe('PASS');
+  });
+
+  it('supports disabling signed kexec and flags unsigned kexec_file_load or legacy kexec', () => {
+    const disabledSpec = CustomKernelBuildSpecSchema.parse({
+      enableSignedKexec: false,
+    });
+    const disabledBundle = compileCustomKernelArtifacts(disabledSpec, SAMPLE_HW);
+    expect(disabledBundle.kconfigFragment).toContain('# CONFIG_KEXEC_FILE is not set');
+    expect(disabledBundle.cliCommand).toContain('--disable-signed-kexec');
+
+    const legacyEnabled = auditKernelPostureAndConfig({ CONFIG_KEXEC: 'y' });
+    expect(legacyEnabled.checks.find((c) => c.id === 'surface-kexec-off')?.status).toBe('WARN');
+
+    const unsignedKexecFile = auditKernelPostureAndConfig({
+      CONFIG_KEXEC: 'n',
+      CONFIG_KEXEC_FILE: 'y',
+      CONFIG_KEXEC_SIG: 'y',
+      CONFIG_KEXEC_SIG_FORCE: 'n',
+    });
+    expect(unsignedKexecFile.checks.find((c) => c.id === 'surface-kexec-off')?.status).toBe('WARN');
   });
 
   it('compiles hardware-stripped kernel with >90% module attack surface reduction', () => {
