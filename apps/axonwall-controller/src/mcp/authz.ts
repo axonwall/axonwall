@@ -14,7 +14,7 @@ import {
   type McpScope,
 } from '@axonwall/lib/mcp';
 import { acquireMcpLockFile } from './lockfile.js';
-import { resolveControllerDirs } from '../dev-paths.js';
+import { resolveControllerDirs, validateEnvPath } from '../dev-paths.js';
 import { readCanonicalConfig, writeCanonicalConfig, writeFileAtomicSync } from '../atomic-config.js';
 
 // R4-B-L2: the per-key sliding-window budget used to live only in
@@ -29,11 +29,56 @@ let rateLimitDiskMtimeMs = -1;
 let rateLimitDiskLoaded = false;
 
 export function resolveMcpRateLimitPath(): string {
-  if (process.env.AXONWALL_MCP_RATE_LIMIT_PATH) {
-    return process.env.AXONWALL_MCP_RATE_LIMIT_PATH;
-  }
-  return path.join(resolveControllerDirs().varDir, 'mcp-rate-limits.json');
+  // Audit B7: AXONWALL_MCP_RATE_LIMIT_PATH is validated by
+  // validateEnvPath (dev-paths.ts) — in production it must stay
+  // under /etc/axonwall or /var/lib/axonwall and be a regular file
+  // owned by the controller UID; a rejected override falls back
+  // to the default below, loudly.
+  return (
+    validateEnvPath('AXONWALL_MCP_RATE_LIMIT_PATH', process.env.AXONWALL_MCP_RATE_LIMIT_PATH, 'file') ??
+    path.join(resolveControllerDirs().varDir, 'mcp-rate-limits.json')
+  );
 }
+
+// Audit B13: missing, usable, and corrupt/unreadable on-disk state
+// are three different facts. Collapsing corrupt into "empty" let a
+// corrupt file silently reset every key's budget (and, for keys,
+// let a routine create wipe the whole key list). Loaders below
+// return a tri-state; callers fail closed on 'corrupt'.
+export type RateLimitStateStatus = 'missing' | 'ok' | 'corrupt';
+
+export interface RateLimitStateLoad {
+  status: RateLimitStateStatus;
+  state: Record<string, number[]>;
+}
+
+function loadRateLimitState(): RateLimitStateLoad {
+  const statePath = resolveMcpRateLimitPath();
+  try {
+    if (!fs.existsSync(statePath)) return { status: 'missing', state: {} };
+    const parsed = parseRateLimitState(fs.readFileSync(statePath, 'utf8'));
+    if (parsed === null) {
+      console.error(
+        `[MCP RateLimit] Rate-limit state file ${statePath} is corrupt (unparseable); refusing to treat it as an empty budget.`
+      );
+      return { status: 'corrupt', state: {} };
+    }
+    try {
+      rateLimitDiskMtimeMs = fs.statSync(statePath).mtimeMs;
+    } catch {}
+    rateLimitDiskLoaded = true;
+    return { status: 'ok', state: parsed };
+  } catch (err: any) {
+    console.error(
+      `[MCP RateLimit] Could not read rate-limit state file ${statePath} (${err?.message || err}); refusing to treat it as an empty budget.`
+    );
+    return { status: 'corrupt', state: {} };
+  }
+}
+
+// Audit B13: loadRateLimitState() (above) is the loader now —
+// callers use its tri-state status instead of this wrapper, which
+// used to collapse corrupt/unreadable state into {}.
 
 function parseRateLimitState(raw: string): Record<string, number[]> | null {
   try {
@@ -53,26 +98,6 @@ function parseRateLimitState(raw: string): Record<string, number[]> | null {
   }
 }
 
-function loadRateLimitStateFromDisk(): Record<string, number[]> {
-  const statePath = resolveMcpRateLimitPath();
-  try {
-    if (!fs.existsSync(statePath)) return {};
-    const parsed = parseRateLimitState(fs.readFileSync(statePath, 'utf8'));
-    if (parsed === null) {
-      console.warn(`[MCP RateLimit] Ignoring corrupt rate-limit state file ${statePath}; starting from an empty budget.`);
-      return {};
-    }
-    try {
-      rateLimitDiskMtimeMs = fs.statSync(statePath).mtimeMs;
-    } catch {}
-    rateLimitDiskLoaded = true;
-    return parsed;
-  } catch (err: any) {
-    console.warn(`[MCP RateLimit] Could not read rate-limit state file ${statePath} (${err?.message || err}); starting from an empty budget.`);
-    return {};
-  }
-}
-
 function persistRateLimitState(): boolean {
   const statePath = resolveMcpRateLimitPath();
   const now = Date.now();
@@ -81,6 +106,16 @@ function persistRateLimitState(): boolean {
   for (const [keyId, stamps] of rateLimitBuckets.entries()) {
     const kept = stamps.filter((ts) => ts > windowStart);
     if (kept.length > 0) snapshot[keyId] = kept;
+  }
+  // Audit B13: never persist an (empty) snapshot over a corrupt
+  // on-disk state — that would destroy the evidence and reset every
+  // key's budget. Refuse and keep the corrupt file for the operator.
+  if (loadRateLimitState().status === 'corrupt') {
+    console.error(
+      `[MCP RateLimit] Refusing to persist rate-limit state to ${statePath}: the existing on-disk state is corrupt/unreadable. ` +
+        `Repair or remove the file; the in-process budget still applies for this process.`
+    );
+    return false;
   }
   // Best-effort durability: the limit still holds in-process when
   // the disk write fails, but the budget then does not survive a
@@ -109,27 +144,9 @@ function persistRateLimitState(): boolean {
   }
 }
 
-/** Refresh the in-process cache from disk when another process changed the file. */
-function refreshRateLimitBucketsFromDisk(): void {
-  const statePath = resolveMcpRateLimitPath();
-  let mtimeMs = -1;
-  try {
-    if (!fs.existsSync(statePath)) return;
-    mtimeMs = fs.statSync(statePath).mtimeMs;
-  } catch {
-    return;
-  }
-  if (rateLimitDiskLoaded && mtimeMs === rateLimitDiskMtimeMs) return;
-  const disk = loadRateLimitStateFromDisk();
-  const now = Date.now();
-  const windowStart = now - 60_000;
-  for (const [keyId, stamps] of Object.entries(disk)) {
-    const merged = Array.from(
-      new Set([...(rateLimitBuckets.get(keyId) ?? []), ...stamps])
-    ).filter((ts) => ts > windowStart);
-    rateLimitBuckets.set(keyId, merged);
-  }
-}
+// (Audit B33: refreshRateLimitBucketsFromDisk was deleted with the
+// in-memory fallback — the locked path now always reads disk state
+// via loadRateLimitState(), so the cache-refresh helper had no caller.)
 
 // R4-B-M1: the canonical mcp-keys.json path. There is exactly one:
 // the env override when set, otherwise <varDir>/mcp-keys.json. The
@@ -139,15 +156,24 @@ function refreshRateLimitBucketsFromDisk(): void {
 // revocation. Reads and writes now go through this path only; see
 // readCanonicalConfig / writeCanonicalConfig.
 export function resolveMcpKeysPath(): string {
-  if (process.env.AXONWALL_MCP_KEYS_PATH) {
-    return process.env.AXONWALL_MCP_KEYS_PATH;
-  }
-  return path.join(resolveControllerDirs().varDir, 'mcp-keys.json');
+  // Audit B7: AXONWALL_MCP_KEYS_PATH is validated by validateEnvPath
+  // (dev-paths.ts) — in production it must stay under /etc/axonwall
+  // or /var/lib/axonwall and be a regular file owned by the
+  // controller UID; a rejected override falls back to the default.
+  return (
+    validateEnvPath('AXONWALL_MCP_KEYS_PATH', process.env.AXONWALL_MCP_KEYS_PATH, 'file') ??
+    path.join(resolveControllerDirs().varDir, 'mcp-keys.json')
+  );
+}
+
+/** The validated AXONWALL_MCP_KEYS_PATH override, or null when unset/rejected. */
+function validatedMcpKeysEnvPath(): string | null {
+  return validateEnvPath('AXONWALL_MCP_KEYS_PATH', process.env.AXONWALL_MCP_KEYS_PATH, 'file');
 }
 
 /** Mirror copies, written best-effort after the canonical write. Never read. */
 function mcpKeysMirrorPaths(): string[] {
-  if (process.env.AXONWALL_MCP_KEYS_PATH) return [];
+  if (validatedMcpKeysEnvPath() !== null) return [];
   const dirs = resolveControllerDirs();
   return [
     path.join(dirs.persistYamlDir, 'mcp-keys.json'),
@@ -172,15 +198,58 @@ function parseMcpKeysFile(raw: string): McpApiKey[] | null {
   }
 }
 
+// Audit B13: missing, usable, and corrupt/unreadable keys are three
+// different facts. readCanonicalConfig returns null for both missing
+// and corrupt, so the tri-state is recovered here from the canonical
+// file's existence: a canonical file that exists but does not load is
+// corrupt, and loadMcpKeysInternal THROWS on it instead of returning
+// [] — a routine create/revoke/toggle must never silently wipe the
+// whole key list, and authentication must fail closed, not treat
+// every key as revoked-and-unknown.
+export type McpKeysLoadStatus = 'missing' | 'ok' | 'corrupt';
+
+export interface McpKeysLoad {
+  status: McpKeysLoadStatus;
+  keys: McpApiKey[];
+}
+
+function loadMcpKeysState(): McpKeysLoad {
+  const canonicalPath = resolveMcpKeysPath();
+  const keys = readCanonicalConfig({
+    canonicalPath,
+    mirrorPaths: mcpKeysMirrorPaths(),
+    parse: parseMcpKeysFile,
+    label: 'mcp-keys.json',
+  });
+  if (keys !== null) return { status: 'ok', keys };
+  // readCanonicalConfig returns null for a missing canonical file
+  // (no usable mirror) and for a present-but-unusable one. Only the
+  // latter is corrupt. (A mirror adoption that was refused by B12
+  // also lands here as 'missing' when no canonical file exists.)
+  try {
+    if (fs.existsSync(canonicalPath)) {
+      console.error(
+        `[MCP Keys] mcp-keys.json at ${canonicalPath} exists but is corrupt/unreadable; refusing to treat it as an empty key list.`
+      );
+      return { status: 'corrupt', keys: [] };
+    }
+  } catch {
+    // existsSync failing is itself unreadable: fail closed.
+    return { status: 'corrupt', keys: [] };
+  }
+  return { status: 'missing', keys: [] };
+}
+
 function loadMcpKeysInternal(): McpApiKey[] {
-  return (
-    readCanonicalConfig({
-      canonicalPath: resolveMcpKeysPath(),
-      mirrorPaths: mcpKeysMirrorPaths(),
-      parse: parseMcpKeysFile,
-      label: 'mcp-keys.json',
-    }) ?? []
-  );
+  const loaded = loadMcpKeysState();
+  if (loaded.status === 'corrupt') {
+    throw new Error(
+      `Refusing to use corrupt/unreadable mcp-keys.json at ${resolveMcpKeysPath()}: ` +
+        `key create/revoke/toggle and authentication are unavailable until an operator repairs or restores the file. ` +
+        `Treating it as empty would silently wipe every key.`
+    );
+  }
+  return loaded.keys;
 }
 
 function saveMcpKeysInternal(keys: McpApiKey[]): void {
@@ -402,6 +471,18 @@ export interface McpAuthResult {
   errorMessage?: string;
 }
 
+// Audit B34: compare mTLS fingerprints in constant time, as the
+// token hash is compared above — never with !==. Both inputs are
+// hex (colons stripped, lowercased by the callers); anything that
+// is not equal-length hex fails closed.
+function fingerprintsEqual(a: string, b: string): boolean {
+  if (!/^[0-9a-f]+$/.test(a) || !/^[0-9a-f]+$/.test(b)) return false;
+  const aBuf = Buffer.from(a, 'hex');
+  const bBuf = Buffer.from(b, 'hex');
+  if (aBuf.length !== bBuf.length) return false;
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+
 function extractClientCertificateFingerprint(req?: http.IncomingMessage): string | null {
   if (!req) return null;
   const sock = req.socket as any;
@@ -426,47 +507,46 @@ function checkSlidingWindowRateLimit(keyId: string, limitPerMinute: number): boo
   try {
     release = acquireMcpLockFile(`${statePath}.lock`, 2000);
   } catch (err: any) {
-    console.warn(`[MCP RateLimit] Could not lock ${statePath} (${err?.message || err}); falling back to process budget.`);
-    release = null;
+    // Audit B33: fail closed. The old fallback to a per-process
+    // in-memory budget when the lock could not be taken let a
+    // contender (or a stuck lock) reset every key to a full budget.
+    // Deny the request (the caller reports 429) instead.
+    console.error(`[MCP RateLimit] Could not lock ${statePath} (${err?.message || err}); denying the request rather than falling back to a per-process budget.`);
+    return false;
   }
   try {
     const now = Date.now();
     const windowStart = now - 60_000;
-    if (release) {
-      const disk = loadRateLimitStateFromDisk();
-      const pruned: Record<string, number[]> = {};
-      for (const [k, stamps] of Object.entries(disk)) {
-        const kept = stamps.filter((ts) => typeof ts === 'number' && ts > windowStart);
-        if (kept.length > 0) pruned[k] = kept;
-      }
-      const existing = pruned[keyId] ?? [];
-      if (existing.length >= limitPerMinute) {
-        rateLimitBuckets.set(keyId, existing);
-        return false;
-      }
-      existing.push(now);
-      pruned[keyId] = existing;
-      rateLimitBuckets.set(keyId, existing);
-      try {
-        writeFileAtomicSync(statePath, JSON.stringify(pruned, null, 2), 0o660);
-        try {
-          rateLimitDiskMtimeMs = fs.statSync(statePath).mtimeMs;
-        } catch {}
-        rateLimitDiskLoaded = true;
-      } catch (err: any) {
-        console.warn(`[MCP RateLimit] Failed to persist rate-limit state to ${statePath} (${err?.message || err}).`);
-      }
-      return true;
-    }
-
-    refreshRateLimitBucketsFromDisk();
-    const timestamps = (rateLimitBuckets.get(keyId) ?? []).filter((ts) => ts > windowStart);
-    if (timestamps.length >= limitPerMinute) {
-      rateLimitBuckets.set(keyId, timestamps);
+    // Audit B13: a corrupt on-disk state is not an empty budget.
+    // Deny rather than grant on a reset budget.
+    const { status, state: diskState } = loadRateLimitState();
+    if (status === 'corrupt') {
+      console.error(`[MCP RateLimit] Refusing to rate-limit against corrupt state at ${statePath}; denying the request.`);
       return false;
     }
-    timestamps.push(now);
-    rateLimitBuckets.set(keyId, timestamps);
+    const disk = diskState;
+    const pruned: Record<string, number[]> = {};
+    for (const [k, stamps] of Object.entries(disk)) {
+      const kept = stamps.filter((ts) => typeof ts === 'number' && ts > windowStart);
+      if (kept.length > 0) pruned[k] = kept;
+    }
+    const existing = pruned[keyId] ?? [];
+    if (existing.length >= limitPerMinute) {
+      rateLimitBuckets.set(keyId, existing);
+      return false;
+    }
+    existing.push(now);
+    pruned[keyId] = existing;
+    rateLimitBuckets.set(keyId, existing);
+    try {
+      writeFileAtomicSync(statePath, JSON.stringify(pruned, null, 2), 0o660);
+      try {
+        rateLimitDiskMtimeMs = fs.statSync(statePath).mtimeMs;
+      } catch {}
+      rateLimitDiskLoaded = true;
+    } catch (err: any) {
+      console.warn(`[MCP RateLimit] Failed to persist rate-limit state to ${statePath} (${err?.message || err}).`);
+    }
     return true;
   } finally {
     try {
@@ -507,7 +587,21 @@ export function authenticateMcpToken(
 
   const candidateHashHex = hashMcpToken(rawToken);
   const candidateBuf = Buffer.from(candidateHashHex, 'hex');
-  const keys = loadMcpKeysInternal();
+  // Audit B13: loadMcpKeysInternal throws on a corrupt/unreadable
+  // keys file. Fail closed (503, no key can match) rather than
+  // treating the file as an empty key list.
+  let keys: McpApiKey[];
+  try {
+    keys = loadMcpKeysInternal();
+  } catch (err: any) {
+    console.error(`[MCP Auth] ${err?.message || err}`);
+    return {
+      authenticated: false,
+      clientIp: cleanIp,
+      errorStatus: 503,
+      errorMessage: 'MCP API keys are unavailable (keys file corrupt/unreadable); authentication refused',
+    };
+  }
 
   let matchedKey: McpApiKey | undefined;
   for (const k of keys) {
@@ -568,7 +662,8 @@ export function authenticateMcpToken(
   if (matchedKey.mtlsCertFingerprintSha256) {
     const expectedFp = matchedKey.mtlsCertFingerprintSha256.replace(/:/g, '').toLowerCase();
     const peerFp = extractClientCertificateFingerprint(req);
-    if (!peerFp || peerFp !== expectedFp) {
+    // Audit B34: constant-time comparison (fingerprintsEqual), not !==.
+    if (!peerFp || !fingerprintsEqual(peerFp, expectedFp)) {
       return {
         authenticated: false,
         key: matchedKey,

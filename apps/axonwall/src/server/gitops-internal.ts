@@ -52,14 +52,29 @@ export async function recordGitOpsChangeInternal(
   commitMsg = 'Firewall state updated (/etc/axonwall/*.yaml)'
 ): Promise<string | null> {
   try {
+    // Audit D1: GitOps used to commit the full unredacted DesiredState
+    // — every credential in the appliance — into local git history.
+    // Redact a clone before anything is written or committed, so the
+    // history is config-only. The redactor lives in the shared
+    // redact-secrets module and is loaded dynamically: if the import
+    // fails, refuse to commit rather than risk writing secrets.
+    let redactedState: DesiredState;
+    try {
+      const { redactSecretsRecursively } = await import('./redact-secrets');
+      redactedState = structuredClone(state);
+      redactSecretsRecursively(redactedState);
+    } catch {
+      console.error('[gitops] Refusing to commit: secret redactor unavailable (Audit D1)');
+      return null;
+    }
     ensureGitOpsRepo();
-    const yamlFiles = serializeDesiredStateToYamlFiles(state);
+    const yamlFiles = serializeDesiredStateToYamlFiles(redactedState);
     for (const [filename, content] of Object.entries(yamlFiles)) {
       fs.writeFileSync(path.join(GITOPS_DIR, filename), content, { mode: 0o660 });
     }
 
     const stateFile = path.join(GITOPS_DIR, 'state.json');
-    fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), { mode: 0o660 });
+    fs.writeFileSync(stateFile, JSON.stringify(redactedState, null, 2), { mode: 0o660 });
 
     execFileSync('git', [...GIT_BASE_ARGS, 'add', ...AXONWALL_YAML_FILENAMES, 'state.json'], {
       cwd: GITOPS_DIR,

@@ -23,8 +23,11 @@ import { assertActionPermitted, isVpnPortalOnlyUser, passwordChangeRequiredNow }
 import {
   performAuthentication,
   totpPlugins,
+  userMfaLastStepKey,
+  validateStrongPassword,
   writeAuthFileSafe,
   writeMfaEnv,
+  writeUserMfaSecret,
 } from './auth-internal';
 import { verifyServiceToken } from './service-tokens';
 import {
@@ -57,9 +60,16 @@ export async function getSession(): Promise<UserSession | null> {
     const privileges = scopes.includes('*')
       ? rolePrivileges
       : rolePrivileges.filter((p) => p !== '*');
+    // Audit A2: the session exp must come from the token's real expiry.
+    // verifyServiceToken already refuses expired (and legacy uncapped)
+    // tokens; this only mirrors the enforced expiry into the session.
+    // Legacy tokens without expiresAt fall back to createdAt + 90 days.
+    const createdMs = Date.parse(rec.createdAt || '');
     const exp = rec.expiresAt
       ? Math.floor(Date.parse(rec.expiresAt) / 1000)
-      : Math.floor(Date.now() / 1000) + 3600;
+      : Number.isFinite(createdMs)
+        ? Math.floor((createdMs + 90 * 24 * 60 * 60 * 1000) / 1000)
+        : Math.floor(Date.now() / 1000) + 3600;
     return {
       userId: `svc:${rec.id}`,
       username: `svc:${rec.name}`,
@@ -137,10 +147,16 @@ const pendingMfaEnrollments = new Map<string, { secret: string; expiresAt: numbe
 export async function generateMfaSetup() {
   const session = await getSession();
   assertActionPermitted(session);
-  if (session.source !== 'local_admin') {
+  // Audit A3: MFA enrolment used to be local_admin-only, so local and
+  // LDAP admins/operators could never enrol — and then could never be
+  // required to present a code at login. Any console user with source
+  // local_admin, local or ldap may enrol; readonly and service-token
+  // sessions are exempt. The break-glass admin still needs the admin
+  // role; local/LDAP users need admin or operator.
+  if (session.source !== 'local_admin' && session.source !== 'local' && session.source !== 'ldap') {
     return { exempt: true as const, secret: '', qrDataUrl: '' };
   }
-  assertActionPermitted(session, 'admin');
+  assertActionPermitted(session, session.source === 'local_admin' ? 'admin' : 'operator');
 
   const { generateSecret, generateURI } = require('otplib');
   const plugins = totpPlugins();
@@ -151,8 +167,11 @@ export async function generateMfaSetup() {
   for (const [user, entry] of pendingMfaEnrollments) {
     if (entry.expiresAt <= Date.now()) pendingMfaEnrollments.delete(user);
   }
-  pendingMfaEnrollments.set(session.username, { secret, expiresAt: Date.now() + 10 * 60 * 1000 });
-  const otpauth = generateURI({ issuer: 'Axonwall', label: session.username, secret, ...plugins });
+  // Audit A3: key pending enrolments by source+username — a local and
+  // an LDAP user can share a username.
+  const enrollmentKey = `${session.source}:${session.username}`;
+  pendingMfaEnrollments.set(enrollmentKey, { secret, expiresAt: Date.now() + 10 * 60 * 1000 });
+  const otpauth = generateURI({ issuer: 'Axonwall', label: enrollmentKey, secret, ...plugins });
 
   const QRCode = require('qrcode');
   const qrDataUrl = await QRCode.toDataURL(otpauth);
@@ -162,10 +181,13 @@ export async function generateMfaSetup() {
 
 export async function verifyMfaSetup(secret: string, token: string) {
   const session = await getSession();
-  assertActionPermitted(session, 'admin');
-  if (session.source !== 'local_admin') {
-    throw new Error('Forbidden: Only the local break-glass administrator can configure local MFA');
+  // Audit A3: enrolment is open to local and LDAP console users too
+  // (admin or operator), not just the break-glass admin.
+  const source = session?.source;
+  if (source !== 'local_admin' && source !== 'local' && source !== 'ldap') {
+    throw new Error('Forbidden: Only console users can configure MFA');
   }
+  assertActionPermitted(session, source === 'local_admin' ? 'admin' : 'operator');
 
   // D17: fail closed when this user has no live pending enrollment for
   // the secret they present. There is no fallback to the client-supplied
@@ -173,9 +195,10 @@ export async function verifyMfaSetup(secret: string, token: string) {
   // the secret was ever displayed to this user as a QR code, so Verify
   // must refuse instead of accepting any self-chosen secret whose TOTP
   // happens to check out.
-  const pending = pendingMfaEnrollments.get(session.username);
+  const enrollmentKey = `${session.source}:${session.username}`;
+  const pending = pendingMfaEnrollments.get(enrollmentKey);
   if (!pending || pending.expiresAt <= Date.now()) {
-    if (pending) pendingMfaEnrollments.delete(session.username);
+    if (pending) pendingMfaEnrollments.delete(enrollmentKey);
     return { success: false, error: 'MFA setup session expired or secret mismatch. Please generate a new QR code.' };
   }
   if (pending.secret !== secret) {
@@ -190,7 +213,7 @@ export async function verifyMfaSetup(secret: string, token: string) {
     return { success: false, error: 'Invalid TOTP code.' };
   }
 
-  pendingMfaEnrollments.delete(session.username);
+  pendingMfaEnrollments.delete(enrollmentKey);
 
   // Persist the enrollment (audit B-08): the secret is written to
   // /etc/axonwall/mfa.env -- the same file the console's MFA reset
@@ -198,10 +221,19 @@ export async function verifyMfaSetup(secret: string, token: string) {
   // code cannot be replayed at login. Until this was written, setup
   // saved nothing anywhere and the advertised MFA was inert.
   try {
-    writeMfaEnv({
-      LOCAL_ADMIN_MFA_SECRET: enrolledSecret,
-      LOCAL_ADMIN_MFA_LAST_STEP: String(result.timeStep ?? 0),
-    });
+    if (session.source === 'local_admin') {
+      writeMfaEnv({
+        LOCAL_ADMIN_MFA_SECRET: enrolledSecret,
+        LOCAL_ADMIN_MFA_LAST_STEP: String(result.timeStep ?? 0),
+      });
+    } else {
+      // Audit A3: per-user secret (auth-internal.ts), plus the accepted
+      // time step under the per-user last-step key.
+      writeUserMfaSecret(session.username, session.source, enrolledSecret);
+      writeMfaEnv({
+        [userMfaLastStepKey(session.username, session.source)]: String(result.timeStep ?? 0),
+      });
+    }
   } catch {
     return { success: false, error: 'Could not save the MFA configuration on this appliance.' };
   }
@@ -245,12 +277,13 @@ export async function changeAdminPasswordAction(formData: FormData) {
     return { error: 'New password and confirmation do not match' };
   }
 
-  if (newPassword.length < 8) {
-    return { error: 'New password must be at least 8 characters long' };
-  }
-
-  if (newPassword === 'axonwall') {
-    return { error: 'You cannot reuse the default password' };
+  // Audit A7: the old policy was 8 characters with no complexity or
+  // reuse check. validateStrongPassword (auth-internal.ts) requires
+  // 12+ chars, 3 of 4 character classes, and rejects the current
+  // password and the 'axonwall' default.
+  const policyError = validateStrongPassword(newPassword, currentPassword);
+  if (policyError) {
+    return { error: policyError };
   }
 
   // Verify current password

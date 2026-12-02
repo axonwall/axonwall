@@ -1,5 +1,7 @@
 import { execFile } from 'child_process';
+import * as crypto from 'node:crypto';
 import fs from 'fs';
+import * as path from 'node:path';
 import { isValidCIDR } from '@axonwall/lib';
 
 function assertSafeIdentifier(val: string | number, paramName: string): string {
@@ -32,8 +34,25 @@ function assertSafeMachineKey(val: string): string {
 }
 
 const HEADSCALE_SOCKET_PATH = process.env.HEADSCALE_SOCKET_PATH || '/run/headscale/headscale.sock';
-const HEADSCALE_CONFIG_PATH = process.env.HEADSCALE_CONFIG_PATH || '/etc/headscale/config.yaml';
-const HEADSCALE_BIN = process.env.HEADSCALE_BIN || '/usr/sbin/headscale';
+
+// B32: HEADSCALE_BIN / HEADSCALE_CONFIG_PATH must be absolute paths.
+// A bare name would fall back to a PATH lookup an attacker could
+// influence, and a relative path depends on the caller's cwd.
+function resolveAbsoluteEnvPath(raw: string | undefined, fallback: string, name: string): string {
+  const value = (raw || '').trim() || fallback;
+  if (!path.isAbsolute(value)) {
+    throw new Error(`${name} must be an absolute path: ${value}`);
+  }
+  return path.normalize(value);
+}
+
+const HEADSCALE_CONFIG_PATH = resolveAbsoluteEnvPath(
+  process.env.HEADSCALE_CONFIG_PATH,
+  '/etc/headscale/config.yaml',
+  'HEADSCALE_CONFIG_PATH',
+);
+
+const HEADSCALE_BIN = resolveAbsoluteEnvPath(process.env.HEADSCALE_BIN, '/usr/sbin/headscale', 'HEADSCALE_BIN');
 
 // B-L4: headscale CLI `-o json` timestamps are not one shape. The
 // current CLI (v0.29 line) marshals its generated API types with
@@ -78,10 +97,26 @@ function headscaleTimestamp(record: any, ...keys: string[]): string | undefined 
   return undefined;
 }
 
+// B32: the headscale binary must be a regular file owned by root.
+// Never fall back to a bare 'headscale' PATH lookup. A symlink is
+// refused even if it points at a root-owned file, so the exact file
+// executed is the one that was checked.
 function getHeadscaleBin(): string {
-  if (fs.existsSync(HEADSCALE_BIN)) return HEADSCALE_BIN;
-  if (fs.existsSync('/usr/local/bin/headscale')) return '/usr/local/bin/headscale';
-  return 'headscale';
+  if (typeof process.getuid !== 'function') {
+    throw new Error('Cannot verify headscale binary ownership: process.getuid is unavailable');
+  }
+  for (const candidate of [HEADSCALE_BIN, '/usr/local/bin/headscale']) {
+    let st: ReturnType<typeof fs.lstatSync> | null = null;
+    try {
+      st = fs.lstatSync(candidate);
+    } catch {
+      continue;
+    }
+    if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+    if (st.uid !== 0) continue;
+    return candidate;
+  }
+  throw new Error('No trusted headscale binary found: expected a root-owned regular file at /usr/sbin/headscale or /usr/local/bin/headscale');
 }
 
 function runHeadscale(args: string[]): Promise<any> {
@@ -93,9 +128,19 @@ function runHeadscale(args: string[]): Promise<any> {
     }
 
     const bin = getHeadscaleBin();
-    const fullArgs = fs.existsSync(HEADSCALE_CONFIG_PATH)
-      ? ['--config', HEADSCALE_CONFIG_PATH, ...args]
-      : args;
+
+    // B32: only pass --config for a real config file (a symlink to a
+    // regular file is accepted here; the binary check above is the
+    // strict one, since the config is data, not code executed).
+    let configArgs: string[] = [];
+    try {
+      if (fs.statSync(HEADSCALE_CONFIG_PATH).isFile()) {
+        configArgs = ['--config', HEADSCALE_CONFIG_PATH];
+      }
+    } catch {
+      configArgs = [];
+    }
+    const fullArgs = [...configArgs, ...args];
 
     execFile(bin, fullArgs, { timeout: 10000 }, (err, stdout, stderr) => {
       if (err) {
@@ -219,12 +264,21 @@ export async function createPreAuthKey(user: string | number, reusable: boolean,
   };
 }
 
+// B30: a truncated SHA-256 fingerprint lets an operator recognise a
+// key without the listing itself being usable to enrol a node.
+function preAuthKeyFingerprint(key: unknown): string | undefined {
+  if (typeof key !== 'string' || !key) return undefined;
+  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 12);
+}
+
 export async function listPreAuthKeys(user?: string) {
   const data = await runHeadscale(['preauthkeys', 'list', '-o', 'json']);
   if (!Array.isArray(data)) return [];
   const keys = data.map((k: any) => ({
     id: k.id,
-    key: k.key,
+    // B30: list output must not return live pre-auth key material.
+    // createPreAuthKey still returns the full key once at creation.
+    keyFingerprint: preAuthKeyFingerprint(k.key),
     reusable: k.reusable,
     ephemeral: k.ephemeral,
     used: k.used,

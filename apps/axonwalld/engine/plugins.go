@@ -3412,6 +3412,118 @@ func (pm *PluginManager) verifyBundledBinaries(def PluginDefinition) error {
 	return nil
 }
 
+// verifyPluginUnitBinaries re-verifies, at enable time, every binary a
+// plugin's systemd units will execute (Audit D7). Plugin units used
+// to execute plugin-dir binaries with no re-verification after
+// install: a binary swapped after install ran on the next enable
+// (or boot) with no check. This closes that window — it runs inside
+// enablePluginUnits before any `systemctl enable --now`, and is also
+// the check behind `axonwalld --verify-plugin <id>` (see main.go),
+// which daemon-written units call as ExecStartPre.
+//
+// The check is: (1) the bundled record itself is re-verified via
+// verifyBundledBinaries; (2) for each declared unit, the unit file is
+// read and every ExecStart/ExecStartPre binary is resolved — a
+// binary inside the plugin dir must be recorded in bundled.json
+// (i.e. covered by the record just verified), and a binary outside
+// the plugin dir (a system binary) must at least exist and be
+// executable. Anything else fails closed and the plugin is not
+// enabled. Units whose file cannot be found are refused when
+// systemd is present; on a non-systemd (OpenRC) host there is no
+// unit file to inspect, so the check is skipped there — the OpenRC
+// enable path is unaffected.
+func (pm *PluginManager) verifyPluginUnitBinaries(def PluginDefinition) error {
+	if err := pm.verifyBundledBinaries(def); err != nil {
+		return err
+	}
+	if len(def.SystemdUnits) == 0 {
+		return nil
+	}
+	pluginDir, err := pm.pluginDir(def.ID)
+	if err != nil {
+		return err
+	}
+	// Absolute paths covered by the bundled record that
+	// verifyBundledBinaries just checked (hashes included).
+	verified := make(map[string]bool)
+	if data, err := os.ReadFile(bundledRecordPath(pluginDir)); err == nil {
+		var rec bundledBinariesFile
+		if err := json.Unmarshal(data, &rec); err == nil && rec.PluginID == def.ID {
+			for _, r := range rec.Files {
+				if r.Path == "" || filepath.IsAbs(r.Path) || strings.Contains(r.Path, "..") {
+					continue
+				}
+				verified[filepath.Join(pluginDir, filepath.FromSlash(r.Path))] = true
+			}
+		}
+	}
+	for _, unit := range def.SystemdUnits {
+		unitPath := filepath.Join("/etc/systemd/system", unit)
+		data, err := os.ReadFile(unitPath)
+		if err != nil {
+			if !systemctlAvailable() {
+				// Non-systemd host: no unit file to inspect.
+				continue
+			}
+			return fmt.Errorf("plugin %q: systemd unit %s is not installed at %s: %w; refusing to enable a plugin whose units cannot be inspected", def.ID, unit, unitPath, err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			var rest string
+			switch {
+			case strings.HasPrefix(line, "ExecStart="):
+				rest = strings.TrimPrefix(line, "ExecStart=")
+			case strings.HasPrefix(line, "ExecStartPre="):
+				rest = strings.TrimPrefix(line, "ExecStartPre=")
+			default:
+				continue
+			}
+			// systemd prefixes: '-' (ignore failure), '+' (privileged),
+			// '@' (argv[0] override), '!' (no ambient caps), ':' (no
+			// new privileges). Strip them before reading the binary.
+			rest = strings.TrimLeft(rest, "-+@:!")
+			fields := strings.Fields(rest)
+			if len(fields) == 0 {
+				return fmt.Errorf("plugin %q: unit %s has an empty ExecStart/ExecStartPre line; refusing to enable", def.ID, unit)
+			}
+			bin := fields[0]
+			if !filepath.IsAbs(bin) {
+				return fmt.Errorf("plugin %q: unit %s executes relative binary %q; refusing to enable", def.ID, unit, bin)
+			}
+			resolved := bin
+			if eval, err := filepath.EvalSymlinks(bin); err == nil {
+				resolved = eval
+			}
+			inPluginDir := resolved == pluginDir ||
+				strings.HasPrefix(resolved, pluginDir+string(filepath.Separator))
+			if inPluginDir {
+				if !verified[bin] && !verified[resolved] {
+					return fmt.Errorf("plugin %q: unit %s executes plugin-dir binary %q that is not recorded in bundled.json; refusing to enable an unverified binary", def.ID, unit, bin)
+				}
+			} else if !isExecutableFile(bin) {
+				return fmt.Errorf("plugin %q: unit %s executes %q, which is missing or not executable; refusing to enable", def.ID, unit, bin)
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyPluginBundledBinaries is the exported entry point for
+// `axonwalld --verify-plugin <id>` (Audit D7): it verifies a plugin's
+// bundled binaries and unit binaries and returns nil only when every
+// check passes. Systemd units call it as ExecStartPre so a binary
+// swapped after install can never be executed by the unit.
+func (pm *PluginManager) VerifyPluginBundledBinaries(pluginID string) error {
+	def, ok := findPluginDefinition(pluginID)
+	if !ok {
+		def, ok = findExtensionPluginDefinition(pluginID)
+	}
+	if !ok {
+		return fmt.Errorf("unknown plugin %q", pluginID)
+	}
+	return pm.verifyPluginUnitBinaries(def)
+}
+
 // errBundledRecordMissing marks a plugin dir with no bundled.json at
 // all. Callers treat a staged binary with no record as unverified and
 // refuse it — a deleted record must never silently downgrade a
@@ -3816,7 +3928,7 @@ func (pm *PluginManager) EnablePlugin(pluginID string) PluginActionResponse {
 		return resp
 	}
 	if def, ok := findExtensionPluginDefinition(pluginID); ok {
-		if err := enablePluginUnits(def); err != nil {
+		if err := pm.enablePluginUnits(def); err != nil {
 			// The service is not actually running: record the
 			// plugin disabled so ListPlugins does not report it
 			// enabled while its service is down.
@@ -3835,7 +3947,7 @@ func (pm *PluginManager) EnablePlugin(pluginID string) PluginActionResponse {
 	// path below — or the enable/disable round-trip leaves the
 	// cluster stopped while the role reports enabled.
 	if def, ok := findPluginDefinition(pluginID); ok && strings.HasPrefix(pluginID, "core-") && len(def.SystemdUnits) > 0 {
-		if err := enablePluginUnits(def); err != nil {
+		if err := pm.enablePluginUnits(def); err != nil {
 			pm.mu.Lock()
 			pm.disabledMap[pluginID] = true
 			pm.saveState()
@@ -4083,9 +4195,15 @@ func findExtensionPluginDefinition(pluginID string) (PluginDefinition, bool) {
 // isSystemdServiceActive, which already handle both inits), and when
 // neither init is available the enable FAILS with a message naming
 // the units that were not started, instead of claiming success.
-func enablePluginUnits(def PluginDefinition) error {
+func (pm *PluginManager) enablePluginUnits(def PluginDefinition) error {
 	if len(def.SystemdUnits) == 0 {
 		return nil
+	}
+	// Audit D7: re-verify every binary the units will execute before
+	// systemd is asked to start them. A failure here leaves the
+	// plugin disabled (the EnablePlugin call sites record that).
+	if err := pm.verifyPluginUnitBinaries(def); err != nil {
+		return err
 	}
 	if !systemctlAvailable() {
 		if _, err := exec.LookPath("rc-service"); err != nil {
@@ -4668,6 +4786,7 @@ Restart=always
 RestartSec=5s
 ExecStartPre=-/usr/sbin/modprobe br_netfilter
 ExecStartPre=-/usr/sbin/modprobe overlay
+ExecStartPre=/usr/sbin/axonwalld --verify-plugin core-k3s
 ExecStart=/var/lib/axonwall/core-k3s/bin/k3s server --prefer-bundled-bin
 `
 	if err := os.MkdirAll("/etc/systemd/system", 0755); err != nil {

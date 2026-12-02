@@ -1,6 +1,8 @@
 import * as dns from 'node:dns';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+
+import * as https from 'node:https';
 import * as net from 'node:net';
 import * as path from 'node:path';
 import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
@@ -182,27 +184,98 @@ export function validateObservabilityTargetUrl(rawUrl: unknown): ObservabilityUr
   };
 }
 
-async function assertSafeObservabilityDns(targetUrl: string): Promise<boolean> {
+// B27: fail closed — a DNS lookup error used to fall through and let
+// fetch resolve the hostname a second time, unchecked (and possibly
+// to a different, attacker-controlled address). Resolve once here and
+// return the validated addresses; the pinned POST below dials only
+// those addresses, so the checked address is the connected address.
+// IP-literal / localhost hosts return no addresses: an IP literal is
+// already pinned, and localhost is not attacker-controlled DNS.
+async function assertSafeObservabilityDns(targetUrl: string): Promise<{ ok: boolean; addresses: string[] }> {
   let host = '';
   try {
     host = new URL(targetUrl).hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
   } catch {
-    return false;
+    return { ok: false, addresses: [] };
   }
+
   if (!host || host === 'localhost' || host.endsWith('.localhost') || net.isIP(host) !== 0) {
-    return true;
+    return { ok: true, addresses: [] };
   }
+
   try {
     const records = await dns.promises.lookup(host, { all: true });
+    if (records.length === 0) {
+      return { ok: false, addresses: [] };
+    }
+    const addresses: string[] = [];
     for (const rec of records) {
       if (isDisallowedObservabilityIp(rec.address)) {
-        return false;
+        return { ok: false, addresses: [] };
       }
+      addresses.push(rec.address);
     }
+    return { ok: true, addresses };
   } catch {
-    // Allow fetchImpl (including test mocks) to handle unresolvable hostnames normally.
+    // B27: fail closed on DNS lookup error — an unresolvable or
+    // erroring hostname must not be fetched unchecked.
+    return { ok: false, addresses: [] };
   }
-  return true;
+}
+
+interface PinnedObservabilityPost {
+  ok: boolean;
+  status: number;
+}
+
+// B27: POST to a URL while dialling only a DNS-validated address.
+// The validated IP is used directly as the connection target (no
+// second DNS resolution), while the original hostname is preserved
+// in the Host header and, for https, in TLS SNI, so virtual hosting
+// and certificate verification keep working. With no pinned address
+// (IP-literal / localhost target) the URL host is dialled directly.
+// An injected fetchFn (tests) is not routed through here — see the
+// call sites, which keep using fetchImpl in that case.
+async function postObservabilityPinned(
+  targetUrl: string,
+  pinnedAddresses: string[],
+  opts: { headers: Record<string, string>; body: string; timeoutMs?: number },
+): Promise<PinnedObservabilityPost> {
+  const parsed = new URL(targetUrl);
+  const isHttps = parsed.protocol === 'https:';
+  const originalHost = parsed.hostname.replace(/^\[|\]$/g, '');
+  const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80;
+  const pinned = pinnedAddresses[0];
+  const requestHost = pinned ?? originalHost;
+  const hostForHeader =
+    net.isIP(originalHost) !== 0 && net.isIPv6(originalHost) ? `[${originalHost}]` : originalHost;
+  const hostHeader = parsed.port ? `${hostForHeader}:${parsed.port}` : hostForHeader;
+  const timeoutMs = opts.timeoutMs ?? 3000;
+  return new Promise<PinnedObservabilityPost>((resolve) => {
+    const requestOptions: http.RequestOptions = {
+      hostname: requestHost,
+      port,
+      path: `${parsed.pathname}${parsed.search}`,
+      method: 'POST',
+      headers: { ...opts.headers, Host: hostHeader },
+      timeout: timeoutMs,
+      ...(isHttps && net.isIP(originalHost) === 0 ? { servername: originalHost } : {}),
+    };
+    const onResponse = (res: http.IncomingMessage) => {
+      const status = res.statusCode ?? 500;
+      res.resume();
+      res.on('end', () => resolve({ ok: status >= 200 && status < 300, status }));
+      res.on('error', () => resolve({ ok: false, status }));
+    };
+    const req = isHttps ? https.request(requestOptions, onResponse) : http.request(requestOptions, onResponse);
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, status: 0 });
+    });
+    req.on('error', () => resolve({ ok: false, status: 0 }));
+    req.write(opts.body);
+    req.end();
+  });
 }
 
 export interface TelemetryBridgeTargets {
@@ -768,8 +841,9 @@ export async function bridgeSatelliteMetricsToVM(
   const targets = opts?.targets ?? resolveControllerObservabilityTargets(opts?.stateOverride);
   if (!targets.vmImportUrl) return false;
   const urlCheck = validateObservabilityTargetUrl(targets.vmImportUrl);
-  if (!urlCheck.ok || !(await assertSafeObservabilityDns(urlCheck.url))) {
-    warnThrottled('vm-ssrf', `Blocked unsafe VM metrics URL: ${!urlCheck.ok ? urlCheck.reason : 'DNS resolved to disallowed IP'}`);
+  const vmDns = urlCheck.ok ? await assertSafeObservabilityDns(urlCheck.url) : { ok: false, addresses: [] as string[] };
+  if (!urlCheck.ok || !vmDns.ok) {
+    warnThrottled('vm-ssrf', `Blocked unsafe VM metrics URL: ${!urlCheck.ok ? urlCheck.reason : 'DNS resolved to disallowed IP or could not be resolved'}`);
     return false;
   }
   const token = targets.vmBearerToken ?? targets.bearerToken;
@@ -777,16 +851,21 @@ export async function bridgeSatelliteMetricsToVM(
   const body = formatSatellitePromMetrics(satId, hostname, metrics);
   return withBridgeConcurrencyCap('vm-metrics', false, async () => {
     try {
-      const res = await fetchImpl(urlCheck.url, {
-        method: 'POST',
-        redirect: 'error',
-        headers: {
-          'Content-Type': 'text/plain; charset=utf-8',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body,
-        signal: AbortSignal.timeout(3000),
-      });
+      // B27: pin the dial to the DNS-validated address (default path);
+      // an injected fetchFn (tests) keeps its own resolution.
+      const postHeaders: Record<string, string> = {
+        'Content-Type': 'text/plain; charset=utf-8',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
+      const res = opts?.fetchFn
+        ? await fetchImpl(urlCheck.url, {
+            method: 'POST',
+            redirect: 'error',
+            headers: postHeaders,
+            body,
+            signal: AbortSignal.timeout(3000),
+          })
+        : await postObservabilityPinned(urlCheck.url, vmDns.addresses, { headers: postHeaders, body });
       if (!res.ok) {
         warnThrottled('vm-status', `VM metrics push returned HTTP ${res.status}`);
         return false;
@@ -843,22 +922,30 @@ export async function bridgeSatelliteFlowsAndLogs(
           ? ingestUrl
           : `${ingestUrl}/v1/netflow/ingest-batch`;
         const collectorUrlCheck = validateObservabilityTargetUrl(fullUrl);
-        if (!collectorUrlCheck.ok || !(await assertSafeObservabilityDns(collectorUrlCheck.url))) {
-          warnThrottled('collector-ssrf', `Blocked unsafe collector URL: ${!collectorUrlCheck.ok ? collectorUrlCheck.reason : 'DNS resolved to disallowed IP'}`);
+        const collectorDns = collectorUrlCheck.ok
+          ? await assertSafeObservabilityDns(collectorUrlCheck.url)
+          : { ok: false, addresses: [] as string[] };
+        if (!collectorUrlCheck.ok || !collectorDns.ok) {
+          warnThrottled('collector-ssrf', `Blocked unsafe collector URL: ${!collectorUrlCheck.ok ? collectorUrlCheck.reason : 'DNS resolved to disallowed IP or could not be resolved'}`);
         } else {
           const collectorToken = targets.collectorBearerToken ?? targets.bearerToken;
           flowsForwarded = await withBridgeConcurrencyCap('collector-flows', false, async () => {
             try {
-              const res = await fetchImpl(collectorUrlCheck.url, {
-                method: 'POST',
-                redirect: 'error',
-                headers: {
-                  'Content-Type': 'application/json',
-                  ...(collectorToken ? { Authorization: `Bearer ${collectorToken}` } : {}),
-                },
-                body: JSON.stringify(flowPayload),
-                signal: AbortSignal.timeout(3000),
-              });
+              // B27: pin the dial to the DNS-validated address (default path).
+              const postHeaders: Record<string, string> = {
+                'Content-Type': 'application/json',
+                ...(collectorToken ? { Authorization: `Bearer ${collectorToken}` } : {}),
+              };
+              const flowBody = JSON.stringify(flowPayload);
+              const res = opts?.fetchFn
+                ? await fetchImpl(collectorUrlCheck.url, {
+                    method: 'POST',
+                    redirect: 'error',
+                    headers: postHeaders,
+                    body: flowBody,
+                    signal: AbortSignal.timeout(3000),
+                  })
+                : await postObservabilityPinned(collectorUrlCheck.url, collectorDns.addresses, { headers: postHeaders, body: flowBody });
               if (!res.ok) {
                 warnThrottled('flows-http-status', `Collector flow batch push returned HTTP ${res.status}`);
                 return false;
@@ -886,8 +973,9 @@ export async function bridgeSatelliteFlowsAndLogs(
 
   if (Array.isArray(batch?.firewallLogs) && batch.firewallLogs.length > 0 && targets.vlInsertUrl) {
     const vlUrlCheck = validateObservabilityTargetUrl(targets.vlInsertUrl);
-    if (!vlUrlCheck.ok || !(await assertSafeObservabilityDns(vlUrlCheck.url))) {
-      warnThrottled('vl-ssrf', `Blocked unsafe VL insert URL: ${!vlUrlCheck.ok ? vlUrlCheck.reason : 'DNS resolved to disallowed IP'}`);
+    const vlDns = vlUrlCheck.ok ? await assertSafeObservabilityDns(vlUrlCheck.url) : { ok: false, addresses: [] as string[] };
+    if (!vlUrlCheck.ok || !vlDns.ok) {
+      warnThrottled('vl-ssrf', `Blocked unsafe VL insert URL: ${!vlUrlCheck.ok ? vlUrlCheck.reason : 'DNS resolved to disallowed IP or could not be resolved'}`);
     } else {
       const vlToken = targets.vlBearerToken ?? targets.bearerToken;
       const ndjson = batch.firewallLogs
@@ -897,16 +985,21 @@ export async function bridgeSatelliteFlowsAndLogs(
 
       logsForwarded = await withBridgeConcurrencyCap('vl-logs', false, async () => {
         try {
-          const res = await fetchImpl(vlUrlCheck.url, {
-            method: 'POST',
-            redirect: 'error',
-            headers: {
-              'Content-Type': 'application/x-ndjson',
-              ...(vlToken ? { Authorization: `Bearer ${vlToken}` } : {}),
-            },
-            body: `${ndjson}\n`,
-            signal: AbortSignal.timeout(3000),
-          });
+          // B27: pin the dial to the DNS-validated address (default path).
+          const postHeaders: Record<string, string> = {
+            'Content-Type': 'application/x-ndjson',
+            ...(vlToken ? { Authorization: `Bearer ${vlToken}` } : {}),
+          };
+          const logBody = `${ndjson}\n`;
+          const res = opts?.fetchFn
+            ? await fetchImpl(vlUrlCheck.url, {
+                method: 'POST',
+                redirect: 'error',
+                headers: postHeaders,
+                body: logBody,
+                signal: AbortSignal.timeout(3000),
+              })
+            : await postObservabilityPinned(vlUrlCheck.url, vlDns.addresses, { headers: postHeaders, body: logBody });
           if (!res.ok) {
             warnThrottled('vl-status', `VL log insert returned HTTP ${res.status}`);
             return false;

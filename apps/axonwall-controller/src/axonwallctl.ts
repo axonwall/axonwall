@@ -323,6 +323,27 @@ function fixSharedConfigOwnership(): void {
         { stdio: 'ignore' }
       );
     } catch {}
+    // B20: credential files must not be left group-owned by axonwall-api.
+    // The recursive chgrp above would leave admin.env / controller.env
+    // group-readable by the API group (and, at 0660, group-writable);
+    // restore them to root-only. admin.env is 0600 root:root,
+    // controller.env 0640 root:root. If the daemon/API ever needs to
+    // read these as a non-root group member, restore 0640
+    // root:axonwall-api instead — that read path is not visible in
+    // this file, so verify it before deploying (see report).
+    try {
+      for (const cred of [
+        path.join(ETC_DIR, 'admin.env'),
+        path.join(PERSIST_YAML_DIR, 'admin.env'),
+        path.join(ETC_DIR, 'controller.env'),
+        path.join(PERSIST_YAML_DIR, 'controller.env'),
+      ]) {
+        if (fs.existsSync(cred)) {
+          execFileSync('chown', ['root:root', cred], { stdio: 'ignore' });
+          fs.chmodSync(cred, cred.endsWith('admin.env') ? 0o600 : 0o640);
+        }
+      }
+    } catch {}
     try {
       if (fs.existsSync(GITOPS_DIR)) {
         execFileSync('chown', ['-R', 'axonwall:axonwall-api', GITOPS_DIR], { stdio: 'ignore' });
@@ -1052,12 +1073,55 @@ function resolveExplicitNonRootDevPath(relPath: string): string | null {
   return path.resolve(wsRoot, relPath);
 }
 
+// B4: init.lua is executed by nvim as root (--clean -u). Only trust a
+// regular file that is not a symlink, is owned by the expected uid
+// (root when running as root, the invoking user otherwise), and is not
+// group/world-writable or world-accessible (0600/0640). There is no
+// root-owned hash manifest for init.lua in this repo (follow-up: add
+// one and verify the hash here), so ownership + mode is the check; a
+// group member cannot forge it because they cannot create a
+// root-owned file, even though /etc/axonwall itself is group-writable.
+function assertSafeInitLua(initLua: string, isRoot: boolean): void {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(initLua);
+  } catch {
+    throw new Error(`Neovim init.lua not found or unreadable: ${initLua}`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing Neovim init.lua that is a symbolic link: ${initLua}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Refusing Neovim init.lua that is not a regular file: ${initLua}`);
+  }
+  const expectedUid = isRoot ? 0 : typeof process.getuid === 'function' ? process.getuid() : 0;
+  if (st.uid !== expectedUid) {
+    throw new Error(`Refusing Neovim init.lua owned by uid ${st.uid}, expected uid ${expectedUid}: ${initLua}`);
+  }
+  if ((st.mode & 0o022) !== 0 || (st.mode & 0o007) !== 0) {
+    throw new Error(`Refusing Neovim init.lua with unsafe permissions (must be 0600/0640, root-owned): ${initLua}`);
+  }
+}
+
 async function cmdConfig(domainArg?: string) {
   ensureInitializedYamlFiles();
   const domain = (domainArg || 'firewall').replace(/\.ya?ml$/i, '').toLowerCase();
+  // B4: never honour an env override for init.lua when running as
+  // root — the override would let any caller of the root CLI point
+  // nvim at an arbitrary Lua file. Refuse loudly instead of silently
+  // ignoring it, so a stale env var cannot surprise the operator.
+  const isRoot = typeof process.geteuid === 'function'
+    ? process.geteuid() === 0
+    : typeof process.getuid === 'function'
+      ? process.getuid() === 0
+      : false;
+  if (isRoot && (process.env.AXONWALL_NVIM_INIT || '').trim()) {
+    console.error(`${cRed}Refusing to run Neovim Super Configurator as root with AXONWALL_NVIM_INIT set: unset it to use /etc/axonwall/nvim/init.lua${cReset}`);
+    process.exit(1);
+  }
   const devInitLua = resolveExplicitNonRootDevPath('packaging/iso/config/includes.chroot/etc/axonwall/nvim/init.lua');
   const initLocations = [
-    process.env.AXONWALL_NVIM_INIT || '',
+    ...(isRoot ? [] : [process.env.AXONWALL_NVIM_INIT || '']),
     '/etc/axonwall/nvim/init.lua',
     devInitLua || '',
   ].filter(Boolean);
@@ -1065,6 +1129,14 @@ async function cmdConfig(domainArg?: string) {
   const initLua = initLocations.find((p) => fs.existsSync(p));
   if (!initLua) {
     console.error(`${cRed}Neovim Super Configurator init.lua not found at /etc/axonwall/nvim/init.lua${cReset}`);
+    process.exit(1);
+  }
+
+  // B4: verify ownership/mode before nvim executes the file as root.
+  try {
+    assertSafeInitLua(initLua, isRoot);
+  } catch (err: any) {
+    console.error(`${cRed}${err?.message || err}${cReset}`);
     process.exit(1);
   }
 
@@ -1285,6 +1357,44 @@ async function cmdRollback() {
   } catch (err: any) {
     console.error(`${cRed}[✗] Failed to trigger rollback: ${err?.message || err}${cReset}`);
     process.exit(1);
+  }
+}
+
+// B21: operator-chosen output paths must never follow a symlink.
+// lstat-then-write still races, so the open itself refuses symlinks:
+// a pre-existing path is opened O_NOFOLLOW (ELOOP on a symlink) and a
+// new path is created O_CREAT|O_EXCL|O_NOFOLLOW, so no symlink can be
+// swapped in between the check and the write. Same intent as the
+// harvester export lstat refusal, hardened to an atomic open.
+function writeFileNoFollow(filePath: string, data: string | Buffer, mode: number): void {
+  const resolved = path.resolve(filePath);
+  let exists = false;
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`Refusing to write to non-regular file: ${resolved}`);
+    }
+    exists = true;
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') {
+      exists = false;
+    } else {
+      throw err;
+    }
+  }
+  const flags = exists
+    ? fs.constants.O_WRONLY | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW
+    : fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
+  const fd = fs.openSync(resolved, flags, mode);
+  try {
+    if (typeof data === 'string') {
+      fs.writeSync(fd, data, null, 'utf-8');
+    } else {
+      fs.writeSync(fd, data);
+    }
+    try { fs.fchmodSync(fd, mode); } catch {}
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -1511,16 +1621,14 @@ async function cmdCloudInitExport(userArgs: string[]) {
 
   if (outputFile) {
     fs.mkdirSync(path.dirname(path.resolve(outputFile)), { recursive: true });
-    fs.writeFileSync(outputFile, yamlText, { mode: 0o600 });
-    try { fs.chmodSync(outputFile, 0o600); } catch {}
+    writeFileNoFollow(outputFile, yamlText, 0o600);
     console.error(`${cGreen}[✓] Exported #cloud-config YAML (${yamlText.length} bytes) to ${outputFile}${cReset}`);
   }
 
   if (isoFile) {
     const isoBytes = buildNoCloudIso(yamlText, metaData);
     fs.mkdirSync(path.dirname(path.resolve(isoFile)), { recursive: true });
-    fs.writeFileSync(isoFile, isoBytes, { mode: 0o600 });
-    try { fs.chmodSync(isoFile, 0o600); } catch {}
+    writeFileNoFollow(isoFile, Buffer.from(isoBytes), 0o600);
     console.error(
       `${cGreen}[✓] Generated bootable NoCloud seed ISO (label='cidata', ${isoBytes.byteLength} bytes) at ${isoFile}${cReset}`
     );
@@ -1538,7 +1646,10 @@ async function cmdCloudInit(userArgs: string[]) {
   }
 
   let explicitFile: string | undefined;
-  let autoApply = true;
+  // B15: no auto-apply by default — applying a seed compiles and
+  // applies configuration (and injects root SSH keys / admin
+  // credentials, below), so it must be explicit via --apply.
+  let autoApply = false;
 
   for (const arg of userArgs) {
     if (arg === '--no-apply') {
@@ -1589,6 +1700,50 @@ async function cmdCloudInit(userArgs: string[]) {
 
   const isRoot = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
   const isDryRun = userArgs.includes('--dry-run');
+
+  // B15: the seed is unsigned — no signature scheme for cloud-init
+  // seeds exists anywhere in this file, so provenance is ownership +
+  // mode only (see report: an unsigned seed is still trusted by
+  // provenance, not authenticated). Refuse symlinks, non-invoker
+  // ownership, and any group/world write or world access (0600/0640).
+  // A seed planted in the group-writable /etc/axonwall tree by a
+  // group member is refused here.
+  const seedHash = crypto.createHash('sha256').update(rawContent, 'utf-8').digest('hex');
+  const appliedSeedsPath = path.join(ETC_DIR, '.cloudinit-applied-seeds');
+  let seedStat: fs.Stats | null = null;
+  try {
+    seedStat = fs.lstatSync(resolvedPath);
+  } catch {
+    seedStat = null;
+  }
+  if (!seedStat || seedStat.isSymbolicLink() || !seedStat.isFile()) {
+    console.error(`${cRed}Refusing cloud-init seed at ${resolvedPath}: not a regular file${cReset}`);
+    process.exit(1);
+  }
+  const expectedSeedUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  if (seedStat.uid !== expectedSeedUid) {
+    console.error(`${cRed}Refusing cloud-init seed at ${resolvedPath}: owned by uid ${seedStat.uid}, expected uid ${expectedSeedUid}${cReset}`);
+    process.exit(1);
+  }
+  if ((seedStat.mode & 0o022) !== 0 || (seedStat.mode & 0o007) !== 0) {
+    console.error(`${cRed}Refusing cloud-init seed at ${resolvedPath}: must not be group/world-writable or world-accessible (0600/0640)${cReset}`);
+    process.exit(1);
+  }
+  // B15: one-time seed — refuse to re-apply an already-consumed seed.
+  // Dry runs are read-only and are not blocked by the marker.
+  if (!isDryRun && fs.existsSync(appliedSeedsPath)) {
+    let appliedHashes: string[] = [];
+    try {
+      appliedHashes = fs.readFileSync(appliedSeedsPath, 'utf-8').split('\n').map((s) => s.trim()).filter(Boolean);
+    } catch {
+      console.error(`${cRed}Refusing cloud-init seed at ${resolvedPath}: cannot read applied-seeds marker ${appliedSeedsPath}, so replay cannot be ruled out${cReset}`);
+      process.exit(1);
+    }
+    if (appliedHashes.includes(seedHash)) {
+      console.error(`${cRed}Refusing to re-apply cloud-init seed ${resolvedPath}: this seed (sha256 ${seedHash.slice(0, 12)}...) was already applied. Remove its hash from ${appliedSeedsPath} to re-apply.${cReset}`);
+      process.exit(1);
+    }
+  }
 
   // 2. Reconcile hostname
   if (cloudConfig.hostname) {
@@ -1685,10 +1840,15 @@ async function cmdCloudInit(userArgs: string[]) {
         }
         const cleanAdminPass = finalAdminPass.replace(/[\r\n]/g, '');
         fs.mkdirSync(ETC_DIR, { recursive: true, mode: 0o775 });
+        // B20: admin.env holds a scrypt password hash — root-only
+        // (0600 root:root, restored by fixSharedConfigOwnership).
+        // Chosen over 0640 because in this file admin.env is read
+        // only by the root CLI; if the daemon/API reads it as a
+        // non-root group member, restore 0640 root:axonwall-api.
         const adminEnvPath = path.join(ETC_DIR, 'admin.env');
         const envContent = `LOCAL_ADMIN_USER=${rawAdminUser}\nLOCAL_ADMIN_PASSWORD=${cleanAdminPass}\n`;
-        fs.writeFileSync(adminEnvPath, envContent, { mode: 0o660 });
-        try { fs.chmodSync(adminEnvPath, 0o660); } catch {}
+        fs.writeFileSync(adminEnvPath, envContent, { mode: 0o600 });
+        try { fs.chmodSync(adminEnvPath, 0o600); } catch {}
 
         const nowIso = new Date().toISOString();
         try {
@@ -1699,8 +1859,8 @@ async function cmdCloudInit(userArgs: string[]) {
         try {
           const persistDir = PERSIST_YAML_DIR;
           fs.mkdirSync(persistDir, { recursive: true, mode: 0o775 });
-          fs.writeFileSync(path.join(persistDir, 'admin.env'), envContent, { mode: 0o660 });
-          fs.chmodSync(path.join(persistDir, 'admin.env'), 0o660);
+          fs.writeFileSync(path.join(persistDir, 'admin.env'), envContent, { mode: 0o600 });
+          fs.chmodSync(path.join(persistDir, 'admin.env'), 0o600);
           fs.writeFileSync(path.join(CONTROLLER_DIRS.varDir, '.password_changed'), `${nowIso}\n`, { mode: 0o644 });
         } catch {}
         fixSharedConfigOwnership();
@@ -1904,6 +2064,20 @@ async function cmdCloudInit(userArgs: string[]) {
     await cmdApply(true);
   } else if (isDryRun) {
     console.log(`\n${cGreen}[✓] Cloud-init dry-run completed successfully. All schemas and parameters validated.${cReset}`);
+  } else {
+    console.log(`${cYellow}Cloud-init reconciled but NOT applied (no --apply given). Re-run with --apply to compile and apply.${cReset}`);
+  }
+
+  // B15: record this seed as consumed (one-time seeds only; not a
+  // signature — see report). Real runs only, never dry runs.
+  if (!isDryRun) {
+    try {
+      fs.mkdirSync(ETC_DIR, { recursive: true, mode: 0o775 });
+      fs.appendFileSync(appliedSeedsPath, `${seedHash}\n`, { mode: 0o600 });
+      try { fs.chmodSync(appliedSeedsPath, 0o600); } catch {}
+    } catch (err: any) {
+      console.warn(`${cYellow}[!] Could not record applied cloud-init seed hash: ${err?.message || err}. The seed may be re-applied on the next run.${cReset}`);
+    }
   }
 }
 
@@ -3499,6 +3673,57 @@ async function cmdHarvester(args: string[]) {
   }
 }
 
+// B6 (mirrors SEC-L11 in axonwall-mcp.ts, which rejects --token on the
+// command line): a ZFS passphrase must never appear in argv (visible
+// in /proc, ps and shell history). Unlock reads it from stdin/TTY with
+// echo disabled via --key-stdin; any command-line passphrase is
+// refused in cmdNas below. The passphrase is read one line at a time
+// (Enter submits on a TTY; first line wins on a pipe) and is length
+// capped; echo is restored even on failure. Note: a JS string cannot
+// be reliably zeroed after use, so the daemon side must also avoid
+// logging the keyMaterial it receives.
+function readPassphraseFromStdinTty(): string {
+  const MAX_PASSPHRASE_BYTES = 4096;
+  const isTty = Boolean(process.stdin && (process.stdin as any).isTTY);
+  let echoDisabled = false;
+  if (isTty) {
+    // Disable echo on the controlling TTY so the passphrase is not
+    // displayed. Fail closed if stty cannot do it.
+    const res = spawnSync('stty', ['-echo'], { stdio: 'inherit' });
+    if (res.status !== 0 || res.error) {
+      throw new Error('Could not disable TTY echo (stty -echo failed); refusing to read passphrase with echo enabled');
+    }
+    echoDisabled = true;
+    try { process.stderr.write('ZFS passphrase: '); } catch {}
+  }
+  try {
+    const bytes: number[] = [];
+    const buf = Buffer.alloc(1);
+    for (;;) {
+      let n: number;
+      try {
+        n = fs.readSync(0, buf, 0, 1, null); // null position: read from the current offset
+      } catch {
+        break;
+      }
+      if (n === 0) break;
+      const b = buf[0]!;
+      if (b === 0x0a) break;
+      if (b === 0x0d) continue;
+      bytes.push(b);
+      if (bytes.length > MAX_PASSPHRASE_BYTES) {
+        throw new Error('Passphrase exceeds maximum length');
+      }
+    }
+    return Buffer.from(bytes).toString('utf-8');
+  } finally {
+    if (echoDisabled) {
+      try { spawnSync('stty', ['echo'], { stdio: 'inherit' }); } catch {}
+      try { process.stderr.write('\n'); } catch {}
+    }
+  }
+}
+
 async function cmdNas(args: string[]) {
   const { positionals, flags } = parseCliArgs(args);
   const sub = (positionals[0] || 'pools').toLowerCase();
@@ -3571,10 +3796,33 @@ async function cmdNas(args: string[]) {
     case 'unlock':
     case 'lock': {
       const dataset = positionals[1];
-      const keyMaterial = positionals[2] || '';
-      if (!dataset) {
-        console.error(`${cRed}Usage: axonwallctl nas ${sub} <dataset> [passphrase]${cReset}`);
+      // B6: reject any passphrase on the command line — positional,
+      // --key, --passphrase or --key-material — mirroring the --token
+      // rejection in axonwall-mcp.ts (SEC-L11).
+      if (positionals[2] !== undefined || flags.key !== undefined || flags.passphrase !== undefined || flags['key-material'] !== undefined) {
+        console.error(`${cRed}Refusing to accept a ZFS passphrase on the command line (visible in /proc, ps and shell history). Use: axonwallctl nas unlock <dataset> --key-stdin${cReset}`);
         process.exit(1);
+      }
+      if (!dataset) {
+        console.error(`${cRed}Usage: axonwallctl nas ${sub} <dataset>${sub === 'unlock' ? ' [--key-stdin]' : ''}${cReset}`);
+        process.exit(1);
+      }
+      let keyMaterial = '';
+      if (sub === 'unlock') {
+        if (!flags['key-stdin']) {
+          console.error(`${cRed}Refusing to unlock without --key-stdin: supply the passphrase on stdin (TTY echo disabled) instead of the command line.${cReset}`);
+          process.exit(1);
+        }
+        try {
+          keyMaterial = readPassphraseFromStdinTty();
+        } catch (err: any) {
+          console.error(`${cRed}Failed to read passphrase: ${err?.message || err}${cReset}`);
+          process.exit(1);
+        }
+        if (!keyMaterial) {
+          console.error(`${cRed}No passphrase supplied on stdin.${cReset}`);
+          process.exit(1);
+        }
       }
       console.log(
         JSON.stringify(
@@ -3610,7 +3858,7 @@ async function cmdNas(args: string[]) {
     }
     default:
       console.log(
-        `Usage: axonwallctl nas <pools|disks|snapshots|snapshot <ds> [label]|rollback <snap>|scrub <pool>|trim <pool>|checkpoint <pool> [--discard]|unlock <ds> [key]|lock <ds>|smart <dev> [short|long]|cloudsync <task>>`,
+        `Usage: axonwallctl nas <pools|disks|snapshots|snapshot <ds> [label]|rollback <snap>|scrub <pool>|trim <pool>|checkpoint <pool> [--discard]|unlock <ds> [--key-stdin]|lock <ds>|smart <dev> [short|long]|cloudsync <task>>`,
       );
       process.exit(1);
   }
@@ -4285,7 +4533,8 @@ async function cmdKernel(subArgs: string[]) {
     });
     const compiled = compileCustomKernelArtifacts(spec, studio.hardware);
     if (outFile) {
-      fs.writeFileSync(outFile, compiled.kconfigFragment, 'utf-8');
+      // B21: --out is operator-chosen; never follow a symlink there.
+      writeFileNoFollow(outFile, compiled.kconfigFragment, 0o644);
       console.log(`${cGreen}Wrote custom kernel Kconfig fragment to ${outFile}${cReset}`);
       console.log(`Reproducible build command:\n  ${compiled.cliCommand}`);
       return;
@@ -4330,7 +4579,7 @@ ${cBold}COMMANDS:${cReset}
   import <file>       Import & audit OPNsense, pfSense, Proxmox VE 8.x, TrueNAS SCALE, VyOS, MikroTik, Cisco, iptables or firewalld configs
   kubeconfig [args]   Synchronize K3s cluster credentials into ~/.kube/config (local or remote)
   mcp <cmd>           Manage MCP server (status, enable, disable, flush) — disabled by default
-  cloudinit [path]    Reconcile cloud-init (#cloud-config) user-data into /etc/axonwall config and state
+  cloudinit [path] [--apply]  Reconcile cloud-init (#cloud-config) user-data into /etc/axonwall config and state (no auto-apply by default; --apply to apply)
   cloudinit export    Export running appliance into #cloud-config YAML or bootable NoCloud cidata.iso
                       Options: [-o <file.yaml>] [--iso <cidata.iso>] [--template] [--no-redact] [--hostname <name>]
   config [section]    Launch the Neovim Super Configurator (form-driven Lua TUI with full Vim field motions)

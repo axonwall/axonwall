@@ -53,6 +53,10 @@ func ValidateInterfaceSpec(spec EdgeInterfaceSpec) error {
 			return fmt.Errorf("invalid gateway IP %q for %s", gw, dev)
 		}
 	}
+	// Audit C7: a pinned DHCP server must be a valid IP.
+	if srv := strings.TrimSpace(spec.ExpectedDHCPServer); srv != "" && net.ParseIP(srv) == nil {
+		return fmt.Errorf("invalid expected DHCP server IP %q for %s", srv, dev)
+	}
 	return nil
 }
 
@@ -188,9 +192,21 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 	addr := strings.TrimSpace(spec.Address)
 	gw := strings.TrimSpace(spec.Gateway)
 	if strings.EqualFold(addr, "dhcp") {
-		lease, dhcpErr := AcquireDHCPv4Lease(dev, 4*time.Second)
+		// Audit C7: the lease is validated (offer/ack sender, gateway in
+		// the offered subnet, sane lease time) and, when a DHCP server is
+		// pinned on the interface spec, only that server is accepted.
+		// A DHCP-supplied gateway is used only when no gateway was
+		// explicitly configured — DHCP must never override explicit config.
+		var expectedServer net.IP
+		if srv := strings.TrimSpace(spec.ExpectedDHCPServer); srv != "" {
+			expectedServer = net.ParseIP(srv)
+		}
+		lease, dhcpErr := AcquireDHCPv4LeaseWithServer(dev, 4*time.Second, expectedServer)
 		if dhcpErr != nil {
 			return fmt.Errorf("DHCPv4 lease acquisition failed on %s: %w", dev, dhcpErr)
+		}
+		if err := ValidateDHCPv4Lease(lease); err != nil {
+			return fmt.Errorf("DHCPv4 lease on %s failed validation: %w", dev, err)
 		}
 		addr = lease.CIDR
 		if gw == "" && lease.Gateway != "" {

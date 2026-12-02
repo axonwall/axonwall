@@ -30,8 +30,28 @@ func NewWireGuardEngine() *WireGuardEngine {
 	return &WireGuardEngine{}
 }
 
+// ValidateWireGuardConfig rejects out-of-range port / keepalive values.
+// Audit C9: ListenPort and PersistentKeepalive were silently truncated to
+// uint16 (70000 became 4464, -1 became 65535), so a misconfigured or
+// malicious hub payload bound the mesh to an unintended port instead of
+// failing. A ListenPort of 0 still means "use the default 51820".
+func ValidateWireGuardConfig(cfg WireGuardConfig) error {
+	if cfg.ListenPort < 0 || cfg.ListenPort > 65535 {
+		return fmt.Errorf("invalid wireguard listen port %d (must be 0 for default, or 1..65535)", cfg.ListenPort)
+	}
+	for i, p := range cfg.Peers {
+		if p.KeepAliveSec < 0 || p.KeepAliveSec > 65535 {
+			return fmt.Errorf("invalid wireguard peer[%d] keepalive %d (must be 0..65535)", i, p.KeepAliveSec)
+		}
+	}
+	return nil
+}
+
 // ConfigureMesh creates or updates the WireGuard SD-WAN tunnel using wg syncconf
 func (w *WireGuardEngine) ConfigureMesh(cfg WireGuardConfig) error {
+	if err := ValidateWireGuardConfig(cfg); err != nil {
+		return err
+	}
 	if cfg.InterfaceName == "" {
 		cfg.InterfaceName = "wg-axon0"
 	}
@@ -87,6 +107,8 @@ func (w *WireGuardEngine) ConfigureMesh(cfg WireGuardConfig) error {
 		if keepAlive == 0 {
 			keepAlive = 25
 		}
+		// Audit C9: negative / >65535 keepalives are rejected by
+		// ValidateWireGuardConfig at the top of ConfigureMesh.
 
 		peerSection := fmt.Sprintf("[Peer]\nPublicKey = %s\nAllowedIPs = %s\nPersistentKeepalive = %d\n", p.PublicKey, p.AllowedIPs, keepAlive)
 		if p.Endpoint != "" {

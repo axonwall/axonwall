@@ -80,7 +80,9 @@ export async function updateLocalUser(
   if (!res || !res.success) {
     throw new Error(res?.message || 'Failed to update directory user');
   }
-  bumpUserSessionEpoch(username);
+  // Audit A1: directory users hold 'local' sessions; pass the source so
+  // the revocation hits the key their sessions were stamped under.
+  bumpUserSessionEpoch(username, 'local');
   return { success: true, message: res.message || 'User updated successfully' };
 }
 
@@ -102,7 +104,8 @@ export async function deleteLocalUser(
   if (!res || !res.success) {
     throw new Error(res?.message || 'Failed to delete directory user');
   }
-  bumpUserSessionEpoch(username);
+  // Audit A1: see updateLocalUser — directory users are 'local' source.
+  bumpUserSessionEpoch(username, 'local');
   return { success: true, message: res.message || 'User deleted successfully' };
 }
 

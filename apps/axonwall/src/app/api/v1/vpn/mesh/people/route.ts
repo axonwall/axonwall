@@ -568,6 +568,9 @@ export async function POST(req: NextRequest) {
       const { revoked: revokedInvites, errors: inviteErrors } = revokeHeadscaleInvitesForUser(username);
       if (inviteErrors.length > 0) skipped.push(`invite revocation (${inviteErrors.join('; ')})`);
 
+      // Audit A1: the removed person may hold a local or LDAP session
+      // and this route does not know which; a sourceless bump now
+      // revokes every source-prefixed epoch key for the username.
       bumpUserSessionEpoch(username);
 
       if (!headscaleRemoved && !directoryUserRemoved && revokedInvites === 0) {

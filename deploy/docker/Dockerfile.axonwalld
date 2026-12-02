@@ -31,5 +31,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /bin/axonwalld /usr/sbin/axonwalld
 COPY packaging/debian/lockdown.nft /usr/share/axonwall/lockdown.nft
 
+# Audit D2: the daemon used to run as root even though the image
+# already creates the axonwall user (uid 1001) and chowns every
+# runtime dir to it. Drop privileges here; the compose-granted
+# capabilities (NET_ADMIN, NET_RAW, BPF, PERFMON) are what allow
+# nftables work as uid 1001 — the maintainer must confirm they
+# suffice in the target deployment before shipping this.
+USER axonwall
+
 ENTRYPOINT ["/usr/sbin/axonwalld"]
 CMD ["--socket", "/run/axonwalld/agent.sock", "--boot-apply"]

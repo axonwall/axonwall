@@ -49,7 +49,7 @@ import * as https from 'node:https';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
-import { resolveControllerDirs, readAgentToken } from './dev-paths.js';
+import { resolveControllerDirs } from './dev-paths.js';
 import { readCanonicalConfig, writeCanonicalConfig } from './atomic-config.js';
 import { verifyToken } from '@axonwall/lib/ldap';
 import { isPluginEnabled } from '@axonwall/lib/plugins';
@@ -527,7 +527,7 @@ export interface HaTransitionValidation {
 // LAN address); it is the only permitted non-explicit VIP source —
 // there is no hardcoded default. Role precedence is role > state > type.
 export type FleetSyncBodyValidation =
-  | { ok: true; desired: DesiredState | undefined }
+  | { ok: true; desired: DesiredState | undefined; revision?: number }
   | { ok: false; status: 400; error: string };
 
 // B-H1: parse the POST /api/v1/fleet/sync body. An empty body means
@@ -548,13 +548,35 @@ export function parseFleetSyncBody(body: string): FleetSyncBodyValidation {
   } catch {
     return { ok: false, status: 400, error: 'Invalid JSON' };
   }
-  const parsed = DesiredStateSchema.safeParse(raw);
+  // Audit B18: a non-empty sync body must carry a monotonically
+  // increasing top-level `revision` (non-negative safe integer).
+  // Fail closed when it is missing or malformed: without a revision
+  // a stale/replayed DesiredState could silently overwrite newer
+  // state. Migration note: callers that used to POST a bare
+  // DesiredState must now send { ..., revision: N }; an empty body
+  // (re-sync from disk, no payload to replay) still needs no
+  // revision. The field is stripped before schema validation so
+  // DesiredStateSchema never sees it.
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, status: 400, error: 'Invalid DesiredState body: expected a JSON object' };
+  }
+  if (!Object.prototype.hasOwnProperty.call(raw, 'revision')) {
+    return { ok: false, status: 400, error: 'Missing fleet sync revision: non-empty sync bodies must include a monotonically increasing integer `revision`' };
+  }
+  const rawRevision = (raw as Record<string, unknown>).revision;
+  if (typeof rawRevision !== 'number' || !Number.isSafeInteger(rawRevision) || rawRevision < 0) {
+    return { ok: false, status: 400, error: 'Invalid fleet sync revision: expected a non-negative integer' };
+  }
+  const revision = rawRevision;
+  const desiredRaw: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  delete desiredRaw.revision;
+  const parsed = DesiredStateSchema.safeParse(desiredRaw);
   if (!parsed.success) {
     const first = parsed.error.issues[0];
     const detail = first ? ` (${first.path.join('.') || 'body'}: ${first.message})` : '';
     return { ok: false, status: 400, error: `Invalid DesiredState body${detail}` };
   }
-  return { ok: true, desired: parsed.data };
+  return { ok: true, desired: parsed.data, revision };
 }
 
 // B2-M8: /fleet/sync must fail closed when there is no
@@ -581,6 +603,89 @@ export function secureTokenEquals(presented: unknown, expected: unknown): boolea
   const expectedBuf = Buffer.from(expected);
   if (presentedBuf.length !== expectedBuf.length) return false;
   return crypto.timingSafeEqual(presentedBuf, expectedBuf);
+}
+
+// ========================================================================
+// Audit Slice B helpers (B1/B31/B35/B36). Small, exported for tests.
+// ========================================================================
+
+// Audit B35: security headers on every controller-originated HTTPS
+// response. Applied at the top of the main request handler (which
+// covers the fleet/MCP/UI-proxy responses) and on the HTTP->HTTPS
+// redirect server below.
+export function setControllerSecurityHeaders(res: { setHeader: (name: string, value: string) => void }): void {
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+}
+
+// Audit B36: validate one reflected upstream header before it is
+// written into a 101 Switching Protocols response. Returns the
+// "Name: value" line, or null when the name/value must be dropped
+// (CR/LF smuggling or a non-token name).
+export function sanitizeReflectedResponseHeader(name: unknown, value: unknown): string | null {
+  if (typeof name !== 'string' || typeof value !== 'string') return null;
+  if (/[\r\n]/.test(name) || /[\r\n]/.test(value)) return null;
+  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) return null;
+  return `${name}: ${value}`;
+}
+
+// Audit B31: read the agent token only from files owned by root (or
+// the controller's own uid) with mode 0600 or stricter. A candidate
+// that fails either check is refused with a warning and the next
+// candidate is tried; if none is valid the result is undefined (fail
+// closed at the caller). The AXONWALL_AGENT_TOKEN env var is honoured
+// as before — it is an explicit operator setting, not a file. This
+// replaces the imported readAgentToken (dev-paths.ts, untouched) at
+// the single call site in this file.
+export function readAgentTokenValidated(dirs: ReturnType<typeof resolveControllerDirs>): string | undefined {
+  if (process.env.AXONWALL_AGENT_TOKEN) {
+    return process.env.AXONWALL_AGENT_TOKEN.trim() || undefined;
+  }
+  const controllerUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  for (const candidate of dirs.agentTokenPaths) {
+    try {
+      const st = fs.statSync(candidate);
+      if (!st.isFile()) continue;
+      if (st.uid !== 0 && st.uid !== controllerUid) {
+        console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: owned by uid ${st.uid}, not root or the controller uid (${controllerUid})`);
+        continue;
+      }
+      if ((st.mode & 0o077) !== 0) {
+        console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: permissions 0${(st.mode & 0o777).toString(8)} are more permissive than 0600`);
+        continue;
+      }
+      const token = fs.readFileSync(candidate, 'utf8').trim();
+      if (token) return token;
+    } catch {
+      // Missing/unreadable candidate: try the next one.
+    }
+  }
+  return undefined;
+}
+
+// Audit B1: fingerprint of a satellite's client certificate (SHA-256
+// over the DER form when available, else over subject/issuer/serial).
+// Stored on the satellite record at enrollment so a later reconnect
+// for the same satId can be checked for the same cert identity.
+// Returns null when the certificate carries no usable identity.
+export function peerCertFingerprint(peerCert: any): string | null {
+  try {
+    if (!peerCert || typeof peerCert !== 'object') return null;
+    const raw = (peerCert as any).raw;
+    if (Buffer.isBuffer(raw) && raw.length > 0) {
+      return crypto.createHash('sha256').update(raw).digest('hex');
+    }
+    const subject = (peerCert as any).subject;
+    const issuer = (peerCert as any).issuer;
+    const serial = (peerCert as any).serialNumber;
+    if (subject && issuer && typeof serial === 'string') {
+      return crypto.createHash('sha256').update(JSON.stringify({ subject, issuer, serial })).digest('hex');
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export function validateHaTransition(payload: HaTransitionRequest, fleetLanVip?: string): HaTransitionValidation {
@@ -723,27 +828,39 @@ export function loadPersistedHaState(): PersistedHaState | null {
           return out;
         }
       }
-    } catch {
-      // Ignore unreadable/corrupt state; the controller proceeds
-      // with no recorded active edge.
+    } catch (err: any) {
+      // Audit B16: a corrupt/unreadable HA state file must be loud,
+      // not silent — silently returning null forgets the active edge.
+      // The controller still proceeds with no recorded active edge.
+      console.error(`[Fleet Manager] WARNING: ignoring unreadable/corrupt HA state at ${p}: ${err?.message || err}; proceeding with no recorded active edge.`);
     }
   }
   return null;
 }
 
 export function persistHaState(state: PersistedHaState): void {
+  // Audit B16: persist atomically via writeCanonicalConfig (temp file
+  // + rename, same pattern as persistSyncedRoutes) instead of a direct
+  // writeFileSync that a torn write could corrupt. A failed persist
+  // is now loud; the in-memory record stays authoritative for this
+  // process lifetime.
   const paths = process.env.AXONWALL_HA_STATE_PATH
     ? [process.env.AXONWALL_HA_STATE_PATH]
     : resolveControllerDirs().haStatePaths;
   const payload = JSON.stringify(state, null, 2);
-  for (const p of paths) {
-    try {
-      fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o775 });
-      fs.writeFileSync(p, payload, { mode: 0o600 });
-    } catch {
-      // Best effort: the in-memory record is still authoritative
-      // for this process lifetime.
-    }
+  try {
+    writeCanonicalConfig({
+      canonicalPath: paths[0]!,
+      mirrorPaths: paths.slice(1),
+      serialized: payload,
+      mode: 0o600,
+      label: 'active-ha-edge.json',
+    });
+  } catch (err: any) {
+    console.error(
+      `[Fleet Manager] FAILED to persist HA state (${err?.message || err}). ` +
+        `The in-memory record is authoritative only for this process lifetime; after a controller restart the active-edge record may be lost.`
+    );
   }
 }
 
@@ -884,6 +1001,68 @@ export function persistSyncedRoutes(routes: PersistedSyncedRoutes): boolean {
     console.error(
       `[Fleet Manager] FAILED to persist synced-routes record (${err?.message || err}). ` +
         `The in-memory record is authoritative only for this process lifetime; after a controller restart, routes removed while the record was unpersisted will NOT be deleted from edge kernels and will linger there.`
+    );
+    return false;
+  }
+}
+
+// Audit B18: last-applied fleet-sync revision per satellite,
+// persisted so a controller restart cannot let a replayed sync
+// overwrite newer state. Same canonical/mirror layout and atomic
+// write pattern as the synced-routes record. The env override
+// AXONWALL_FLEET_SYNC_REVISIONS_PATH is new (no prior path existed).
+export type PersistedSyncRevisions = Record<string, number>;
+
+function syncRevisionPaths(): string[] {
+  if (process.env.AXONWALL_FLEET_SYNC_REVISIONS_PATH) {
+    return [process.env.AXONWALL_FLEET_SYNC_REVISIONS_PATH];
+  }
+  const dirs = resolveControllerDirs();
+  return [
+    path.join(dirs.varDir, 'fleet-sync-revisions.json'),
+    path.join(dirs.etcDir, 'fleet-sync-revisions.json'),
+  ];
+}
+
+export function loadPersistedSyncRevisions(): PersistedSyncRevisions | null {
+  const paths = syncRevisionPaths();
+  return readCanonicalConfig({
+    canonicalPath: paths[0]!,
+    mirrorPaths: paths.slice(1),
+    parse: (raw) => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        const out: PersistedSyncRevisions = {};
+        for (const [satId, rev] of Object.entries(parsed)) {
+          if (typeof rev === 'number' && Number.isSafeInteger(rev) && rev >= 0) out[satId] = rev;
+        }
+        return out;
+      } catch {
+        return null;
+      }
+    },
+    label: 'fleet-sync-revisions.json',
+    mode: 0o600,
+  });
+}
+
+export function persistSyncRevisions(revisions: PersistedSyncRevisions): boolean {
+  const paths = syncRevisionPaths();
+  const payload = JSON.stringify(revisions, null, 2);
+  try {
+    writeCanonicalConfig({
+      canonicalPath: paths[0]!,
+      mirrorPaths: paths.slice(1),
+      serialized: payload,
+      mode: 0o600,
+      label: 'fleet-sync-revisions.json',
+    });
+    return true;
+  } catch (err: any) {
+    console.error(
+      `[Fleet Manager] FAILED to persist fleet sync revisions (${err?.message || err}). ` +
+        `The in-memory record is authoritative only for this process lifetime; after a controller restart a replayed sync at an already-applied revision could be accepted once.`
     );
     return false;
   }
@@ -1099,6 +1278,9 @@ export function createHttpRedirectServer(targetPort: number): http.Server {
       'Content-Type': 'text/html; charset=utf-8',
       Connection: 'close',
       'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+      // Audit B35: same security headers as the main server.
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
     });
     res.end(`<!DOCTYPE html>
 <html>
@@ -1124,7 +1306,11 @@ export function createHttpRedirectServer(targetPort: number): http.Server {
       'HTTP/1.1 301 Moved Permanently\r\n' +
       `Location: ${safeLocation}\r\n` +
       'Connection: close\r\n' +
-      'Content-Type: text/plain\r\n\r\n' +
+      'Content-Type: text/plain\r\n' +
+      // Audit B35: same security headers as the main server.
+      'Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n' +
+      'X-Content-Type-Options: nosniff\r\n' +
+      'X-Frame-Options: DENY\r\n\r\n' +
       'Redirecting to HTTPS\r\n'
     );
     socket.destroy();
@@ -1627,6 +1813,10 @@ export async function startControllerServer(opts?: {
     wgPrivateKey?: string;
     wgPublicKey?: string;
     mtlsVerified?: boolean;
+    // Audit B1: SHA-256 fingerprint of the client certificate the
+    // satellite enrolled with; a reconnect must present the same
+    // cert identity to replace a live mTLS-verified connection.
+    mtlsCertFingerprint?: string;
     tunnelIp?: string;
     wireguard?: { tunnelIp: string };
     ws?: WebSocket;
@@ -1701,6 +1891,12 @@ export async function startControllerServer(opts?: {
   // SYNC_ROUTES send below; the in-memory map is authoritative
   // for this process lifetime.
   const persistedSyncedRoutes: PersistedSyncedRoutes = loadPersistedSyncedRoutes() ?? {};
+
+  // Audit B18: last-applied fleet-sync revision per satellite,
+  // seeded from disk (see loadPersistedSyncRevisions) so the
+  // revision check survives a controller restart.
+  const persistedSyncRevisions: PersistedSyncRevisions = loadPersistedSyncRevisions() ?? {};
+  const lastAppliedSyncRevision = new Map<string, number>(Object.entries(persistedSyncRevisions));
 
   // B-H2b residual: one send path for HA transitions, shared by
   // the /fleet/ha-transition endpoint and the reconnect re-assert
@@ -1970,6 +2166,11 @@ const satFlowsCounter = new promClient.Counter({
 const lastRxTxBytes = new Map<string, {rx: number, tx: number}>();
 const headscaleRequestLimiter = createHeadscaleRequestLimiter();
 const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
+// Audit B10: per-client-IP auth-failure limiter for fleet-admin HTTP
+// auth and /ws/satellite enrollment — the same 15 failures / 60 s
+// sliding-window limiter as MCP auth failures. Successes are never
+// counted.
+const fleetAuthFailureLimiter = createMcpAuthFailureLimiter();
 
 
   // Set up an HTTP server for WebSocket upgrades and REST queries
@@ -1984,6 +2185,20 @@ const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
   const port = opts?.port ?? parseInt(process.env.CONTROLLER_PORT || '2966', 10);
   const listenHost = opts?.host ?? '0.0.0.0';
   const tlsConfig = ensureControllerTls(certPath, keyPath, caPath);
+  // Audit B2: fail closed when TLS provisioning fails. A null
+  // tlsConfig used to fall through to a plaintext HTTP server on
+  // 0.0.0.0:2966 serving ZTP tokens and the fleet API in cleartext.
+  // Plaintext is allowed only as an explicit non-production dev
+  // choice: BOTH NODE_ENV !== 'production' AND
+  // AXONWALL_INSECURE_HTTP=1 must be set. Otherwise exit non-zero.
+  if (!tlsConfig) {
+    const insecureDev = process.env.NODE_ENV !== 'production' && process.env.AXONWALL_INSECURE_HTTP === '1';
+    if (!insecureDev) {
+      console.error('[Axonwall Controller] FATAL: TLS provisioning failed and insecure HTTP is not explicitly enabled for non-production development (requires NODE_ENV !== "production" AND AXONWALL_INSECURE_HTTP=1); refusing to serve fleet/ZTP traffic in plaintext. Exiting.');
+      process.exit(1);
+    }
+    console.error('[Axonwall Controller] WARNING: running WITHOUT TLS in explicit insecure development mode (NODE_ENV !== "production" and AXONWALL_INSECURE_HTTP=1). Fleet/ZTP traffic is plaintext — DEV/TEST ONLY, never production.');
+  }
   const tlsState = {
     lastSignature: computeTlsFilesSignature(certPath, keyPath, caPath),
     hasFleetMtlsCa: Boolean(tlsConfig?.ca),
@@ -2002,25 +2217,48 @@ const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
       return;
     }
 
+    // Audit B35: security headers on every controller-originated
+    // HTTPS response from this handler (fleet/MCP/UI-proxy alike).
+    // Explicit per-route writeHead headers still win on conflict.
+    setControllerSecurityHeaders(res);
+
     
     
     const verifyFleetAuth = (req: any, res: any): boolean => {
+      const clientIp = (req.socket?.remoteAddress || '127.0.0.1').replace(/^::ffff:/i, '');
+      // Audit B10: per-client-IP auth-failure limiter (same 15
+      // failures / 60 s sliding window as the MCP limiter).
+      // Successes are never counted.
+      if (fleetAuthFailureLimiter.isBlocked(clientIp)) {
+        console.warn(`[Axonwall Controller] Fleet auth rate-limited for ${clientIp}: too many failed attempts`);
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' });
+        res.end(JSON.stringify({ error: 'Too many failed fleet authentication attempts; rate limited' }));
+        return false;
+      }
+      // Audit B9: when a fleet mTLS CA is configured, a valid client
+      // certificate is mandatory on fleet-admin routes; token-only
+      // is not enough. Fail closed, no opt-in fallback.
       if (tlsState.hasFleetMtlsCa) {
         const tlsSocket = req.socket as any;
-        let peerCert: any = null;
-        try { peerCert = tlsSocket?.getPeerCertificate?.(); } catch { peerCert = null; }
-        if (tlsSocket && tlsSocket.authorized === false && peerCert && Object.keys(peerCert).length > 0) {
+        if (!tlsSocket || tlsSocket.authorized !== true) {
+          fleetAuthFailureLimiter.recordFailure(clientIp, 401);
           res.writeHead(401, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Unauthorized: invalid client certificate' }));
+          res.end(JSON.stringify({ error: 'Unauthorized: valid fleet mTLS client certificate required' }));
           return false;
         }
       }
       const token = (req.headers['x-axonwall-ztp-token'] || req.headers['authorization']?.replace(/^Bearer\s+/i, '')) as string;
-      const expectedToken = process.env.AXONWALL_ZTP_TOKEN;
+      // Audit B1: fleet-admin routes use AXONWALL_FLEET_ADMIN_TOKEN,
+      // a separate credential from the AXONWALL_ZTP_TOKEN
+      // satellite-enrollment token. Operators must provision the
+      // fleet-admin token separately; there is no fallback to the
+      // ZTP token. (The ZTP token is now only accepted on
+      // /ws/satellite enrollment.)
+      const expectedToken = process.env.AXONWALL_FLEET_ADMIN_TOKEN;
       if (!expectedToken) {
         // Fail closed in every environment: there is no hardcoded
-        // fallback token. Developers can set AXONWALL_ZTP_TOKEN to
-        // any value they like in their own environment.
+        // fallback token and no fallback to AXONWALL_ZTP_TOKEN.
+        console.error('[Axonwall Controller] Fleet admin authentication unconfigured: AXONWALL_FLEET_ADMIN_TOKEN is not set; refusing fleet-admin request (no fallback to the ZTP enrollment token).');
         res.writeHead(503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Fleet management authentication unconfigured' }));
         return false;
@@ -2030,8 +2268,12 @@ const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
       // length as the expected token must be a 401, never a throw.
       const isValid = secureTokenEquals(token, expectedToken);
       if (!isValid) {
+        const limitOutcome = fleetAuthFailureLimiter.recordFailure(clientIp, 401);
+        if (limitOutcome.shouldAudit) {
+          console.warn(`[Axonwall Controller] Fleet auth failures from ${clientIp}${limitOutcome.coalescedNotice ? ' (further failures coalesced/rate-limited)' : ''}`);
+        }
         res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Unauthorized: Valid X-Axonwall-ZTP-Token required' }));
+        res.end(JSON.stringify({ error: 'Unauthorized: Valid fleet admin token required' }));
         return false;
       }
       return true;
@@ -2069,10 +2311,13 @@ const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
 
     if (pathname === '/metrics' && req.method === 'GET') {
       // Metrics disclose fleet size, versions and traffic counters: they
-      // require the fleet token or a client certificate verified against a
-      // configured local fleet CA (never Node's default public root CA store).
+      // require BOTH a client certificate verified against a configured
+      // local fleet CA (never Node's default public root CA store) AND
+      // the fleet-admin token (Audit B24: a cert alone is not enough).
+      // With no fleet-admin token configured, verifyFleetAuth denies
+      // (503), so /metrics is denied.
       const tlsSocket = req.socket as any;
-      if (!isMetricsMtlsAuthorized(tlsSocket, tlsState.hasFleetMtlsCa) && !verifyFleetAuth(req, res)) return;
+      if (!isMetricsMtlsAuthorized(tlsSocket, tlsState.hasFleetMtlsCa) || !verifyFleetAuth(req, res)) return;
       prometheusRegistry.metrics().then((metricsStr) => {
         res.writeHead(200, { 'Content-Type': prometheusRegistry.contentType });
         res.end(metricsStr);
@@ -2340,6 +2585,15 @@ const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
           return;
         }
         const desired = validation.desired;
+        // Audit B18: revision is enforced by parseFleetSyncBody for
+        // non-empty bodies; an empty-body re-sync has revision
+        // undefined and reloads from disk (idempotent, nothing to
+        // replay), so it needs no revision. Sequence note: there is
+        // no sequence field on the sync body in this file — hub ->
+        // satellite commands are already sequenced per satellite by
+        // the fixed send order in syncSatelliteDesiredState
+        // (SYNC_NFTABLES, then SYNC_INTERFACES, then SYNC_ROUTES).
+        const revision = validation.revision;
         // B2-M8: fail closed when there is no DesiredState
         // anywhere — neither in the request nor on disk. The old
         // code synced hardcoded defaults to every connected
@@ -2350,7 +2604,19 @@ const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
           return;
         }
         let synced = 0;
+        let rejectedStale = 0;
         for (const sat of activeSatellites.values()) {
+          // Audit B18: reject a sync whose revision is not newer
+          // than the last-applied revision for this satellite — a
+          // stale/replayed DesiredState must not overwrite newer
+          // state on that satellite.
+          if (revision !== undefined) {
+            const applied = lastAppliedSyncRevision.get(sat.id);
+            if (applied !== undefined && revision <= applied) {
+              rejectedStale++;
+              continue;
+            }
+          }
           // B-M2 (round 3): count only satellites the sync was
           // actually dispatched to. syncSatelliteDesiredState
           // returns false when the socket is not OPEN (its
@@ -2358,10 +2624,22 @@ const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
           // counted every OPEN socket as synced on readyState alone.
           if (syncSatelliteDesiredState(sat, desired)) {
             synced++;
+            // Record the revision only once the sync was actually
+            // dispatched; a failed dispatch must stay retryable at
+            // the same revision.
+            if (revision !== undefined) lastAppliedSyncRevision.set(sat.id, revision);
           }
         }
+        if (revision !== undefined && synced > 0 && !persistSyncRevisions(Object.fromEntries(lastAppliedSyncRevision))) {
+          console.error(`[Fleet Manager] Sync revision ${revision} was applied in memory but the revision record was NOT persisted to disk; after a controller restart a replayed sync at this revision could be accepted once.`);
+        }
+        if (revision !== undefined && synced === 0 && rejectedStale > 0) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: `Stale fleet sync revision ${revision}: every connected satellite has already applied revision ${revision} or newer`, rejectedStaleSatellites: rejectedStale }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, syncedSatellites: synced }));
+        res.end(JSON.stringify({ success: true, syncedSatellites: synced, ...(revision !== undefined ? { revision, rejectedStaleSatellites: rejectedStale } : {}) }));
       });
       return;
     }
@@ -2533,6 +2811,19 @@ const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
     // Reverse proxy all other HTTP traffic to the Axonwall Web Console on port 3000
     // Use the actual Host requested on this reverse proxy; never overwrite with client-supplied Origin
     const forwardedHost = req.headers.host || (req.headers['x-forwarded-host'] as string) || 'localhost';
+    // Audit B17: cap proxied request bodies at 1 MiB. A declared
+    // Content-Length above the cap is rejected before proxying; a
+    // chunked/streaming body past the cap is aborted mid-stream
+    // below. UI auth stays the second layer (the console
+    // authenticates the proxied request itself).
+    const UI_PROXY_MAX_BODY_BYTES = 1_048_576;
+    let proxyBodyTooLarge = false;
+    const declaredProxyBodyLength = Number(req.headers['content-length']);
+    if (Number.isFinite(declaredProxyBodyLength) && declaredProxyBodyLength > UI_PROXY_MAX_BODY_BYTES) {
+      res.writeHead(413, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Payload too large' }));
+      return;
+    }
     // B-L3: the proxied request used to have no timeout and only
     // propagated mid-request aborts, so a wedged UI accumulated
     // sockets forever and responses kept generating for dead clients.
@@ -2583,7 +2874,8 @@ const mcpAuthFailureLimiter = createMcpAuthFailureLimiter();
 
     uiReq.on('error', () => {
       // The timeout path above already answered; do not double-send.
-      if (proxyTimedOut) return;
+      // Audit B17: the body-cap path below also already answered.
+      if (proxyTimedOut || proxyBodyTooLarge) return;
       // If the upstream died mid-response, headers are already sent: writeHead would throw
       // and crash the whole controller (and every satellite connection with it).
       if (res.headersSent) {
@@ -2612,6 +2904,23 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
 </div>
 </body>
 </html>`);
+    });
+
+    // Audit B17 (streaming cap): count bytes as they arrive and
+    // abort past 1 MiB even when no Content-Length was declared.
+    let proxiedBodyBytes = 0;
+    req.on('data', (chunk: any) => {
+      if (proxyBodyTooLarge) return;
+      proxiedBodyBytes += Buffer.byteLength(chunk);
+      if (proxiedBodyBytes > UI_PROXY_MAX_BODY_BYTES) {
+        proxyBodyTooLarge = true;
+        destroyUpstream();
+        try { req.destroy(); } catch {}
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Payload too large' }));
+        }
+      }
     });
 
     req.pipe(uiReq);
@@ -2654,6 +2963,13 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
     mainServer = http.createServer(requestHandler);
     server = mainServer;
   }
+
+  // Audit B17: bound request/header time on the main server (30 s
+  // request, 10 s headers) so a stalled client cannot hold a socket
+  // forever. Applies to both the HTTPS server and the insecure-dev
+  // HTTP server above.
+  mainServer.requestTimeout = 30_000;
+  mainServer.headersTimeout = 10_000;
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1048576 });
 
@@ -2780,7 +3096,9 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         return rejectUpgrade('HTTP/1.1 403 Forbidden');
       }
 
-      const agentToken = readAgentToken(dirs);
+      // Audit B31: only accept the agent token from a file owned
+      // by root/the controller with mode 0600 or stricter.
+      const agentToken = readAgentTokenValidated(dirs);
       if (!agentToken) {
         return rejectUpgrade('HTTP/1.1 503 Service Unavailable');
       }
@@ -2824,7 +3142,10 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         }
         const headerLines: string[] = [];
         for (let i = 0; i < agentRes.rawHeaders.length; i += 2) {
-          headerLines.push(`${agentRes.rawHeaders[i]}: ${agentRes.rawHeaders[i + 1]}`);
+          // Audit B36: strip/reject CR/LF in reflected upstream
+          // header names/values before writing the 101 response.
+          const reflected = sanitizeReflectedResponseHeader(agentRes.rawHeaders[i], agentRes.rawHeaders[i + 1]);
+          if (reflected) headerLines.push(reflected);
         }
         socket.write(`HTTP/1.1 101 Switching Protocols\r\n${headerLines.join('\r\n')}\r\n\r\n`);
         if (agentHead && agentHead.length) socket.write(agentHead);
@@ -2838,7 +3159,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       agentReq.on('response', (agentRes) => {
         agentReq.setTimeout(0);
         if (!socket.destroyed) {
-          socket.end(`HTTP/1.1 ${agentRes.statusCode || 502} ${agentRes.statusMessage || 'Bad Gateway'}\r\nConnection: close\r\n\r\n`);
+          socket.end(`HTTP/1.1 ${agentRes.statusCode || 502} ${String(agentRes.statusMessage || 'Bad Gateway').replace(/[\r\n]/g, '')}\r\nConnection: close\r\n\r\n`);
         }
         agentRes.resume();
       });
@@ -2871,11 +3192,25 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         socket.destroy();
         return;
       }
-      // Basic ZTP token validation
+      // Basic ZTP token validation (Audit B1: AXONWALL_ZTP_TOKEN
+      // is the satellite-enrollment credential only; it no longer
+      // gates any fleet-admin HTTP route).
       const satId = (request.headers['x-axonwall-satellite-id'] as string || '').trim();
       const token = request.headers['x-axonwall-ztp-token'] as string;
 
+      // Audit B10: per-client-IP auth-failure limiter for satellite
+      // enrollment (same 15 failures / 60 s window as the MCP
+      // limiter). Successes are never counted.
+      const wsClientIp = (request.socket?.remoteAddress || '127.0.0.1').replace(/^::ffff:/i, '');
+      if (fleetAuthFailureLimiter.isBlocked(wsClientIp)) {
+        console.warn(`[Fleet Manager] Rejected /ws/satellite upgrade from ${wsClientIp}: too many failed enrollment attempts`);
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
       if (!satId || !token) {
+        fleetAuthFailureLimiter.recordFailure(wsClientIp, 401);
         console.log(`[Fleet Manager] Rejected connection: missing ZTP headers`);
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
@@ -2905,6 +3240,10 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       const isTokenValid = secureTokenEquals(token, expectedToken);
 
       if (!isTokenValid) {
+        const limitOutcome = fleetAuthFailureLimiter.recordFailure(wsClientIp, 401);
+        if (limitOutcome.shouldAudit) {
+          console.warn(`[Fleet Manager] ZTP auth failures from ${wsClientIp}${limitOutcome.coalescedNotice ? ' (further failures coalesced/rate-limited)' : ''}`);
+        }
         console.log(`[Fleet Manager] Rejected connection: invalid ZTP token for ${satId}`);
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
@@ -2915,6 +3254,10 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       // AND strict certificate-to-satId identity binding BEFORE upgrade, socket takeover,
       // WireGuard key issuance, or HA PROMOTE.
       let mtlsVerified = false;
+      // Audit B1: fingerprint of the claimant's client certificate,
+      // stored on the satellite record so a later reconnect can be
+      // checked for the same cert identity.
+      let mtlsCertFingerprint: string | undefined;
       if (tlsState.hasFleetMtlsCa) {
         const tlsSocket = socket as any;
         if (!tlsSocket.authorized) {
@@ -2936,6 +3279,23 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
           return;
         }
         mtlsVerified = true;
+        mtlsCertFingerprint = peerCertFingerprint(peerCert) ?? undefined;
+        if (!mtlsCertFingerprint) {
+          console.warn(`[Fleet Manager] Could not fingerprint the client certificate for ${satId}; the reconnect identity check cannot be enforced for this enrollment`);
+        }
+        // Audit B1: refuse a reconnect for a live mTLS-verified
+        // satId unless the claimant presents the same cert identity.
+        // The existing connection is kept; a self-asserted satId
+        // alone never terminates it.
+        const existingLive = activeSatellites.get(satId);
+        if (existingLive?.mtlsVerified && existingLive.ws && existingLive.ws.readyState === WebSocket.OPEN && existingLive.mtlsCertFingerprint) {
+          if (!mtlsCertFingerprint || mtlsCertFingerprint !== existingLive.mtlsCertFingerprint) {
+            console.log(`[Fleet Manager] Rejected connection: reconnect for live mTLS-verified satellite ${satId} presented a different client certificate; keeping the existing connection`);
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        }
       } else if (activeSatellites.get(satId)?.mtlsVerified) {
         console.log(`[Fleet Manager] Rejected connection: unverified claimant cannot replace mTLS-enrolled satellite ${satId}`);
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -2992,7 +3352,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       console.log(`[Fleet Manager] Satellite authenticated successfully: ${satId}`);
 
       wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request, satId, mtlsVerified);
+        wss.emit('connection', ws, request, satId, mtlsVerified, mtlsCertFingerprint);
       });
     } else if (pathname === '/v1/virt/console/ws') {
       // W-H5: Proxy authenticated operator/admin VM/LXC console WebSockets
@@ -3033,7 +3393,10 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         uiWsReq.setTimeout(0);
         const headerLines: string[] = [];
         for (let i = 0; i < uiRes.rawHeaders.length; i += 2) {
-          headerLines.push(`${uiRes.rawHeaders[i]}: ${uiRes.rawHeaders[i + 1]}`);
+          // Audit B36: strip/reject CR/LF in reflected upstream
+          // header names/values before writing the 101 response.
+          const reflected = sanitizeReflectedResponseHeader(uiRes.rawHeaders[i], uiRes.rawHeaders[i + 1]);
+          if (reflected) headerLines.push(reflected);
         }
         socket.write(`HTTP/1.1 101 Switching Protocols\r\n${headerLines.join('\r\n')}\r\n\r\n`);
         if (uiHead && uiHead.length) socket.write(uiHead);
@@ -3047,7 +3410,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       // Upstream refused the upgrade (e.g. 404): don't leave the client socket hanging
       uiWsReq.on('response', (uiRes) => {
         uiWsReq.setTimeout(0);
-        socket.end(`HTTP/1.1 ${uiRes.statusCode || 502} ${uiRes.statusMessage || 'Bad Gateway'}\r\n\r\n`);
+        socket.end(`HTTP/1.1 ${uiRes.statusCode || 502} ${String(uiRes.statusMessage || 'Bad Gateway').replace(/[\r\n]/g, '')}\r\n\r\n`);
         uiRes.resume();
       });
 
@@ -3185,7 +3548,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
   }, SATELLITE_HEARTBEAT_MS);
   heartbeatTimer.unref?.();
 
-  wss.on('connection', async (ws: WebSocket, request: http.IncomingMessage, satId: string, mtlsVerified = false) => {
+  wss.on('connection', async (ws: WebSocket, request: http.IncomingMessage, satId: string, mtlsVerified = false, mtlsCertFingerprint?: string) => {
     const remoteIp = request.socket.remoteAddress || '127.0.0.1';
     console.log(`[Fleet Manager] Satellite Enrolled & Connected: ${satId} from ${remoteIp}`);
 
@@ -3254,6 +3617,9 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       wgPrivateKey,
       wgPublicKey,
       mtlsVerified,
+      // Audit B1: carry the enrolled cert identity forward so the
+      // next reconnect can be checked against it.
+      mtlsCertFingerprint: mtlsCertFingerprint ?? existing?.mtlsCertFingerprint,
       tunnelIp,
       wireguard: { tunnelIp },
       ws: ws,
@@ -3325,13 +3691,24 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
           }
           if (ack && typeof ack === 'object') {
             const commandId = typeof ack.commandId === 'string' ? ack.commandId : undefined;
-            if (commandId) pendingCommands.delete(commandId);
             const command = typeof ack.command === 'string' ? ack.command : 'unknown';
-            const success = ack.success === true;
-            const error = typeof ack.error === 'string' ? ack.error : undefined;
-            recordCommandAck(state, { command, commandId, success, error });
-            if (!success) {
-              console.error(`[Fleet Manager] Satellite ${satId} failed ${command}${commandId ? ` (${commandId})` : ''}: ${error || 'failed'}`);
+            // Audit B37: bind the ack to the pending command it
+            // claims. Ignore it unless the pending command belongs
+            // to this satellite and names the same command — a
+            // foreign ack must not clear (or poison) another
+            // satellite's pending command, and an ack with no
+            // matching pending command cannot be verified at all.
+            const pending = commandId ? pendingCommands.get(commandId) : undefined;
+            if (!pending || pending.satId !== satId || pending.command !== command) {
+              console.warn(`[Fleet Manager] Ignoring COMMAND_ACK from ${satId} for ${command}${commandId ? ` (${commandId})` : ''}: no matching pending command for this satellite`);
+            } else {
+              pendingCommands.delete(commandId!);
+              const success = ack.success === true;
+              const error = typeof ack.error === 'string' ? ack.error : undefined;
+              recordCommandAck(state, { command, commandId, success, error });
+              if (!success) {
+                console.error(`[Fleet Manager] Satellite ${satId} failed ${command}${commandId ? ` (${commandId})` : ''}: ${error || 'failed'}`);
+              }
             }
           }
         } else if (parsed.type === 'TELEMETRY_REPORT') {

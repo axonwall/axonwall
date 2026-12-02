@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { McpAuditLogEntry, McpAuditMetadata } from '@axonwall/lib/mcp';
 import { acquireMcpLockFile } from './lockfile.js';
-import { resolveControllerDirs } from '../dev-paths.js';
+import { resolveControllerDirs, validateEnvPath } from '../dev-paths.js';
 
 const GENESIS_HASH = '0000000000000000000000000000000000000000000000000000000000000000';
 const MAX_PARAMS_SUMMARY_BYTES = 4096;
@@ -55,9 +55,167 @@ function assertNotSymlink(filePath: string): void {
   }
 }
 
+// Audit B8: an audit path is only usable as a regular file owned by
+// the controller UID with mode 0600 or 0660. /dev/null (a character
+// device), a directory, a FIFO, a symlink, a file owned by someone
+// else, or a world/group-writable file is refused — the old code
+// only rejected symlinks, so AXONWALL_MCP_AUDIT_PATH=/dev/null
+// silently discarded every audit entry while reporting recorded:true.
+// A missing file is allowed: it is created by the append below and
+// then re-checked with fstat before anything is written.
+export function assertAuditFileIsRegularOwned(filePath: string): void {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err: any) {
+    if (err && err.code === 'ENOENT') return;
+    throw new Error(`Cannot inspect MCP audit file ${filePath}: ${err?.message || err}`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked MCP audit file: ${filePath}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(
+      `Refusing non-regular MCP audit file ${filePath} (not a regular file — e.g. /dev/null or a directory); audit entries would be discarded or misdirected`
+    );
+  }
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+    throw new Error(`Refusing MCP audit file ${filePath}: not owned by the controller UID`);
+  }
+  const mode = st.mode & 0o777;
+  if (mode !== 0o600 && mode !== 0o660) {
+    throw new Error(
+      `Refusing MCP audit file ${filePath}: mode ${mode.toString(8)} is not 0600 or 0660`
+    );
+  }
+}
+
+// Audit B11: the audit hash chain is HMAC-SHA256, not unkeyed
+// SHA-256 (see computeEntryHash). The key lives in a 0600 file
+// owned only by the controller UID. In production the path is the
+// constant below (/etc/axonwall/mcp-audit-hmac.key); in test/dev
+// mode it is <etcDir>/mcp-audit-hmac.key so dev/test do not need
+// (or touch) the production key file. The file must contain either
+// 64 hex chars (32 bytes) or at least 32 raw bytes. It is loaded
+// once per process and cached; rotate it by replacing the file and
+// restarting the controller.
+// MIGRATION (B11): existing unkeyed-SHA-256 chains will NOT verify
+// under HMAC — verification of an old entry recomputes a different
+// hash and reports the chain broken at index 0. Do NOT silently
+// accept old hashes as valid. A one-time re-anchor is required:
+// archive the old log, start a fresh HMAC chain from GENESIS_HASH,
+// and record a checkpoint entry anchoring the old chain's head
+// hash (see rotateAuditLogIfNeeded), or re-verify the old log with
+// the legacy unkeyed hash offline before archiving it.
+const AUDIT_HMAC_KEY_PATH = '/etc/axonwall/mcp-audit-hmac.key';
+const AUDIT_HMAC_KEY_FILE_NAME = 'mcp-audit-hmac.key';
+
+function resolveAuditHmacKeyPath(): string {
+  if (process.env.NODE_ENV === 'test' || resolveControllerDirs().devMode) {
+    return path.join(resolveControllerDirs().etcDir, AUDIT_HMAC_KEY_FILE_NAME);
+  }
+  return AUDIT_HMAC_KEY_PATH;
+}
+
+let cachedAuditHmacKey: Buffer | null = null;
+
+function loadAuditHmacKey(): Buffer {
+  if (cachedAuditHmacKey) return cachedAuditHmacKey;
+  const keyPath = resolveAuditHmacKeyPath();
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(keyPath);
+  } catch (err: any) {
+    throw new Error(
+      `MCP audit HMAC key file ${keyPath} is missing (${err?.message || err}); refusing to record audit entries. ` +
+        `Create it with 0600, controller-owner-only, containing 64 hex chars (32 random bytes).`
+    );
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked MCP audit HMAC key file: ${keyPath}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Refusing non-regular MCP audit HMAC key file: ${keyPath}`);
+  }
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+    throw new Error(`Refusing MCP audit HMAC key file ${keyPath}: not owned by the controller UID`);
+  }
+  if ((st.mode & 0o777) !== 0o600) {
+    throw new Error(
+      `Refusing MCP audit HMAC key file ${keyPath}: mode ${(st.mode & 0o777).toString(8)} is not 0600`
+    );
+  }
+  const raw = fs.readFileSync(keyPath);
+  const trimmed = raw.toString('utf8').trim();
+  let key: Buffer;
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    key = Buffer.from(trimmed, 'hex');
+  } else if (raw.length >= 32) {
+    // Raw key bytes (trailing newline stripped only when the file is
+    // text-like; a binary key of >=32 bytes is used as-is).
+    key = trimmed.length >= 32 ? Buffer.from(trimmed, 'utf8') : raw;
+  } else {
+    throw new Error(
+      `Refusing MCP audit HMAC key file ${keyPath}: it must contain 64 hex chars or at least 32 raw bytes`
+    );
+  }
+  cachedAuditHmacKey = key;
+  return key;
+}
+
+// Audit B29: no SENSITIVE_AUDIT_KEY_RE existed in audit.ts at this
+// commit (the regex the audit cites lives in server.ts, which is
+// out of scope here — it still needs broadening there). This is the
+// defence-in-depth copy for audit.ts: substring matching, not
+// exact-match, so bearerToken, agentToken, clientSecret and friends
+// are caught. Applied to paramsSummary and auditMetadata inside
+// buildAuditEntry (below), before the entry is hashed. keyId /
+// keyName are identifiers, not secrets, and are never redacted.
+const SENSITIVE_AUDIT_KEY_RE =
+  /(?:token|secret|password|passwd|pwd|bearer|authorization|credential|cookie|private[-_]?key|client[-_]?secret|api[-_]?key|session)/i;
+
+function isSensitiveAuditKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  if (/^key(id|name)$/.test(lower)) return false;
+  if (SENSITIVE_AUDIT_KEY_RE.test(key)) return true;
+  // Bare "auth" (or auth_*/auth-*) is sensitive; "author" is not —
+  // substring matching must not redact ordinary words.
+  if (lower === 'auth' || lower.startsWith('auth_') || lower.startsWith('auth-')) return true;
+  // A key that merely ends in "key" (preAuthKey, encryptionKey) is
+  // secret material; "keyId"/"keyName" are excluded above.
+  return /(?:^|[-_.])key$/.test(lower) || lower.endsWith('key');
+}
+
+// Shape-preserving redaction: objects come back as objects, arrays as
+// arrays, primitives unchanged (sensitive values replaced by the
+// '[redacted]' marker). The `as T` casts below are sound for that
+// contract — the top-level value always keeps its input shape; only
+// nested values may be replaced by the marker string.
+function redactSensitiveAuditValue<T>(value: T, depth = 0): T {
+  if (depth > 10) return '[redacted]' as T;
+  if (Array.isArray(value)) return value.map((v) => redactSensitiveAuditValue(v, depth + 1)) as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = isSensitiveAuditKey(k) ? '[redacted]' : redactSensitiveAuditValue(v, depth + 1);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 export function resolveMcpAuditPath(): string {
-  const envOverride = process.env.AXONWALL_MCP_AUDIT_PATH?.trim();
+  // Audit B7: AXONWALL_MCP_AUDIT_PATH is validated by validateEnvPath
+  // (dev-paths.ts) — in production it must stay under /etc/axonwall
+  // or /var/lib/axonwall and be a regular file owned by the
+  // controller UID; a rejected override falls through to the
+  // defaults below, loudly. Audit B8: whichever path is chosen, an
+  // existing file must pass assertAuditFileIsRegularOwned — a
+  // /dev/null (or other non-regular file) is refused here, not
+  // silently used.
+  const envOverride = validateEnvPath('AXONWALL_MCP_AUDIT_PATH', process.env.AXONWALL_MCP_AUDIT_PATH, 'file');
   if (envOverride) {
+    assertAuditFileIsRegularOwned(envOverride);
     return envOverride;
   }
   const dirs = resolveControllerDirs();
@@ -65,14 +223,24 @@ export function resolveMcpAuditPath(): string {
     const file = path.join(dir, 'mcp-audit.jsonl');
     try {
       if (fs.existsSync(file)) {
-        assertNotSymlink(file);
+        // Audit B8: a tampered/non-regular existing audit file must
+        // fail closed here, not silently fall through to the next
+        // directory (which would hide the tampering and split the log).
+        assertAuditFileIsRegularOwned(file);
         fs.accessSync(file, fs.constants.W_OK);
         return file;
       }
       fs.mkdirSync(dir, { recursive: true, mode: 0o775 });
       fs.accessSync(dir, fs.constants.W_OK);
       return file;
-    } catch {
+    } catch (err: any) {
+      if (
+        err &&
+        typeof err.message === 'string' &&
+        (err.message.startsWith('Refusing') || err.message.startsWith('Cannot inspect'))
+      ) {
+        throw err;
+      }
       // try next candidate
     }
   }
@@ -90,7 +258,7 @@ export function resolveMcpAuditPath(): string {
     }
     fs.accessSync(runAuditDir, fs.constants.W_OK);
     const file = path.join(runAuditDir, 'mcp-audit.jsonl');
-    assertNotSymlink(file);
+    assertAuditFileIsRegularOwned(file);
     return file;
   } catch (err: any) {
     throw new Error(
@@ -208,7 +376,13 @@ function computeEntryHash(entryWithoutHash: Omit<McpAuditLogEntry, 'entryHash'>)
     leaseId: entryWithoutHash.leaseId ?? null,
     prevHash: entryWithoutHash.prevHash,
   });
-  return crypto.createHash('sha256').update(canonical).digest('hex');
+  // Audit B11: HMAC-SHA256 with the key from loadAuditHmacKey(),
+  // not unkeyed SHA-256 — anyone who can write the (group-writable)
+  // audit file could otherwise forge a valid chain. Throws when the
+  // key file is missing or has the wrong owner/mode: recording and
+  // verification then fail closed. MIGRATION: old unkeyed chains do
+  // NOT verify under HMAC; see the note at AUDIT_HMAC_KEY_PATH.
+  return crypto.createHmac('sha256', loadAuditHmacKey()).update(canonical).digest('hex');
 }
 
 function isWhitespaceByte(b: number): boolean {
@@ -226,6 +400,12 @@ function getLastHash(auditPath: string): string {
   const fd = fs.openSync(auditPath, 'r');
   try {
     const stat = fs.fstatSync(fd);
+    // Audit B8: the fd must be a regular file — /dev/null and other
+    // devices have size 0 and would otherwise return GENESIS_HASH
+    // as if the log were legitimately empty.
+    if (!stat.isFile()) {
+      throw new Error(`Refusing non-regular MCP audit file ${auditPath}`);
+    }
     if (stat.size <= 0) {
       if (fs.existsSync(checkpointFilePath(auditPath))) {
         throw new Error(`Audit log ${auditPath} is empty while rotation checkpoint exists`);
@@ -314,8 +494,11 @@ function buildAuditEntry(input: RecordAuditInput, prevHash: string): McpAuditLog
     decision: input.decision,
     denialReason:
       input.denialReason !== undefined ? capField(String(input.denialReason), MAX_DENIAL_REASON_CHARS) : undefined,
-    paramsSummary: sanitizeAndCapParamsSummary(input.paramsSummary),
-    auditMetadata: input.auditMetadata,
+    paramsSummary: redactSensitiveAuditValue(sanitizeAndCapParamsSummary(input.paramsSummary)),
+    auditMetadata:
+      input.auditMetadata === undefined
+        ? undefined
+        : redactSensitiveAuditValue(input.auditMetadata),
     leaseId: input.leaseId !== undefined ? capField(String(input.leaseId), MAX_FIELD_CHARS) : undefined,
     prevHash,
   };
@@ -356,6 +539,8 @@ function isCheckpointEntry(entry: McpAuditLogEntry): boolean {
 function rotateAuditLogIfNeeded(auditPath: string, maxBytes: number): string | null {
   if (!fs.existsSync(auditPath)) return null;
   assertNotSymlink(auditPath);
+  // Audit B8: never rotate (or read the tail of) a non-regular file.
+  assertAuditFileIsRegularOwned(auditPath);
   const stat = fs.statSync(auditPath);
   if (stat.size < maxBytes) return null;
 
@@ -456,8 +641,20 @@ export function recordMcpAuditEntry(input: RecordAuditInput): RecordedMcpAuditEn
     const fullEntry = buildAuditEntry(input, prevHash);
     try {
       fs.mkdirSync(path.dirname(auditPath), { recursive: true, mode: 0o775 });
-      assertNotSymlink(auditPath);
-      fs.appendFileSync(auditPath, JSON.stringify(fullEntry) + '\n', { mode: 0o660 });
+      // Audit B8: re-validate the path (lstat) and then the opened
+      // fd (fstat) before writing. /dev/null passes appendFileSync
+      // and reports recorded:true; here it is refused instead.
+      assertAuditFileIsRegularOwned(auditPath);
+      const fd = fs.openSync(auditPath, 'a', 0o660);
+      try {
+        const fdStat = fs.fstatSync(fd);
+        if (!fdStat.isFile()) {
+          throw new Error(`Refusing non-regular MCP audit file ${auditPath}`);
+        }
+        fs.writeSync(fd, JSON.stringify(fullEntry) + '\n');
+      } finally {
+        fs.closeSync(fd);
+      }
       try {
         fs.chmodSync(auditPath, 0o660);
       } catch {}
@@ -484,6 +681,12 @@ export interface AuditChainVerification {
 function forEachLineSync(filePath: string, onLine: (line: string) => void): void {
   assertNotSymlink(filePath);
   const fd = fs.openSync(filePath, 'r');
+  // Audit B8: verification must not read a device/FIFO as if it
+  // were the audit log.
+  if (!fs.fstatSync(fd).isFile()) {
+    fs.closeSync(fd);
+    throw new Error(`Refusing non-regular MCP audit file ${filePath}`);
+  }
   const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
   let leftover: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   try {

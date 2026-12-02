@@ -564,6 +564,18 @@ fi
 if [[ -f "${CHROOT_SRC}/etc/axonwall/release-signing.pub" ]]; then
   cp "${CHROOT_SRC}/etc/axonwall/release-signing.pub" "${WORK_DIR}/etc/axonwall/release-signing.pub"
   chmod 0644 "${WORK_DIR}/etc/axonwall/release-signing.pub"
+else
+  # Audit D6: no release signing key was supplied, so the .deb ships
+  # without the trust anchor and docs-bundle signature verification
+  # stays inert on .deb-maintained systems (axonwalld fails closed
+  # on downloads in that case). Warn loudly at build time; a real
+  # key must be provisioned by the maintainer — see
+  # packaging/debian/release-signing.pub.placeholder (never copy the
+  # placeholder itself as a key).
+  echo "[!] WARNING: no release-signing.pub found in ${CHROOT_SRC}/etc/axonwall/ (Audit D6)." >&2
+  echo "    The .deb will ship without the release-signing trust anchor;" >&2
+  echo "    docs-bundle downloads will be refused unless the operator sets" >&2
+  echo "    AXONWALL_DOCS_ALLOW_UNSIGNED=1. Provision a real key to fix this." >&2
 fi
 if [[ -d "${CHROOT_SRC}/etc/axonwall/release-signing.d" ]]; then
   mkdir -p "${WORK_DIR}/etc/axonwall/release-signing.d"

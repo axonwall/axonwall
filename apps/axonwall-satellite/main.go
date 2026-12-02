@@ -317,6 +317,17 @@ func main() {
 		slog.Error("Invalid core URL", "error", err)
 		exitOrHalt(1)
 	}
+	// Audit C2: the hub URL was never scheme-validated, so a ws:// URL
+	// sent the long-lived ZTP token in plaintext and let a MITM
+	// impersonate the hub. Only wss:// is accepted; anything else fails
+	// closed before any token is sent. (bootCfg.InsecureBootstrap can
+	// only come from the kernel cmdline / -insecure-bootstrap flag —
+	// cloud-init payloads can never set it, see cloudinit.go — so there
+	// is no plaintext path left via a pushed hub URL.)
+	if u.Scheme != "wss" || u.Host == "" || u.User != nil {
+		slog.Error("Refusing non-wss hub URL", "url", u.Redacted())
+		exitOrHalt(1)
+	}
 
 	headers := make(map[string][]string)
 	headers["X-Axonwall-Satellite-ID"] = []string{*satID}
@@ -608,7 +619,9 @@ func main() {
 						hsURL := strings.TrimSpace(hsCfg.ServerURL)
 						hsKey := strings.TrimSpace(hsCfg.AuthKey)
 						parsedHS, urlErr := url.Parse(hsURL)
-						if urlErr != nil || (parsedHS.Scheme != "http" && parsedHS.Scheme != "https") || parsedHS.Host == "" ||
+						// Audit C10: a Headscale login server must be https://.
+						// http:// used to pass, sending the auth key in plaintext.
+						if urlErr != nil || parsedHS.Scheme != "https" || parsedHS.Host == "" ||
 							strings.HasPrefix(hsURL, "-") || strings.ContainsAny(hsURL, " \t\r\n") ||
 							strings.HasPrefix(hsKey, "-") || strings.ContainsAny(hsKey, " \t\r\n") {
 							slog.Error("Rejected invalid Headscale serverUrl or authKey")

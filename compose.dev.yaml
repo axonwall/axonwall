@@ -1,45 +1,112 @@
+# Dev-only compose for local Axonwall services (LDAP / Postgres / ClickHouse).
+#
+# Audit D12: no passwords are committed in this file any more. Every secret
+# is read from the repo-root .env (Compose loads it automatically) and is
+# fail-closed: `${VAR:?}` makes `docker compose` refuse to start if a value
+# is missing. Copy .env.example to .env and fill in generated values:
+#   cp .env.example .env
+#   # generate e.g. with: openssl rand -hex 24
+# .env is git-ignored; never commit it. The old committed dev passwords
+# (the literal values previously in this file) must be treated as public
+# and rotated wherever they were ever used.
+#
+# Audit D8: the dev OpenLDAP service uses the same osixia/openldap v2
+# configuration as deploy/docker/compose.yaml (see there for the full
+# rationale): OPENLDAP_BOOTSTRAP_* vars, listeners 3890/6360, conf
+# /etc/openldap/slapd.d, data /var/lib/openldap/openldap-data, and the v2
+# custom-LDIF path. The admin password is a pre-hashed value
+# (LDAP_ADMIN_PASSWORD_HASHED); generate one with:
+#   docker run --rm osixia/openldap:2.6.15 run -- \
+#     openldap-ctl password hash '<password>'
 services:
+
   openldap:
+
     image: osixia/openldap:2.6.15@sha256:b804ae8b3f3e50be7315916e929ad7b21897a2f7eb3a482096967f509c61d264
+
     container_name: axonwall-ldap-dev
+
     environment:
-      LDAP_ORGANISATION: "Axonwall"
-      LDAP_DOMAIN: "axonwall.internal"
-      LDAP_ADMIN_PASSWORD: "axonwalladmin"
-      LDAP_CONFIG_PASSWORD: "axonwallconfig"
+      OPENLDAP_BOOTSTRAP_ORGANIZATION: "Axonwall"
+      OPENLDAP_BOOTSTRAP_SUFFIX: "dc=axonwall,dc=internal"
+      OPENLDAP_BOOTSTRAP_TLS: "true"
+      OPENLDAP_BOOTSTRAP_DATA_ROOT_PASSWORD_HASHED: "${LDAP_ADMIN_PASSWORD_HASHED:?}"
+
     ports:
-      - "127.0.0.1:389:389"
-      - "127.0.0.1:636:636"
+
+      - "127.0.0.1:389:3890"
+
+      - "127.0.0.1:636:6360"
+
     volumes:
-      - ./deploy/ldap/bootstrap.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-bootstrap.ldif:ro
+
+      - ./deploy/ldap/bootstrap.ldif:/container/services/openldap-bootstrap/assets/ldif/data/custom/50-bootstrap.ldif:ro
+
+    healthcheck:
+      # Audit D16: anonymous root-DSE search; slapd answering on 3890 is
+      # the liveness signal.
+      test: ["CMD", "ldapsearch", "-x", "-H", "ldap://localhost:3890", "-b", "", "-s", "base"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
     restart: unless-stopped
+
 
   postgres:
+
     image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+
     container_name: axonwall-postgres-dev
+
     environment:
+
       POSTGRES_DB: postgres
+
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: axonwallpostgres
+
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?}"
+
     ports:
+
       - "127.0.0.1:5432:5432"
+
     volumes:
+
       - ./supabase/migrations/20261005000000_init_axonwall_schema.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+
     restart: unless-stopped
 
+
   clickhouse:
+
     image: clickhouse/clickhouse-server:latest@sha256:4f491abc44d9f4a1747c033c35ddd5bc385521305d85ca8251ba0824ff597035
+
     container_name: axonwall-clickhouse-dev
+
     environment:
+
       CLICKHOUSE_DB: axonwall
+
       CLICKHOUSE_USER: admin
-      CLICKHOUSE_PASSWORD: axonwallclickhouse
+
+      CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:?}"
+
     ports:
+
       - "127.0.0.1:8123:8123"
+
       - "127.0.0.1:9000:9000"
+
     volumes:
+
       - clickhouse_data:/var/lib/clickhouse
+
     restart: unless-stopped
-    
+
+
 volumes:
+
   clickhouse_data:
+

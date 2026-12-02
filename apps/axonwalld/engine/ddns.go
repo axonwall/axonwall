@@ -175,8 +175,18 @@ func (m *DdnsManager) ApplyConfigJSON(rawJSON []byte) error {
 			return fmt.Errorf("ddns entry %d: invalid hostname %q", i, e.Hostname)
 		}
 		if e.Provider == "custom" && e.CustomUpdateURL != "" {
-			if !strings.HasPrefix(e.CustomUpdateURL, "https://") && !strings.HasPrefix(e.CustomUpdateURL, "http://") {
-				return fmt.Errorf("ddns entry %d: customUpdateUrl must use http:// or https://", i)
+			// Audit D5: a plaintext http:// custom URL used to be
+			// accepted, and syncCustom then sent the API token as a
+			// Bearer header over it. Require https:// at config
+			// time. (syncCustom re-checks before sending; loopback
+			// URLs stay allowed only under the existing
+			// SetAllowLoopbackForTest test flag.)
+			if !strings.HasPrefix(e.CustomUpdateURL, "https://") {
+				if isDdnsLoopbackURL(e.CustomUpdateURL) && m.allowLoopback {
+					// Test-only escape hatch; see syncCustom.
+				} else {
+					return fmt.Errorf("ddns entry %d: customUpdateUrl must use https:// (plaintext http:// would expose the API token)", i)
+				}
 			}
 		}
 	}
@@ -344,12 +354,36 @@ func (m *DdnsManager) syncEntry(e DdnsEntry) (string, bool) {
 	}
 }
 
+// isDdnsLoopbackURL reports whether rawURL targets a loopback host
+// (127.0.0.0/8 or ::1), for the test-only http:// escape hatch.
+func isDdnsLoopbackURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := parsed.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (m *DdnsManager) syncCustom(e DdnsEntry) (string, bool) {
 	// A-H1: the webhook used to fire only for https:// while
 	// validation also allowed http://, so an http:// custom URL was
 	// silently never called yet reported "Reconciled (custom)".
 	if strings.TrimSpace(e.CustomUpdateURL) == "" {
 		return "Custom update URL not configured; webhook not called", false
+	}
+	// Audit D5: defence in depth — re-check the scheme immediately
+	// before the Bearer token is attached, so a config that bypassed
+	// ApplyConfigJSON validation (or predates it) can never send the
+	// token over plaintext http://. Loopback http:// is allowed only
+	// when the test flag is set (SetAllowLoopbackForTest).
+	if !strings.HasPrefix(e.CustomUpdateURL, "https://") &&
+		!(isDdnsLoopbackURL(e.CustomUpdateURL) && m.allowLoopback) {
+		return "Custom update URL must use https://; refusing to send API token over plaintext http://", false
 	}
 	req, err := http.NewRequest(http.MethodGet, e.CustomUpdateURL, nil)
 	if err != nil {

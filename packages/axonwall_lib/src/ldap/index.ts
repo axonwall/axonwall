@@ -150,11 +150,16 @@ export async function authenticateLdap(
       attributes: ['dn', 'cn', 'mail', 'memberOf'],
     });
 
+    // Audit A5: every authentication failure returns the same generic
+    // error. Telling the caller "user not found" vs "invalid
+    // credentials" let an unauthenticated attacker enumerate valid
+    // LDAP usernames. The specific reason belongs in a server log,
+    // not in the response.
     if (searchRes.searchEntries.length === 0) {
-      return { success: false, error: 'User not found in LDAP directory' };
+      return { success: false, error: 'Invalid username or password' };
     }
     if (searchRes.searchEntries.length !== 1) {
-      return { success: false, error: 'Ambiguous LDAP user match: multiple directory entries returned' };
+      return { success: false, error: 'Invalid username or password' };
     }
 
     const userEntry = searchRes.searchEntries[0];
@@ -169,7 +174,8 @@ export async function authenticateLdap(
       }
       await userClient.bind(userDn, password);
     } catch {
-      return { success: false, error: 'Invalid credentials' };
+      // Audit A5: same generic error as a missing user (see above).
+      return { success: false, error: 'Invalid username or password' };
     } finally {
       try {
         await userClient.unbind();
@@ -230,7 +236,9 @@ export async function authenticateLdap(
     }
     if (roles.size === 0) {
       if (config.allowUnmappedReadonly !== true) {
-        return { success: false, error: 'User is not a member of any mapped LDAP group' };
+        // Audit A5: a distinct "not in any mapped group" error would
+        // confirm the username and password were both valid.
+        return { success: false, error: 'Invalid username or password' };
       }
       roles.add('readonly');
     }
@@ -258,8 +266,9 @@ export async function authenticateLdap(
 
     return { success: true, session };
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { success: false, error: `LDAP error: ${message}` };
+    // Audit A5: directory internals (bind/search errors) are not
+    // client-facing; the caller gets the same generic failure.
+    return { success: false, error: 'Invalid username or password' };
   } finally {
     try {
       await client.unbind();

@@ -28,12 +28,34 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/skip2/go-qrcode"
+	"github.com/mdp/qrterminal/v3"
 	"golang.org/x/crypto/scrypt"
 	"gopkg.in/yaml.v3"
 )
 
 var currentSessionUser = "admin"
+
+// Audit C4: progressive console lockout state. Single-threaded console
+// loop, so no mutex is needed. Failures reset on a successful login.
+var (
+	consoleLoginFailures   int
+	consoleLockoutUntil    time.Time
+	consoleMaxFailures     = 5
+	consoleLockoutBase     = 5 * time.Minute
+	consoleLockoutMax      = 60 * time.Minute
+)
+
+func consoleLockoutDelay() time.Duration {
+	if consoleLoginFailures <= consoleMaxFailures {
+		return consoleLockoutBase
+	}
+	extra := consoleLoginFailures - consoleMaxFailures
+	d := consoleLockoutBase << uint(extra)
+	if d > consoleLockoutMax {
+		d = consoleLockoutMax
+	}
+	return d
+}
 
 // ANSI color escape codes for terminal styling
 const (
@@ -2269,12 +2291,21 @@ func clearScreen() {
 	fmt.Print("\033[H\033[2J")
 }
 
+// generateRandomAdminPassword returns a fresh per-install admin password:
+// 16 random bytes, hex-encoded (32 chars). Audit C4: the factory default
+// "axonwall" is gone; a password must either be provisioned (admin.env /
+// initial-admin-password, e.g. by the installer) or set interactively.
+func generateRandomAdminPassword() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
 func getAdminCredentials() (string, string) {
 	adminUser := "admin"
 	adminPass := ""
-	if isLiveMode() {
-		adminPass = "axonwall"
-	}
 	foundPass := false
 
 	// 1. Check persistent and system admin.env / axonwall.env configuration files
@@ -2322,21 +2353,23 @@ func getAdminCredentials() (string, string) {
 		}
 	}
 
-	// 3. Fallback: If no password is configured and password was never explicitly changed,
-	// default to standard initial factory credentials "axonwall"
-	hasChanged := false
-	changedCandidates := []string{
-		"/var/lib/axonwall/.password_changed",
-		"/etc/axonwall/.password_changed",
-	}
-	for _, f := range changedCandidates {
-		if _, err := os.Stat(f); err == nil {
-			hasChanged = true
-			break
+	// 3. No configured password: fail closed. Audit C4: there is no
+	// factory-default password any more. Callers (authenticateConsole)
+	// must force the operator to set one. On live/installer media a
+	// random per-install password is provisioned instead, below.
+	if adminPass == "" && isLiveMode() {
+		if randomPass, err := generateRandomAdminPassword(); err == nil {
+			for _, seedFile := range []string{
+				"/etc/axonwall/initial-admin-password",
+				"/var/lib/axonwall/etc-axonwall/initial-admin-password",
+			} {
+				if err := os.MkdirAll(filepath.Dir(seedFile), 0700); err == nil {
+					if err := os.WriteFile(seedFile, []byte(randomPass+"\n"), 0600); err == nil {
+						return adminUser, randomPass
+					}
+				}
+			}
 		}
-	}
-	if !hasChanged && adminPass == "" {
-		adminPass = "axonwall"
 	}
 
 	return adminUser, adminPass
@@ -2527,6 +2560,15 @@ func authenticateConsole(reader *bufio.Reader) (string, bool) {
 	}
 	fmt.Println("--------------------------------------------------------------------------------")
 	fmt.Println(" Authentication required. Please enter appliance credentials to proceed.")
+	// Audit C4: progressive lockout after 5 failed attempts. The lockout
+	// is checked before any prompt so a locked-out console cannot be
+	// brute-forced, and the delay doubles after each further failure
+	// (5m, 10m, 20m, 40m, capped at 60m).
+	if time.Now().Before(consoleLockoutUntil) {
+		fmt.Printf(" %s[!] Console locked after repeated failed logins. Try again after %s.%s\n", colorRed, consoleLockoutUntil.Format(time.RFC3339), colorReset)
+		time.Sleep(2 * time.Second)
+		return "", false
+	}
 	hasChanged := false
 	for _, f := range []string{"/var/lib/axonwall/.password_changed", "/etc/axonwall/.password_changed"} {
 		if _, err := os.Stat(f); err == nil {
@@ -2534,10 +2576,11 @@ func authenticateConsole(reader *bufio.Reader) (string, bool) {
 			break
 		}
 	}
-	if isLiveMode() {
-		fmt.Printf(" %s[Live ISO Mode: Default Credentials: admin / axonwall]%s\n", colorYellow, colorReset)
-	} else if !hasChanged {
-		fmt.Printf(" %s[Factory Default Credentials: admin / axonwall (Change recommended)]%s\n", colorYellow, colorReset)
+	// Audit C4: no default password is ever printed here. A first-boot
+	// password is a random per-install value provisioned by the
+	// installer, and it must be changed on first login (below).
+	if !hasChanged {
+		fmt.Printf(" %s[First login: the initial admin password must be changed after login.]%s\n", colorYellow, colorReset)
 	}
 	fmt.Println("--------------------------------------------------------------------------------")
 	fmt.Println()
@@ -2589,11 +2632,45 @@ func authenticateConsole(reader *bufio.Reader) (string, bool) {
 	passMatches := verifyPassword(password, expectedPass)
 
 	if userMatches && passMatches {
+		consoleLoginFailures = 0
+		consoleLockoutUntil = time.Time{}
+		// Audit C4: force a password change on first login. The initial
+		// (installer-provisioned, random) password is single-use: the
+		// operator must set their own password before any console
+		// session is granted, and must log in again with it.
+		if !hasChanged {
+			fmt.Printf("\n%s[!] First login with the initial password: you must set a new admin password before proceeding.%s\n", colorYellow, colorReset)
+			actionResetAdminPassword(reader)
+			// actionResetAdminPassword returns void, so confirm via the
+			// .password_changed marker it writes on success before
+			// claiming the change happened.
+			changed := false
+			for _, f := range []string{"/var/lib/axonwall/.password_changed", "/etc/axonwall/.password_changed"} {
+				if _, err := os.Stat(f); err == nil {
+					changed = true
+					break
+				}
+			}
+			if changed {
+				fmt.Printf("\n%s[!] Password changed. Please log in again with the new password.%s\n", colorYellow, colorReset)
+			} else {
+				fmt.Printf("\n%s[!] Password was not changed. Please log in again to retry.%s\n", colorYellow, colorReset)
+			}
+			time.Sleep(1 * time.Second)
+			return "", false
+		}
 		fmt.Printf("\n%s[✓] Access granted. Initializing console session...%s\n", colorGreen, colorReset)
 		time.Sleep(300 * time.Millisecond)
 		return username, true
 	}
 
+	// Audit C4: progressive lockout. The fixed 1.5s sleep stays as a
+	// minimum throttle; after 5 failures the console locks out for
+	// 5 minutes, doubling thereafter (capped at 60 minutes).
+	consoleLoginFailures++
+	if consoleLoginFailures >= consoleMaxFailures {
+		consoleLockoutUntil = time.Now().Add(consoleLockoutDelay())
+	}
 	time.Sleep(1500 * time.Millisecond) // Throttling brute-force attempts
 	fmt.Printf("\n%s[!] Login incorrect.%s\n\n", colorRed, colorReset)
 	time.Sleep(1 * time.Second)
@@ -2613,9 +2690,12 @@ func detectLiveMode(cmdline string, statExists func(string) bool) bool {
 	if statExists("/etc/axonwall/install-mode") || statExists("/var/lib/axonwall/install-mode") {
 		return false
 	}
-	if statExists("/usr/local/bin/axonwall-install") {
-		return true
-	}
+	// Audit C5: live mode is decided ONLY by live-media markers above.
+	// The old heuristic — the mere presence of /usr/local/bin/axonwall-install
+	// — misclassified an installed system as live media and skipped console
+	// authentication entirely (full menu, including a root shell). The
+	// installer binary may legitimately remain on an installed system, so
+	// its presence proves nothing about the boot medium.
 	return false
 }
 
@@ -4063,12 +4143,12 @@ func actionDisplayQRCode(reader *bufio.Reader) {
 	fmt.Println("=== Web Console Management QR Code ===")
 	fmt.Printf("Scan this QR code with a phone or tablet on the LAN to open the dashboard:\n\n")
 
-	qr, err := qrcode.New(managementURL, qrcode.Medium)
-	if err == nil {
-		fmt.Println(qr.ToSmallString(false))
-	} else {
-		fmt.Printf("[!] Could not render QR: %v\n", err)
-	}
+	// Audit D20: qrterminal (maintained) replaces skip2/go-qrcode
+	// (unmaintained since 2020). GenerateHalfBlock with Medium
+	// matches the old ToSmallString(false) half-block rendering.
+	// NOTE: go.sum must be regenerated with `go mod tidy` — see the
+	// Slice D PR plan; the new module is github.com/mdp/qrterminal/v3.
+	qrterminal.GenerateHalfBlock(managementURL, qrterminal.M, os.Stdout)
 
 	fmt.Printf("Management URL: %s%s%s\n", colorGreen+colorBold, managementURL, colorReset)
 	pause(reader)

@@ -72,6 +72,11 @@ func DecodeWireGuardKey(b64 string) ([wgKeyLen]byte, error) {
 // BuildWireGuardSetDeviceAttrs serializes the WG_CMD_SET_DEVICE netlink attributes for unit testing
 // and kernel Generic Netlink submission.
 func BuildWireGuardSetDeviceAttrs(cfg WireGuardConfig) ([]byte, error) {
+	// Audit C9: validate before truncating to uint16 — a ListenPort of
+	// 70000 or -1 must fail here, not silently wrap to another port.
+	if err := ValidateWireGuardConfig(cfg); err != nil {
+		return nil, err
+	}
 	privKey, err := DecodeWireGuardKey(cfg.PrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("privateKey: %w", err)
@@ -103,9 +108,11 @@ func BuildWireGuardSetDeviceAttrs(cfg WireGuardConfig) ([]byte, error) {
 			)
 
 			keepAlive := p.KeepAliveSec
-			if keepAlive <= 0 {
+			if keepAlive == 0 {
 				keepAlive = 25
 			}
+			// Audit C9: negative keepalives are rejected by
+			// ValidateWireGuardConfig above; 0 means "default 25".
 			peerAttrs = append(peerAttrs, nlAttrU16LE(wgPeerAPersistentKeepalive, uint16(keepAlive)))
 
 			if strings.TrimSpace(p.Endpoint) != "" {

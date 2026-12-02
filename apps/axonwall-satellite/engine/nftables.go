@@ -183,14 +183,22 @@ func (e *NftablesEngine) Rollback() error {
 }
 
 // Flush clears all Axonwall tables via native NETLINK_NETFILTER (with nft binary fallback).
+// Audit C6: the old implementation always returned nil, even when both the
+// netlink delete and the nft fallback failed, so a caller that flushed before
+// re-applying policy believed the old ruleset was gone while stale allow rules
+// were still enforced. Flush now returns an error unless a delete succeeds.
 func (e *NftablesEngine) Flush() error {
 	if err := DeleteTableNetlink("axonwall"); err == nil {
 		return nil
 	}
+	netlinkErr := err
 	if nftBin, err := exec.LookPath("nft"); err == nil {
-		_ = exec.Command(nftBin, "delete", "table", "inet", "axonwall").Run()
+		if err := exec.Command(nftBin, "delete", "table", "inet", "axonwall").Run(); err == nil {
+			return nil
+		}
+		return fmt.Errorf("nftables flush failed: netlink delete: %w; nft fallback: %v", netlinkErr, err)
 	}
-	return nil
+	return fmt.Errorf("nftables flush failed: netlink delete: %w (no nft binary available for fallback)", netlinkErr)
 }
 
 // BlockTarget adds an IP or MAC address to the blocked dynamic sets via native NETLINK_NETFILTER.
