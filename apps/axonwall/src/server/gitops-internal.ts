@@ -55,13 +55,12 @@ export async function recordGitOpsChangeInternal(
     // Audit D1: GitOps used to commit the full unredacted DesiredState
     // — every credential in the appliance — into local git history.
     // Redact a clone before anything is written or committed, so the
-    // history is config-only. The redactor lives in agent.ts and is
-    // loaded dynamically: agent.ts already dynamically imports this
-    // module, so a static import would be a cycle. If the import
+    // history is config-only. The redactor lives in the shared
+    // redact-secrets module and is loaded dynamically: if the import
     // fails, refuse to commit rather than risk writing secrets.
     let redactedState: DesiredState;
     try {
-      const { redactSecretsRecursively } = await import('./agent');
+      const { redactSecretsRecursively } = await import('./redact-secrets');
       redactedState = structuredClone(state);
       redactSecretsRecursively(redactedState);
     } catch {
