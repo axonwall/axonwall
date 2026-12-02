@@ -86,8 +86,9 @@ jobs:
             ~/.pnpm-store
             node_modules/.pnpm
           key: ${{ runner.os }}-pnpm-${{ steps.pnpm-lock-hash.outputs.hash }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-
+          # Audit D17: no restore-keys — see build-iso.yml (a bare
+          # "${{ runner.os }}-pnpm-" prefix can restore a stale cache
+          # on a lockfile change).
 
       - name: Install JS deps
         run: pnpm install --frozen-lockfile
@@ -134,6 +135,13 @@ jobs:
       # fails closed here instead of running a weakened sim. Whether a
       # GitHub-hosted runner allows unshare -rm outright has NOT been
       # verified -- no CI run has happened yet.
+      # Audit D19: the AppArmor relaxation below runs ONLY if
+      # `unshare -rm` already failed, only on this ephemeral
+      # GitHub-hosted runner, and the job still fails closed if
+      # namespaces stay unavailable (see the long comment in this step).
+      # Alternatives: a runner image that allows unprivileged user
+      # namespaces by default, a self-hosted runner, or skipping the
+      # sims on runners without namespace support.
       - name: Check unprivileged user namespaces
         run: |
           set -euo pipefail
