@@ -14,6 +14,7 @@ import {
   ensureDevRuntimeBootstrapped,
   getEtcConfigDir,
   getPersistConfigDir,
+  getStateDir,
   isDevRuntime,
 } from './dev-paths';
 import { passwordChangeRequiredNow } from './auth-guard';
