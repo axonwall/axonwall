@@ -1095,6 +1095,7 @@ export const HaProxyFrontendSchema = z.object({
   name: z.string().min(1),
   bindPort: z.number().int().min(1).max(65535),
   ssl: z.boolean().default(false),
+  hsts: z.boolean().optional(),
   defaultBackend: z.string().min(1),
   certName: z.string().optional(),
   hostRules: z.array(HaProxyHostRuleSchema).default([]).optional(),
@@ -1110,6 +1111,8 @@ export const HaProxyBackendServerSchema = z.object({
   address: z.string().min(1),
   port: z.number().int().min(1).max(65535),
   check: z.boolean().default(true),
+  ssl: z.boolean().optional(),
+  sslVerify: z.enum(['none', 'required']).optional(),
 });
 export type HaProxyBackendServer = z.infer<typeof HaProxyBackendServerSchema>;
 
@@ -1118,6 +1121,7 @@ export const HaProxyBackendSchema = z.object({
   mode: z.enum(['http', 'tcp']).default('http'),
   balance: z.enum(['roundrobin', 'leastconn', 'source']).default('roundrobin'),
   healthCheckPath: z.string().optional(),
+  basicAuthUsers: z.array(z.object({ username: z.string().min(1), password: z.string().min(1) })).optional(),
   servers: z.array(HaProxyBackendServerSchema).default([]),
 });
 export type HaProxyBackend = z.infer<typeof HaProxyBackendSchema>;
@@ -1175,7 +1179,7 @@ export const PluginLdapGroupSpecSchema = z.object({
   cn: z.string().min(1),
   gidNumber: z.number().int().min(1000).max(65535),
   description: z.string().default(''),
-  role: z.enum(['admin', 'operator', 'readonly']),
+  role: z.enum(['admin', 'operator', 'readonly', 'vigil']),
 });
 export type PluginLdapGroupSpec = z.infer<typeof PluginLdapGroupSpecSchema>;
 
@@ -2773,6 +2777,7 @@ export const LocalUserSchema = z.object({
   uid: z.number().int().nonnegative(),
   gid: z.number().int().nonnegative(),
   comment: z.string().default(''),
+  email: z.string().optional(),
   homeDir: z.string().default(''),
   shell: z.string().default(''),
   groups: z.array(z.string()).default([]),
@@ -2800,6 +2805,7 @@ export type LocalGroup = z.infer<typeof LocalGroupSchema>;
 export const CreateLocalUserRequestSchema = z.object({
   username: z.string().min(1).max(32).regex(/^[a-z_][a-z0-9_-]{0,31}$/, 'Invalid Linux username'),
   comment: z.string().optional(),
+  email: z.string().optional(),
   password: z.string().optional(),
   shell: z.string().optional(),
   applianceRole: ApplianceRoleSchema.optional(),
@@ -2810,6 +2816,7 @@ export type CreateLocalUserRequest = z.infer<typeof CreateLocalUserRequestSchema
 
 export const UpdateLocalUserRequestSchema = z.object({
   comment: z.string().optional(),
+  email: z.string().optional(),
   password: z.string().optional(),
   shell: z.string().optional(),
   applianceRole: ApplianceRoleSchema.optional(),
@@ -3657,6 +3664,7 @@ export const HostedEdgeConfigSchema = z.object({
   placement: z.enum(['hosted', 'dedicated']).default('hosted'),
   ukiSlot: z.enum(['A', 'B']).default('A'),
   skuProfile: z.enum(['sku-vm-virtio', 'sku-x86-intel-n100-i226', 'sku-x86-enterprise-10g-25g', 'sku-arm64-router']).default('sku-vm-virtio'),
+  ztpToken: z.string().optional(),
   vcpus: z.number().int().min(1).max(64).default(2),
   memoryMiB: z.number().int().min(128).max(65536).default(256),
   wan: z.object({
@@ -3672,6 +3680,7 @@ export const HostedEdgeConfigSchema = z.object({
   }).prefault({}),
   lan: z.object({
     bridgeName: z.string().default('br-lan'),
+    hostDevices: z.array(z.string()).optional(),
     edgeAddress: z.string().default('10.0.0.1/24'),
     hostAddress: z.string().default('10.0.0.2/24'),
     ipv6Mode: z.enum(['disabled', 'delegated', 'ula-only', 'static']).default('delegated'),
@@ -3695,6 +3704,12 @@ export const HostedEdgeConfigSchema = z.object({
     proto: z.enum(['tcp', 'udp', 'ipv6-icmp']),
     dstIp6: z.string(),
     dstPort: z.number().int().min(1).max(65535).optional(),
+    comment: z.string().optional(),
+  })).default([]),
+  routes: z.array(z.object({
+    destination: z.string().min(1),
+    gateway: z.string().min(1),
+    device: z.string().optional(),
     comment: z.string().optional(),
   })).default([]),
 });

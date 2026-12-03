@@ -379,13 +379,14 @@ func TestCoreVigilantePluginLDAPIntegrationSpec(t *testing.T) {
 	if !spec.InheritApplianceRoleGroups {
 		t.Errorf("expected InheritApplianceRoleGroups=true on core-vigilante")
 	}
-	if len(spec.Groups) != 3 {
-		t.Fatalf("expected 3 LDAP groups on core-vigilante, got %d", len(spec.Groups))
+	if len(spec.Groups) != 4 {
+		t.Fatalf("expected 4 LDAP groups on core-vigilante, got %d", len(spec.Groups))
 	}
 	wantGroups := map[string]int{
 		"vigilante-admin":    10230,
 		"vigilante-operator": 10231,
 		"vigilante-readonly": 10232,
+		"vigil":              10233,
 	}
 	for _, g := range spec.Groups {
 		if wantGID, ok := wantGroups[g.CN]; !ok || g.GIDNumber != wantGID {

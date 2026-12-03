@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -26,6 +27,11 @@ const (
 	LDAPDataDir          = "/var/lib/axonwall/ldap/data"
 	LDAPAccessLogDir     = "/var/lib/axonwall/ldap/accesslog"
 	LDAPBackupsDir       = "/var/lib/axonwall/ldap/backups"
+	LDAPLocalTLSDir      = "/var/lib/axonwall/ldap/tls"
+	LDAPLocalTLSCACert   = "/var/lib/axonwall/ldap/tls/ca.crt"
+	LDAPLocalTLSCert     = "/var/lib/axonwall/ldap/tls/server.crt"
+	LDAPLocalTLSKey      = "/var/lib/axonwall/ldap/tls/server.key"
+	LDAPLocalTLSCAKey    = "/var/lib/axonwall/secrets/ldap/tls-ca.key"
 	LDAPBaseDNFile       = "/var/lib/axonwall/ldap/BASE_DN"
 	LDAPSecretsDir       = "/var/lib/axonwall/secrets/ldap"
 	LDAPAdminPassFile    = "/var/lib/axonwall/secrets/ldap/admin.pw"
@@ -720,5 +726,126 @@ func EnsureOpenLDAPBootstrapped(domain string, serverID int, policy PasswordPoli
 		return "", fmt.Errorf("failed to provision SSSD bind account: %w", err)
 	}
 
+	if _, tlsErr := EnsureStandaloneSlapdTLS("", nil); tlsErr != nil {
+		log.Printf("[Directory] Warning ensuring standalone OpenLDAP TLS: %v", tlsErr)
+	}
+
 	return baseDN, nil
+}
+
+// ldapTLSCandidateCACerts returns preferred CA certificate paths when LDAPS is enabled.
+func ldapTLSCACandidates() []string {
+	return []string{HAPKICACertPath, LDAPLocalTLSCACert}
+}
+
+// collectLocalInterfaceIPStrings gathers non-loopback local IP strings for SAN inclusion.
+func collectLocalInterfaceIPStrings(extraIPs []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		clean := strings.Split(strings.TrimSpace(raw), "/")[0]
+		if clean == "" || net.ParseIP(clean) == nil || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	add("127.0.0.1")
+	add("::1")
+	for _, raw := range extraIPs {
+		add(raw)
+	}
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, addr := range addrs {
+				var ip net.IP
+				switch v := addr.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() {
+					add(ip.String())
+				}
+			}
+		}
+	}
+	return out
+}
+
+// EnsureStandaloneSlapdTLS configures a local CA + server certificate for slapd ldaps://
+// if cn=config does not already reference an existing HA/external TLS certificate.
+func EnsureStandaloneSlapdTLS(hostname string, extraIPs []string) (string, error) {
+	// Respect existing HA PKI or operator-provided TLS certificate if present on disk.
+	cmd := exec.Command("ldapsearch", "-LLL", "-Y", "EXTERNAL", "-H", "ldapi:///", "-b", "cn=config", "-s", "base", "olcTLSCertificateFile", "olcTLSCACertificateFile")
+	if out, err := cmd.CombinedOutput(); err == nil {
+		entries := ParseLDIFEntries(string(out))
+		if len(entries) > 0 {
+			existingCert := firstAttr(entries[0], "olcTLSCertificateFile")
+			existingCA := firstAttr(entries[0], "olcTLSCACertificateFile")
+			if existingCert != "" {
+				if _, statErr := os.Stat(existingCert); statErr == nil {
+					if existingCA != "" {
+						return existingCA, nil
+					}
+					return existingCert, nil
+				}
+			}
+		}
+	}
+
+	if strings.TrimSpace(hostname) == "" {
+		if h, err := os.Hostname(); err == nil && h != "" {
+			hostname = h
+		} else {
+			hostname = "axonwall-ldap"
+		}
+	}
+
+	_ = os.MkdirAll(LDAPSecretsDir, 0700)
+	sanIPs := collectLocalInterfaceIPStrings(extraIPs)
+	if err := ensurePKICertsInDir(
+		LDAPLocalTLSDir,
+		LDAPLocalTLSCACert,
+		LDAPLocalTLSCAKey,
+		LDAPLocalTLSCert,
+		LDAPLocalTLSKey,
+		hostname,
+		"Axonwall Appliance Identity",
+		"Axonwall Local OpenLDAP CA",
+		sanIPs,
+	); err != nil {
+		return "", fmt.Errorf("failed to generate local slapd TLS certificates: %w", err)
+	}
+
+	chownOpenLDAPRecursive(LDAPLocalTLSDir)
+	_ = os.Chmod(LDAPLocalTLSDir, 0750)
+	_ = os.Chmod(LDAPLocalTLSCACert, 0644)
+	_ = os.Chmod(LDAPLocalTLSCert, 0644)
+	_ = os.Chmod(LDAPLocalTLSKey, 0600)
+	_ = os.Chmod(LDAPLocalTLSCAKey, 0600)
+
+	globalLDIF := fmt.Sprintf(`dn: cn=config
+changetype: modify
+replace: olcTLSCACertificateFile
+olcTLSCACertificateFile: %s
+-
+replace: olcTLSCertificateFile
+olcTLSCertificateFile: %s
+-
+replace: olcTLSCertificateKeyFile
+olcTLSCertificateKeyFile: %s
+`, LDAPLocalTLSCACert, LDAPLocalTLSCert, LDAPLocalTLSKey)
+
+	modCmd := exec.Command("ldapmodify", "-Y", "EXTERNAL", "-H", "ldapi:///")
+	modCmd.Stdin = strings.NewReader(globalLDIF)
+	if out, err := modCmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("failed to configure slapd standalone TLS: %s (%w)", strings.TrimSpace(string(out)), err)
+	}
+	return LDAPLocalTLSCACert, nil
 }

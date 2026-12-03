@@ -344,3 +344,43 @@ export function readAgentToken(dirs: ControllerDirs = resolveControllerDirs()): 
   }
   return undefined;
 }
+
+export function resolveHostedEdgeCompileOptions(
+  dirs: ControllerDirs = resolveControllerDirs(),
+): { hostedEdgeZtpToken?: string; hostedEdgeCaCertPem?: string } {
+  let ztpToken = process.env.AXONWALL_ZTP_TOKEN?.trim() || undefined;
+  if (!ztpToken) {
+    try {
+      const envPath = path.join(dirs.etcDir, 'controller.env');
+      if (fs.existsSync(envPath)) {
+        const raw = fs.readFileSync(envPath, 'utf8');
+        for (const line of raw.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('#')) continue;
+          const clean = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+          if (!clean.startsWith('AXONWALL_ZTP_TOKEN=')) continue;
+          const val = clean
+            .slice('AXONWALL_ZTP_TOKEN='.length)
+            .trim()
+            .replace(/^(['"])(.*)\1$/, '$2')
+            .trim();
+          if (val) {
+            ztpToken = val;
+            break;
+          }
+        }
+      }
+    } catch {}
+  }
+  let caCertPem: string | undefined;
+  try {
+    if (fs.existsSync(dirs.caPath)) {
+      const pem = fs.readFileSync(dirs.caPath, 'utf8').trim();
+      if (pem) caCertPem = pem;
+    }
+  } catch {}
+  return {
+    ...(ztpToken ? { hostedEdgeZtpToken: ztpToken } : {}),
+    ...(caCertPem ? { hostedEdgeCaCertPem: caCertPem } : {}),
+  };
+}

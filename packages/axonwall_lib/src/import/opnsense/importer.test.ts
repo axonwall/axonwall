@@ -3,6 +3,7 @@ import { importOpnsenseConfig } from './index.js';
 import { compileKeaDhcp4 } from '../../compile/kea/index.js';
 import { compileUnbound } from '../../compile/unbound/index.js';
 import { compileWireGuard } from '../../compile/wireguard/index.js';
+import { compileHaProxy } from '../../compile/haproxy/index.js';
 import { compileNftables } from '../../compile/nft/index.js';
 import { DesiredStateSchema } from '../../schemas/index.js';
 
@@ -243,5 +244,306 @@ describe('Core Services Compilers (Kea, Unbound, WireGuard)', () => {
     expect(wgConfig).toContain('[Peer]');
     expect(wgConfig).toContain('PublicKey = YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=');
     expect(wgConfig).toContain('AllowedIPs = 10.50.0.2/32');
+  });
+});
+
+describe('OPNsense MVC & Real-World Top-of-Rack Importer', () => {
+  it('imports MVC aliases, DHCP subnets/staticmaps, Dnsmasq, VLAN PCP, IPv6, NAT aliases/assoc rules, WireGuard, OpenVPN, DynDNS, ACME, and HAProxy', () => {
+    const richXml = `<?xml version="1.0"?>
+<opnsense version="26.7">
+  <system>
+    <hostname>zeus</hostname>
+    <domain>thalhalla.net</domain>
+    <dnsserver>10.11.5.12</dnsserver>
+    <dnsserver>10.11.5.86</dnsserver>
+    <timezone>America/Chicago</timezone>
+  </system>
+  <interfaces>
+    <wan><if>vtnet0</if><enable>1</enable><ipaddr>dhcp</ipaddr><ipaddrv6>dhcp6</ipaddrv6></wan>
+    <lan><if>vtnet1</if><enable>1</enable><ipaddr>10.11.5.1</ipaddr><subnet>24</subnet><ipaddrv6>track6</ipaddrv6><subnetv6>64</subnetv6><descr>LAN</descr></lan>
+    <opt1><if>vtnet2</if><enable>1</enable><ipaddr>10.11.7.1</ipaddr><subnet>24</subnet><descr>GoogleWifi</descr></opt1>
+    <lo0><if>lo0</if><enable>1</enable><ipaddr>127.0.0.1</ipaddr><subnet>8</subnet><descr>Loopback</descr></lo0>
+    <openvpn><if>openvpn</if><enable>1</enable><descr>OpenVPN (Group)</descr></openvpn>
+    <wireguard><if>wireguard</if><enable>1</enable><descr>WireGuard (Group)</descr></wireguard>
+  </interfaces>
+  <vlans>
+    <vlan><if>vtnet0</if><tag>888</tag><pcp>1</pcp><vlanif>vlan01</vlanif><descr>chinernet</descr></vlan>
+  </vlans>
+  <filter>
+    <rule>
+      <type>pass</type>
+      <interface>lan,wan</interface>
+      <protocol>tcp</protocol>
+      <source><address>10.11.5.12</address></source>
+      <destination><any/></destination>
+      <descr>DNS host out</descr>
+    </rule>
+    <rule>
+      <interface>wan</interface>
+      <protocol>tcp/udp</protocol>
+      <associated-rule-id>nat_123</associated-rule-id>
+      <source><any/></source>
+      <destination><address>gitea_ssh</address><port>2222</port></destination>
+      <descr>GiteaSSH</descr>
+    </rule>
+  </filter>
+  <nat>
+    <rule>
+      <disabled>0</disabled>
+      <interface>wan</interface>
+      <protocol>tcp/udp</protocol>
+      <destination><port>2222</port></destination>
+      <target>gitea_ssh</target>
+      <local-port>2222</local-port>
+      <descr>GiteaSSH</descr>
+    </rule>
+  </nat>
+  <dhcpd>
+    <lan>
+      <enable>1</enable>
+      <range><from>10.11.5.100</from><to>10.11.5.200</to></range>
+      <dnsserver>10.11.5.12</dnsserver>
+      <staticmap>
+        <mac>52:54:00:0c:7a:56</mac>
+        <ipaddr>10.11.5.32</ipaddr>
+        <hostname>thothcrypt</hostname>
+      </staticmap>
+    </lan>
+    <opt1>
+      <enable>1</enable>
+      <range><from>10.11.7.100</from><to>10.11.7.200</to></range>
+      <dnsserver/>
+    </opt1>
+  </dhcpd>
+  <dnsmasq>
+    <enable>1</enable>
+    <port>53</port>
+    <regdhcp>1</regdhcp>
+    <regdhcpstatic>1</regdhcpstatic>
+    <hosts>
+      <host>gitea</host>
+      <domain>1105.oltorf</domain>
+      <ip>10.11.5.86</ip>
+      <descr>Gitea</descr>
+    </hosts>
+  </dnsmasq>
+  <openvpn>
+    <openvpn-server>
+      <vpnid>1</vpnid>
+      <protocol>UDP</protocol>
+      <dev_mode>tun</dev_mode>
+      <local_port>1194</local_port>
+      <tunnel_network>192.168.88.0/24</tunnel_network>
+      <local_network>10.11.5.0/24</local_network>
+      <crypto>AES-256-CBC</crypto>
+      <digest>SHA512</digest>
+      <description>Thalhalla SSL VPN</description>
+    </openvpn-server>
+  </openvpn>
+  <OPNsense>
+    <Firewall>
+      <Alias>
+        <aliases>
+          <alias uuid="a1">
+            <enabled>1</enabled>
+            <name>gitea_ssh</name>
+            <type>host</type>
+            <content>10.11.5.86</content>
+          </alias>
+          <alias uuid="a2">
+            <enabled>1</enabled>
+            <name>nginx_autoblock</name>
+            <type>external</type>
+            <content/>
+          </alias>
+        </aliases>
+      </Alias>
+    </Firewall>
+    <unboundplus>
+      <hosts>
+        <host>
+          <enabled>1</enabled>
+          <hostname>nas</hostname>
+          <domain>1105.oltorf</domain>
+          <server>10.11.5.50</server>
+        </host>
+      </hosts>
+    </unboundplus>
+    <wireguard>
+      <general><enabled>1</enabled></general>
+      <server>
+        <servers>
+          <server uuid="s0">
+            <enabled>1</enabled>
+            <name>OltorfWG0</name>
+            <instance>0</instance>
+            <privkey>YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=</privkey>
+            <port>51280</port>
+            <tunneladdress>10.11.4.1/24</tunneladdress>
+            <peers>c1</peers>
+          </server>
+          <server uuid="s1">
+            <enabled>1</enabled>
+            <name>OltorfWG5</name>
+            <instance>5</instance>
+            <privkey>YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=</privkey>
+            <port>51288</port>
+            <tunneladdress>10.11.3.1/24</tunneladdress>
+            <peers>c1</peers>
+          </server>
+        </servers>
+      </server>
+      <client>
+        <clients>
+          <client uuid="c1">
+            <enabled>1</enabled>
+            <name>Yoga6Linux</name>
+            <pubkey>YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=</pubkey>
+            <tunneladdress>10.11.4.5/32</tunneladdress>
+          </client>
+        </clients>
+      </client>
+    </wireguard>
+    <DynDNS>
+      <general><enabled>1</enabled></general>
+      <accounts>
+        <account uuid="d1">
+          <enabled>1</enabled>
+          <service>cloudflare</service>
+          <password>cf-api-token-test-value-0000000000</password>
+          <hostnames>dyn1105.oltorf.net</hostnames>
+          <zone>oltorf.net</zone>
+          <interface>wan</interface>
+          <checkip_timeout>60</checkip_timeout>
+        </account>
+        <account uuid="d2">
+          <enabled>1</enabled>
+          <service>freemyip</service>
+          <hostnames>oltorf1105.freemyip.com</hostnames>
+          <interface>wan</interface>
+        </account>
+      </accounts>
+    </DynDNS>
+    <AcmeClient>
+      <settings><enabled>1</enabled></settings>
+      <accounts>
+        <account uuid="aa1">
+          <enabled>1</enabled>
+          <name>Coopadmin</name>
+          <email>admin@example.org</email>
+          <ca>letsencrypt</ca>
+        </account>
+      </accounts>
+      <validations>
+        <validation uuid="av1">
+          <enabled>1</enabled>
+          <method>http01</method>
+        </validation>
+      </validations>
+      <certificates>
+        <certificate uuid="ac1">
+          <enabled>1</enabled>
+          <name>1105.oltorf.net</name>
+          <altNames>git.oltorf.net</altNames>
+          <account>aa1</account>
+          <validationMethod>av1</validationMethod>
+          <renewInterval>29</renewInterval>
+          <statusCode>200</statusCode>
+        </certificate>
+      </certificates>
+    </AcmeClient>
+    <HAProxy>
+      <general><enabled>1</enabled></general>
+      <users>
+        <user uuid="u1"><enabled>1</enabled><name>monitaur</name><password>testpass</password></user>
+      </users>
+      <groups>
+        <group uuid="g1"><enabled>1</enabled><name>ops</name><members>u1</members></group>
+      </groups>
+      <servers>
+        <server uuid="hs1"><enabled>1</enabled><name>gitea_srv</name><address>10.11.5.86</address><port>443</port><ssl>1</ssl><sslVerify>0</sslVerify></server>
+        <server uuid="hs2"><enabled>1</enabled><name>web_srv</name><address>10.11.5.206</address><port>80</port><ssl>0</ssl></server>
+      </servers>
+      <acls>
+        <acl uuid="ha1"><name>acl_git</name><expression>hdr</expression><hdr>git.oltorf.net</hdr><negate>0</negate></acl>
+        <acl uuid="ha2"><name>acl_acme</name><expression>path_beg</expression><path_beg>/.well-known/acme-challenge/</path_beg><negate>0</negate></acl>
+      </acls>
+      <actions>
+        <action uuid="act1"><enabled>1</enabled><name>route_git</name><type>use_backend</type><linkedAcls>ha1</linkedAcls><use_backend>be1</use_backend></action>
+        <action uuid="act2"><enabled>1</enabled><name>route_acme</name><type>use_backend</type><linkedAcls>ha2</linkedAcls><use_backend>be2</use_backend></action>
+      </actions>
+      <backends>
+        <backend uuid="be1"><enabled>1</enabled><name>Gitea</name><mode>http</mode><algorithm>source</algorithm><linkedServers>hs1</linkedServers><basicAuthEnabled>1</basicAuthEnabled><basicAuthGroups>g1</basicAuthGroups></backend>
+        <backend uuid="be2"><enabled>1</enabled><name>web_default</name><mode>http</mode><algorithm>roundrobin</algorithm><linkedServers>hs2</linkedServers><basicAuthEnabled>0</basicAuthEnabled></backend>
+      </backends>
+      <frontends>
+        <frontend uuid="fe1"><enabled>1</enabled><name>OltorfWebS</name><bind>0.0.0.0:443</bind><ssl_enabled>1</ssl_enabled><ssl_hstsEnabled>1</ssl_hstsEnabled><defaultBackend>be2</defaultBackend><forwardFor>1</forwardFor><linkedActions>act1,act2</linkedActions></frontend>
+      </frontends>
+    </HAProxy>
+  </OPNsense>
+</opnsense>`;
+
+    const report = importOpnsenseConfig(richXml);
+    expect(report.success).toBe(true);
+    expect(() => DesiredStateSchema.parse(report.state)).not.toThrow();
+
+    // Pseudo-interfaces excluded; roles + IPv6 mapped
+    const ifNames = report.state.interfaces.map((i) => i.name);
+    expect(ifNames).toEqual(['wan', 'lan', 'opt1']);
+    expect(report.state.interfaces.find((i) => i.name === 'wan')?.ipv6Mode).toBe('auto');
+    expect(report.state.interfaces.find((i) => i.name === 'lan')?.ipv6Mode).toBe('delegated');
+    expect(report.state.interfaces.find((i) => i.name === 'opt1')?.role).toBe('opt');
+
+    // VLAN PCP preserved
+    expect(report.state.vlans[0]?.priority).toBe(1);
+
+    // MVC aliases parsed; empty external alias disabled
+    expect(report.aliasesCount).toBe(2);
+    expect(report.state.aliases.find((a) => a.name === 'gitea_ssh')?.entries).toEqual(['10.11.5.86']);
+    expect(report.state.aliases.find((a) => a.name === 'nginx_autoblock')?.enabled).toBe(false);
+
+    // Associated NAT rule imported as pass (no manual_review) & comma interface split
+    expect(report.reviewItems).toHaveLength(0);
+    expect(report.state.rules.filter((r) => r.interface === 'lan' || r.interface === 'wan')).toHaveLength(3);
+    expect(report.state.rules[2]?.action).toBe('pass');
+    expect(report.state.rules[2]?.enabled).toBe(true);
+
+    // NAT target alias resolved & hyphenated local-port honored
+    expect(report.state.nat[0]?.targetIp).toBe('10.11.5.86');
+    expect(report.state.nat[0]?.targetPort).toBe('2222');
+    expect(report.state.nat[0]?.enabled).toBe(true);
+
+    // Real DHCP subnets derived + empty dnsserver filtered + staticmap retained
+    const lanDhcp = report.state.dhcp.subnets.find((s) => s.interface === 'lan');
+    const opt1Dhcp = report.state.dhcp.subnets.find((s) => s.interface === 'opt1');
+    expect(lanDhcp?.subnet).toBe('10.11.5.0/24');
+    expect(lanDhcp?.routers).toEqual(['10.11.5.1']);
+    expect(lanDhcp?.staticMappings).toHaveLength(1);
+    expect(opt1Dhcp?.subnet).toBe('10.11.7.0/24');
+    expect(opt1Dhcp?.dnsServers).toEqual([]);
+
+    // DNS overrides merged from dnsmasq + unboundplus + system dns preserved
+    expect(report.dnsOverridesCount).toBe(2);
+    expect(report.state.dns.dotEnabled).toBe(false);
+    expect(report.state.dns.dotUpstreams).toEqual(['10.11.5.12', '10.11.5.86']);
+
+    // WireGuard, OpenVPN, DynDNS, ACME, HAProxy imported and compilable
+    expect(report.state.wireguard?.enabled).toBe(true);
+    expect(report.state.wireguard?.listenPort).toBe(51280);
+    expect(report.state.wireguard?.peers).toHaveLength(1);
+    expect(report.warnings.some((w) => w.includes('OltorfWG5'))).toBe(true);
+    expect(report.state.openvpn?.servers[0]?.port).toBe(1194);
+    expect(report.state.ddns?.entries.find((e) => e.provider === 'cloudflare')?.enabled).toBe(true);
+    expect(report.state.ddns?.entries.find((e) => e.hostname === 'oltorf1105.freemyip.com')?.enabled).toBe(false);
+    expect(report.state.acme?.certificates[0]?.domain).toBe('1105.oltorf.net');
+
+    expect(report.state.haproxy?.enabled).toBe(true);
+    const hapCfg = compileHaProxy(report.state.haproxy!);
+    expect(hapCfg).toContain('userlist auth_Gitea');
+    expect(hapCfg).toContain('http_auth(auth_Gitea)');
+    expect(hapCfg).toContain('Strict-Transport-Security');
+    expect(hapCfg).toContain('server gitea_srv 10.11.5.86:443 ssl verify none');
+    expect(hapCfg).toContain('use_backend Gitea if host_rule_0');
+    expect(hapCfg).toContain('use_backend web_default if allow_path_0');
   });
 });

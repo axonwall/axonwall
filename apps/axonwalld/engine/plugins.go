@@ -353,6 +353,12 @@ func GetCoreVigilanteLDAPSpec() PluginLDAPSpec {
 				Description: "Vigilante SOC Read-Only Auditors & Observers",
 				Role:        "readonly",
 			},
+			{
+				CN:          "vigil",
+				GIDNumber:   10233,
+				Description: "VigilSOC Authorized Users (synced to Vigil SOC via SCIM 2.0)",
+				Role:        "vigil",
+			},
 		},
 	}
 }

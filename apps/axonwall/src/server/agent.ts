@@ -143,6 +143,7 @@ import {
   getLastPendingJobId,
   getMockApplyState,
   isDevModeRuntimeInternal,
+  resolveHostedEdgeCompileOptions,
   runDesiredStateApplyPipeline,
   setLastPendingJobId,
 } from './apply-state-internal';
@@ -2615,7 +2616,10 @@ async function submitInterfaceMutationBundle(params: {
   let daemonUnreachable: string | null = null;
 
   try {
-    const { nftScript, files, reloadServices } = compileNftables(preparedState);
+    const { nftScript, files, reloadServices } = compileNftables(
+      preparedState,
+      resolveHostedEdgeCompileOptions(),
+    );
     const bundleHash = crypto.createHash('sha256').update(nftScript).digest('hex');
     const allFiles = buildDaemonBundleFiles({
       preparedState,

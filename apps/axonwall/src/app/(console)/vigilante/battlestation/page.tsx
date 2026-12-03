@@ -676,6 +676,12 @@ export default function BattleStationPage() {
                     <td className="py-2 px-3 font-semibold text-slate-300">viewer</td>
                     <td className="py-2 px-3 text-slate-400">Read-Only Cluster, Modules, Scans, Telemetry, Forensics & CTF</td>
                   </tr>
+                  <tr>
+                    <td className="py-2 px-3 font-mono text-cyan-300">vigil</td>
+                    <td className="py-2 px-3 font-mono text-slate-400">10233</td>
+                    <td className="py-2 px-3 font-semibold text-cyan-300">VigilSOC Access Gate</td>
+                    <td className="py-2 px-3 text-slate-400">Synced via Dex OIDC + SCIM 2.0 into Vigil AI SOC (role derived from admin/operator/readonly groups, or Analyst)</td>
+                  </tr>
                 </tbody>
               </table>
             </div>

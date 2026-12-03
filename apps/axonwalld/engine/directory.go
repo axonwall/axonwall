@@ -68,7 +68,7 @@ type PluginLdapGroupSpec struct {
 	CN          string `json:"cn"`
 	GIDNumber   int    `json:"gidNumber"`
 	Description string `json:"description"`
-	Role        string `json:"role"` // "admin", "operator", "readonly"
+	Role        string `json:"role"` // "admin", "operator", "readonly", "vigil"
 }
 
 type PluginLDAPSpec struct {
@@ -90,6 +90,7 @@ type PluginLDAPBinding struct {
 	UserSearchFilter  string              `json:"userSearchFilter"`
 	GroupSearchBase   string              `json:"groupSearchBase"`
 	GroupSearchFilter string              `json:"groupSearchFilter"`
+	TLSCaFile         string              `json:"tlsCaFile,omitempty"`
 	RoleGroups        map[string][]string `json:"roleGroups"`
 	UpdatedAt         string              `json:"updatedAt"`
 }
@@ -104,10 +105,53 @@ type DirectoryManager struct {
 	policy     PasswordPolicyConfig
 	localUsers *UserManager
 	etckeeper  *EtckeeperManager
+	vigilSync  *VigilSyncCoordinator
 	policyFile string
 	// adminSeedError records the last break-glass admin seeding failure
 	// (A-M32); surfaced in GetStatus so a box with no admin is visible.
 	adminSeedError string
+}
+
+// SetVigilSyncCoordinator attaches the VigilSOC SCIM 2.0 reconciler to trigger
+// automatic syncs when OpenLDAP users or group memberships change.
+func (d *DirectoryManager) SetVigilSyncCoordinator(v *VigilSyncCoordinator) {
+	d.mu.Lock()
+	d.vigilSync = v
+	d.mu.Unlock()
+}
+
+func (d *DirectoryManager) triggerVigilSync(reason string) {
+	d.mu.RLock()
+	v := d.vigilSync
+	d.mu.RUnlock()
+	if v != nil {
+		v.TriggerAsync(reason)
+	}
+}
+
+func deriveDomainFromBaseDN(baseDN string) string {
+	var labels []string
+	for _, part := range strings.Split(strings.TrimSpace(baseDN), ",") {
+		p := strings.TrimSpace(part)
+		if len(p) > 3 && strings.EqualFold(p[:3], "dc=") {
+			label := strings.TrimSpace(p[3:])
+			if label != "" {
+				labels = append(labels, strings.ToLower(label))
+			}
+		}
+	}
+	if len(labels) == 0 {
+		return "axonwall.local"
+	}
+	return strings.Join(labels, ".")
+}
+
+func deriveUserEmail(username, explicitEmail, baseDN string) string {
+	clean := strings.TrimSpace(explicitEmail)
+	if clean != "" && strings.Contains(clean, "@") && !strings.ContainsAny(clean, "\n\r\x00") {
+		return clean
+	}
+	return username + "@" + deriveDomainFromBaseDN(baseDN)
 }
 
 func NewDirectoryManager(localUsers *UserManager, etckeeper *EtckeeperManager) *DirectoryManager {
@@ -267,6 +311,10 @@ func (d *DirectoryManager) Bootstrap(domain string, serverID int) error {
 
 	// Ensure at least one admin user exists in LDAP; if not, seed initial break-glass 'admin'
 	seedErr := d.ensureBreakGlassAdmin()
+
+	if err := d.EnsureLDAPUserEmails(); err != nil {
+		log.Printf("[Directory] Warning backfilling LDAP user email attributes: %v", err)
+	}
 
 	d.syncLocalNSSMirrorIfNoSSSD("")
 	_ = d.SyncRootSshPolicy()
@@ -754,7 +802,7 @@ func (d *DirectoryManager) listLDAPGroupsInternal() ([]LocalGroup, map[int]strin
 		for _, m := range members {
 			userGroups[m] = append(userGroups[m], name)
 		}
-		protected := name == "axonwall-admin" || name == "axonwall-operator" || name == "axonwall-readonly" || name == "axonwall-vpn" || name == "sudo" || name == "adm" || name == "wheel"
+		protected := name == "axonwall-admin" || name == "axonwall-operator" || name == "axonwall-readonly" || name == "axonwall-vpn" || name == "vigil" || name == "sudo" || name == "adm" || name == "wheel"
 		groups = append(groups, LocalGroup{
 			Name:      name,
 			GID:       gid,
@@ -764,6 +812,47 @@ func (d *DirectoryManager) listLDAPGroupsInternal() ([]LocalGroup, map[int]strin
 		})
 	}
 	return groups, gidToName, userGroups, nil
+}
+
+// EnsureLDAPUserEmails backfills mail attributes (<uid>@<domain>) for any existing
+// OpenLDAP user entries missing `mail`, ensuring OIDC/Dex email lookups succeed.
+func (d *DirectoryManager) EnsureLDAPUserEmails() error {
+	d.mu.RLock()
+	baseDN := d.baseDN
+	d.mu.RUnlock()
+	if baseDN == "" {
+		return nil
+	}
+
+	cmd := exec.Command("ldapsearch", "-LLL", "-Y", "EXTERNAL", "-H", "ldapi:///", "-b", "ou=users,"+baseDN, "(objectClass=inetOrgPerson)", "uid", "mail")
+	out, err := cmd.Output()
+	if err != nil {
+		return err
+	}
+
+	entries := ParseLDIFEntries(string(out))
+	var firstErr error
+	for _, e := range entries {
+		username := firstAttr(e, "uid")
+		if username == "" {
+			continue
+		}
+		if strings.Contains(firstAttr(e, "mail"), "@") {
+			continue
+		}
+		dn := firstAttr(e, "dn")
+		if dn == "" {
+			dn = fmt.Sprintf("uid=%s,ou=users,%s", username, baseDN)
+		}
+		email := deriveUserEmail(username, "", baseDN)
+		ldif := fmt.Sprintf("dn: %s\nchangetype: modify\nadd: mail\nmail: %s\n", dn, email)
+		modCmd := exec.Command("ldapmodify", "-Y", "EXTERNAL", "-H", "ldapi:///")
+		modCmd.Stdin = strings.NewReader(ldif)
+		if modOut, modErr := modCmd.CombinedOutput(); modErr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("failed adding mail to %s: %s (%w)", username, strings.TrimSpace(string(modOut)), modErr)
+		}
+	}
+	return firstErr
 }
 
 func (d *DirectoryManager) listLDAPUsersInternal() ([]LocalUser, error) {
@@ -792,6 +881,7 @@ func (d *DirectoryManager) listLDAPUsersInternal() ([]LocalUser, error) {
 		if comment == "" {
 			comment = firstAttr(e, "cn")
 		}
+		email := deriveUserEmail(username, firstAttr(e, "mail"), baseDN)
 		homeDir := firstAttr(e, "homeDirectory")
 		shell := firstAttr(e, "loginShell")
 		sshKeys := e["sshpublickey"]
@@ -814,6 +904,7 @@ func (d *DirectoryManager) listLDAPUsersInternal() ([]LocalUser, error) {
 			UID:            uid,
 			GID:            gid,
 			Comment:        comment,
+			Email:          email,
 			HomeDir:        homeDir,
 			Shell:          shell,
 			Groups:         groups,
@@ -1039,6 +1130,12 @@ func (d *DirectoryManager) CreateUser(req CreateUserRequest) error {
 	if comment == "" {
 		comment = username
 	}
+	if strings.TrimSpace(req.Email) != "" {
+		if strings.ContainsAny(req.Email, "\n\r\x00") || !strings.Contains(req.Email, "@") {
+			return fmt.Errorf("invalid email address")
+		}
+	}
+	email := deriveUserEmail(username, req.Email, baseDN)
 	for _, k := range req.SSHKeys {
 		if strings.ContainsAny(k, "\n\r\x00") {
 			return fmt.Errorf("invalid newline or control character in SSH public key")
@@ -1078,13 +1175,14 @@ objectClass: ldapPublicKey
 uid: %s
 cn: %s
 sn: %s
+mail: %s
 gecos: %s
 uidNumber: %d
 gidNumber: %d
 homeDirectory: %s
 loginShell: %s
 %s
-%s`, username, baseDN, username, comment, username, comment, uid, gid, homeDir, shell, passAttr, sshLines.String())
+%s`, username, baseDN, username, comment, username, email, comment, uid, gid, homeDir, shell, passAttr, sshLines.String())
 
 	cmd := exec.Command("ldapadd", "-Y", "EXTERNAL", "-H", "ldapi:///")
 	cmd.Stdin = strings.NewReader(ldif)
@@ -1147,6 +1245,7 @@ loginShell: %s
 	d.syncLocalNSSMirrorIfNoSSSD("")
 	InvalidateSSSDCache(username)
 	_ = d.SyncRootSshPolicy()
+	d.triggerVigilSync("create-user:" + username)
 	return nil
 }
 
@@ -1200,6 +1299,14 @@ func (d *DirectoryManager) UpdateUser(username string, req UpdateUserRequest) er
 			c = username
 		}
 		mods = append(mods, fmt.Sprintf("replace: gecos\ngecos: %s\n-\nreplace: cn\ncn: %s", c, c))
+	}
+	if req.Email != nil {
+		rawEmail := strings.TrimSpace(*req.Email)
+		if rawEmail != "" && (strings.ContainsAny(rawEmail, "\n\r\x00") || !strings.Contains(rawEmail, "@")) {
+			return fmt.Errorf("invalid email address")
+		}
+		email := deriveUserEmail(username, rawEmail, baseDN)
+		mods = append(mods, fmt.Sprintf("replace: mail\nmail: %s", email))
 	}
 
 	if req.Shell != nil && strings.TrimSpace(*req.Shell) != "" {
@@ -1313,6 +1420,7 @@ func (d *DirectoryManager) UpdateUser(username string, req UpdateUserRequest) er
 	d.syncLocalNSSMirrorIfNoSSSD("")
 	InvalidateSSSDCache(username)
 	_ = d.SyncRootSshPolicy()
+	d.triggerVigilSync("update-user:" + username)
 	return nil
 }
 
@@ -1376,14 +1484,14 @@ func replaceToAddForAbsentAttrs(mod string) (string, bool) {
 	for _, ln := range strings.Split(mod, "\n") {
 		if strings.HasPrefix(ln, "replace: ") {
 			attr := strings.TrimSpace(strings.TrimPrefix(ln, "replace: "))
-			if attr == "pwdAccountLockedTime" || attr == "sshPublicKey" {
+			if attr == "pwdAccountLockedTime" || attr == "sshPublicKey" || attr == "mail" {
 				hasAbsentAttr = true
 				lines = append(lines, "add: "+attr)
 				continue
 			}
 			return "", false
 		}
-		if strings.HasPrefix(ln, "sshPublicKey: ") || strings.HasPrefix(ln, "pwdAccountLockedTime: ") {
+		if strings.HasPrefix(ln, "sshPublicKey: ") || strings.HasPrefix(ln, "pwdAccountLockedTime: ") || strings.HasPrefix(ln, "mail: ") {
 			hasValue = true
 		}
 		lines = append(lines, ln)
@@ -1471,6 +1579,7 @@ func (d *DirectoryManager) DeleteUser(username string, removeHome bool) error {
 	d.syncLocalNSSMirrorIfNoSSSD(username)
 	InvalidateSSSDCache(username)
 	_ = d.SyncRootSshPolicy()
+	d.triggerVigilSync("delete-user:" + username)
 	if len(errs) > 0 {
 		return fmt.Errorf("deleted user '%s' but with failures: %s", username, strings.Join(errs, "; "))
 	}
@@ -2183,6 +2292,7 @@ func (d *DirectoryManager) MigrateLocalHumanUsers() ([]string, error) {
 			}
 		}
 
+		email := deriveUserEmail(u.Username, "", baseDN)
 		ldif := fmt.Sprintf(`dn: uid=%s,ou=users,%s
 objectClass: top
 objectClass: inetOrgPerson
@@ -2192,13 +2302,14 @@ objectClass: ldapPublicKey
 uid: %s
 cn: %s
 sn: %s
+mail: %s
 gecos: %s
 uidNumber: %d
 gidNumber: %d
 homeDirectory: /home/%s
 loginShell: %s
 %s
-%s`, u.Username, baseDN, u.Username, comment, u.Username, comment, u.UID, u.GID, u.Username, shell, passAttr, sshLines.String())
+%s`, u.Username, baseDN, u.Username, comment, u.Username, email, comment, u.UID, u.GID, u.Username, shell, passAttr, sshLines.String())
 
 		cmd := exec.Command("ldapadd", "-Y", "EXTERNAL", "-H", "ldapi:///")
 		cmd.Stdin = strings.NewReader(ldif)
@@ -2464,6 +2575,20 @@ userPassword: %s
 		}
 	}
 
+	if pluginID == "core-vigilante" || pluginID == "vigilante" {
+		if mailErr := d.EnsureLDAPUserEmails(); mailErr != nil {
+			log.Printf("[Directory] Warning ensuring user mail attributes for %s: %v", pluginID, mailErr)
+		}
+	}
+
+	tlsCaFile := ""
+	for _, cand := range ldapTLSCACandidates() {
+		if _, statErr := os.Stat(cand); statErr == nil {
+			tlsCaFile = cand
+			break
+		}
+	}
+
 	updatedAt := time.Now().UTC().Format(time.RFC3339)
 	jsonPath := filepath.Join(ldapPluginClientsDir, pluginID+".json")
 	if existingData, err := os.ReadFile(jsonPath); err == nil {
@@ -2477,6 +2602,8 @@ userPassword: %s
 			existing.BindPassword == secret &&
 			existing.UserSearchBase == "ou=users,"+baseDN &&
 			existing.GroupSearchBase == "ou=groups,"+baseDN &&
+			existing.TLSCaFile == tlsCaFile &&
+			len(existing.RoleGroups["vigil"]) == len(roleGroups["vigil"]) &&
 			existing.UpdatedAt != "" {
 			updatedAt = existing.UpdatedAt
 		}
@@ -2493,6 +2620,7 @@ userPassword: %s
 		UserSearchFilter:  "(uid={username})",
 		GroupSearchBase:   "ou=groups," + baseDN,
 		GroupSearchFilter: "(|(memberUid={username})(member={userDn}))",
+		TLSCaFile:         tlsCaFile,
 		RoleGroups:        roleGroups,
 		UpdatedAt:         updatedAt,
 	}
@@ -2538,6 +2666,12 @@ userPassword: %s
 	envBuf.WriteString(fmt.Sprintf("%sADMIN_GROUPS=%s\n", envPrefix, strings.Join(roleGroups["admin"], ",")))
 	envBuf.WriteString(fmt.Sprintf("%sOPERATOR_GROUPS=%s\n", envPrefix, strings.Join(roleGroups["operator"], ",")))
 	envBuf.WriteString(fmt.Sprintf("%sREADONLY_GROUPS=%s\n", envPrefix, strings.Join(roleGroups["readonly"], ",")))
+	if len(roleGroups["vigil"]) > 0 {
+		envBuf.WriteString(fmt.Sprintf("%sVIGIL_GROUP=%s\n", envPrefix, strings.Join(roleGroups["vigil"], ",")))
+	}
+	if tlsCaFile != "" {
+		envBuf.WriteString(fmt.Sprintf("%sTLS_CA_FILE=%s\n", envPrefix, tlsCaFile))
+	}
 
 	envPath := filepath.Join(ldapPluginClientsDir, pluginID+".env")
 	if err := writeIfChanged(envPath, []byte(envBuf.String()), 0640); err != nil {

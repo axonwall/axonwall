@@ -5,7 +5,7 @@ import * as http from 'node:http';
 import * as crypto from 'node:crypto';
 import * as zlib from 'node:zlib';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { detectHostOSFamily, findWorkspaceRoot, readAgentToken, resolveControllerDirs } from './dev-paths.js';
+import { detectHostOSFamily, findWorkspaceRoot, readAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions } from './dev-paths.js';
 import {
   AXONWALL_YAML_DOMAINS,
   AXONWALL_YAML_FILENAMES,
@@ -680,7 +680,7 @@ function cmdValidate(silent = false): DesiredState {
 
 function cmdDiff() {
   const state = cmdValidate();
-  const { nftScript } = compileNftables(state);
+  const { nftScript } = compileNftables(state, resolveHostedEdgeCompileOptions(CONTROLLER_DIRS));
 
   if (fs.existsSync(path.join(GITOPS_DIR, '.git'))) {
     let tmpDir = '';
@@ -895,7 +895,10 @@ async function cmdApply(autoConfirm = true) {
   }
 
   // Compile artifacts via compileNftables(state)
-  const { nftScript, files, reloadServices } = compileNftables(state);
+  const { nftScript, files, reloadServices } = compileNftables(
+    state,
+    resolveHostedEdgeCompileOptions(CONTROLLER_DIRS),
+  );
   const hashInput = JSON.stringify({
     nftScript,
     files: [...files]

@@ -1,5 +1,6 @@
 import { inferInterfaceRole, type DesiredState, type VigilanteConfig } from '../../schemas/index.js';
 import { isPluginEnabled } from '../../plugins/index.js';
+import { resolveApplianceLanIp, rewritePodLdapUrl } from '../k3s/helpers.js';
 import { stringify as stringifyYaml } from 'yaml';
 
 export interface CompiledVigilanteBundle {
@@ -160,6 +161,9 @@ export function compileVigilanteK3sManifests(state: DesiredState): string {
   // 2.5. Local OpenLDAP SSO ConfigMap for K3s SOC Modules (Vigil-SOC, OpenSearch, Wazuh)
   const ldapEnabled = vigilante.ldapAuth?.enabled ?? true;
   const syncModuleSso = vigilante.ldapAuth?.syncModuleSso ?? true;
+  const lanIp = resolveApplianceLanIp(state);
+  const podLdapUri = rewritePodLdapUrl('ldaps://127.0.0.1:636', lanIp);
+  const ldapTlsCaFile = state.ha?.enabled ? '/var/lib/axonwall/secrets/ha-pki/ca.crt' : '/var/lib/axonwall/ldap/tls/ca.crt';
   if (ldapEnabled && syncModuleSso) {
     docs.push(
       stringifyYaml({
@@ -177,12 +181,15 @@ export function compileVigilanteK3sManifests(state: DesiredState): string {
         data: {
           VIGILANTE_LDAP_ENABLED: 'true',
           VIGILANTE_LDAP_URI: 'ldap://127.0.0.1:389',
+          VIGILANTE_LDAP_POD_URI: podLdapUri,
+          VIGILANTE_LDAP_TLS_CA_FILE: ldapTlsCaFile,
           VIGILANTE_LDAP_CONFIG_PATH: '/etc/axonwall/vigilante/ldap.json',
           VIGILANTE_LDAP_DEFAULT_ROLE: vigilante.ldapAuth?.defaultRole || 'viewer',
           VIGILANTE_LDAP_OWNER_GROUPS: 'axonwall-admin',
           VIGILANTE_LDAP_ADMIN_GROUPS: 'vigilante-admin',
           VIGILANTE_LDAP_OPERATOR_GROUPS: 'axonwall-operator,vigilante-operator',
           VIGILANTE_LDAP_VIEWER_GROUPS: 'axonwall-readonly,vigilante-readonly',
+          VIGILANTE_LDAP_VIGIL_GROUP: 'vigil',
           VIGILANTE_CLUSTER_PROVIDER: 'k3s',
           VIGILANTE_CLUSTER_NAME: 'axonwall-k3s',
           KUBECONFIG: '/etc/rancher/k3s/k3s.yaml',
@@ -257,10 +264,15 @@ export function compileVigilanteLdapEnv(state: DesiredState): string {
   const allowBreakGlass = ldapAuth?.allowLocalBreakGlass ?? true;
   const defaultRole = ldapAuth?.defaultRole || 'viewer';
   const syncModuleSso = ldapAuth?.syncModuleSso ?? true;
+  const lanIp = resolveApplianceLanIp(state);
+  const podLdapUri = rewritePodLdapUrl('ldaps://127.0.0.1:636', lanIp);
+  const ldapTlsCaFile = state.ha?.enabled ? '/var/lib/axonwall/secrets/ha-pki/ca.crt' : '/var/lib/axonwall/ldap/tls/ca.crt';
 
   return [
     '# Managed by Axonwall Vigilante OpenLDAP Compiler',
     `VIGILANTE_LDAP_ENABLED=${enabled ? 'true' : 'false'}`,
+    `VIGILANTE_LDAP_POD_URI=${podLdapUri}`,
+    `VIGILANTE_LDAP_TLS_CA_FILE=${ldapTlsCaFile}`,
     'VIGILANTE_LDAP_CONFIG_PATH=/etc/axonwall/vigilante/ldap.json',
     'VIGILANTE_LDAP_PLUGIN_CONFIG_PATH=/etc/axonwall/ldap-plugins/vigilante.json',
     `VIGILANTE_LDAP_AUTO_PROVISION=${autoProvision ? 'true' : 'false'}`,
@@ -271,6 +283,7 @@ export function compileVigilanteLdapEnv(state: DesiredState): string {
     'VIGILANTE_LDAP_ADMIN_GROUPS=vigilante-admin',
     'VIGILANTE_LDAP_OPERATOR_GROUPS=axonwall-operator,vigilante-operator',
     'VIGILANTE_LDAP_VIEWER_GROUPS=axonwall-readonly,vigilante-readonly',
+    'VIGILANTE_LDAP_VIGIL_GROUP=vigil',
     'KUBECONFIG=/etc/rancher/k3s/k3s.yaml',
     'VIGILANTE_CLUSTER_PROVIDER=k3s',
     'VIGILANTE_CLUSTER_NAME=axonwall-k3s',
@@ -284,6 +297,9 @@ export function compileVigilanteLdapEnv(state: DesiredState): string {
  */
 export function compileVigilanteConfigYaml(state: DesiredState): string {
   const vigilante = state.vigilante;
+  const lanIp = resolveApplianceLanIp(state);
+  const podLdapUri = rewritePodLdapUrl('ldaps://127.0.0.1:636', lanIp);
+  const ldapTlsCaFile = state.ha?.enabled ? '/var/lib/axonwall/secrets/ha-pki/ca.crt' : '/var/lib/axonwall/ldap/tls/ca.crt';
   const defaultStorageClass = state.k3s?.openEbs?.replicatedStorageEnabled
     ? 'axonwall-replicated-ha'
     : 'axonwall-zfs-local';
@@ -338,6 +354,9 @@ export function compileVigilanteConfigYaml(state: DesiredState): string {
       configPath: '/etc/axonwall/vigilante/ldap.json',
       pluginConfigPath: '/etc/axonwall/ldap-plugins/vigilante.json',
       uri: 'ldap://127.0.0.1:389',
+      podUri: podLdapUri,
+      tlsCaFile: ldapTlsCaFile,
+      vigilGroup: 'vigil',
       autoProvisionPrincipals: vigilante?.ldapAuth?.autoProvisionPrincipals ?? true,
       allowLocalBreakGlass: vigilante?.ldapAuth?.allowLocalBreakGlass ?? true,
       defaultRole: vigilante?.ldapAuth?.defaultRole || 'viewer',

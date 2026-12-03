@@ -40,7 +40,7 @@ import { compileNutUps } from '../nut/index.js';
 import { compileTrafficShaper } from '../tc/index.js';
 import { compileIpsec } from '../ipsec/index.js';
 import { compileOpenVpn } from '../openvpn/index.js';
-import { compileVirtBundle } from '../virt/index.js';
+import { compileVirtBundle, compileHostedEdge, HOSTED_EDGE_VMID } from '../virt/index.js';
 import { compileCaptivePortal } from '../../captive/index.js';
 
 function buildNetFlowInputRules(state: DesiredState, lanExpr?: string): string[] {
@@ -624,7 +624,12 @@ function compileMiniupnpdConf(cfg: UpnpConfig, ifDeviceMap: Map<string, string>)
   return lines.join('\n');
 }
 
-export function compileNftables(state: DesiredState): CompileResult {
+export interface CompileNftablesOptions {
+  hostedEdgeZtpToken?: string;
+  hostedEdgeCaCertPem?: string;
+}
+
+export function compileNftables(state: DesiredState, opts?: CompileNftablesOptions): CompileResult {
   const lines: string[] = [];
   const warnings: string[] = [];
   const files: { path: string; content: string; fileMode: number }[] = [];
@@ -743,13 +748,39 @@ export function compileNftables(state: DesiredState): CompileResult {
 
   // Emit KVM / LXC Hypervisor (core-virt) runtime configuration
   let virtCompiledBundle: ReturnType<typeof compileVirtBundle> | undefined;
-  if (state.virt || capabilities.virtEnabled) {
+  let compiledHostedEdge: ReturnType<typeof compileHostedEdge> | undefined;
+  if (state.hostedEdge?.enabled) {
+    const ztpToken = opts?.hostedEdgeZtpToken?.trim() || state.hostedEdge.ztpToken?.trim() || '';
+    if (ztpToken) {
+      compiledHostedEdge = compileHostedEdge(state, {
+        ztpToken,
+        caCertPem: opts?.hostedEdgeCaCertPem,
+      });
+    } else {
+      warnings.push(
+        'hostedEdge.enabled is true but no ZTP token was provided (set AXONWALL_ZTP_TOKEN or hostedEdge.ztpToken); skipped compiling Hosted Edge VM 100 and its WAN/LAN bridges.',
+      );
+    }
+  }
+
+  if (state.virt || capabilities.virtEnabled || compiledHostedEdge) {
     virtCompiledBundle = compileVirtBundle(state);
+    if (compiledHostedEdge) {
+      const mergedVms = virtCompiledBundle.vms.filter((v) => v.vmid !== HOSTED_EDGE_VMID);
+      mergedVms.unshift(compiledHostedEdge.vmSpec);
+      virtCompiledBundle = {
+        ...virtCompiledBundle,
+        vms: mergedVms,
+      };
+      if (compiledHostedEdge.vmSpec.libvirtXml) {
+        virtCompiledBundle.libvirtDomainsXml[HOSTED_EDGE_VMID] = compiledHostedEdge.vmSpec.libvirtXml;
+      }
+    }
     files.push({
       path: '/etc/axonwall/managed/virt_config.json',
       content: JSON.stringify(
         {
-          enabled: capabilities.virtEnabled,
+          enabled: capabilities.virtEnabled || Boolean(compiledHostedEdge),
           defaultPool: state.virt?.defaultPool ?? 'tank',
           isoPool: state.virt?.isoPool ?? 'tank',
           backupJobs: state.virt?.backupJobs ?? [],
@@ -772,10 +803,19 @@ export function compileNftables(state: DesiredState): CompileResult {
     ? compileTrafficShaper(state.trafficShaper, state.interfaces)
     : undefined;
 
+  const effectiveBridges = [...(state.bridges ?? [])];
+  if (compiledHostedEdge) {
+    for (const edgeBridge of [compiledHostedEdge.wanBridge, compiledHostedEdge.lanBridge]) {
+      if (!effectiveBridges.some((b) => b.name === edgeBridge.name)) {
+        effectiveBridges.push(edgeBridge);
+      }
+    }
+  }
+
   if (
     (state.vlans?.length ?? 0) > 0 ||
     (state.bonds?.length ?? 0) > 0 ||
-    (state.bridges?.length ?? 0) > 0 ||
+    effectiveBridges.length > 0 ||
     (state.virtualIps?.length ?? 0) > 0 ||
     (state.vrfs?.length ?? 0) > 0 ||
     (state.routes?.length ?? 0) > 0 ||
@@ -789,7 +829,7 @@ export function compileNftables(state: DesiredState): CompileResult {
         {
           vlans: state.vlans ?? [],
           bonds: state.bonds ?? [],
-          bridges: state.bridges ?? [],
+          bridges: effectiveBridges,
           virtualIps: state.virtualIps ?? [],
           vrfs: state.vrfs ?? [],
           routes: state.routes ?? [],
@@ -3018,7 +3058,7 @@ export function compileSatelliteNftables(node: any): CompileResult {
     lines.push('');
     lines.push('  chain postrouting {');
     lines.push('    type nat hook postrouting priority srcnat; policy accept;');
-    lines.push(`    oifname "${wanDev}" masquerade comment "edge-ngfw-wan-masquerade"`);
+    lines.push(`    meta nfproto ipv4 oifname "${wanDev}" masquerade comment "edge-ngfw-wan-masquerade"`);
     lines.push('  }');
   }
 

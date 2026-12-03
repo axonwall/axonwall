@@ -71,6 +71,14 @@ func EnsureHAPKICerts(hostname, localSyncIP, peerSyncIP string) error {
 
 // EnsureHAPKICertsInDir generates or loads the HA Root CA and node leaf certificate at custom paths.
 func EnsureHAPKICertsInDir(dir, caCertPath, caKeyPath, nodeCertPath, nodeKeyPath, hostname, localSyncIP, peerSyncIP string) error {
+	return ensurePKICertsInDir(
+		dir, caCertPath, caKeyPath, nodeCertPath, nodeKeyPath,
+		hostname, "Axonwall High Availability Cluster", "Axonwall HA Internal Root CA",
+		[]string{localSyncIP, peerSyncIP},
+	)
+}
+
+func ensurePKICertsInDir(dir, caCertPath, caKeyPath, nodeCertPath, nodeKeyPath, hostname, orgName, caCN string, requiredIPs []string) error {
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
@@ -152,8 +160,8 @@ func EnsureHAPKICertsInDir(dir, caCertPath, caKeyPath, nodeCertPath, nodeKeyPath
 		tmpl := &x509.Certificate{
 			SerialNumber: serial,
 			Subject: pkix.Name{
-				Organization: []string{"Axonwall High Availability Cluster"},
-				CommonName:   "Axonwall HA Internal Root CA",
+				Organization: []string{orgName},
+				CommonName:   caCN,
 			},
 			NotBefore:             time.Now().Add(-1 * time.Hour),
 			NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
@@ -197,7 +205,7 @@ func EnsureHAPKICertsInDir(dir, caCertPath, caKeyPath, nodeCertPath, nodeKeyPath
 			for _, ip := range parsed.IPAddresses {
 				existingIPs = append(existingIPs, ip.String())
 			}
-			for _, reqIP := range []string{localSyncIP, peerSyncIP} {
+			for _, reqIP := range requiredIPs {
 				clean := strings.Split(strings.TrimSpace(reqIP), "/")[0]
 				if clean == "" || net.ParseIP(clean) == nil {
 					continue
@@ -221,7 +229,7 @@ func EnsureHAPKICertsInDir(dir, caCertPath, caKeyPath, nodeCertPath, nodeKeyPath
 	}
 
 	if needNodeCert {
-		allIPs := append([]string{localSyncIP, peerSyncIP}, existingIPs...)
+		allIPs := append(append([]string{}, requiredIPs...), existingIPs...)
 		if err := issueNodeCertWithIPs(caCert, caKey, hostname, allIPs, nodeCertPath, nodeKeyPath); err != nil {
 			return err
 		}

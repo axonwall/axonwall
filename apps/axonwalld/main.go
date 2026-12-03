@@ -3849,6 +3849,8 @@ func main() {
 	etckeeperManager := engine.NewEtckeeperManager("/etc")
 	userManager := engine.NewUserManager(etckeeperManager)
 	directoryManager := engine.NewDirectoryManager(userManager, etckeeperManager)
+	vigilSyncCoordinator := engine.NewVigilSyncCoordinator(directoryManager)
+	directoryManager.SetVigilSyncCoordinator(vigilSyncCoordinator)
 	pluginManager := engine.NewPluginManager(stateDir)
 	pluginManager.SetDirectoryManager(directoryManager)
 	if runtimeMode == engine.ModeAppliance {
@@ -6501,6 +6503,38 @@ func main() {
 		})
 
 		mux.HandleFunc("/v1/vigilante/telemetry/stream", vigilanteManager.StreamLiveTelemetry)
+
+		mux.HandleFunc("/v1/vigilante/vigil-soc/sync", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			result, err := vigilSyncCoordinator.SyncNow(r.Context(), "manual-api")
+			w.Header().Set("Content-Type", "application/json")
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"message": err.Error(),
+					"status":  vigilSyncCoordinator.GetStatus(),
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"result":  result,
+				"status":  vigilSyncCoordinator.GetStatus(),
+			})
+		})
+
+		mux.HandleFunc("/v1/vigilante/vigil-soc/sync/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(vigilSyncCoordinator.GetStatus())
+		})
 
 		// Etckeeper /etc change tracking & configuration APIs
 		mux.HandleFunc("/v1/system/etckeeper/status", func(w http.ResponseWriter, r *http.Request) {

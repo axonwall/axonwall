@@ -20,7 +20,10 @@ export function buildArtifactBundle(jobId: string, state: DesiredState): Compile
   const warnings = issues.map((i) => `[${i.severity.toUpperCase()}] ${i.message}`);
 
   // 2. Compile to atomic nftables ruleset
-  const { nftScript, files, reloadServices } = compileNftables(state);
+  const { nftScript, files, reloadServices } = compileNftables(
+    state,
+    resolveHostedEdgeCompileOptions(resolveControllerDirs()),
+  );
 
   // 3. Compute deterministic bundle hash over nftScript, files, and reloadServices
   const hashInput = JSON.stringify({
@@ -49,7 +52,7 @@ import * as https from 'node:https';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
-import { resolveControllerDirs } from './dev-paths.js';
+import { resolveControllerDirs, resolveHostedEdgeCompileOptions } from './dev-paths.js';
 import { readCanonicalConfig, writeCanonicalConfig } from './atomic-config.js';
 import { verifyToken } from '@axonwall/lib/ldap';
 import { isPluginEnabled } from '@axonwall/lib/plugins';

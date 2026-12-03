@@ -100,6 +100,7 @@ type LocalUser struct {
 	UID            int      `json:"uid"`
 	GID            int      `json:"gid"`
 	Comment        string   `json:"comment"`
+	Email          string   `json:"email,omitempty"`
 	HomeDir        string   `json:"homeDir"`
 	Shell          string   `json:"shell"`
 	Groups         []string `json:"groups"`
@@ -125,6 +126,7 @@ type LocalGroup struct {
 type CreateUserRequest struct {
 	Username      string   `json:"username"`
 	Comment       string   `json:"comment,omitempty"`
+	Email         string   `json:"email,omitempty"`
 	Password      string   `json:"password,omitempty"`
 	Shell         string   `json:"shell,omitempty"`
 	ApplianceRole string   `json:"applianceRole,omitempty"` // admin, operator, readonly, os_only
@@ -134,6 +136,7 @@ type CreateUserRequest struct {
 
 type UpdateUserRequest struct {
 	Comment        *string   `json:"comment,omitempty"`
+	Email          *string   `json:"email,omitempty"`
 	Password       *string   `json:"password,omitempty"`
 	Shell          *string   `json:"shell,omitempty"`
 	ApplianceRole  *string   `json:"applianceRole,omitempty"`

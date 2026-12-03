@@ -217,6 +217,12 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
           description: 'Vigilante SOC Read-Only Auditors & Observers',
           role: 'readonly',
         },
+        {
+          cn: 'vigil',
+          gidNumber: 10233,
+          description: 'VigilSOC Authorized Users (synced to Vigil SOC via SCIM 2.0)',
+          role: 'vigil',
+        },
       ],
     },
     nftHooks: [

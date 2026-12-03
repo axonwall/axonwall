@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { compileNftables } from '@axonwall/lib/compile/nft';
+import { compileNftables, type CompileNftablesOptions } from '@axonwall/lib/compile/nft';
 import { lintRuleset } from '@axonwall/lib/lint';
 import type { DesiredState } from '@axonwall/lib/schemas';
 import { callAgentApi, callAgentApiDetailed } from './agent-client';
@@ -11,6 +13,41 @@ import {
   prepareDesiredStateBundle,
   readAllYamlConfigFiles,
 } from './desired-state-internal';
+
+function readEnvFileVar(filePath: string, key: string): string | undefined {
+  try {
+    if (!fs.existsSync(filePath)) return undefined;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const clean = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+      if (!clean.startsWith(`${key}=`)) continue;
+      const val = clean.slice(key.length + 1).trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+      if (val) return val;
+    }
+  } catch {}
+  return undefined;
+}
+
+export function resolveHostedEdgeCompileOptions(): CompileNftablesOptions {
+  const etcDir = '/etc/axonwall';
+  const ztpToken =
+    process.env.AXONWALL_ZTP_TOKEN?.trim() ||
+    readEnvFileVar(path.join(etcDir, 'controller.env'), 'AXONWALL_ZTP_TOKEN');
+  let caCertPem: string | undefined;
+  try {
+    const caPath = path.join(etcDir, 'certs', 'ca.crt');
+    if (fs.existsSync(caPath)) {
+      const pem = fs.readFileSync(caPath, 'utf8').trim();
+      if (pem) caCertPem = pem;
+    }
+  } catch {}
+  return {
+    ...(ztpToken ? { hostedEdgeZtpToken: ztpToken } : {}),
+    ...(caCertPem ? { hostedEdgeCaCertPem: caCertPem } : {}),
+  };
+}
 
 export type DaemonBundleFile = {
   path: string;
@@ -123,7 +160,10 @@ export async function runDesiredStateApplyPipeline(
     prepareDesiredStateBundle(normalizedState);
 
   const lintIssues = lintRuleset(preparedState);
-  const { nftScript, files, reloadServices, warnings: compileWarnings } = compileNftables(preparedState);
+  const { nftScript, files, reloadServices, warnings: compileWarnings } = compileNftables(
+    preparedState,
+    resolveHostedEdgeCompileOptions(),
+  );
   const warnings = [...lintIssues.map((i) => i.message), ...(compileWarnings || [])];
   const bundleHash = crypto.createHash('sha256').update(nftScript).digest('hex');
 

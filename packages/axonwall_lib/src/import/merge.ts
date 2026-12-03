@@ -296,5 +296,22 @@ export function mergeFirewallConfigs(
     }
   }
 
+  // 11. VPN, DDNS, ACME & Reverse Proxy Plugins (when not already enabled in active state)
+  if (imported.wireguard?.enabled && !merged.wireguard?.enabled) {
+    merged.wireguard = JSON.parse(JSON.stringify(imported.wireguard));
+  }
+  if (imported.openvpn?.enabled && !merged.openvpn?.enabled) {
+    merged.openvpn = JSON.parse(JSON.stringify(imported.openvpn));
+  }
+  if (imported.ddns?.enabled && !merged.ddns?.enabled) {
+    merged.ddns = JSON.parse(JSON.stringify(imported.ddns));
+  }
+  if (imported.acme?.enabled && !merged.acme?.enabled) {
+    merged.acme = JSON.parse(JSON.stringify(imported.acme));
+  }
+  if (imported.haproxy?.enabled && !merged.haproxy?.enabled) {
+    merged.haproxy = JSON.parse(JSON.stringify(imported.haproxy));
+  }
+
   return merged;
 }

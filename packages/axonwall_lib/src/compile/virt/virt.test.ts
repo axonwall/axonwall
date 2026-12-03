@@ -10,6 +10,7 @@ import {
   generateDeterministicMac,
 } from './index.js';
 import { compileK3s } from '../k3s/index.js';
+import { compileNftables, compileSatelliteNftables } from '../nft/index.js';
 import {
   serializeDesiredStateToYamlFiles,
   parseDesiredStateFromYamlFiles,
@@ -484,5 +485,96 @@ describe('Virt / Hypervisor Compilers', () => {
     // compileHostedEdge requires explicit ztpToken
     const edgeState = DesiredStateSchema.parse({ hostedEdge: { enabled: true } });
     expect(() => compileHostedEdge(edgeState)).toThrow(/ztpToken/);
+  });
+
+  it('compiles Hosted Edge fwCfgFiles, isolates opt NICs from br-lan, embeds hostedEdge & downstream routes, and integrates into compileNftables', () => {
+    const state = DesiredStateSchema.parse({
+      system: { hostname: 'ichabod' },
+      interfaces: [
+        { name: 'wan', device: 'enp2s0', role: 'wan-delegated', type: 'dhcp', ipv6Mode: 'disabled', enabled: true },
+        { name: 'lan', device: 'br-lan', role: 'lan', type: 'static', ipv4Address: '10.11.5.2/24', ipv4Gateway: '10.11.5.1', enabled: true },
+        { name: 'opt1', device: 'enp4s0', role: 'opt', type: 'static', ipv4Address: '10.11.7.1/24', enabled: true },
+      ],
+      routes: [],
+      wireguard: {
+        enabled: true,
+        address: '10.11.4.1/24',
+        listenPort: 51280,
+      },
+      openvpn: {
+        enabled: true,
+        servers: [
+          {
+            name: 'ovpns1',
+            enabled: true,
+            port: 1194,
+            protocol: 'udp',
+            tunnelNetwork: '192.168.88.0/24',
+          },
+        ],
+      },
+      hostedEdge: {
+        enabled: true,
+        vcpus: 1,
+        memoryMiB: 256,
+        wan: { hostDevice: 'enp2s0', bridgeName: 'br-wan', macAddress: '52:54:00:2d:05:2a' },
+        lan: { bridgeName: 'br-lan', hostDevices: ['enp3s0'], edgeAddress: '10.11.5.1/24', hostAddress: '10.11.5.2/24' },
+        portForwards: [{ proto: 'tcp', wanPort: 443, targetIp: '10.11.5.2', targetPort: 443 }],
+        routes: [
+          { destination: '10.11.3.0/24', gateway: '10.11.5.2', device: 'eth1', comment: 'Legacy WG5' },
+          { destination: '0.0.0.0/0', gateway: '10.11.5.1', comment: 'Ignore default route' },
+        ],
+      },
+    });
+
+    const compiled = compileHostedEdge(state, { ztpToken: 'ztp_edge_test_123' });
+    expect(compiled.lanBridge.members.map((m) => m.interface)).toEqual(['enp3s0']);
+    expect(compiled.vmSpec.fwCfgFiles).toHaveLength(2);
+    expect(compiled.vmSpec.fwCfgFiles?.[0]?.path).toBe('/run/axonwall/edge/user-data');
+    expect(compiled.userData).toContain('    - destination: 10.11.3.0/24\n      gateway: 10.11.5.2\n      device: eth1');
+    expect(compiled.userData).toContain('    - destination: 10.11.7.0/24\n      gateway: 10.11.5.2\n      device: eth1');
+    expect(compiled.userData).toContain('    - destination: 10.11.4.0/24\n      gateway: 10.11.5.2\n      device: eth1');
+    expect(compiled.userData).toContain('    - destination: 192.168.88.0/24\n      gateway: 10.11.5.2\n      device: eth1');
+    expect(compiled.userData).not.toContain('0.0.0.0/0');
+    expect(compiled.baselineNftScript).toContain('meta nfproto ipv4 oifname "eth0" masquerade comment "edge-ngfw-wan-masquerade"');
+
+    // Without hostDevices override, opt interfaces stay excluded from br-lan
+    const noOverrideCompiled = compileHostedEdge(
+      {
+        ...state,
+        interfaces: [
+          { name: 'wan', device: 'enp2s0', role: 'wan-delegated', type: 'dhcp', mtu: 1500, enabled: true, description: '' },
+          { name: 'lan', device: 'enp3s0', role: 'lan', type: 'static', mtu: 1500, enabled: true, description: '' },
+          { name: 'opt1', device: 'enp4s0', role: 'opt', type: 'static', mtu: 1500, enabled: true, description: '' },
+        ],
+        hostedEdge: {
+          ...state.hostedEdge!,
+          lan: { ...state.hostedEdge!.lan, hostDevices: undefined },
+        },
+      },
+      { ztpToken: 'ztp_edge_test_123' },
+    );
+    expect(noOverrideCompiled.lanBridge.members.map((m) => m.interface)).toEqual(['enp3s0']);
+
+    // compileNftables integrates VM 100 and bridges when token is provided, keeping Host netdev_config.json routes empty
+    const nftWithToken = compileNftables(state, { hostedEdgeZtpToken: 'ztp_edge_test_123' });
+    const virtFile = nftWithToken.files.find((f) => f.path === '/etc/axonwall/managed/virt_config.json');
+    const netdevFile = nftWithToken.files.find((f) => f.path === '/etc/axonwall/managed/netdev_config.json');
+    expect(virtFile).toBeDefined();
+    expect(netdevFile).toBeDefined();
+    const virtParsed = JSON.parse(virtFile!.content);
+    const netdevParsed = JSON.parse(netdevFile!.content);
+    expect(virtParsed.enabled).toBe(true);
+    expect(virtParsed.vms.some((v: any) => v.vmid === 100 && v.fwCfgFiles?.length === 2)).toBe(true);
+    expect(netdevParsed.bridges.map((b: any) => b.name)).toEqual(expect.arrayContaining(['br-wan', 'br-lan']));
+    expect(netdevParsed.routes).toEqual([]);
+
+    // Missing ZTP token warns cleanly instead of throwing
+    const nftNoToken = compileNftables(state);
+    expect(nftNoToken.warnings.some((w) => w.includes('AXONWALL_ZTP_TOKEN'))).toBe(true);
+
+    // compileSatelliteNftables scopes masquerade to IPv4 so global IPv6 is not NAT66'd
+    const satOut = compileSatelliteNftables({ role: 'edge-ngfw', wanInterface: 'eth0', lanInterface: 'eth1' });
+    expect(satOut.nftScript).toContain('meta nfproto ipv4 oifname "eth0" masquerade comment "edge-ngfw-wan-masquerade"');
   });
 });

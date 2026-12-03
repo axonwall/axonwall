@@ -7,6 +7,11 @@ import { execStream } from '../../utils/exec.js';
 import { applyK8sTlsSecret } from '../../engine/certs.js';
 import { ensureNamespace, ensureGeneratedK8sSecret, generateStrongSecret, getClusterContextArgs, getHelmContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
 import { resolveChartValuesArgs, cleanupHelmTempValues } from '../../engine/helm.js';
+import {
+  prepareVigilSocLdapPreHelm,
+  finalizeVigilSocLdapPostHelm,
+  cleanupVigilSocLdapIntegration
+} from '../../engine/vigil-sync.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -79,6 +84,20 @@ export class VigilSOCModule extends BaseModule {
       onLog
     });
 
+    let ldapPrep = { enabled: false, helmValuesFile: null, cleanup: async () => {} };
+    if (!options?.skipLdapSync) {
+      ldapPrep = await prepareVigilSocLdapPreHelm({
+        namespace: targetNamespace,
+        releaseName,
+        ingressHost,
+        tlsSecretName: targetTlsSecret,
+        certPath,
+        clusterName,
+        provider: options?.provider || null,
+        onLog
+      });
+    }
+
     try {
       const secretName = `${releaseName}-secrets`;
       await ensureGeneratedK8sSecret({
@@ -98,28 +117,63 @@ export class VigilSOCModule extends BaseModule {
         '--namespace', targetNamespace,
         '--timeout', options?.timeout || '10m',
         '--set', `secrets.existingSecret=${secretName}`,
-        ...vigilValuesArgs
+        ...vigilValuesArgs,
+        ...(ldapPrep.enabled && ldapPrep.helmValuesFile ? ['-f', ldapPrep.helmValuesFile] : [])
       ];
       await execStream('helm', vigilArgs, { onLog, env: kubeEnv });
+
+      if (onLog) onLog(`[vigil-soc] Successfully deployed Vigil AI SOC in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
+
+      if (ldapPrep.enabled) {
+        try {
+          await finalizeVigilSocLdapPostHelm({
+            namespace: targetNamespace,
+            releaseName,
+            ingressHost,
+            domain,
+            clusterName,
+            provider: options?.provider || null,
+            ldapCfg: ldapPrep.ldapCfg,
+            podLdapTarget: ldapPrep.podLdapTarget,
+            onLog
+          });
+        } catch (ldapErr) {
+          if (options?.strictLdapSync) {
+            throw ldapErr;
+          }
+          if (onLog) {
+            onLog(`[vigil-soc] Warning: Vigil OpenLDAP/SCIM sync failed (${ldapErr.message}); Helm release remains healthy.`);
+          }
+        }
+      }
     } finally {
       await cleanupHelmTempValues(vigilValuesArgs);
+      await ldapPrep.cleanup();
     }
-
-    if (onLog) onLog(`[vigil-soc] Successfully deployed Vigil AI SOC in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
   }
 
   /**
    * Uninstall vigil-soc and optionally delete its namespace
    */
-  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false } = {}) {
+  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-soc';
     const releaseName = isStandardNs ? 'vigil' : `${targetNamespace}-vigil`;
     const kubeEnv = getKubeExecutionEnv();
-    const helmCtxArgs = await getHelmContextArgs(clusterName);
-    const ctxArgs = await getClusterContextArgs(clusterName);
+    const helmCtxArgs = await getHelmContextArgs(clusterName, options?.provider || null);
+    const ctxArgs = await getClusterContextArgs(clusterName, options?.provider || null);
 
     if (onLog) onLog(`[vigil-soc] Uninstalling Vigil AI SOC from namespace '${targetNamespace}'...`);
+    try {
+      await cleanupVigilSocLdapIntegration({
+        namespace: targetNamespace,
+        clusterName,
+        provider: options?.provider || null,
+        onLog
+      });
+    } catch {
+      // Ignore LDAP integration cleanup errors during uninstall
+    }
     try {
       await execa('helm', ['uninstall', releaseName, '-n', targetNamespace, ...helmCtxArgs], { env: kubeEnv });
     } catch {
@@ -139,12 +193,12 @@ export class VigilSOCModule extends BaseModule {
   /**
    * Check status of vigil-soc components in target namespace
    */
-  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null } = {}) {
+  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
 
     try {
       const kubeEnv = getKubeExecutionEnv();
-      const ctxArgs = await getClusterContextArgs(clusterName);
+      const ctxArgs = await getClusterContextArgs(clusterName, options?.provider || null);
       const { stdout: podsJson } = await execa('kubectl', [
         'get', 'pods',
         '-n', targetNamespace,

@@ -24,6 +24,10 @@ function safeHaProxyPath(raw: string): string {
   return clean;
 }
 
+function safeHaProxyCredentialToken(raw: string): string {
+  return raw.replace(/[\r\n\x00\s]+/g, '');
+}
+
 export function compileHaProxy(config: HaProxyPluginConfig): string {
   const lines: string[] = [];
 
@@ -56,6 +60,23 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
   lines.push('    timeout tunnel 3600s');
   lines.push('');
 
+  for (const be of config.backends) {
+    if (!be.basicAuthUsers || be.basicAuthUsers.length === 0) continue;
+    const validUsers = be.basicAuthUsers
+      .map((u) => ({
+        username: safeHaProxyCredentialToken(u.username),
+        password: safeHaProxyCredentialToken(u.password),
+      }))
+      .filter((u) => u.username && u.password);
+    if (validUsers.length === 0) continue;
+    const safeBeName = safeIdentifier(be.name);
+    lines.push(`userlist auth_${safeBeName}`);
+    for (const u of validUsers) {
+      lines.push(`    user ${u.username} insecure-password ${u.password}`);
+    }
+    lines.push('');
+  }
+
   for (const fe of config.frontends) {
     const safeFeName = safeIdentifier(fe.name);
     lines.push(`frontend ${safeFeName}`);
@@ -66,6 +87,9 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
     }
     lines.push(bindLine);
     lines.push(`    mode ${safeConfigMode}`);
+    if (fe.hsts && fe.ssl) {
+      lines.push('    http-response set-header Strict-Transport-Security "max-age=15768000; includeSubDomains; preload"');
+    }
     if (safeConfigMode === 'http') {
       const safeStrictHost = sanitizeHaProxyHostname(fe.strictHost);
       if (safeStrictHost) {
@@ -155,10 +179,25 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
       const checkPath = be.healthCheckPath ? safeHaProxyPath(be.healthCheckPath) || '/' : '/';
       lines.push(`    option httpchk GET ${checkPath}`);
     }
+    const hasBasicAuth = Boolean(
+      be.basicAuthUsers?.some(
+        (u) => safeHaProxyCredentialToken(u.username) && safeHaProxyCredentialToken(u.password),
+      ),
+    );
+    if (hasBasicAuth) {
+      lines.push(`    acl auth_ok http_auth(auth_${safeBeName})`);
+      lines.push('    http-request auth if !auth_ok');
+    }
     for (const srv of be.servers) {
       const safeSrvName = safeIdentifier(srv.name);
       const safeAddr = srv.address.replace(/[\r\n\s]+/g, '');
       let srvLine = `    server ${safeSrvName} ${safeAddr}:${srv.port}`;
+      if (srv.ssl) {
+        srvLine += ' ssl';
+        if (srv.sslVerify === 'none') {
+          srvLine += ' verify none';
+        }
+      }
       if (srv.check) {
         srvLine += ' check';
       }

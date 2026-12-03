@@ -134,6 +134,21 @@ function sanitizeCloudInitScalar(val: string): string {
   return singleLine;
 }
 
+/** Mask an IPv4 CIDR string (e.g. `10.11.7.1/24`) to its network prefix (`10.11.7.0/24`). */
+function ipv4CidrToNetwork(cidr: string): string | null {
+  const m = String(cidr).trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  const prefix = Number(m[5]);
+  if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255) || prefix < 0 || prefix > 32) {
+    return null;
+  }
+  const ipNum = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  const net = (ipNum & mask) >>> 0;
+  return `${(net >>> 24) & 0xff}.${(net >>> 16) & 0xff}.${(net >>> 8) & 0xff}.${net & 0xff}/${prefix}`;
+}
+
 const SAFE_POOL_REGEX = /^[a-zA-Z0-9_.-]+$/;
 const SAFE_ZVOL_PATH_REGEX = /^\/dev\/zvol\/[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_./-]+$/;
 const SAFE_ISO_PATH_REGEX = /^\/(?:var\/lib\/axonwall\/isos|mnt)\/[a-zA-Z0-9_./-]+$/;
@@ -518,6 +533,11 @@ export function compileVmProcess(vm: VirtualMachine, opts?: VirtCompileOptions):
     resolvedMac: nic.mac || generateDeterministicMac(vm.vmid, idx),
   }));
 
+  const fwCfgFiles = (vm.fwCfg ?? []).map((entry) => ({
+    path: entry.file,
+    content: '',
+  }));
+
   return {
     ...(vm.id ? { id: vm.id } : {}),
     vmid: vm.vmid,
@@ -544,6 +564,7 @@ export function compileVmProcess(vm: VirtualMachine, opts?: VirtCompileOptions):
     virtioFsShares: vm.virtioFsShares ?? [],
     disks: resolvedDisks,
     nics: resolvedNics,
+    ...(fwCfgFiles.length > 0 ? { fwCfgFiles } : {}),
     libvirtXml: compileLibvirtDomainXml(vm, opts),
   };
 }
@@ -1144,6 +1165,66 @@ export function compileHostedEdge(
     '      device: eth1',
     `      address: ${sanitizeCloudInitScalar(edgeCfg.lan.edgeAddress)}`,
     `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.lan.ipv6Mode)}`,
+  );
+
+  const lanNetwork = ipv4CidrToNetwork(edgeCfg.lan.edgeAddress || '');
+  const edgeRoutesByDest = new Map<string, { destination: string; gateway: string; device: string }>();
+
+  const addEdgeRoute = (destRaw: string, gwRaw: string, devRaw = 'eth1') => {
+    const destination = String(destRaw || '').trim();
+    const gateway = String(gwRaw || '').trim();
+    const device = String(devRaw || 'eth1').trim() || 'eth1';
+    if (
+      !destination ||
+      !gateway ||
+      destination === '0.0.0.0/0' ||
+      destination === '::/0' ||
+      destination.toLowerCase() === 'default' ||
+      (lanNetwork && destination === lanNetwork) ||
+      edgeRoutesByDest.has(destination)
+    ) {
+      return;
+    }
+    edgeRoutesByDest.set(destination, { destination, gateway, device });
+  };
+
+  for (const r of edgeCfg.routes ?? []) {
+    addEdgeRoute(r.destination, r.gateway, r.device || 'eth1');
+  }
+
+  for (const iface of state.interfaces ?? []) {
+    if (!iface.enabled) continue;
+    if (iface.role !== 'opt' && iface.role !== 'dmz') continue;
+    if (!iface.ipv4Address) continue;
+    const net = ipv4CidrToNetwork(iface.ipv4Address);
+    if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+  }
+
+  if (state.wireguard?.enabled && state.wireguard.address) {
+    for (const part of String(state.wireguard.address).split(',')) {
+      const net = ipv4CidrToNetwork(part);
+      if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+    }
+  }
+
+  for (const srv of state.openvpn?.servers ?? []) {
+    if (!srv.enabled || !srv.tunnelNetwork) continue;
+    const net = ipv4CidrToNetwork(srv.tunnelNetwork);
+    if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+  }
+
+  if (edgeRoutesByDest.size > 0) {
+    userDataLines.push('  routes:');
+    for (const r of edgeRoutesByDest.values()) {
+      userDataLines.push(
+        `    - destination: ${sanitizeCloudInitScalar(r.destination)}`,
+        `      gateway: ${sanitizeCloudInitScalar(r.gateway)}`,
+        `      device: ${sanitizeCloudInitScalar(r.device)}`,
+      );
+    }
+  }
+
+  userDataLines.push(
     'write_files:',
     '  - path: /etc/nftables.conf',
     '    permissions: "0600"',
@@ -1152,12 +1233,18 @@ export function compileHostedEdge(
     '',
   );
 
+  const userData = userDataLines.join('\n');
   const metaData = [
     '# Axonwall Hosted Edge NGFW Cloud-Init Meta-Data',
     `instance-id: ${sanitizeCloudInitScalar(edgeId)}`,
     `local-hostname: ${sanitizeCloudInitScalar(edgeId)}`,
     '',
   ].join('\n');
+
+  vmSpec.fwCfgFiles = [
+    { path: '/run/axonwall/edge/user-data', content: userData },
+    { path: '/run/axonwall/edge/meta-data', content: metaData },
+  ];
 
   const wanBridge: Bridge = {
     name: wanBridgeName,
@@ -1174,21 +1261,31 @@ export function compileHostedEdge(
     description: 'Hardened L2 WAN Transit Bridge (no host L3 stack)',
   };
 
-  const lanHostDevs = (state.interfaces || [])
-    .filter(
-      (i) =>
-        i.enabled &&
-        i.role !== 'wan-delegated' &&
-        i.device !== edgeCfg.wan.hostDevice &&
-        i.device !== wanBridgeName &&
-        i.device !== lanBridgeName,
-    )
-    .map((i) => ({
-      interface: i.device,
-      stp: false,
-      cost: 100,
-      priority: 32,
-    }));
+  const lanHostDevs =
+    edgeCfg.lan.hostDevices && edgeCfg.lan.hostDevices.length > 0
+      ? edgeCfg.lan.hostDevices
+          .filter((dev) => Boolean(dev) && SAFE_IFACE_REGEX.test(dev))
+          .map((dev) => ({
+            interface: dev,
+            stp: false,
+            cost: 100,
+            priority: 32,
+          }))
+      : (state.interfaces || [])
+          .filter(
+            (i) =>
+              i.enabled &&
+              (i.role === 'lan' || (!i.role && (i.name === 'lan' || i.name.startsWith('lan')))) &&
+              i.device !== edgeCfg.wan.hostDevice &&
+              i.device !== wanBridgeName &&
+              i.device !== lanBridgeName,
+          )
+          .map((i) => ({
+            interface: i.device,
+            stp: false,
+            cost: 100,
+            priority: 32,
+          }));
 
   const lanBridge: Bridge = {
     name: lanBridgeName,
@@ -1200,7 +1297,7 @@ export function compileHostedEdge(
 
   return {
     vmSpec,
-    userData: userDataLines.join('\n'),
+    userData,
     metaData,
     baselineNftScript,
     wanBridge,

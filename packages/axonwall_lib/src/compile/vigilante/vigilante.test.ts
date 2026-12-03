@@ -209,6 +209,12 @@ describe('Vigilante Subsystem Compilers', () => {
         description: 'Vigilante SOC Read-Only Auditors & Observers',
         role: 'readonly',
       },
+      {
+        cn: 'vigil',
+        gidNumber: 10233,
+        description: 'VigilSOC Authorized Users (synced to Vigil SOC via SCIM 2.0)',
+        role: 'vigil',
+      },
     ]);
   });
 
@@ -216,17 +222,23 @@ describe('Vigilante Subsystem Compilers', () => {
     const manifests = compileVigilanteK3sManifests(baseState);
     expect(manifests).toContain('name: vigilante-ldap-sso');
     expect(manifests).toContain('VIGILANTE_LDAP_URI: ldap://127.0.0.1:389');
+    expect(manifests).toContain('VIGILANTE_LDAP_POD_URI: ldaps://192.168.1.1:636');
+    expect(manifests).toContain('VIGILANTE_LDAP_VIGIL_GROUP: vigil');
     expect(manifests).toContain('VIGILANTE_LDAP_CONFIG_PATH: /etc/axonwall/vigilante/ldap.json');
     expect(manifests).toContain('VIGILANTE_LDAP_OPERATOR_GROUPS: axonwall-operator,vigilante-operator');
 
     const configYaml = compileVigilanteConfigYaml(baseState);
     expect(configYaml).toContain('ldap:');
     expect(configYaml).toContain('uri: ldap://127.0.0.1:389');
+    expect(configYaml).toContain('podUri: ldaps://192.168.1.1:636');
+    expect(configYaml).toContain('vigilGroup: vigil');
     expect(configYaml).toContain('configPath: /etc/axonwall/vigilante/ldap.json');
     expect(configYaml).toContain('defaultRole: viewer');
 
     const ldapEnv = compileVigilanteLdapEnv(baseState);
     expect(ldapEnv).toContain('VIGILANTE_LDAP_ENABLED=true');
+    expect(ldapEnv).toContain('VIGILANTE_LDAP_VIGIL_GROUP=vigil');
+    expect(ldapEnv).toContain('VIGILANTE_LDAP_POD_URI=ldaps://192.168.1.1:636');
     expect(ldapEnv).toContain('VIGILANTE_LDAP_CONFIG_PATH=/etc/axonwall/vigilante/ldap.json');
     expect(ldapEnv).toContain('VIGILANTE_LDAP_PLUGIN_CONFIG_PATH=/etc/axonwall/ldap-plugins/vigilante.json');
 
