@@ -76,6 +76,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run JavaScript/TypeScript tests
+        timeout-minutes: 10
         run: pnpm --if-present test
 
       - name: Setup Go
