@@ -39,6 +39,7 @@ for (const d of [etcDir, stateDir, persistDir]) {
 }
 process.env.AXONWALL_ETC_DIR = etcDir;
 process.env.AXONWALL_STATE_DIR = stateDir;
+fs.writeFileSync(path.join(stateDir, '.password_changed'), 'test\n');
 process.env.AXONWALL_PERSIST_YAML_DIR = persistDir;
 process.env.AXONWALL_STATE_JSON_PATH = path.join(stateDir, 'state.json');
 

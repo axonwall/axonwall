@@ -31,7 +31,7 @@ test('B-H1: non-empty body failing schema validation is a 400, never a sync', ()
     const v = parseFleetSyncBody(body);
     assert.equal(v.ok, false, `body ${body} must not validate`);
     assert.equal(v.status, 400);
-    assert.match(v.error, /Invalid DesiredState/i);
+    assert.match(v.error, /Invalid DesiredState|Missing fleet sync revision/i);
   }
 });
 
@@ -43,11 +43,11 @@ test('B-H1: malformed JSON is a 400', () => {
 });
 
 test('B-H1: a valid DesiredState body parses through', () => {
-  const v = parseFleetSyncBody('{}');
+  const v = parseFleetSyncBody('{"revision": 1}');
   assert.equal(v.ok, true);
   assert.notEqual(v.desired, undefined);
   assert.equal(v.desired.version, 1);
-  const v2 = parseFleetSyncBody('{"version": 3, "interfaces": []}');
+  const v2 = parseFleetSyncBody('{"revision": 2, "version": 3, "interfaces": []}');
   assert.equal(v2.ok, true);
   assert.equal(v2.desired.version, 3);
 });

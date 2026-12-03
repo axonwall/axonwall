@@ -504,6 +504,8 @@ describe('Phase 5 Web Console security & bug-hunt regressions', () => {
     );
 
     // Legitimate browser behind reverse proxy (Host rewritten to 127.0.0.1:3000)
+    const prevTrustProxy = process.env.AXONWALL_TRUST_PROXY;
+    process.env.AXONWALL_TRUST_PROXY = '1';
     const proxiedReq = new NextRequest('http://127.0.0.1:3000/api/v1/apply', {
       method: 'POST',
       headers: {
@@ -514,6 +516,8 @@ describe('Phase 5 Web Console security & bug-hunt regressions', () => {
       },
     });
     const proxiedRes = await middleware(proxiedReq);
+    if (prevTrustProxy === undefined) delete process.env.AXONWALL_TRUST_PROXY;
+    else process.env.AXONWALL_TRUST_PROXY = prevTrustProxy;
     expect(proxiedRes.status).toBe(200);
 
     // Cookie-auth mutation without Origin, Referer, or Sec-Fetch-Site must 403
