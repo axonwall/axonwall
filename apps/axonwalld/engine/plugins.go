@@ -1496,7 +1496,7 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			Author:           "CrowdSec / Axonwall Core",
 			SystemdUnits:     []string{"crowdsec.service", "crowdsec-firewall-bouncer.service"},
 			Privileges:       []string{"firewall.rules", "system.monitoring"},
-			DebianPackages:   []string{"crowdsec", "crowdsec-firewall-bouncer-nftables"},
+			DebianPackages:   []string{"crowdsec", "crowdsec-firewall-bouncer"},
 			AlpinePackages:   []string{"crowdsec"},
 			ArchPackages:     []string{"crowdsec"},
 			RequiredBinaries: []string{"cscli"},

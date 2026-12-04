@@ -1229,7 +1229,7 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     systemdUnits: ['crowdsec.service', 'crowdsec-firewall-bouncer.service'],
     privileges: ['firewall.rules', 'system.monitoring'],
     packages: {
-      debian: ['crowdsec', 'crowdsec-firewall-bouncer-nftables'],
+      debian: ['crowdsec', 'crowdsec-firewall-bouncer'],
       alpine: ['crowdsec'],
       arch: ['crowdsec'],
     },
