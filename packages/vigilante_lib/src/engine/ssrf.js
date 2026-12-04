@@ -490,53 +490,60 @@ function performPinnedHttpRequest(parsedUrl, addresses, init, maxBytes, opts) {
         if (isNullBody) {
           nodeRes.resume();
         } else {
+          let streamClosed = false;
+          let onStreamAbort = null;
           bodyStream = new ReadableStream({
             start(controller) {
               let totalBytes = 0;
-              let closed = false;
-              const onStreamAbort = () => {
-                if (closed) return;
-                closed = true;
-                const err = signal?.reason || new Error('Request aborted');
+              const safeError = (err) => {
+                if (streamClosed) return;
+                streamClosed = true;
+                if (onStreamAbort) signal?.removeEventListener('abort', onStreamAbort);
                 nodeRes.destroy(err);
                 try { controller.error(err); } catch {}
+              };
+              const safeClose = () => {
+                if (streamClosed) return;
+                streamClosed = true;
+                if (onStreamAbort) signal?.removeEventListener('abort', onStreamAbort);
+                try { controller.close(); } catch {}
+              };
+              onStreamAbort = () => {
+                const err = signal?.reason || new Error('Request aborted');
+                safeError(err);
               };
               signal?.addEventListener('abort', onStreamAbort, { once: true });
 
               nodeRes.on('data', (chunk) => {
-                if (closed) return;
+                if (streamClosed) return;
                 const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                 totalBytes += buf.length;
                 if (totalBytes > maxBytes) {
-                  closed = true;
-                  signal?.removeEventListener('abort', onStreamAbort);
                   const err = new Error(`Response body exceeded maximum allowed size (${maxBytes} bytes)`);
-                  nodeRes.destroy(err);
-                  controller.error(err);
+                  safeError(err);
                   return;
                 }
-                controller.enqueue(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+                try {
+                  controller.enqueue(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+                } catch {
+                  streamClosed = true;
+                  if (onStreamAbort) signal?.removeEventListener('abort', onStreamAbort);
+                  nodeRes.destroy();
+                  return;
+                }
                 if (controller.desiredSize !== null && controller.desiredSize <= 0) {
                   nodeRes.pause();
                 }
               });
-              nodeRes.on('end', () => {
-                if (closed) return;
-                closed = true;
-                signal?.removeEventListener('abort', onStreamAbort);
-                controller.close();
-              });
-              nodeRes.on('error', (err) => {
-                if (closed) return;
-                closed = true;
-                signal?.removeEventListener('abort', onStreamAbort);
-                controller.error(err);
-              });
+              nodeRes.on('end', safeClose);
+              nodeRes.on('error', (err) => safeError(err));
             },
             pull() {
-              nodeRes.resume();
+              if (!streamClosed) nodeRes.resume();
             },
             cancel() {
+              streamClosed = true;
+              if (onStreamAbort) signal?.removeEventListener('abort', onStreamAbort);
               nodeRes.destroy();
             }
           });

@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -12,6 +13,38 @@ const modulesDir = path.resolve(__dirname, '..', 'src', 'modules');
 
 function chartPath(mod, chartName = mod) {
   return path.join(modulesDir, mod, 'charts', chartName);
+}
+
+/**
+ * Clean CI checkouts omit gitignored subchart `.tgz` archives under `charts/`.
+ * When all declared dependencies are disabled by default (`condition:`), stage
+ * a temporary chart copy without `dependencies:` so `helm lint`/`template` run offline.
+ */
+function prepareRenderableChartDir(chart) {
+  const chartYamlPath = path.join(chart, 'Chart.yaml');
+  const chartMeta = yaml.load(fs.readFileSync(chartYamlPath, 'utf8'));
+  const deps = Array.isArray(chartMeta?.dependencies) ? chartMeta.dependencies : [];
+  if (deps.length === 0) {
+    return { renderChart: chart, cleanup: () => {} };
+  }
+  const subchartsDir = path.join(chart, 'charts');
+  const hasAllTgz = deps.every((d) => {
+    const prefix = `${d.name}-${d.version}.tgz`;
+    return fs.existsSync(path.join(subchartsDir, prefix));
+  });
+  if (hasAllTgz) {
+    return { renderChart: chart, cleanup: () => {} };
+  }
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vigil-helm-chart-'));
+  const stagedChart = path.join(tmpRoot, path.basename(chart));
+  fs.cpSync(chart, stagedChart, { recursive: true });
+  const stagedMeta = { ...chartMeta };
+  delete stagedMeta.dependencies;
+  fs.writeFileSync(path.join(stagedChart, 'Chart.yaml'), yaml.dump(stagedMeta), 'utf8');
+  return {
+    renderChart: stagedChart,
+    cleanup: () => fs.rmSync(tmpRoot, { recursive: true, force: true }),
+  };
 }
 
 function helmLint(chart, extraArgs = []) {
@@ -244,33 +277,35 @@ describe('Wave 3 Helm & K8s Security Remediations', () => {
   it('[SEC-M49] Vigil SOC enables hardened NetworkPolicies, CSRF/approval defaults, Redis auth, Bifrost secret isolation, and websecure', () => {
     const chart = chartPath('vigil-soc', 'vigil');
     const modValues = path.join(modulesDir, 'vigil-soc', 'values', 'vigil.yaml');
-    helmLint(chart, ['--set', 'secrets.existingSecret=vigil-secrets']);
+    const { renderChart, cleanup } = prepareRenderableChartDir(chart);
+    try {
+      helmLint(renderChart, ['--set', 'secrets.existingSecret=vigil-secrets']);
 
-    assert.throws(
-      () => helmTemplateDocs('vigil', chart),
-      /secrets\.postgresPassword is required/
-    );
+      assert.throws(
+        () => helmTemplateDocs('vigil', renderChart),
+        /secrets\.postgresPassword is required/
+      );
 
-    const chartVals = yaml.load(fs.readFileSync(path.join(chart, 'values.yaml'), 'utf8'));
-    assert.equal(chartVals.networkPolicies.enabled, true);
-    assert.equal(chartVals.networkPolicies.agentServe.allowProbesFromAnyNamespace, false);
-    assert.equal(chartVals.config.VIGIL_CSRF_REPORT_ONLY, 'false');
-    assert.equal(chartVals.config.DAEMON_FORCE_APPROVAL, 'true');
-    assert.equal(chartVals.splunk.auth.password, '');
-    assert.equal(chartVals.pgadmin.auth.password, '');
+      const chartVals = yaml.load(fs.readFileSync(path.join(chart, 'values.yaml'), 'utf8'));
+      assert.equal(chartVals.networkPolicies.enabled, true);
+      assert.equal(chartVals.networkPolicies.agentServe.allowProbesFromAnyNamespace, false);
+      assert.equal(chartVals.config.VIGIL_CSRF_REPORT_ONLY, 'false');
+      assert.equal(chartVals.config.DAEMON_FORCE_APPROVAL, 'true');
+      assert.equal(chartVals.splunk.auth.password, '');
+      assert.equal(chartVals.pgadmin.auth.password, '');
 
-    const devVals = yaml.load(fs.readFileSync(path.join(chart, 'values-dev.yaml'), 'utf8'));
-    assert.equal(devVals.secrets.postgresPassword, '');
+      const devVals = yaml.load(fs.readFileSync(path.join(chart, 'values-dev.yaml'), 'utf8'));
+      assert.equal(devVals.secrets.postgresPassword, '');
 
-    const modVals = yaml.load(fs.readFileSync(modValues, 'utf8'));
-    assert.equal(modVals.ingress.annotations['traefik.ingress.kubernetes.io/router.entrypoints'], 'websecure');
+      const modVals = yaml.load(fs.readFileSync(modValues, 'utf8'));
+      assert.equal(modVals.ingress.annotations['traefik.ingress.kubernetes.io/router.entrypoints'], 'websecure');
 
-    const { docs } = helmTemplateDocs('vigil', chart, [
-      '-f', modValues,
-      '--set', 'secrets.existingSecret=vigil-secrets',
-      '--set', 'pgadmin.enabled=true',
-      '--set', 'pgadmin.auth.existingSecret=pgadmin-secret'
-    ]);
+      const { docs } = helmTemplateDocs('vigil', renderChart, [
+        '-f', modValues,
+        '--set', 'secrets.existingSecret=vigil-secrets',
+        '--set', 'pgadmin.enabled=true',
+        '--set', 'pgadmin.auth.existingSecret=pgadmin-secret'
+      ]);
 
     const nps = docs.filter((d) => d.kind === 'NetworkPolicy');
     assert.ok(nps.length >= 8);
@@ -308,6 +343,9 @@ describe('Wave 3 Helm & K8s Security Remediations', () => {
     const serverMode = pgadmin.spec.template.spec.containers[0].env.find((e) => e.name === 'PGADMIN_CONFIG_SERVER_MODE');
     assert.equal(serverMode?.value, 'True');
     assert.equal(pgadmin.spec.template.spec.containers[0].securityContext?.allowPrivilegeEscalation, false);
+    } finally {
+      cleanup();
+    }
   });
 
   it('[SEC-M49] Suricata and Zeek use direct binary args, strict capabilities, and NetworkPolicies', () => {
