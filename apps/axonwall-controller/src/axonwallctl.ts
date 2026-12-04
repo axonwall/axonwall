@@ -936,14 +936,17 @@ async function cmdApply(autoConfirm = true) {
   const jobId = `cli-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 
   const filesPayload = [
-    ...files.map((f) => ({ ...f, file_mode: f.fileMode })),
+    ...files.map((f) => ({
+      path: f.path,
+      content: f.content,
+      fileMode: f.fileMode ?? 0o600,
+    })),
     ...Object.entries(yamlFiles).map(([filename, content]) => ({
       path: `/etc/axonwall/${filename}`,
       content,
       fileMode: 0o660,
-      file_mode: 0o660,
     })),
-    { path: '/etc/axonwall/state.json', content: serializedJson, fileMode: 0o660, file_mode: 0o660 },
+    { path: '/etc/axonwall/state.json', content: serializedJson, fileMode: 0o660 },
   ];
 
   // B-M4: apply and confirm used to share one try/catch whose handler

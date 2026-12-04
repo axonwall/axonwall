@@ -252,6 +252,32 @@ func keaHasActiveInterfaces6() bool {
 	return len(parsed.Dhcp6.InterfacesConfig.Interfaces) > 0
 }
 
+func unboundHasManagedConfig() bool {
+	fi, err := os.Stat("/etc/unbound/unbound.conf.d/axonwall.conf")
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > 0
+}
+
+func isRealSystemctlBinary() bool {
+	if !engine.IsSystemdRunning() {
+		return false
+	}
+	p, err := exec.LookPath("systemctl")
+	if err != nil {
+		return false
+	}
+	clean := filepath.Clean(p)
+	return clean == "/usr/bin/systemctl" || clean == "/bin/systemctl"
+}
+
+func shouldAutoManageServiceBootEnablement(unit string) bool {
+	switch unit {
+	case "kea-dhcp4-server", "kea-dhcp4", "kea-dhcp6-server", "kea-dhcp6", "unbound":
+		return true
+	default:
+		return false
+	}
+}
+
 // wireguardConfDir and dhcpProcRoot are package variables so tests can
 // redirect them into temp directories; production defaults are unchanged.
 var (
@@ -400,13 +426,19 @@ func reloadOrRestartService(svc string) ([]byte, error) {
 		return nil, fmt.Errorf("service %q is not in the managed-services allowlist", svc)
 	}
 	unit := strings.TrimSuffix(svc, ".service")
+	resolvedSvc := resolveDistroServiceUnit(svc)
 	if (unit == "kea-dhcp4-server" || unit == "kea-dhcp4") && !keaHasActiveInterfaces() {
+		if isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
+			_ = exec.Command("systemctl", "--no-ask-password", "disable", resolvedSvc).Run()
+		}
 		return stopSystemService(svc)
 	}
 	if (unit == "kea-dhcp6-server" || unit == "kea-dhcp6") && !keaHasActiveInterfaces6() {
+		if isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
+			_ = exec.Command("systemctl", "--no-ask-password", "disable", resolvedSvc).Run()
+		}
 		return stopSystemService(svc)
 	}
-	resolvedSvc := resolveDistroServiceUnit(svc)
 	ctx, cancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
 	defer cancel()
 	if strings.HasPrefix(unit, "wg-quick@") {
@@ -416,6 +448,9 @@ func reloadOrRestartService(svc string) ([]byte, error) {
 		}
 	}
 	if hasSystemdOrFakeSystemctl() {
+		if shouldAutoManageServiceBootEnablement(unit) && isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
+			_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", resolvedSvc).Run()
+		}
 		return exec.CommandContext(ctx, "systemctl", "--no-ask-password", "reload-or-restart", resolvedSvc).CombinedOutput()
 	}
 	rcUnit := resolveOpenRCServiceName(resolvedSvc)

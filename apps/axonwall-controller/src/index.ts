@@ -52,7 +52,8 @@ import * as https from 'node:https';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
-import { resolveControllerDirs, resolveHostedEdgeCompileOptions } from './dev-paths.js';
+import { readAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions, validateAgentTokenStat } from './dev-paths.js';
+export { validateAgentTokenStat };
 import { readCanonicalConfig, writeCanonicalConfig } from './atomic-config.js';
 import { verifyToken } from '@axonwall/lib/ldap';
 import { isPluginEnabled } from '@axonwall/lib/plugins';
@@ -633,38 +634,12 @@ export function sanitizeReflectedResponseHeader(name: unknown, value: unknown): 
   return `${name}: ${value}`;
 }
 
-// Audit B31: read the agent token only from files owned by root (or
-// the controller's own uid) with mode 0600 or stricter. A candidate
-// that fails either check is refused with a warning and the next
-// candidate is tried; if none is valid the result is undefined (fail
-// closed at the caller). The AXONWALL_AGENT_TOKEN env var is honoured
-// as before — it is an explicit operator setting, not a file. This
-// replaces the imported readAgentToken (dev-paths.ts, untouched) at
-// the single call site in this file.
+// Audit B31: read the agent token only from non-symlinked files owned by
+// root (or the controller's own uid) with mode 0640 (trusted API group) or
+// 0600 or stricter. Delegates to readAgentToken in dev-paths.ts so both
+// controller and CLI enforce the exact same O_NOFOLLOW + group checks.
 export function readAgentTokenValidated(dirs: ReturnType<typeof resolveControllerDirs>): string | undefined {
-  if (process.env.AXONWALL_AGENT_TOKEN) {
-    return process.env.AXONWALL_AGENT_TOKEN.trim() || undefined;
-  }
-  const controllerUid = typeof process.getuid === 'function' ? process.getuid() : 0;
-  for (const candidate of dirs.agentTokenPaths) {
-    try {
-      const st = fs.statSync(candidate);
-      if (!st.isFile()) continue;
-      if (st.uid !== 0 && st.uid !== controllerUid) {
-        console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: owned by uid ${st.uid}, not root or the controller uid (${controllerUid})`);
-        continue;
-      }
-      if ((st.mode & 0o077) !== 0) {
-        console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: permissions 0${(st.mode & 0o777).toString(8)} are more permissive than 0600`);
-        continue;
-      }
-      const token = fs.readFileSync(candidate, 'utf8').trim();
-      if (token) return token;
-    } catch {
-      // Missing/unreadable candidate: try the next one.
-    }
-  }
-  return undefined;
+  return readAgentToken(dirs);
 }
 
 // Audit B1: fingerprint of a satellite's client certificate (SHA-256

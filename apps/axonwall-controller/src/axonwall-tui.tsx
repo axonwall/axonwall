@@ -703,15 +703,14 @@ export function AxonwallTuiApp({
 
     const allFiles = [
       ...files.map((f: any) => ({
-        ...f,
+        path: f.path,
+        content: f.content,
         fileMode: f.fileMode ?? f.file_mode ?? 0o600,
-        file_mode: f.file_mode ?? f.fileMode ?? 0o600,
       })),
       ...Object.entries(yamlDaemonFiles).map(([filePath, content]) => ({
         path: filePath,
         content,
         fileMode: 0o660,
-        file_mode: 0o660,
       })),
     ];
 
@@ -725,18 +724,11 @@ export function AxonwallTuiApp({
       'POST',
       {
         jobId,
-        job_id: jobId,
         bundleHash,
-        bundle_hash: bundleHash,
-        nftablesRuleset: nftScript,
         nftScript,
-        nft_script: nftScript,
         files: allFiles,
         reloadServices,
-        reload_services: reloadServices,
-        commitConfirmTimeoutSec: 120,
         confirmTimeoutSeconds: 120,
-        confirm_timeout_seconds: 120,
       },
       120_000
     );

@@ -622,6 +622,11 @@ if [[ -f "${CHROOT_SRC}/etc/ssh/sshd_config.d/axonwall.conf" ]]; then
   cp "${CHROOT_SRC}/etc/ssh/sshd_config.d/axonwall.conf" "${WORK_DIR}/etc/ssh/sshd_config.d/axonwall.conf"
   chmod 0644 "${WORK_DIR}/etc/ssh/sshd_config.d/axonwall.conf"
 fi
+if [[ -f "${CHROOT_SRC}/etc/systemd/system/ssh.service.d/10-axonwall-hostkeys.conf" ]]; then
+  mkdir -p "${WORK_DIR}/etc/systemd/system/ssh.service.d"
+  cp "${CHROOT_SRC}/etc/systemd/system/ssh.service.d/10-axonwall-hostkeys.conf" "${WORK_DIR}/etc/systemd/system/ssh.service.d/10-axonwall-hostkeys.conf"
+  chmod 0644 "${WORK_DIR}/etc/systemd/system/ssh.service.d/10-axonwall-hostkeys.conf"
+fi
 
 echo "${VERSION}" > "${WORK_DIR}/etc/axonwall/version"
 # D-M9 (marker): the canonical edition file. Every package ships its

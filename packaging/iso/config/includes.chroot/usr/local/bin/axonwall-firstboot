@@ -187,6 +187,22 @@ if [[ -f /etc/axonwall/.ab-clone-pending ]]; then
   ) || echo "[Axonwall Firstboot] WARNING: standby slot population step failed unexpectedly; slot B stays empty until the next update populates it." >&2
 fi
 
+# Generate missing SSH host keys early (after standby slot B clone so slot B
+# stays sanitized while active slot A gets host keys immediately), and ensure
+# /etc/hosts resolves localhost + the appliance hostname for sudo/local tools.
+if command -v ssh-keygen &>/dev/null; then
+  ssh-keygen -A >/dev/null 2>&1 || true
+fi
+if [[ ! -s /etc/hosts ]]; then
+  _hn="$(hostname 2>/dev/null || echo axonwall)"
+  cat << HOSTS_EOF > /etc/hosts
+127.0.0.1 localhost
+127.0.1.1 ${_hn}.local ${_hn}
+::1 localhost ip6-localhost ip6-loopback
+HOSTS_EOF
+  chmod 0644 /etc/hosts 2>/dev/null || true
+fi
+
 # 1.2 Process Cloud-Init configuration (#cloud-config) if present
 mkdir -p /etc/axonwall
 if [[ ! -s /var/lib/cloud/seed/nocloud-net/user-data && ! -s /var/lib/cloud/instance/user-data.txt && ! -s /etc/axonwall/cloud-config.yaml ]]; then
@@ -1021,13 +1037,28 @@ if [[ "$TARGET_EDITION" == "minimal" ]]; then
   systemctl enable axonwalld axonwall-controller axonwall-ui ssh chrony || true
   # Start/restart axonwalld synchronously before axonwallctl apply so the agent socket stays live during apply
   systemctl try-restart axonwalld || true
+  systemctl reset-failed ssh sshd axonwalld axonwall-controller axonwall-ui 2>/dev/null || true
   systemctl restart --no-block axonwall-ui axonwall-controller ssh chrony || true
 else
-  systemctl enable axonwalld axonwall-controller axonwall-ui headscale ssh chrony sysstat || true
+  _enable_units=(axonwalld axonwall-controller axonwall-ui headscale ssh chrony)
+  if [[ -f /lib/systemd/system/sysstat.service || -f /usr/lib/systemd/system/sysstat.service || -x /etc/init.d/sysstat ]]; then
+    _enable_units+=(sysstat)
+  fi
+  systemctl enable "${_enable_units[@]}" || true
   # Start/restart axonwalld synchronously before axonwallctl apply so the agent socket stays live during apply
   systemctl try-restart axonwalld || true
+  systemctl reset-failed ssh sshd axonwalld axonwall-controller axonwall-ui 2>/dev/null || true
   systemctl restart --no-block axonwall-ui axonwall-controller headscale ssh chrony || true
 fi
+
+_wait_apply=0
+while [[ $_wait_apply -lt 15 ]]; do
+  if [[ -S /run/axonwall/agent-api.sock ]] && [[ -s /etc/axonwall/agent.token || -s /run/axonwall/agent.token ]]; then
+    break
+  fi
+  sleep 1
+  _wait_apply=$((_wait_apply + 1))
+done
 
 if [[ -x /usr/local/bin/axonwallctl ]]; then
   echo "[Axonwall Firstboot] Compiling declarative YAML configuration..."

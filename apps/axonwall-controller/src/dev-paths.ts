@@ -330,11 +330,85 @@ export function resolveControllerDirs(): ControllerDirs {
   };
 }
 
+export function resolveTrustedAgentTokenGids(devMode = false): Set<number> {
+  const gids = new Set<number>([0]);
+  const controllerUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  if (controllerUid !== 0) {
+    if (typeof process.getgid === 'function') {
+      const gid = process.getgid();
+      if (gid >= 0) gids.add(gid);
+    }
+    if (typeof process.getgroups === 'function') {
+      for (const gid of process.getgroups()) {
+        if (Number.isInteger(gid) && gid >= 0) gids.add(gid);
+      }
+    }
+  }
+
+  const wantedNames = new Set<string>(['axonwall-api', 'axonwall']);
+  const envGroup = process.env.AXONWALL_SOCKET_GROUP?.trim();
+  if (envGroup) {
+    if (/^\d+$/.test(envGroup)) {
+      gids.add(Number(envGroup));
+    } else {
+      wantedNames.add(envGroup);
+    }
+  }
+  if (devMode) {
+    wantedNames.add('wheel');
+    wantedNames.add('sudo');
+  }
+
+  try {
+    if (fs.existsSync('/etc/group')) {
+      const raw = fs.readFileSync('/etc/group', 'utf8');
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line || line.startsWith('#')) continue;
+        const parts = line.split(':');
+        if (parts.length < 3) continue;
+        const [name, , gidStr] = parts;
+        if (!wantedNames.has(name)) continue;
+        const gid = Number(gidStr);
+        if (Number.isInteger(gid) && gid >= 0) {
+          gids.add(gid);
+        }
+      }
+    }
+  } catch {
+    // Best-effort /etc/group lookup.
+  }
+
+  return gids;
+}
+
+export function validateAgentTokenStat(
+  candidate: string,
+  st: fs.Stats,
+  controllerUid: number,
+  trustedGids: Set<number>,
+): boolean {
+  if (st.uid !== 0 && st.uid !== controllerUid) {
+    console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: owned by uid ${st.uid}, not root or the controller uid (${controllerUid})`);
+    return false;
+  }
+  // Allow up to 0640 (owner rw, trusted-group r, no exec, no group-write, no world bits).
+  if ((st.mode & 0o137) !== 0) {
+    console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: permissions 0${(st.mode & 0o777).toString(8)} are more permissive than 0640`);
+    return false;
+  }
+  if ((st.mode & 0o040) !== 0 && !trustedGids.has(st.gid)) {
+    console.warn(`[Axonwall Controller] Refusing group-readable agent token file ${candidate}: group gid ${st.gid} is not a trusted Axonwall API group`);
+    return false;
+  }
+  return true;
+}
+
 export function readAgentToken(dirs: ControllerDirs = resolveControllerDirs()): string | undefined {
   if (process.env.AXONWALL_AGENT_TOKEN) {
     return process.env.AXONWALL_AGENT_TOKEN.trim() || undefined;
   }
   const controllerUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const trustedGids = resolveTrustedAgentTokenGids(dirs.devMode);
   const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   for (const candidate of dirs.agentTokenPaths) {
     try {
@@ -344,24 +418,14 @@ export function readAgentToken(dirs: ControllerDirs = resolveControllerDirs()): 
         continue;
       }
       if (!lstat.isFile()) continue;
-      if (lstat.uid !== 0 && lstat.uid !== controllerUid) {
-        console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: owned by uid ${lstat.uid}, not root or the controller uid (${controllerUid})`);
-        continue;
-      }
-      if ((lstat.mode & 0o077) !== 0) {
-        console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: permissions 0${(lstat.mode & 0o777).toString(8)} are more permissive than 0600`);
+      if (!validateAgentTokenStat(candidate, lstat, controllerUid, trustedGids)) {
         continue;
       }
       const fd = fs.openSync(candidate, openFlags);
       try {
         const fstat = fs.fstatSync(fd);
         if (!fstat.isFile()) continue;
-        if (fstat.uid !== 0 && fstat.uid !== controllerUid) {
-          console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: owned by uid ${fstat.uid}, not root or the controller uid (${controllerUid})`);
-          continue;
-        }
-        if ((fstat.mode & 0o077) !== 0) {
-          console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: permissions 0${(fstat.mode & 0o777).toString(8)} are more permissive than 0600`);
+        if (!validateAgentTokenStat(candidate, fstat, controllerUid, trustedGids)) {
           continue;
         }
         const token = fs.readFileSync(fd, 'utf8').trim();

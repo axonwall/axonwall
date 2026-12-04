@@ -3576,6 +3576,56 @@ func httpMaxBodyMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func unmarshalApplyBundleHTTP(bodyBytes []byte, req *pb.ApplyBundleRequest) error {
+	unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
+	if err := unmarshaler.Unmarshal(bodyBytes, req); err == nil {
+		return nil
+	} else {
+		req.Reset()
+		if errJson := json.Unmarshal(bodyBytes, req); errJson != nil {
+			return err
+		}
+		var camel struct {
+			JobID                 string   `json:"jobId"`
+			BundleHash            string   `json:"bundleHash"`
+			NftScript             string   `json:"nftScript"`
+			ReloadServices        []string `json:"reloadServices"`
+			ConfirmTimeoutSeconds uint32   `json:"confirmTimeoutSeconds"`
+			Signature             string   `json:"signature"`
+			Files                 []struct {
+				Path     string `json:"path"`
+				FileMode uint32 `json:"fileMode"`
+			} `json:"files"`
+		}
+		if json.Unmarshal(bodyBytes, &camel) == nil {
+			if req.JobId == "" && camel.JobID != "" {
+				req.JobId = camel.JobID
+			}
+			if req.BundleHash == "" && camel.BundleHash != "" {
+				req.BundleHash = camel.BundleHash
+			}
+			if req.NftScript == "" && camel.NftScript != "" {
+				req.NftScript = camel.NftScript
+			}
+			if len(req.ReloadServices) == 0 && len(camel.ReloadServices) > 0 {
+				req.ReloadServices = camel.ReloadServices
+			}
+			if req.ConfirmTimeoutSeconds == 0 && camel.ConfirmTimeoutSeconds != 0 {
+				req.ConfirmTimeoutSeconds = camel.ConfirmTimeoutSeconds
+			}
+			if req.Signature == "" && camel.Signature != "" {
+				req.Signature = camel.Signature
+			}
+			for i, rawF := range camel.Files {
+				if i < len(req.Files) && req.Files[i].FileMode == 0 && rawF.FileMode != 0 {
+					req.Files[i].FileMode = rawF.FileMode
+				}
+			}
+		}
+		return nil
+	}
+}
+
 func handleAgentConfirmHTTP(w http.ResponseWriter, r *http.Request, agentServer *AgentServer) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -3591,9 +3641,16 @@ func handleAgentConfirmHTTP(w http.ResponseWriter, r *http.Request, agentServer 
 	if len(strings.TrimSpace(string(bodyBytes))) > 0 {
 		unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
 		if err := unmarshaler.Unmarshal(bodyBytes, &req); err != nil {
+			req.Reset()
 			if errJson := json.Unmarshal(bodyBytes, &req); errJson != nil {
 				http.Error(w, fmt.Sprintf("invalid json payload: %v", errJson), http.StatusBadRequest)
 				return
+			}
+			var camel struct {
+				JobID string `json:"jobId"`
+			}
+			if json.Unmarshal(bodyBytes, &camel) == nil && req.JobId == "" && camel.JobID != "" {
+				req.JobId = camel.JobID
 			}
 		}
 	}
@@ -3621,6 +3678,7 @@ func handleAgentRollbackHTTP(w http.ResponseWriter, r *http.Request, agentServer
 	if len(strings.TrimSpace(string(bodyBytes))) > 0 {
 		unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
 		if err := unmarshaler.Unmarshal(bodyBytes, &req); err != nil {
+			req.Reset()
 			if errJson := json.Unmarshal(bodyBytes, &req); errJson != nil {
 				http.Error(w, fmt.Sprintf("invalid json payload: %v", errJson), http.StatusBadRequest)
 				return
@@ -3776,8 +3834,26 @@ func main() {
 			if err := ReconcileStaticRoutes(); err != nil {
 				log.Printf("[Agent] Early-boot: static routes reconciliation: %v", err)
 			}
-			if keaHasActiveInterfaces() {
-				_, _ = reloadOrRestartService("kea-dhcp4-server")
+			hostModeDisabledFw := false
+			if fwData, fwErr := readManagedOrRootConfig(axonwallEtcDir(), "firewall_config.json"); fwErr == nil {
+				var fwCfg struct {
+					Enabled bool `json:"enabled"`
+				}
+				if json.Unmarshal(fwData, &fwCfg) == nil && !fwCfg.Enabled {
+					hostModeDisabledFw = true
+				}
+			}
+			if !hostModeDisabledFw {
+				if keaHasActiveInterfaces() {
+					_, _ = reloadOrRestartService("kea-dhcp4-server")
+				}
+				if keaHasActiveInterfaces6() {
+					_, _ = reloadOrRestartService("kea-dhcp6-server")
+				}
+				if unboundHasManagedConfig() {
+					ensureUnboundDropInInclude()
+					_, _ = reloadOrRestartService("unbound")
+				}
 			}
 		}
 	}
@@ -4143,25 +4219,9 @@ func main() {
 				return
 			}
 			var req pb.ApplyBundleRequest
-			unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
-			if err := unmarshaler.Unmarshal(bodyBytes, &req); err != nil {
-				if errJson := json.Unmarshal(bodyBytes, &req); errJson != nil {
-					http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
-					return
-				}
-			}
-			var rawPayload struct {
-				Files []struct {
-					Path     string `json:"path"`
-					FileMode uint32 `json:"fileMode"`
-				} `json:"files"`
-			}
-			if err := json.Unmarshal(bodyBytes, &rawPayload); err == nil && len(rawPayload.Files) > 0 {
-				for i, rawF := range rawPayload.Files {
-					if i < len(req.Files) && req.Files[i].FileMode == 0 && rawF.FileMode != 0 {
-						req.Files[i].FileMode = rawF.FileMode
-					}
-				}
+			if err := unmarshalApplyBundleHTTP(bodyBytes, &req); err != nil {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
 			}
 			resp, err := agentServer.ApplyBundle(r.Context(), &req)
 			if err != nil {
