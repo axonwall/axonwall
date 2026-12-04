@@ -251,22 +251,17 @@ if [ -z "$RESPONSE" ]; then
   trap cleanup_import_tmp EXIT INT TERM
 
   if [ -z "$API_TOKEN" ] && [ -z "$API_COOKIE" ] && [ "$API_HOST_EXPLICIT" = "false" ] && [ -x /usr/local/bin/axonwallctl ]; then
+    if [ -n "$OUT_JSON" ] || [ -n "$OUT_NFT" ]; then
+      echo "Error: cannot produce --json/--nft output via the axonwallctl import fallback (local @axonwall/lib is unavailable and axonwallctl import does not emit standalone JSON/nftables files). Authenticate to the API (--token or --cookie) or run where @axonwall/lib is installed." >&2
+      exit 1
+    fi
     TMP_IMP_SRC="$(umask 077 && mktemp /tmp/axonwall-import-XXXXXX)"
     ( umask 077 && printf '%s' "$CONFIG_CONTENT" > "$TMP_IMP_SRC" && chmod 0600 "$TMP_IMP_SRC" )
     rc=0
-    if [ "$VENDOR" != "auto" ]; then
-      if [ "$DO_APPLY" = "true" ]; then
-        /usr/local/bin/axonwallctl import "$TMP_IMP_SRC" --vendor "$VENDOR" --apply || rc=$?
-      else
-        /usr/local/bin/axonwallctl import "$TMP_IMP_SRC" --vendor "$VENDOR" || rc=$?
-      fi
-    else
-      if [ "$DO_APPLY" = "true" ]; then
-        /usr/local/bin/axonwallctl import "$TMP_IMP_SRC" --apply || rc=$?
-      else
-        /usr/local/bin/axonwallctl import "$TMP_IMP_SRC" || rc=$?
-      fi
-    fi
+    set -- import "$TMP_IMP_SRC"
+    [ "$VENDOR" != "auto" ] && set -- "$@" --vendor "$VENDOR"
+    [ "$DO_APPLY" = "true" ] && set -- "$@" --apply
+    /usr/local/bin/axonwallctl "$@" || rc=$?
     exit "$rc"
   fi
 

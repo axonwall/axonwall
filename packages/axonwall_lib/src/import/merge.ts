@@ -302,6 +302,10 @@ export function mergeFirewallConfigs(
   }
   if (imported.openvpn?.enabled && !merged.openvpn?.enabled) {
     merged.openvpn = JSON.parse(JSON.stringify(imported.openvpn));
+    merged.plugins = merged.plugins || [];
+    const ovpnPlugin = merged.plugins.find((p) => p.id === 'openvpn');
+    if (ovpnPlugin) ovpnPlugin.enabled = true;
+    else merged.plugins.push({ id: 'openvpn', enabled: true });
   }
   if (imported.ddns?.enabled && !merged.ddns?.enabled) {
     merged.ddns = JSON.parse(JSON.stringify(imported.ddns));
@@ -311,6 +315,10 @@ export function mergeFirewallConfigs(
   }
   if (imported.haproxy?.enabled && !merged.haproxy?.enabled) {
     merged.haproxy = JSON.parse(JSON.stringify(imported.haproxy));
+    merged.plugins = merged.plugins || [];
+    const haproxyPlugin = merged.plugins.find((p) => p.id === 'haproxy');
+    if (haproxyPlugin) haproxyPlugin.enabled = true;
+    else merged.plugins.push({ id: 'haproxy', enabled: true });
   }
 
   return merged;

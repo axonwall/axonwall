@@ -1,4 +1,4 @@
-import type { DesiredState } from '../../schemas/index.js';
+import { inferInterfaceRole, type DesiredState } from '../../schemas/index.js';
 import { isValidIPv4, isValidIPv6 } from '../../util/index.js';
 
 export function yamlStr(v: unknown): string {
@@ -29,9 +29,15 @@ export function deriveBaseDn(domain?: string): string {
 }
 
 export function resolveApplianceLanIp(state?: Partial<DesiredState> | null): string {
+  const ifaces = state?.interfaces ?? [];
   const candidates = [
-    ...(state?.interfaces ?? []).filter((i) => i.enabled && i.role === 'lan'),
-    ...(state?.interfaces ?? []).filter((i) => i.enabled),
+    ...ifaces.filter(
+      (i) =>
+        i.enabled &&
+        inferInterfaceRole(i) === 'lan' &&
+        (i.role === 'lan' || (i.name || '').toLowerCase().trim() === 'lan'),
+    ),
+    ...ifaces.filter((i) => i.enabled && inferInterfaceRole(i) !== 'wan'),
   ];
   for (const iface of candidates) {
     const raw = (iface.ipv4Address || (iface as { address?: string }).address || '').trim();

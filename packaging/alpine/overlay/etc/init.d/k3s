@@ -31,6 +31,12 @@ start_pre() {
         eerror "/etc/rancher/k3s/config.yaml does not exist yet"
         return 1
     fi
+    if [ -x /usr/local/bin/axonwall-k3s-sync-staged ]; then
+        if ! /usr/local/bin/axonwall-k3s-sync-staged; then
+            eerror "Failed to sync staged /usr/lib/axonwall/core-k3s payload"
+            return 1
+        fi
+    fi
     for _mod in zfs overlay br_netfilter wireguard nf_conntrack; do
         modprobe "$_mod" 2>/dev/null || true
     done

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
 import { getSession } from './auth';
 import { assertActionPermitted, assertInteractiveSession } from './auth-guard';
+import { redactDesiredStateSecrets } from './redact-secrets';
 
 const BACKUP_MAGIC = Buffer.from('AXB1'); // Axonwall Encrypted Backup Version 1 (PBKDF2 100k)
 const BACKUP_MAGIC_V2 = Buffer.from('AXB2'); // Version 2 (PBKDF2 600k, current OWASP guidance)
@@ -139,91 +140,11 @@ export async function restoreEncryptedBackup(
 /**
  * Formats a clean human-readable GitOps YAML snapshot for automated version control.
  */
-// Audit D1: same secret-redaction rule as agent.ts's
-// redactSecretsRecursively — a GitOps snapshot lands in a git repo,
-// so no credential may survive in it. This mirrors agent.ts's key
-// pattern, mask and non-redact list exactly (including credential-URI
-// redaction) because generateGitOpsSnapshot is synchronous and agent.ts
-// must not be statically imported here; TODO(follow-up): move the
-// shared redactor into a small shared module and use it in both
-// places (and in gitops-internal.ts, which redacts via agent.ts).
-const GITOPS_REDACT_MASK = '********';
-const GITOPS_SECRET_KEY_PATTERN =
-  /(?:password|passphrase|secret|token|salt|apiKey|accessKey|accessKeyId|presharedKey|psk|privateKey|encryptionKey|hmacKey|secretKey|mtlsKey|serverKey|caKey|tlsAuthKey|authKey|authPass|privPass|cryptoPass|webhookUrl|customUpdateUrl|externalDatastoreEndpoint)(?:Base64|Pem)?$/i;
-const GITOPS_NON_REDACT_KEY_NAMES = new Set([
-  'keyPreview',
-  'publicKey',
-  'sshPublicKey',
-  'peerPublicKey',
-  'passwordPolicy',
-  'tokenType',
-  'saltLength',
-  'keyType',
-  'keySize',
-]);
-
-const GITOPS_SENSITIVE_URI_PARAM_PATTERN =
-  /^(?:token|secret|password|pass|apikey|api_key|access_key|secret_key|key|sig|signature|auth)$/i;
-
-function redactGitOpsCredentialUri(value: string): string {
-  if (!value.includes('://')) return value;
-  try {
-    const parsed = new URL(value);
-    if (parsed.username || parsed.password) {
-      return GITOPS_REDACT_MASK;
-    }
-    let changed = false;
-    for (const [k] of parsed.searchParams.entries()) {
-      if (GITOPS_SENSITIVE_URI_PARAM_PATTERN.test(k)) {
-        parsed.searchParams.set(k, GITOPS_REDACT_MASK);
-        changed = true;
-      }
-    }
-    return changed ? parsed.toString() : value;
-  } catch {
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/@\s]+@/.test(value)) {
-      return GITOPS_REDACT_MASK;
-    }
-    return value;
-  }
-}
-
-function redactGitOpsSnapshotSecrets(node: unknown, visited = new Set<object>()): void {
-  if (!node || typeof node !== 'object') return;
-  if (visited.has(node)) return;
-  visited.add(node);
-  if (Array.isArray(node)) {
-    for (let i = 0; i < node.length; i++) {
-      const item = node[i];
-      if (typeof item === 'string' && item !== GITOPS_REDACT_MASK) {
-        node[i] = redactGitOpsCredentialUri(item);
-      } else if (item && typeof item === 'object') {
-        redactGitOpsSnapshotSecrets(item, visited);
-      }
-    }
-    return;
-  }
-  const record = node as Record<string, unknown>;
-  for (const [key, val] of Object.entries(record)) {
-    if (typeof val === 'string') {
-      if (val.length === 0 || val === GITOPS_REDACT_MASK) continue;
-      if (!GITOPS_NON_REDACT_KEY_NAMES.has(key) && GITOPS_SECRET_KEY_PATTERN.test(key)) {
-        record[key] = GITOPS_REDACT_MASK;
-      } else {
-        record[key] = redactGitOpsCredentialUri(val);
-      }
-    } else if (val && typeof val === 'object') {
-      redactGitOpsSnapshotSecrets(val, visited);
-    }
-  }
-}
-
 export function generateGitOpsSnapshot(state: DesiredState): { filename: string; content: string } {
   const timestamp = new Date().toISOString();
   // Audit D1: redact a clone before serializing — the snapshot is
   // config-only; a rollback cannot restore secrets from it.
-  const redacted = structuredClone(state);
-  redactGitOpsSnapshotSecrets(redacted);
+  const redacted = redactDesiredStateSecrets(state);
   const content = `# Axonwall GitOps Firewall State Snapshot
 # Generated: ${timestamp}
 # Hostname: ${state.system.hostname}.${state.system.domain}

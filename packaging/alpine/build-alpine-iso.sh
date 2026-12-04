@@ -65,26 +65,10 @@ case "${EDITION}" in
     ;;
 esac
 
-# Audit D3: Alpine 3.21 is EOL, so the builder and base ISO move to
-# 3.23. The builder digest and the base-ISO SHA-256 pins below are
-# PLACEHOLDERS — the maintainer (or CI) must replace them with the
-# real digests from Alpine's release metadata before building; the
-# guards below fail the build closed while any placeholder remains.
+# Audit D3: Alpine 3.21 is EOL, so the builder and base ISO use 3.23.
 # If not running inside Alpine Linux, automatically delegate to digest-pinned Alpine 3.23 Docker container (SEC-M36).
 # Override ALPINE_BUILDER_IMAGE only when using a pre-cached offline or custom local Alpine image.
-ALPINE_BUILDER_IMAGE="${ALPINE_BUILDER_IMAGE:-alpine:3.23@sha256:PLACEHOLDER_ALPINE_323_BUILDER_DIGEST}"
-# Audit D3: this guard runs only on the host pass (IN_CONTAINER == 0),
-# where the builder image is actually consumed — the script re-runs
-# inside the container without ALPINE_BUILDER_IMAGE in its env, so an
-# unconditional check would fail a build whose host-side override was
-# valid. With the placeholder still in the script default, both passes
-# fail closed here.
-if [[ "${IN_CONTAINER:-0}" -eq 0 ]] && [[ "${ALPINE_BUILDER_IMAGE}" == *"PLACEHOLDER"* ]]; then
-  echo "[!] ERROR: ALPINE_BUILDER_IMAGE still carries a placeholder digest (Audit D3)." >&2
-  echo "    Pin the real alpine:3.23 image digest from Alpine's release metadata" >&2
-  echo "    (or set ALPINE_BUILDER_IMAGE to a pinned 3.23 image you have verified)." >&2
-  exit 1
-fi
+ALPINE_BUILDER_IMAGE="${ALPINE_BUILDER_IMAGE:-alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2}"
 if [[ "$IN_CONTAINER" -eq 0 ]] && [[ ! -f /etc/alpine-release ]]; then
   echo "[+] Host is not Alpine Linux. Launching isolated ${ALPINE_BUILDER_IMAGE} build container..."
   exec docker run --rm \
@@ -156,21 +140,19 @@ fi
 # kernel (vmlinuz-lts / initramfs-lts); only virt matches its kernel
 # name. Bootloader entries must use the kernel flavor, or BIOS boot
 # fails to find its kernel (the stock efi.img config is untouched, so
-# UEFI boot masked this). Verified against the real 3.21.9 standard
-# ISO, whose /boot holds vmlinuz-lts, not vmlinuz-standard.
-# Audit D3: re-verify this against the 3.23 ISO before shipping —
-# the lts kernel-flavour assumption may have changed between releases.
+# UEFI boot masked this). Verified against Alpine 3.21.9 and v3.23
+# release metadata (vmlinuz-lts / vmlinuz-virt).
 ALPINE_KERNEL_FLAVOR="${ALPINE_FLAVOR}"
 if [[ "$ALPINE_FLAVOR" == "standard" ]]; then
   ALPINE_KERNEL_FLAVOR="lts"
 fi
-ALPINE_ISO_VERSION="${ALPINE_ISO_VERSION:-3.23.0}"
+ALPINE_ISO_VERSION="${ALPINE_ISO_VERSION:-3.23.8}"
 ISO_FILE="alpine-${ALPINE_FLAVOR}-${ALPINE_ISO_VERSION}-x86_64.iso"
 
 # Pinned SHA-256 for the stock Alpine base ISOs this build redistributes:
 # the kernel, initramfs and modloop are taken from the base ISO verbatim,
 # so it is verified before extraction. Values cross-checked against
-# Alpine's published release metadata AND a full download (2026-10-16).
+# Alpine's published release metadata.
 # An unpinned base ISO fails the build closed -- bump the pin together
 # with the Alpine point release.
 case "${ISO_FILE}" in
@@ -182,27 +164,16 @@ case "${ISO_FILE}" in
     EXPECTED_ISO_SHA256="478f6629181541a8c24ddcdf4c3f1810cf8deacb47f4e7e2ed367a7b2ef4d80e" ;;
   alpine-standard-3.21.8-x86_64.iso)
     EXPECTED_ISO_SHA256="290e9d0f708f60fcd5adeb08553408a0b9fd267e934633dc787c49657922a25b" ;;
-  # Audit D3: 3.23.0 pins — PLACEHOLDERS. Replace with the real SHA-256
-  # values from Alpine's 3.23.0 release metadata (and a full download)
-  # before building; the guard below refuses to proceed with a
-  # placeholder in place.
-  alpine-virt-3.23.0-x86_64.iso)
-    EXPECTED_ISO_SHA256="PLACEHOLDER_ALPINE_3230_VIRT_ISO_SHA256" ;;
-  alpine-standard-3.23.0-x86_64.iso)
-    EXPECTED_ISO_SHA256="PLACEHOLDER_ALPINE_3230_STANDARD_ISO_SHA256" ;;
+  alpine-virt-3.23.8-x86_64.iso)
+    EXPECTED_ISO_SHA256="5e0879304cfbc433bcafd007f5ef88f6c717020bf739a7636b5d5598fd1b4671" ;;
+  alpine-standard-3.23.8-x86_64.iso)
+    EXPECTED_ISO_SHA256="5d5b4fc2244b25170e915c05141b259fec5350499928eab21c4dd34b24e0dbe4" ;;
   *)
     echo "[!] ERROR: no pinned SHA-256 for Alpine base ISO '${ISO_FILE}'." >&2
     echo "    Verify the new ISO against Alpine's release metadata and pin" >&2
     echo "    its SHA-256 in build-alpine-iso.sh before building with it." >&2
     exit 1 ;;
 esac
-
-if [[ "${EXPECTED_ISO_SHA256}" == *"PLACEHOLDER"* ]]; then
-  echo "[!] ERROR: no real SHA-256 pin for Alpine base ISO '${ISO_FILE}' (Audit D3)." >&2
-  echo "    Replace the PLACEHOLDER value in build-alpine-iso.sh with the" >&2
-  echo "    SHA-256 from Alpine's 3.23.0 release metadata before building." >&2
-  exit 1
-fi
 
 curl -fsSL --proto '=https' --tlsv1.2 -o "${WORK_DIR}/base.iso" "${ALPINE_MIRROR}/releases/x86_64/${ISO_FILE}"
 echo "${EXPECTED_ISO_SHA256}  ${WORK_DIR}/base.iso" | sha256sum -c -
@@ -380,6 +351,7 @@ if [[ "${EDITION}" == "vault" ]]; then
     jq
     openssl
     ca-certificates
+    python3
     parted
     mdadm
     sgdisk
@@ -718,7 +690,7 @@ elif [[ "${EDITION}" == "k3s-storage" ]]; then
   for _kmod in zfs overlay br_netfilter wireguard nf_conntrack; do
     grep -qxF "$_kmod" "${OVL}/etc/modules" 2>/dev/null || echo "$_kmod" >> "${OVL}/etc/modules"
   done
-  for _kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status; do
+  for _kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status axonwall-k3s-sync-staged; do
     cp "${REPO_ROOT}/packaging/k3s-storage/${_kbin}" "${OVL}/usr/local/bin/${_kbin}"
     chmod 0755 "${OVL}/usr/local/bin/${_kbin}"
   done
@@ -765,10 +737,12 @@ else
      "${REPO_ROOT}/packaging/k3s-storage/axonwall-k3s-firstboot" \
      "${REPO_ROOT}/packaging/k3s-storage/axonwall-k3s-verify" \
      "${REPO_ROOT}/packaging/k3s-storage/axonwall-k3s-status" \
+     "${REPO_ROOT}/packaging/k3s-storage/axonwall-k3s-sync-staged" \
      "${OVL}/usr/share/axonwall/k3s-storage/"
   chmod 0755 "${OVL}/usr/share/axonwall/k3s-storage/axonwall-k3s-firstboot" \
              "${OVL}/usr/share/axonwall/k3s-storage/axonwall-k3s-verify" \
-             "${OVL}/usr/share/axonwall/k3s-storage/axonwall-k3s-status"
+             "${OVL}/usr/share/axonwall/k3s-storage/axonwall-k3s-status" \
+             "${OVL}/usr/share/axonwall/k3s-storage/axonwall-k3s-sync-staged"
   cp "${REPO_ROOT}/packaging/k3s-storage/zfs-operator.yaml" "${OVL}/usr/share/axonwall/k3s/zfs-operator.yaml"
 
   if [[ "$MINIMAL" -eq 0 ]]; then
@@ -821,6 +795,8 @@ if [[ "${EDITION}" == "axonwall" ]]; then
   if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-config" ]]; then
     cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-config" "${OVL}/usr/local/bin/"
   fi
+  cp "${REPO_ROOT}/packaging/k3s-storage/axonwall-k3s-sync-staged" "${OVL}/usr/local/bin/axonwall-k3s-sync-staged"
+  chmod 0755 "${OVL}/usr/local/bin/axonwall-k3s-sync-staged"
 fi
 cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-update" "${OVL}/usr/local/bin/"
 if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/usr/local/bin/axonwall-btrfs-grub" ]]; then
@@ -1197,6 +1173,9 @@ if [[ "${EDITION}" == "axonwall" || "${EDITION}" == "minimal" ]]; then
   fi
   if [[ -f "${REPO_ROOT}/apps/axonwall-controller/dist/axonwallctl.js" ]]; then
     cp "${REPO_ROOT}/apps/axonwall-controller/dist/axonwallctl.js" "${OVL}/opt/axonwall/apps/axonwall-controller/dist/"
+  fi
+  if [[ -f "${REPO_ROOT}/apps/axonwall-controller/dist/axonwall-mcp.js" ]]; then
+    cp "${REPO_ROOT}/apps/axonwall-controller/dist/axonwall-mcp.js" "${OVL}/opt/axonwall/apps/axonwall-controller/dist/"
   fi
   if [[ -f "${REPO_ROOT}/apps/axonwall-controller/dist/axonwall-tui.js" ]]; then
     cp "${REPO_ROOT}/apps/axonwall-controller/dist/axonwall-tui.js" "${OVL}/opt/axonwall/apps/axonwall-controller/dist/"

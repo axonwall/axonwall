@@ -144,7 +144,8 @@ func BuildEdgeKexecCmdline(runningCmdline, overrideCmdline string) (string, erro
 	}
 
 	if overrideTrim != "" {
-		runningLower := strings.ToLower(" " + strings.Join(strings.Fields(runningCmdline), " ") + " ")
+		runningTokens := strings.Fields(runningCmdline)
+		runningLower := strings.ToLower(" " + strings.Join(runningTokens, " ") + " ")
 		if !strings.Contains(runningLower, " axonwall.insecure_bootstrap=1 ") &&
 			!strings.Contains(runningLower, " axonwall.insecure_bootstrap=true ") {
 			for _, tok := range strings.Fields(chosen) {
@@ -154,10 +155,58 @@ func BuildEdgeKexecCmdline(runningCmdline, overrideCmdline string) (string, erro
 				}
 			}
 		}
-		if !strings.Contains(runningLower, " lockdown=none ") {
-			for _, tok := range strings.Fields(chosen) {
-				if strings.EqualFold(tok, "lockdown=none") {
+
+		// Determine running lockdown level (last lockdown= token wins in Linux)
+		// and whether runningCmdline explicitly omitted lockdown from lsm=.
+		runningLockdown := ""
+		runningLSMHasValue := false
+		runningLSMOmittedLockdown := false
+		for _, tok := range runningTokens {
+			lowerTok := strings.ToLower(tok)
+			if strings.HasPrefix(lowerTok, "lockdown=") {
+				runningLockdown = strings.TrimPrefix(lowerTok, "lockdown=")
+			} else if strings.HasPrefix(lowerTok, "lsm=") {
+				runningLSMHasValue = true
+				hasLockdown := false
+				for _, item := range strings.Split(strings.TrimPrefix(lowerTok, "lsm="), ",") {
+					if strings.TrimSpace(item) == "lockdown" {
+						hasLockdown = true
+						break
+					}
+				}
+				runningLSMOmittedLockdown = !hasLockdown
+			}
+		}
+		runningAllowsOmitLockdownInLSM := runningLSMHasValue && runningLSMOmittedLockdown
+		runningIMDSEnabled := ParseKernelCmdline(runningCmdline).IMDSEnabled
+
+		for _, tok := range strings.Fields(chosen) {
+			lowerTok := strings.ToLower(tok)
+			if strings.HasPrefix(lowerTok, "lockdown=") {
+				level := strings.TrimPrefix(lowerTok, "lockdown=")
+				if level == "none" && runningLockdown != "none" {
 					return "", errors.New("refusing to weaken kernel lockdown via kexec override")
+				}
+				if level == "integrity" && runningLockdown != "none" && runningLockdown != "integrity" {
+					return "", errors.New("refusing to downgrade kernel lockdown to integrity via kexec override")
+				}
+			}
+			if strings.HasPrefix(lowerTok, "lsm=") && !runningAllowsOmitLockdownInLSM {
+				hasLockdown := false
+				for _, item := range strings.Split(strings.TrimPrefix(lowerTok, "lsm="), ",") {
+					if strings.TrimSpace(item) == "lockdown" {
+						hasLockdown = true
+						break
+					}
+				}
+				if !hasLockdown {
+					return "", errors.New("refusing to omit lockdown from lsm= via kexec override")
+				}
+			}
+			if !runningIMDSEnabled && strings.HasPrefix(lowerTok, "axonwall.imds=") {
+				val := strings.TrimPrefix(lowerTok, "axonwall.imds=")
+				if val == "1" || val == "true" || val == "yes" {
+					return "", errors.New("refusing to enable axonwall.imds via kexec override")
 				}
 			}
 		}
@@ -236,9 +285,10 @@ func (ke *KexecEngine) StageUpdate(ctx context.Context, p KexecUpdatePayload) (s
 	if err := ke.verifyOptionalRSASignature(digest, p.SignatureBase64); err != nil {
 		return "", err
 	}
+	_ = f.Close()
 
 	runningBytes, err := os.ReadFile(ke.procCmdlinePath)
-	if err != nil && p.Cmdline == "" {
+	if err != nil && strings.TrimSpace(p.Cmdline) == "" {
 		return "", fmt.Errorf("read %s: %w", ke.procCmdlinePath, err)
 	}
 	cmdline, err := BuildEdgeKexecCmdline(string(runningBytes), p.Cmdline)
@@ -246,11 +296,13 @@ func (ke *KexecEngine) StageUpdate(ctx context.Context, p KexecUpdatePayload) (s
 		return "", err
 	}
 
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("rewind temp kexec image: %w", err)
+	rf, err := os.OpenFile(tmpPath, os.O_RDONLY, 0)
+	if err != nil {
+		return "", fmt.Errorf("reopen temp kexec image read-only: %w", err)
 	}
+	defer rf.Close()
 
-	if err := ke.kexecFileLoad(int(f.Fd()), 0, cmdline, kexecFileNoInitramfs); err != nil {
+	if err := ke.kexecFileLoad(int(rf.Fd()), 0, cmdline, kexecFileNoInitramfs); err != nil {
 		return "", fmt.Errorf("kexec_file_load failed: %w", err)
 	}
 

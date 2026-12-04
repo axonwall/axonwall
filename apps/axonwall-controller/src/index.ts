@@ -2390,7 +2390,12 @@ const fleetAuthFailureLimiter = createMcpAuthFailureLimiter();
       // With no fleet-admin token configured, verifyFleetAuth denies
       // (503), so /metrics is denied.
       const tlsSocket = req.socket as any;
-      if (!isMetricsMtlsAuthorized(tlsSocket, tlsState.hasFleetMtlsCa) || !verifyFleetAuth(req, res)) return;
+      if (!isMetricsMtlsAuthorized(tlsSocket, tlsState.hasFleetMtlsCa)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized: Valid fleet mTLS client certificate required' }));
+        return;
+      }
+      if (!verifyFleetAuth(req, res)) return;
       prometheusRegistry.metrics().then((metricsStr) => {
         res.writeHead(200, { 'Content-Type': prometheusRegistry.contentType });
         res.end(metricsStr);
@@ -2824,19 +2829,23 @@ const fleetAuthFailureLimiter = createMcpAuthFailureLimiter();
         const failureStatus = authRes.errorStatus || 401;
         const limitOutcome = mcpAuthFailureLimiter.recordFailure(clientIp, failureStatus);
         if (limitOutcome.shouldAudit) {
-          recordMcpAuditEntry({
-            keyId: authRes.key?.id ?? 'unauthenticated',
-            keyName: authRes.key?.name ?? 'unauthenticated',
-            agentType: authRes.key?.agentType ?? 'unknown',
-            clientIp,
-            toolName: `http:${req.method}:${pathname}`,
-            requiredScope: 'mcp:auth',
-            decision: 'denied',
-            denialReason: limitOutcome.coalescedNotice
-              ? `${authRes.errorMessage || 'Authentication failed'} (further unauthenticated failures from ${clientIp} coalesced/rate-limited)`
-              : authRes.errorMessage || 'Authentication failed',
-            paramsSummary: { pathname, method: req.method },
-          });
+          try {
+            recordMcpAuditEntry({
+              keyId: authRes.key?.id ?? 'unauthenticated',
+              keyName: authRes.key?.name ?? 'unauthenticated',
+              agentType: authRes.key?.agentType ?? 'unknown',
+              clientIp,
+              toolName: `http:${req.method}:${pathname}`,
+              requiredScope: 'mcp:auth',
+              decision: 'denied',
+              denialReason: limitOutcome.coalescedNotice
+                ? `${authRes.errorMessage || 'Authentication failed'} (further unauthenticated failures from ${clientIp} coalesced/rate-limited)`
+                : authRes.errorMessage || 'Authentication failed',
+              paramsSummary: { pathname, method: req.method },
+            });
+          } catch (auditErr) {
+            console.error('[MCP Auth] Failed to record auth failure audit entry:', auditErr);
+          }
         }
         const statusToSend = limitOutcome.blocked ? 429 : failureStatus;
         res.writeHead(statusToSend, {

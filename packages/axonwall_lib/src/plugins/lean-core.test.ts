@@ -179,5 +179,17 @@ describe('Lean Router/NGFW Core & Plugin Migration', () => {
       expect(sorted(plugin.packages?.alpine), `alpine packages mismatch on ${plugin.id}`).toEqual(sorted(g!.alpine));
       expect(sorted(plugin.packages?.arch), `arch packages mismatch on ${plugin.id}`).toEqual(sorted(g!.arch));
     }
+
+    const ldapPlugin = findPluginById('directory-ldap');
+    expect(ldapPlugin?.packages?.alpine).toEqual([
+      'openldap',
+      'openldap-back-mdb',
+      'openldap-clients',
+      'openldap-overlay-syncprov',
+      'openldap-overlay-ppolicy',
+      'openldap-overlay-unique',
+      'openldap-overlay-accesslog',
+      'sssd',
+    ]);
   });
 });

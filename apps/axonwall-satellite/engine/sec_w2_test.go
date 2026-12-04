@@ -18,9 +18,9 @@ func TestSecH05_ParseKernelCmdlineIMDSFlagAndShouldProbeIMDS(t *testing.T) {
 		want    bool
 	}{
 		{
-			name:    "neither hub nor token probes IMDS",
+			name:    "neither hub nor token skips IMDS without axonwall.imds=1",
 			cmdline: "quiet console=ttyS0",
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "hub only skips IMDS without axonwall.imds=1",
@@ -227,7 +227,8 @@ write_files:
 		t.Fatalf("expected IMDS write to /etc/nftables.conf to be rejected even when absent")
 	}
 
-	// Case 4: Local NoCloud datasource still works normally (regression check)
+	// Case 4: Local NoCloud datasource still configures hub/token/ca_cert/nftables,
+	// while still refusing cloud-init insecure_bootstrap (Audit C2).
 	localCfg := ParseKernelCmdline("")
 	localUserData := "#cloud-config\naxonwall:\n  hub: wss://local.hub:2966/ws/satellite\n  token: ztp_local\n  insecure_bootstrap: true\n  ca_cert: |\n    LOCAL-CA\nwrite_files:\n  - path: /etc/nftables.conf\n    content: |\n      table inet axonwall {\n        chain forward {\n          type filter hook forward priority filter; policy drop;\n        }\n      }\n"
 	if err := MergeCloudInitIntoBootConfig(&localCfg, CloudInitPayload{
@@ -236,8 +237,14 @@ write_files:
 	}, freshRoot); err != nil {
 		t.Fatalf("local nocloud MergeCloudInitIntoBootConfig failed: %v", err)
 	}
-	if !localCfg.InsecureBootstrap || localCfg.HubURL != "wss://local.hub:2966/ws/satellite" {
-		t.Fatalf("expected local nocloud to keep configuring hub and insecure_bootstrap, got %+v", localCfg)
+	if localCfg.InsecureBootstrap {
+		t.Fatalf("cloud-init must not enable insecure_bootstrap even for local nocloud (Audit C2): %+v", localCfg)
+	}
+	if localCfg.HubURL != "wss://local.hub:2966/ws/satellite" || localCfg.ZtpToken != "ztp_local" {
+		t.Fatalf("expected local nocloud to keep configuring hub and token, got %+v", localCfg)
+	}
+	if _, err := os.Stat(filepath.Join(freshRoot, "etc", "axonwall", "certs", "ca.crt")); err != nil {
+		t.Fatalf("expected local nocloud ca.crt write to succeed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(freshRoot, "etc", "nftables.conf")); err != nil {
 		t.Fatalf("expected local nocloud /etc/nftables.conf write to succeed: %v", err)

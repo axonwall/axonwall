@@ -101,4 +101,46 @@ describe('mergeFirewallConfigs', () => {
     expect(merged.rules.length).toBe(2);
     expect(merged.rules[1].destination).toBe('$Servers_imported');
   });
+
+  it('upserts openvpn and haproxy plugins when adopting enabled imported configs', () => {
+    const active: DesiredState = {
+      version: 1,
+      system: { hostname: 'axon-core', domain: 'local', dnsServers: [], timezone: 'UTC', flowtableOffload: true, antiLockout: { enabled: true, interface: 'lan', ports: [80, 443] } },
+      interfaces: [{ name: 'lan', device: 'eth0', type: 'static', enabled: true, description: 'LAN', mtu: 1500 }],
+      vlans: [],
+      aliases: [],
+      rules: [],
+      nat: [],
+      gateways: [],
+      gatewayGroups: [],
+      bridges: [],
+      bonds: [],
+      virtualIps: [],
+      vrfs: [],
+      dhcp: { enabled: true, subnets: [] },
+      dns: { enabled: true, listenPort: 53, dnssec: true, dotEnabled: true, dotUpstreams: [], hostOverrides: [] },
+      routes: [],
+      plugins: [{ id: 'haproxy', enabled: false }],
+    };
+
+    const imported: DesiredState = {
+      ...active,
+      openvpn: {
+        enabled: true,
+        servers: [{ name: 'ovpn1', enabled: true, protocol: 'udp', port: 1194, deviceType: 'tun', devName: 'ovpns1', dcoEnabled: true, tunnelNetwork: '10.8.0.0/24', cipher: 'AES-256-GCM', authDigest: 'SHA256', clientToClient: false, duplicateCn: false, cso: [], description: '' }],
+      },
+      haproxy: {
+        enabled: true,
+        mode: 'http',
+        frontends: [],
+        backends: [],
+      },
+    };
+
+    const merged = mergeFirewallConfigs(active, imported, {});
+    expect(merged.openvpn?.enabled).toBe(true);
+    expect(merged.haproxy?.enabled).toBe(true);
+    expect(merged.plugins?.find((p) => p.id === 'openvpn')?.enabled).toBe(true);
+    expect(merged.plugins?.find((p) => p.id === 'haproxy')?.enabled).toBe(true);
+  });
 });

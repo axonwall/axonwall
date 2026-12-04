@@ -597,7 +597,7 @@ function McpControlPlanePageContent() {
   "mcpServers": {
     "axonwall-firewall": {
       "command": "node",
-      "args": ["/opt/axonwall/controller/dist/axonwall-mcp.js"],
+      "args": ["/opt/axonwall/apps/axonwall-controller/dist/axonwall-mcp.js"],
       "env": {
         "AXONWALL_MCP_TOKEN": "${createdToken.rawToken}"
       }

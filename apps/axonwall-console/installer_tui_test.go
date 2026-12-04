@@ -242,10 +242,15 @@ func TestSaveInstallerDiagnosticsBundle(t *testing.T) {
 		t.Errorf("expected installer execution log section in diagnostics bundle")
 	}
 
-	// Verify HTTP log shipping endpoint
+	// Verify plaintext http:// log shipping is refused (Audit C10)
+	if _, err := ShipInstallerDiagnosticsBundle("http://127.0.0.1:9999/diag", cfg, eval, rawLines); err == nil {
+		t.Fatalf("expected ShipInstallerDiagnosticsBundle to refuse plaintext http://")
+	}
+
+	// Verify HTTPS log shipping endpoint
 	var receivedBody string
 	var receivedHost string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		receivedBody = string(b)
 		receivedHost = r.Header.Get("X-Axonwall-Hostname")
@@ -253,9 +258,13 @@ func TestSaveInstallerDiagnosticsBundle(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	origClient := diagnosticsHTTPClient
+	diagnosticsHTTPClient = srv.Client()
+	t.Cleanup(func() { diagnosticsHTTPClient = origClient })
+
 	res, err := ShipInstallerDiagnosticsBundle(srv.URL, cfg, eval, rawLines)
 	if err != nil {
-		t.Fatalf("expected ShipInstallerDiagnosticsBundle to succeed via HTTP, got err=%v", err)
+		t.Fatalf("expected ShipInstallerDiagnosticsBundle to succeed via HTTPS, got err=%v", err)
 	}
 	if !strings.Contains(res, "HTTP POST") {
 		t.Errorf("expected HTTP POST confirmation, got %s", res)

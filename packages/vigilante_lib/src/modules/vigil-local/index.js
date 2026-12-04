@@ -129,6 +129,7 @@ export class VigilLocalModule extends BaseModule {
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-local';
     const releaseName = isStandardNs ? 'vigil-local' : `${targetNamespace}-vigil-local`;
     const ingressHost = isStandardNs ? `vigil-local.${domain}` : `${targetNamespace}-vigil-local.${domain}`;
+    const provider = options?.provider || null;
 
     // 1. Resolve local chart path
     const vigilChartPath = await this.resolveLocalChartPath(options);
@@ -138,7 +139,7 @@ export class VigilLocalModule extends BaseModule {
     }
 
     // 2. Ensure namespace exists safely
-    await ensureNamespace(targetNamespace, { onLog });
+    await ensureNamespace(targetNamespace, { clusterName, provider, onLog });
 
     // 3. Inject mkcert TLS secret for Ingress into target namespace
     if (certPath && keyPath) {
@@ -147,7 +148,10 @@ export class VigilLocalModule extends BaseModule {
         namespace: targetNamespace,
         secretName: targetTlsSecret,
         certPath,
-        keyPath
+        keyPath,
+        clusterName,
+        provider,
+        onLog
       });
     }
 
@@ -155,7 +159,7 @@ export class VigilLocalModule extends BaseModule {
     if (onLog) onLog(`[vigil-local] Deploying local Vigil AI SOC '${releaseName}' (Ingress: https://${ingressHost})...`);
     const defaultValuesPath = path.join(__dirname, 'values', 'vigil.yaml');
     const kubeEnv = getKubeExecutionEnv();
-    const helmCtxArgs = await getHelmContextArgs(clusterName);
+    const helmCtxArgs = await getHelmContextArgs(clusterName, provider);
     const vigilValuesArgs = await resolveChartValuesArgs({
       moduleId: this.id,
       chartName: 'vigil',
@@ -166,6 +170,7 @@ export class VigilLocalModule extends BaseModule {
       tlsSecretName: targetTlsSecret,
       namespace: targetNamespace,
       clusterName,
+      replacements: { '{{INGRESS_HOST}}': ingressHost },
       onLog
     });
 
@@ -179,7 +184,7 @@ export class VigilLocalModule extends BaseModule {
         tlsSecretName: targetTlsSecret,
         certPath,
         clusterName,
-        provider: options?.provider || null,
+        provider,
         onLog
       });
     }
@@ -190,6 +195,7 @@ export class VigilLocalModule extends BaseModule {
         namespace: targetNamespace,
         secretName,
         clusterName,
+        clusterProvider: provider,
         keys: {
           POSTGRES_PASSWORD: () => generateStrongSecret(),
           JWT_SECRET_KEY: () => generateStrongSecret(),
@@ -217,6 +223,7 @@ export class VigilLocalModule extends BaseModule {
             releaseName,
             ingressHost,
             domain,
+            certPath: ldapPrep.certPath || certPath,
             clusterName,
             provider: options?.provider || null,
             ldapCfg: ldapPrep.ldapCfg,

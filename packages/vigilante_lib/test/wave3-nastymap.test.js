@@ -211,6 +211,8 @@ describe('Wave 3 SEC-L15: Vigilante NastyMap Hardening', () => {
         <script id="test" output="ok">
           <elem key="__proto__">polluted</elem>
           <elem key="safe">value</elem>
+          <elem key="empty"/>
+          <elem key="zero">0</elem>
         </script>
       </port>
     </ports>
@@ -220,6 +222,8 @@ describe('Wave 3 SEC-L15: Vigilante NastyMap Hardening', () => {
     assert.equal(validRes.isValid, true);
     assert.equal(validRes.hosts.length, 1);
     assert.equal(validRes.hosts[0].ports[0].scripts[0].elements.safe, 'value');
+    assert.equal(validRes.hosts[0].ports[0].scripts[0].elements.empty, '');
+    assert.equal(validRes.hosts[0].ports[0].scripts[0].elements.zero, '0');
     assert.equal({}.polluted, undefined);
   });
 });

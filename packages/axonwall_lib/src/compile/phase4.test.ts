@@ -6,6 +6,7 @@ import {
   compileKeaHaHook,
 } from './ha/index.js';
 import { compileHaProxy } from './haproxy/index.js';
+import { compileNftables } from './nft/index.js';
 import { compileFreeRadiusClients } from './freeradius/index.js';
 import { compileSnmpd } from './snmp/index.js';
 import { compileNutUps } from './nut/index.js';
@@ -17,13 +18,14 @@ import {
   isPluginEnabled,
 } from '../plugins/index.js';
 import { aggregateFlows, serviceNameForPort, type FlowRecord } from '../telemetry/index.js';
-import type {
-  HighAvailabilityConfig,
-  DesiredState,
-  HaProxyPluginConfig,
-  FreeRadiusPluginConfig,
-  SnmpPluginConfig,
-  NutUpsConfig,
+import {
+  DesiredStateSchema,
+  type HighAvailabilityConfig,
+  type DesiredState,
+  type HaProxyPluginConfig,
+  type FreeRadiusPluginConfig,
+  type SnmpPluginConfig,
+  type NutUpsConfig,
 } from '../schemas/index.js';
 
 describe('Phase 4: High Availability Compilers', () => {
@@ -258,6 +260,77 @@ describe('Phase 4: Plugin Compilers', () => {
     expect(output).toContain('frontend fe_injection');
     expect(output).toContain('ssl crt /etc/axonwall/certs/______shadow_exploit.pem');
     expect(output).toContain('server srv_1 10.0.0.1malicious:8080');
+  });
+
+  it('enforces TLS verify required by default, safely escapes Basic Auth credentials, gates HTTP-only directives, and uses 0o640 mode', () => {
+    const httpConfig: HaProxyPluginConfig = {
+      enabled: true,
+      mode: 'http',
+      frontends: [
+        {
+          name: 'fe_tls',
+          bindPort: 443,
+          ssl: true,
+          hsts: true,
+          certName: 'site',
+          defaultBackend: 'be_auth',
+        },
+      ],
+      backends: [
+        {
+          name: 'be_auth',
+          mode: 'http',
+          balance: 'roundrobin',
+          basicAuthUsers: [
+            { username: 'alice_1', password: 'p@ss#word\\"1\'2$3' },
+            { username: 'bad#user', password: 'secret' },
+          ],
+          servers: [
+            { name: 'srv_req_default', address: '10.0.0.10', port: 443, ssl: true, check: true },
+            { name: 'srv_none', address: '10.0.0.11', port: 443, ssl: true, sslVerify: 'none', check: true },
+          ],
+        },
+      ],
+    };
+    const httpOut = compileHaProxy(httpConfig);
+    expect(httpOut).toContain('server srv_req_default 10.0.0.10:443 ssl verify required ca-file /etc/ssl/certs/ca-certificates.crt check');
+    expect(httpOut).toContain('server srv_none 10.0.0.11:443 ssl verify none check');
+    expect(httpOut).toContain('user alice_1 insecure-password "p@ss\\#word\\\\\\"1\\\'2\\$3"');
+    expect(httpOut).not.toContain('bad#user');
+    expect(httpOut).toContain('Strict-Transport-Security');
+
+    // TCP mode gates off HSTS, userlist, and http-request auth
+    const tcpConfig: HaProxyPluginConfig = {
+      enabled: true,
+      mode: 'tcp',
+      frontends: [
+        {
+          name: 'fe_tcp',
+          bindPort: 8443,
+          ssl: true,
+          hsts: true,
+          certName: 'site',
+          defaultBackend: 'be_tcp',
+        },
+      ],
+      backends: [
+        {
+          name: 'be_tcp',
+          mode: 'tcp',
+          balance: 'roundrobin',
+          basicAuthUsers: [{ username: 'alice', password: 'secret' }],
+          servers: [{ name: 'srv_tcp', address: '10.0.0.12', port: 8443, ssl: true, check: false }],
+        },
+      ],
+    };
+    const tcpOut = compileHaProxy(tcpConfig);
+    expect(tcpOut).not.toContain('Strict-Transport-Security');
+    expect(tcpOut).not.toContain('userlist');
+    expect(tcpOut).not.toContain('http-request auth');
+
+    const nftBundle = compileNftables(DesiredStateSchema.parse({ haproxy: httpConfig }));
+    const hapFile = nftBundle.files.find((f) => f.path === '/etc/haproxy/haproxy.cfg');
+    expect(hapFile?.fileMode).toBe(0o640);
   });
 
   it('compiles FreeRADIUS clients configuration', () => {

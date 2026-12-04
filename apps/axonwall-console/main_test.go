@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGuessGateway(t *testing.T) {
@@ -258,15 +259,47 @@ func TestBatch5ResolveIfaceMtuDefaultsForNewEntries(t *testing.T) {
 	}
 }
 
-func TestGetAdminCredentialsDefaultFallback(t *testing.T) {
-	// When running in test environment where /etc/axonwall/.password_changed does not exist,
-	// getAdminCredentials should return adminUser "admin" and fallback adminPass "axonwall"
-	u, p := getAdminCredentials()
-	if u == "" {
-		t.Errorf("expected non-empty adminUser, got empty string")
+func TestConsoleLockoutDelayOverflowBounds(t *testing.T) {
+	origFailures := consoleLoginFailures
+	t.Cleanup(func() { consoleLoginFailures = origFailures })
+
+	cases := []struct {
+		extra int
+		want  time.Duration
+	}{
+		{0, consoleLockoutBase},
+		{1, 2 * consoleLockoutBase},
+		{2, 4 * consoleLockoutBase},
+		{3, 8 * consoleLockoutBase},
+		{4, consoleLockoutMax},
+		{25, consoleLockoutMax},
+		{30, consoleLockoutMax},
+		{64, consoleLockoutMax},
+		{100, consoleLockoutMax},
 	}
-	if p == "" {
-		t.Errorf("expected non-empty adminPass fallback, got empty string")
+
+	for _, tc := range cases {
+		consoleLoginFailures = consoleMaxFailures + tc.extra
+		got := consoleLockoutDelay()
+		if got != tc.want {
+			t.Errorf("consoleLockoutDelay() with extra=%d = %v, want %v", tc.extra, got, tc.want)
+		}
+		if got <= 0 || got > consoleLockoutMax {
+			t.Errorf("consoleLockoutDelay() with extra=%d out of bounds (0, %v]: %v", tc.extra, consoleLockoutMax, got)
+		}
+	}
+}
+
+func TestGetAdminCredentialsDefaultFallback(t *testing.T) {
+	// Audit C4: when no credential files exist on disk (and not live mode),
+	// getAdminCredentials fails closed by returning adminUser "admin" and an
+	// empty adminPass rather than a hardcoded factory default password.
+	u, p := getAdminCredentials()
+	if u != "admin" {
+		t.Errorf("expected adminUser \"admin\", got %q", u)
+	}
+	if p != "" {
+		t.Errorf("expected empty fail-closed adminPass when unconfigured, got %q", p)
 	}
 }
 
@@ -347,10 +380,10 @@ func TestDetectLiveMode(t *testing.T) {
 			want:    false,
 		},
 		{
-			name:    "Fallback live when only installer binary exists",
+			name:    "Installed system with installer binary and no live markers is not live (Audit C5)",
 			cmdline: "",
 			statFn:  statSet("/usr/local/bin/axonwall-install"),
-			want:    true,
+			want:    false,
 		},
 		{
 			name:    "No markers and no installer binary",

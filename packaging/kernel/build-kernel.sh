@@ -41,6 +41,8 @@ NO_USERNS=0
 FORCE_MODULE_SIG=0
 DISABLE_KCORE=0
 DISABLE_SIGNED_KEXEC=0
+KEXEC_SIGN_CERT="${AXONWALL_KEXEC_SIGN_CERT:-}"
+KEXEC_SIGN_KEY="${AXONWALL_KEXEC_SIGN_KEY:-}"
 
 usage() {
   cat <<EOF
@@ -65,6 +67,8 @@ Options:
   --force-module-sig          Enforce CONFIG_MODULE_SIG_FORCE=y (requires signed ZFS/OOT kmods)
   --disable-kcore             Disable /proc/kcore exposure (overrides CONFIG_PROC_KCORE=y)
   --disable-signed-kexec      Disable CONFIG_KEXEC_FILE fast reboot (keeps legacy CONFIG_KEXEC=n)
+  --kexec-sign-cert <pem>     X.509 PEM cert embedded in CONFIG_SYSTEM_TRUSTED_KEYS for signed kexec_file_load
+  --kexec-sign-key <key>      Private key PEM paired with --kexec-sign-cert to PE-sign bzImage/Image with sbsign
   --output-dir <dir>          Output directory (default: ${OUTPUT_DIR})
   -h, --help                  Show this help message
 EOF
@@ -127,6 +131,14 @@ while [[ $# -gt 0 ]]; do
     --disable-signed-kexec)
       DISABLE_SIGNED_KEXEC=1
       shift
+      ;;
+    --kexec-sign-cert)
+      KEXEC_SIGN_CERT="${2:-}"
+      shift 2
+      ;;
+    --kexec-sign-key)
+      KEXEC_SIGN_KEY="${2:-}"
+      shift 2
       ;;
     --output-dir)
       OUTPUT_DIR="${2:-}"
@@ -244,6 +256,28 @@ if [[ -n "${HARDWARE_FRAGMENT}" && ! -f "${HARDWARE_FRAGMENT}" ]]; then
   echo "[!] Specified --hardware-fragment does not exist: ${HARDWARE_FRAGMENT}" >&2
   exit 1
 fi
+if [[ -n "${KEXEC_SIGN_CERT}" ]]; then
+  if [[ ! -f "${KEXEC_SIGN_CERT}" ]]; then
+    echo "[!] Specified --kexec-sign-cert does not exist: ${KEXEC_SIGN_CERT}" >&2
+    exit 1
+  fi
+  KEXEC_SIGN_CERT="$(readlink -f "${KEXEC_SIGN_CERT}")"
+fi
+if [[ -n "${KEXEC_SIGN_KEY}" ]]; then
+  if [[ -z "${KEXEC_SIGN_CERT}" ]]; then
+    echo "[!] --kexec-sign-key requires --kexec-sign-cert" >&2
+    exit 1
+  fi
+  if [[ ! -f "${KEXEC_SIGN_KEY}" ]]; then
+    echo "[!] Specified --kexec-sign-key does not exist: ${KEXEC_SIGN_KEY}" >&2
+    exit 1
+  fi
+  KEXEC_SIGN_KEY="$(readlink -f "${KEXEC_SIGN_KEY}")"
+  if [[ "${MODE}" != "config-only" ]] && ! command -v sbsign >/dev/null 2>&1; then
+    echo "[!] ERROR: sbsign is required to PE-sign kernel image when --kexec-sign-key is set!" >&2
+    exit 1
+  fi
+fi
 
 has_cap() {
   local needle="$1"
@@ -322,6 +356,12 @@ if [[ "${DISABLE_SIGNED_KEXEC}" -eq 1 ]]; then
 EOF
 elif [[ "${TARGET_ARCH}" == "amd64" ]]; then
   echo "CONFIG_KEXEC_BZIMAGE_VERIFY_SIG=y" >> "${OVERRIDE_FRAGMENT}"
+elif [[ "${TARGET_ARCH}" == "arm64" ]]; then
+  echo "CONFIG_KEXEC_IMAGE_VERIFY_SIG=y" >> "${OVERRIDE_FRAGMENT}"
+fi
+
+if [[ -n "${KEXEC_SIGN_CERT}" ]]; then
+  echo "CONFIG_SYSTEM_TRUSTED_KEYS=\"${KEXEC_SIGN_CERT}\"" >> "${OVERRIDE_FRAGMENT}"
 fi
 
 if has_cap "kvm"; then
@@ -466,6 +506,26 @@ assert_kconfig_invariants() {
       exit 1
     fi
   fi
+  if [[ "${DISABLE_SIGNED_KEXEC}" -eq 0 ]]; then
+    local kexec_syms=("CONFIG_KEXEC_FILE=y" "CONFIG_KEXEC_SIG=y" "CONFIG_KEXEC_SIG_FORCE=y" "CONFIG_SIGNED_PE_FILE_VERIFICATION=y")
+    if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+      kexec_syms+=("CONFIG_KEXEC_IMAGE_VERIFY_SIG=y")
+    else
+      kexec_syms+=("CONFIG_KEXEC_BZIMAGE_VERIFY_SIG=y")
+    fi
+    for sym in "${kexec_syms[@]}"; do
+      if ! grep -q "^${sym}$" "${cfg}"; then
+        echo "[!] KCONFIG INVARIANT FAILED: missing '${sym}' in ${cfg}" >&2
+        exit 1
+      fi
+    done
+  fi
+  if [[ -n "${KEXEC_SIGN_CERT}" ]]; then
+    if ! grep -qFx "CONFIG_SYSTEM_TRUSTED_KEYS=\"${KEXEC_SIGN_CERT}\"" "${cfg}"; then
+      echo "[!] KCONFIG INVARIANT FAILED: CONFIG_SYSTEM_TRUSTED_KEYS=\"${KEXEC_SIGN_CERT}\" missing from ${cfg}" >&2
+      exit 1
+    fi
+  fi
 }
 
 assert_kconfig_invariants "${MERGED_FRAGMENT_OUT}"
@@ -586,12 +646,69 @@ make -C "${KSRC}" ARCH="${KMAKE_ARCH}" olddefconfig >/dev/null
 # Re-assert invariants after full kernel dependency resolution
 assert_kconfig_invariants "${KSRC}/.config"
 
+if grep -q "^CONFIG_KEXEC_SIG_FORCE=y$" "${KSRC}/.config" && [[ -z "${KEXEC_SIGN_KEY}" ]]; then
+  echo "[!] WARNING: CONFIG_KEXEC_SIG_FORCE=y is enabled without --kexec-sign-key; kexec_file_load(2) will reject unsigned kernel images unless signed externally." >&2
+fi
+
 LOCALVER="-axonwall-${MODE}"
+KIMG_TARGET="bzImage"
+KIMG_REL="arch/x86/boot/bzImage"
+if [[ "${KMAKE_ARCH}" == "arm64" ]]; then
+  KIMG_TARGET="Image"
+  KIMG_REL="arch/arm64/boot/Image"
+fi
+
+if [[ -n "${KEXEC_SIGN_CERT}" && -n "${KEXEC_SIGN_KEY}" ]]; then
+  echo "[+] Compiling kernel image (${KIMG_TARGET}) and modules (${LOCALVER}) before PE signing..."
+  make -C "${KSRC}" ARCH="${KMAKE_ARCH}" -j"$(nproc)" \
+    KCFLAGS="${KCFLAGS_VAL}" \
+    LOCALVERSION="${LOCALVER}" \
+    "${KIMG_TARGET}" modules
+  echo "[+] PE-signing ${KIMG_REL} with ${KEXEC_SIGN_CERT}..."
+  SIGNED_KIMG="${WORK_DIR}/$(basename "${KIMG_REL}").signed"
+  sbsign --key "${KEXEC_SIGN_KEY}" --cert "${KEXEC_SIGN_CERT}" --output "${SIGNED_KIMG}" "${KSRC}/${KIMG_REL}"
+  if command -v sbverify >/dev/null 2>&1; then
+    sbverify --cert "${KEXEC_SIGN_CERT}" "${SIGNED_KIMG}"
+  fi
+  mv -f "${SIGNED_KIMG}" "${KSRC}/${KIMG_REL}"
+fi
+
 echo "[+] Compiling Debian kernel packages (${LOCALVER}) with $(nproc) cores..."
 make -C "${KSRC}" ARCH="${KMAKE_ARCH}" -j"$(nproc)" \
   KCFLAGS="${KCFLAGS_VAL}" \
   LOCALVERSION="${LOCALVER}" \
   bindeb-pkg
+
+if [[ -n "${KEXEC_SIGN_CERT}" && -n "${KEXEC_SIGN_KEY}" ]]; then
+  if command -v sbverify >/dev/null 2>&1 && ! sbverify --cert "${KEXEC_SIGN_CERT}" "${KSRC}/${KIMG_REL}" >/dev/null 2>&1; then
+    SIGNED_KIMG="${WORK_DIR}/$(basename "${KIMG_REL}").signed"
+    sbsign --key "${KEXEC_SIGN_KEY}" --cert "${KEXEC_SIGN_CERT}" --output "${SIGNED_KIMG}" "${KSRC}/${KIMG_REL}"
+    sbverify --cert "${KEXEC_SIGN_CERT}" "${SIGNED_KIMG}"
+    mv -f "${SIGNED_KIMG}" "${KSRC}/${KIMG_REL}"
+  fi
+  for deb in "${WORK_DIR}"/linux-image-*.deb; do
+    [[ -e "${deb}" && "${deb}" != *-dbg_*.deb ]] || continue
+    vmlinuz_rel="$(dpkg-deb -c "${deb}" | awk '$NF ~ /^\.\/boot\/vmlinuz-/ {print $NF; exit}')"
+    [[ -n "${vmlinuz_rel}" ]] || continue
+    vmlinuz_rel="${vmlinuz_rel#./}"
+    deb_tmp="${WORK_DIR}/deb-resign"
+    rm -rf "${deb_tmp}"
+    dpkg-deb -R "${deb}" "${deb_tmp}"
+    if ! command -v sbverify >/dev/null 2>&1 || ! sbverify --cert "${KEXEC_SIGN_CERT}" "${deb_tmp}/${vmlinuz_rel}" >/dev/null 2>&1; then
+      echo "[+] Re-signing ${vmlinuz_rel} inside $(basename "${deb}")..."
+      sbsign --key "${KEXEC_SIGN_KEY}" --cert "${KEXEC_SIGN_CERT}" --output "${deb_tmp}/${vmlinuz_rel}.signed" "${deb_tmp}/${vmlinuz_rel}"
+      if command -v sbverify >/dev/null 2>&1; then
+        sbverify --cert "${KEXEC_SIGN_CERT}" "${deb_tmp}/${vmlinuz_rel}.signed"
+      fi
+      mv -f "${deb_tmp}/${vmlinuz_rel}.signed" "${deb_tmp}/${vmlinuz_rel}"
+      if [[ -f "${deb_tmp}/DEBIAN/md5sums" ]]; then
+        (cd "${deb_tmp}" && find . -path ./DEBIAN -prune -o -type f -printf '%P\0' | xargs -0 md5sum > DEBIAN/md5sums)
+      fi
+      dpkg-deb -Zxz --build --root-owner-group "${deb_tmp}" "${deb}"
+    fi
+    rm -rf "${deb_tmp}"
+  done
+fi
 
 PKG_LIST=()
 for deb in "${WORK_DIR}"/linux-*.deb; do

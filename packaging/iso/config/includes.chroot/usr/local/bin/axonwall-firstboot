@@ -785,19 +785,75 @@ ENV_EOF
   )
 fi
 
-if [[ ! -s /etc/axonwall/controller.env ]]; then
+if [[ ! -s /etc/axonwall/controller.env && -f /etc/axonwall/axonwall.env ]] && grep -q '^AXONWALL_ZTP_TOKEN=' /etc/axonwall/axonwall.env 2>/dev/null; then
+  (
+    umask 077
+    grep '^AXONWALL_ZTP_TOKEN=' /etc/axonwall/axonwall.env > /etc/axonwall/controller.env || true
+    chown root:axonwall-controller /etc/axonwall/controller.env 2>/dev/null || true
+    chmod 0640 /etc/axonwall/controller.env 2>/dev/null || true
+    sed -i '/^AXONWALL_ZTP_TOKEN=/d' /etc/axonwall/axonwall.env 2>/dev/null || true
+  )
+fi
+
+ZTP_TOKEN=""
+FLEET_ADMIN_TOKEN=""
+if [[ -f /etc/axonwall/controller.env ]]; then
+  ZTP_TOKEN=$(sed -n 's/^AXONWALL_ZTP_TOKEN=//p' /etc/axonwall/controller.env 2>/dev/null | tail -n 1 | tr -d '\r')
+  case "${ZTP_TOKEN}" in
+    \"*\") ZTP_TOKEN="${ZTP_TOKEN#?}"; ZTP_TOKEN="${ZTP_TOKEN%?}" ;;
+    \'*\') ZTP_TOKEN="${ZTP_TOKEN#?}"; ZTP_TOKEN="${ZTP_TOKEN%?}" ;;
+  esac
+  FLEET_ADMIN_TOKEN=$(sed -n 's/^AXONWALL_FLEET_ADMIN_TOKEN=//p' /etc/axonwall/controller.env 2>/dev/null | tail -n 1 | tr -d '\r')
+  case "${FLEET_ADMIN_TOKEN}" in
+    \"*\") FLEET_ADMIN_TOKEN="${FLEET_ADMIN_TOKEN#?}"; FLEET_ADMIN_TOKEN="${FLEET_ADMIN_TOKEN%?}" ;;
+    \'*\') FLEET_ADMIN_TOKEN="${FLEET_ADMIN_TOKEN#?}"; FLEET_ADMIN_TOKEN="${FLEET_ADMIN_TOKEN%?}" ;;
+  esac
+fi
+
+NEED_WRITE_ZTP=0
+if [[ -z "${ZTP_TOKEN}" ]]; then
+  NEED_WRITE_ZTP=1
   ZTP_TOKEN=$(openssl rand -hex 16 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
   if [[ "${#ZTP_TOKEN}" -lt 32 ]]; then
     echo "[Axonwall Firstboot] ERROR: CSPRNG failed to generate AXONWALL_ZTP_TOKEN." >&2
     exit 1
   fi
+fi
+
+NEED_WRITE_FLEET=0
+if [[ -z "${FLEET_ADMIN_TOKEN}" ]]; then
+  NEED_WRITE_FLEET=1
+  if [[ -s /etc/axonwall/fleet-admin.token ]]; then
+    FLEET_ADMIN_TOKEN=$(tr -d ' \t\r\n' < /etc/axonwall/fleet-admin.token 2>/dev/null || true)
+  fi
+  if [[ -z "${FLEET_ADMIN_TOKEN}" ]]; then
+    FLEET_ADMIN_TOKEN=$(openssl rand -hex 32 2>/dev/null || od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+    if [[ "${#FLEET_ADMIN_TOKEN}" -lt 64 || "${FLEET_ADMIN_TOKEN}" == "${ZTP_TOKEN}" ]]; then
+      echo "[Axonwall Firstboot] ERROR: CSPRNG failed to generate AXONWALL_FLEET_ADMIN_TOKEN." >&2
+      exit 1
+    fi
+  fi
+fi
+
+if [[ ! -f /etc/axonwall/controller.env || "${NEED_WRITE_ZTP}" -eq 1 || "${NEED_WRITE_FLEET}" -eq 1 ]]; then
   (
     umask 077
-    cat << ENV_EOF > /etc/axonwall/controller.env
-AXONWALL_ZTP_TOKEN=${ZTP_TOKEN}
-ENV_EOF
-    chown root:axonwall-controller /etc/axonwall/controller.env 2>/dev/null || true
-    chmod 0640 /etc/axonwall/controller.env 2>/dev/null || true
+    _tmp_cenv=$(mktemp /etc/axonwall/.controller.env.XXXXXX) || exit 1
+    if [[ -f /etc/axonwall/controller.env ]]; then
+      _drop_re="^("
+      [[ "${NEED_WRITE_ZTP}" -eq 1 ]] && _drop_re="${_drop_re}AXONWALL_ZTP_TOKEN|"
+      [[ "${NEED_WRITE_FLEET}" -eq 1 ]] && _drop_re="${_drop_re}AXONWALL_FLEET_ADMIN_TOKEN|"
+      _drop_re="${_drop_re%|})="
+      grep -v -E "${_drop_re}" /etc/axonwall/controller.env > "${_tmp_cenv}" || true
+      if [[ -s "${_tmp_cenv}" && "$(tail -c 1 "${_tmp_cenv}" | wc -l)" -eq 0 ]]; then
+        printf '\n' >> "${_tmp_cenv}"
+      fi
+    fi
+    [[ "${NEED_WRITE_ZTP}" -eq 1 ]] && printf 'AXONWALL_ZTP_TOKEN=%s\n' "${ZTP_TOKEN}" >> "${_tmp_cenv}"
+    [[ "${NEED_WRITE_FLEET}" -eq 1 ]] && printf 'AXONWALL_FLEET_ADMIN_TOKEN=%s\n' "${FLEET_ADMIN_TOKEN}" >> "${_tmp_cenv}"
+    chown root:axonwall-controller "${_tmp_cenv}" 2>/dev/null || true
+    chmod 0640 "${_tmp_cenv}" 2>/dev/null || true
+    mv -f "${_tmp_cenv}" /etc/axonwall/controller.env
   )
 fi
 
@@ -814,6 +870,25 @@ chown axonwall:axonwall /etc/axonwall/axonwall.env 2>/dev/null || true
 if [[ -f /etc/axonwall/controller.env ]]; then
   chown root:axonwall-controller /etc/axonwall/controller.env 2>/dev/null || true
   chmod 0640 /etc/axonwall/controller.env 2>/dev/null || true
+fi
+
+_cur_fleet_tok=""
+if [[ -f /etc/axonwall/fleet-admin.token ]]; then
+  _cur_fleet_tok=$(tr -d ' \t\r\n' < /etc/axonwall/fleet-admin.token 2>/dev/null || true)
+fi
+if [[ "${_cur_fleet_tok}" != "${FLEET_ADMIN_TOKEN}" || ! -s /etc/axonwall/fleet-admin.token ]]; then
+  (
+    umask 077
+    _tmp_ftok=$(mktemp /etc/axonwall/.fleet-admin.token.XXXXXX) || exit 1
+    printf '%s\n' "${FLEET_ADMIN_TOKEN}" > "${_tmp_ftok}"
+    chown root:axonwall-api "${_tmp_ftok}" 2>/dev/null || chown root:axonwall "${_tmp_ftok}" 2>/dev/null || true
+    chmod 0640 "${_tmp_ftok}" 2>/dev/null || true
+    mv -f "${_tmp_ftok}" /etc/axonwall/fleet-admin.token
+  )
+fi
+if [[ -f /etc/axonwall/fleet-admin.token ]]; then
+  chown root:axonwall-api /etc/axonwall/fleet-admin.token 2>/dev/null || chown root:axonwall /etc/axonwall/fleet-admin.token 2>/dev/null || true
+  chmod 0640 /etc/axonwall/fleet-admin.token 2>/dev/null || true
 fi
 
 # Ensure immutable root ownership of Axonwall application code directory

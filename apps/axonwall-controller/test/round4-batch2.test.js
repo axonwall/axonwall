@@ -273,7 +273,13 @@ test('R4-B-M1: canonical helper — corrupt canonical fails closed, missing cano
   fs.utimesSync(mirrorOld, new Date(Date.now() - 60000), new Date(Date.now() - 60000));
   fs.writeFileSync(mirrorNew, JSON.stringify({ value: 'new' }));
   assert.deepEqual(
-    readCanonicalConfig({ canonicalPath: canonical, mirrorPaths: [mirrorOld, mirrorNew], parse, label: 'cfg.json' }),
+    readCanonicalConfig({
+      canonicalPath: canonical,
+      mirrorPaths: [mirrorOld, mirrorNew],
+      parse,
+      label: 'cfg.json',
+      onMirrorAdoption: () => true,
+    }),
     { value: 'new' }
   );
   assert.equal(JSON.parse(fs.readFileSync(canonical, 'utf8')).value, 'new');

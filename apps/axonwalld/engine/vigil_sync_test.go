@@ -416,3 +416,102 @@ func TestStandaloneSlapdPKICertGeneration(t *testing.T) {
 		t.Fatalf("expected 10.80.0.1 SAN in server cert, got %v", parsed.IPAddresses)
 	}
 }
+
+func TestListAllScimPaginationAndCaseInsensitiveGroups(t *testing.T) {
+	// 1. listAllScim must continue paging when server caps itemsPerPage < 200 and TotalResults > len(all),
+	//    and terminate cleanly when TotalResults <= 0 and page size < 200.
+	var requests []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path+"?"+r.URL.RawQuery)
+		startIdx := 1
+		if s := r.URL.Query().Get("startIndex"); s != "" {
+			_ = json.Unmarshal([]byte(s), &startIdx)
+		}
+		switch r.URL.Path {
+		case "/Users":
+			// 5 total users, server caps page size at 2 (< pageSize 200).
+			all := []scimUser{
+				{ID: "u1", UserName: "u1"},
+				{ID: "u2", UserName: "u2"},
+				{ID: "u3", UserName: "u3"},
+				{ID: "u4", UserName: "u4"},
+				{ID: "u5", UserName: "u5"},
+			}
+			off := startIdx - 1
+			if off > len(all) {
+				off = len(all)
+			}
+			end := off + 2
+			if end > len(all) {
+				end = len(all)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"totalResults": len(all),
+				"startIndex":   startIdx,
+				"itemsPerPage": end - off,
+				"Resources":    all[off:end],
+			})
+		case "/Groups":
+			// Server omits totalResults (0) and returns < pageSize on single page.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"totalResults": 0,
+				"startIndex":   startIdx,
+				"itemsPerPage": 1,
+				"Resources":    []scimGroup{{ID: "g1", DisplayName: "vigil"}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	client := &scimClient{baseURL: srv.URL, token: "tok", httpClient: srv.Client()}
+	users, err := listAllScim[scimUser](context.Background(), client, "/Users")
+	if err != nil {
+		t.Fatalf("listAllScim(/Users) failed: %v", err)
+	}
+	if len(users) != 5 {
+		t.Fatalf("expected all 5 paged users across 3 requests, got %d (requests=%v)", len(users), requests)
+	}
+	groups, err := listAllScim[scimGroup](context.Background(), client, "/Groups")
+	if err != nil {
+		t.Fatalf("listAllScim(/Groups) failed: %v", err)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("expected 1 group when totalResults==0 and len < pageSize, got %d", len(groups))
+	}
+
+	// 2. ReconcileVigilSCIM deduplicates trackedGroups case-insensitively and
+	//    performs case-insensitive ldapMembersByGroup lookups.
+	mock := newMockScimServer("vgl_case_tok")
+	mockSrv := httptest.NewServer(mock.handler())
+	defer mockSrv.Close()
+
+	cfg := &VigilSyncConfig{
+		Enabled:        true,
+		ScimBaseURL:    mockSrv.URL,
+		ScimToken:      "vgl_case_tok",
+		DexConnectorID: DefaultDexConnectorID,
+		VigilGroup:     "Vigil", // differs in case from "vigil" in vigilRoleGroupOrder
+	}
+	ldapUsers := []LocalUser{
+		{Username: "alice", Comment: "Alice", Groups: []string{"Axonwall-Admin", "Vigil"}},
+	}
+	ldapGroups := []LocalGroup{
+		{Name: "Axonwall-Admin", GID: 10000, Members: []string{"alice"}},
+		{Name: "Vigil", GID: 10233, Members: []string{"alice"}},
+	}
+	res, err := ReconcileVigilSCIM(context.Background(), cfg, "dc=axonwall,dc=local", ldapUsers, ldapGroups, mockSrv.Client())
+	if err != nil {
+		t.Fatalf("ReconcileVigilSCIM(case-insensitive) failed: %v", err)
+	}
+	if res.GroupsSynced != 2 {
+		t.Fatalf("expected exactly 2 groups synced (axonwall-admin and deduplicated vigil), got %d (groups=%+v warnings=%v)", res.GroupsSynced, mock.groups, res.Warnings)
+	}
+	if len(mock.groups) != 2 {
+		t.Fatalf("expected 2 SCIM groups created without duplicate Vigil group, got %d", len(mock.groups))
+	}
+	for _, g := range mock.groups {
+		if len(g.Members) != 1 {
+			t.Fatalf("expected group %q to receive 1 member via case-insensitive lookup, got %+v", g.DisplayName, g.Members)
+		}
+	}
+}

@@ -21,6 +21,7 @@ import {
 import { SESSION_COOKIE, getJwtSecret } from './auth-constants';
 import { assertActionPermitted, isVpnPortalOnlyUser, passwordChangeRequiredNow } from './auth-guard';
 import {
+  extractClientIpFromHeaders,
   performAuthentication,
   totpPlugins,
   userMfaLastStepKey,
@@ -107,7 +108,13 @@ export async function loginAction(arg1: any, arg2?: any) {
   const password = formData.get('password') as string;
   const totpCode = (formData.get('totpCode') as string) || undefined;
 
-  const authRes = await performAuthentication(username, password, totpCode);
+  let clientIp: string | undefined;
+  try {
+    const reqHeaders = await headers();
+    clientIp = extractClientIpFromHeaders(reqHeaders);
+  } catch {}
+
+  const authRes = await performAuthentication(username, password, totpCode, clientIp);
   if (!authRes.success || !authRes.session) {
     return { error: authRes.error || 'Authentication failed' };
   }
@@ -225,6 +232,7 @@ export async function verifyMfaSetup(secret: string, token: string) {
       writeMfaEnv({
         LOCAL_ADMIN_MFA_SECRET: enrolledSecret,
         LOCAL_ADMIN_MFA_LAST_STEP: String(result.timeStep ?? 0),
+        LOCAL_ADMIN_MFA_DISABLED: undefined,
       });
     } else {
       // Audit A3: per-user secret (auth-internal.ts), plus the accepted

@@ -13,7 +13,6 @@ name="axonwall-vault-provision"
 description="Axonwall Vault Bucket Provisioning and Posture Verification"
 
 export VAULT_S3_ENDPOINT="https://127.0.0.1:8333"
-export VAULT_S3_CACERT="/etc/axonwall/certs/hub.crt"
 
 depend() {
     need net

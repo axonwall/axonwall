@@ -48,11 +48,12 @@ export class VigilSOCModule extends BaseModule {
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-soc';
     const releaseName = isStandardNs ? 'vigil' : `${targetNamespace}-vigil`;
     const ingressHost = isStandardNs ? `vigil.${domain}` : `${targetNamespace}-vigil.${domain}`;
+    const provider = options?.provider || null;
 
     if (onLog) onLog(`[vigil-soc] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
 
     // 1. Ensure namespace exists safely
-    await ensureNamespace(targetNamespace, { onLog });
+    await ensureNamespace(targetNamespace, { clusterName, provider, onLog });
 
     // 2. Inject mkcert TLS secret for Ingress into target namespace
     if (certPath && keyPath) {
@@ -61,7 +62,10 @@ export class VigilSOCModule extends BaseModule {
         namespace: targetNamespace,
         secretName: targetTlsSecret,
         certPath,
-        keyPath
+        keyPath,
+        clusterName,
+        provider,
+        onLog
       });
     }
 
@@ -70,7 +74,7 @@ export class VigilSOCModule extends BaseModule {
     const vigilChartPath = path.join(__dirname, 'charts', 'vigil');
     const vigilDefaultValues = path.join(__dirname, 'values', 'vigil.yaml');
     const kubeEnv = getKubeExecutionEnv();
-    const helmCtxArgs = await getHelmContextArgs(clusterName);
+    const helmCtxArgs = await getHelmContextArgs(clusterName, provider);
     const vigilValuesArgs = await resolveChartValuesArgs({
       moduleId: this.id,
       chartName: 'vigil',
@@ -81,6 +85,7 @@ export class VigilSOCModule extends BaseModule {
       tlsSecretName: targetTlsSecret,
       namespace: targetNamespace,
       clusterName,
+      replacements: { '{{INGRESS_HOST}}': ingressHost },
       onLog
     });
 
@@ -93,7 +98,7 @@ export class VigilSOCModule extends BaseModule {
         tlsSecretName: targetTlsSecret,
         certPath,
         clusterName,
-        provider: options?.provider || null,
+        provider,
         onLog
       });
     }
@@ -104,6 +109,7 @@ export class VigilSOCModule extends BaseModule {
         namespace: targetNamespace,
         secretName,
         clusterName,
+        clusterProvider: provider,
         keys: {
           POSTGRES_PASSWORD: () => generateStrongSecret(),
           JWT_SECRET_KEY: () => generateStrongSecret(),
@@ -131,6 +137,7 @@ export class VigilSOCModule extends BaseModule {
             releaseName,
             ingressHost,
             domain,
+            certPath: ldapPrep.certPath || certPath,
             clusterName,
             provider: options?.provider || null,
             ldapCfg: ldapPrep.ldapCfg,

@@ -204,4 +204,39 @@ describe('Axonwall Custom Kernel Schema, Hardware Resolver & Auditor', () => {
       })
     ).toThrow();
   });
+
+  it('emits CONFIG_KEXEC_IMAGE_VERIFY_SIG=y for arm64 when signed kexec is enabled', () => {
+    const armSpec = CustomKernelBuildSpecSchema.parse({
+      mode: 'universal',
+      kernelVersion: '6.12.15',
+      arch: 'arm64',
+      marchTarget: 'armv8-a',
+      enableSignedKexec: true,
+    });
+    const armBundle = compileCustomKernelArtifacts(armSpec);
+    expect(armBundle.kconfigFragment).toContain('CONFIG_KEXEC_IMAGE_VERIFY_SIG=y');
+    expect(armBundle.kconfigFragment).not.toContain('CONFIG_KEXEC_BZIMAGE_VERIFY_SIG=y');
+
+    const amdSpec = CustomKernelBuildSpecSchema.parse({
+      mode: 'universal',
+      kernelVersion: '6.12.15',
+      arch: 'amd64',
+      marchTarget: 'x86-64',
+      enableSignedKexec: true,
+    });
+    const amdBundle = compileCustomKernelArtifacts(amdSpec);
+    expect(amdBundle.kconfigFragment).toContain('CONFIG_KEXEC_BZIMAGE_VERIFY_SIG=y');
+    expect(amdBundle.kconfigFragment).not.toContain('CONFIG_KEXEC_IMAGE_VERIFY_SIG=y');
+
+    const armDisabled = compileCustomKernelArtifacts(
+      CustomKernelBuildSpecSchema.parse({
+        mode: 'universal',
+        kernelVersion: '6.12.15',
+        arch: 'arm64',
+        marchTarget: 'armv8-a',
+        enableSignedKexec: false,
+      })
+    );
+    expect(armDisabled.kconfigFragment).not.toContain('CONFIG_KEXEC_IMAGE_VERIFY_SIG=y');
+  });
 });

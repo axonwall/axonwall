@@ -1,22 +1,35 @@
+#!/usr/bin/env node
+import fsSync from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../engine/config.js';
+import { resolveVigilanteLdapConfig } from '../engine/authz-ldap.js';
 import {
   bootstrapVigilSsoAndScim,
   getVigilLdapSyncStatus,
   syncLdapGroupToVigilSoc
 } from '../engine/vigil-sync.js';
 
-function readArgOption(args, flags, longName, shortName = null, fallback = undefined) {
+export function readArgOption(args, flags, longName, shortName = null, fallback = undefined) {
   const camelName = longName.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-  if (flags && flags[camelName] !== undefined && flags[camelName] !== false && flags[camelName] !== '') {
-    return flags[camelName];
+  const flagVal = flags ? flags[camelName] : undefined;
+  if (flagVal !== undefined && typeof flagVal !== 'boolean' && flagVal !== '') {
+    return String(flagVal);
   }
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
     if (token === `--${longName}` || (shortName && token === `-${shortName}`)) {
-      return args[i + 1];
+      const next = args[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw new Error(`Missing value for option ${token}`);
+      }
+      return next;
     }
     if (token.startsWith(`--${longName}=`)) {
-      return token.slice(`--${longName}=`.length);
+      const val = token.slice(`--${longName}=`.length);
+      if (!val) {
+        throw new Error(`Missing value for option --${longName}=`);
+      }
+      return val;
     }
   }
   return fallback;
@@ -28,15 +41,35 @@ function readBoolOption(args, flags, longName) {
   return args.includes(`--${longName}`);
 }
 
-function resolveDefaultReleaseName(namespace, explicitRelease) {
+export function resolveDefaultReleaseName(namespace, explicitRelease, isLocal = false) {
   if (explicitRelease) return explicitRelease;
-  if (namespace === 'vigil-local') return 'vigil-local';
+  if (isLocal || namespace === 'vigil-local') {
+    return namespace === 'default' || namespace === 'vigil-local'
+      ? 'vigil-local'
+      : `${namespace}-vigil-local`;
+  }
   if (namespace === 'default' || namespace === 'vigil-soc') return 'vigil';
   return `${namespace}-vigil`;
 }
 
-function resolveDefaultIngressHost(namespace, domain) {
-  if (namespace === 'vigil-local') return `vigil-local.${domain}`;
+export function resolveDefaultIngressHost(
+  namespace,
+  domain,
+  explicitIngressHost = null,
+  isLocal = false,
+  releaseName = null
+) {
+  if (explicitIngressHost) return explicitIngressHost;
+  if (
+    isLocal ||
+    namespace === 'vigil-local' ||
+    releaseName === 'vigil-local' ||
+    String(releaseName || '').endsWith('-vigil-local')
+  ) {
+    return namespace === 'default' || namespace === 'vigil-local'
+      ? `vigil-local.${domain}`
+      : `${namespace}-vigil-local.${domain}`;
+  }
   if (namespace === 'default' || namespace === 'vigil-soc') return `vigil.${domain}`;
   return `${namespace}-vigil.${domain}`;
 }
@@ -52,7 +85,9 @@ Subcommands:
 Options:
   --namespace, -n <ns>      Target Vigil namespace (default: vigil-soc)
   --release <name>          Helm release name (default: derived from namespace)
+  --local                   Use vigil-local release/ingress naming conventions
   --domain, -d <domain>     Appliance/cluster top-level domain
+  --ingress-host <host>     Explicit Vigil ingress hostname (bootstrap only)
   --cluster-name <name>     Cluster name override
   --provider <k3d|k3s>      Cluster provider override
   --dry-run                 Show planned SCIM changes without applying (sync only)
@@ -71,33 +106,37 @@ export async function runVigilCli(args = [], flags = {}) {
     return 0;
   }
 
-  const cfg = loadConfig();
-  const namespace = readArgOption(args, flags, 'namespace', 'n', 'vigil-soc') || 'vigil-soc';
-  const releaseName = resolveDefaultReleaseName(
-    namespace,
-    readArgOption(args, flags, 'release', null, null)
-  );
-  const domain = readArgOption(
-    args,
-    flags,
-    'domain',
-    'd',
-    cfg.defaults?.domain || 'vigilante.local'
-  );
-  const clusterName = readArgOption(
-    args,
-    flags,
-    'cluster-name',
-    null,
-    flags?.instance || flags?.clusterName || cfg.defaults?.clusterName || 'vigilante-dev'
-  );
-  const provider =
-    readBoolOption(args, flags, 'k3s')
-      ? 'k3s'
-      : readArgOption(args, flags, 'provider', null, cfg.defaults?.clusterProvider || null);
   const jsonOutput = readBoolOption(args, flags, 'json');
 
   try {
+    const cfg = loadConfig();
+    const isLocal = readBoolOption(args, flags, 'local');
+    const namespace = readArgOption(args, flags, 'namespace', 'n', 'vigil-soc') || 'vigil-soc';
+    const releaseName = resolveDefaultReleaseName(
+      namespace,
+      readArgOption(args, flags, 'release', null, null),
+      isLocal
+    );
+    const domain = readArgOption(
+      args,
+      flags,
+      'domain',
+      'd',
+      cfg.defaults?.domain || 'vigilante.local'
+    );
+    const explicitIngressHost = readArgOption(args, flags, 'ingress-host', null, null);
+    const clusterName = readArgOption(
+      args,
+      flags,
+      'cluster-name',
+      null,
+      flags?.instance || flags?.clusterName || cfg.defaults?.clusterName || 'vigilante-dev'
+    );
+    const provider =
+      readBoolOption(args, flags, 'k3s')
+        ? 'k3s'
+        : readArgOption(args, flags, 'provider', null, cfg.defaults?.clusterProvider || null);
+
     if (sub === 'status') {
       const status = await getVigilLdapSyncStatus({
         namespace,
@@ -142,7 +181,14 @@ export async function runVigilCli(args = [], flags = {}) {
 
     if (sub === 'bootstrap') {
       const remint = readBoolOption(args, flags, 'remint');
-      const ingressHost = resolveDefaultIngressHost(namespace, domain);
+      const ldapCfg = resolveVigilanteLdapConfig();
+      const ingressHost = resolveDefaultIngressHost(
+        namespace,
+        domain,
+        explicitIngressHost,
+        isLocal,
+        releaseName
+      );
       const res = await bootstrapVigilSsoAndScim({
         namespace,
         releaseName,
@@ -150,6 +196,7 @@ export async function runVigilCli(args = [], flags = {}) {
         domain,
         clusterName,
         provider,
+        vigilGroup: ldapCfg.vigilGroup,
         forceRemint: remint,
         onLog: jsonOutput ? null : msg => console.log(msg)
       });
@@ -173,4 +220,21 @@ export async function runVigilCli(args = [], flags = {}) {
     }
     return 1;
   }
+}
+
+let invokedRealPath = null;
+try {
+  invokedRealPath = process.argv[1] ? fsSync.realpathSync(process.argv[1]) : null;
+} catch {
+  invokedRealPath = null;
+}
+
+if (invokedRealPath && import.meta.url === pathToFileURL(invokedRealPath).href) {
+  runVigilCli(process.argv.slice(2)).then(
+    code => process.exit(code),
+    err => {
+      console.error(`[vigil] Fatal: ${err?.message || String(err)}`);
+      process.exit(1);
+    }
+  );
 }

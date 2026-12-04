@@ -50,10 +50,20 @@ func TestBuildTargetCmdline(t *testing.T) {
 		t.Fatalf("ab tokens not rewritten: %q", gotAB)
 	}
 
-	// Btrfs: preserves subvol=@
+	// Btrfs: preserves subvol=@ and rewrites snapshot boot cmdline -> subvol=@, stripping btrfs_overlay=1
 	gotBtrfs, err := BuildTargetCmdline("btrfs", "BOOT_IMAGE=/@/boot/vmlinuz root=LABEL=axon_btrfs rootflags=subvol=@ ro", "", "vmlinuz-6.12")
 	if err != nil || !strings.Contains(gotBtrfs, "rootflags=subvol=@") || !strings.Contains(gotBtrfs, "BOOT_IMAGE=/@/boot/vmlinuz-6.12") {
 		t.Fatalf("unexpected btrfs result: got=%q err=%v", gotBtrfs, err)
+	}
+	gotBtrfsSnap, err := BuildTargetCmdline("btrfs", "BOOT_IMAGE=/@snapshots/42/snapshot/boot/vmlinuz root=LABEL=axon_btrfs rootflags=compress=zstd,subvol=@snapshots/42/snapshot axonwall.btrfs_overlay=1 ro quiet", "", "vmlinuz-6.12.15")
+	if err != nil {
+		t.Fatalf("btrfs snapshot cmdline failed: %v", err)
+	}
+	if !strings.Contains(gotBtrfsSnap, "BOOT_IMAGE=/@/boot/vmlinuz-6.12.15") ||
+		!strings.Contains(gotBtrfsSnap, "rootflags=compress=zstd,subvol=@") ||
+		strings.Contains(gotBtrfsSnap, "@snapshots/") ||
+		strings.Contains(gotBtrfsSnap, "axonwall.btrfs_overlay=1") {
+		t.Fatalf("unexpected btrfs snapshot rewrite: %q", gotBtrfsSnap)
 	}
 
 	// Control characters rejected
@@ -109,6 +119,42 @@ func TestResolveKernelAndInitrd(t *testing.T) {
 	}
 	if _, _, err := ResolveKernelAndInitrd(tmp); err == nil {
 		t.Fatal("expected symlink escape rejection")
+	}
+
+	// 4. Version-aware sort: 6.12.15 must beat 6.12.9 (lexicographical sort got this backwards)
+	tmpVer := t.TempDir()
+	bootVer := filepath.Join(tmpVer, "boot")
+	if err := os.MkdirAll(bootVer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, ver := range []string{"6.12.9-amd64", "6.12.15-amd64"} {
+		if err := os.WriteFile(filepath.Join(bootVer, "vmlinuz-"+ver), []byte("k-"+ver), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bootVer, "initrd.img-"+ver), []byte("i-"+ver), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotK, gotI, err = ResolveKernelAndInitrd(tmpVer)
+	if err != nil || filepath.Base(gotK) != "vmlinuz-6.12.15-amd64" || filepath.Base(gotI) != "initrd.img-6.12.15-amd64" {
+		t.Fatalf("expected 6.12.15 over 6.12.9, got k=%q i=%q err=%v", gotK, gotI, err)
+	}
+
+	// 5. Alpine initramfs-<flavor> (e.g. vmlinuz-lts + initramfs-lts)
+	tmpAlpine := t.TempDir()
+	bootAlpine := filepath.Join(tmpAlpine, "boot")
+	if err := os.MkdirAll(bootAlpine, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bootAlpine, "vmlinuz-lts"), []byte("k-lts"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bootAlpine, "initramfs-lts"), []byte("i-lts"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotK, gotI, err = ResolveKernelAndInitrd(tmpAlpine)
+	if err != nil || filepath.Base(gotK) != "vmlinuz-lts" || filepath.Base(gotI) != "initramfs-lts" {
+		t.Fatalf("expected Alpine vmlinuz-lts + initramfs-lts, got k=%q i=%q err=%v", gotK, gotI, err)
 	}
 }
 
@@ -273,5 +319,164 @@ func TestStageForRebootZBMAndUnload(t *testing.T) {
 	}
 	if loadedFlags[len(loadedFlags)-1] != kexecFileUnload {
 		t.Fatalf("expected last flag KEXEC_FILE_UNLOAD, got %v", loadedFlags)
+	}
+}
+
+func TestStageForRebootABAfterActivateSlotAndBtrfsSnapshot(t *testing.T) {
+	setupBootRoot := func(t *testing.T, root, ver string) {
+		t.Helper()
+		boot := filepath.Join(root, "boot")
+		if err := os.MkdirAll(boot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(boot, "vmlinuz-"+ver), []byte("kernel-"+ver), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(boot, "initrd.img-"+ver), []byte("initrd-"+ver), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Symlink("vmlinuz-"+ver, filepath.Join(boot, "vmlinuz"))
+		_ = os.Symlink("initrd.img-"+ver, filepath.Join(boot, "initrd.img"))
+	}
+
+	// 1. A/B: booted on Slot A, ActivateSlot("B") updates status.ActiveSlot to "B" BEFORE reboot.
+	// StageForReboot("") must detect running Slot A from cmdline, mount axon_root_b RO,
+	// stage Slot B's kernel/initrd, and bump grubenv bootcount via WatchdogEngine.
+	rootA := t.TempDir()
+	setupBootRoot(t, rootA, "6.12.9")
+	kloaded := filepath.Join(t.TempDir(), "kexec_loaded")
+	_ = os.WriteFile(kloaded, []byte("0\n"), 0o644)
+	cmdlinePath := filepath.Join(t.TempDir(), "cmdline")
+	_ = os.WriteFile(cmdlinePath, []byte("BOOT_IMAGE=/boot/vmlinuz-6.12.9 root=LABEL=axon_root_a slot=A ro quiet\n"), 0o644)
+	grubPath := filepath.Join(t.TempDir(), "grubenv")
+
+	we := NewWatchdogEngineCustom(grubPath, cmdlinePath)
+	defer we.Stop()
+	we.mu.Lock()
+	we.status.InstallMode = "ab"
+	we.status.ActiveSlot = "A"
+	we.status.InactiveSlot = "B"
+	we.mu.Unlock()
+
+	if err := we.ActivateSlot("B"); err != nil {
+		t.Fatalf("ActivateSlot(B) failed: %v", err)
+	}
+	if st := we.GetStatus(); st.ActiveSlot != "B" {
+		t.Fatalf("expected status.ActiveSlot=B after ActivateSlot, got %q", st.ActiveSlot)
+	}
+
+	km := NewKexecManager(we)
+	km.rootDir = rootA
+	km.procCmdlinePath = cmdlinePath
+	km.sysKexecLoadedPath = kloaded
+
+	var loadedCmdline string
+	var mountedSrc string
+	km.kexecFileLoad = func(kfd, ifd int, cmdline string, flags uintptr) error {
+		if flags == 0 {
+			loadedCmdline = cmdline
+		}
+		return nil
+	}
+	km.runCmd = func(name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "mount" && len(args) >= 4 && args[0] == "-o" && args[1] == "ro":
+			mountedSrc = args[2]
+			setupBootRoot(t, args[3], "6.12.15")
+			return nil, nil
+		case name == "umount":
+			_ = os.RemoveAll(filepath.Join(args[0], "boot"))
+			return nil, nil
+		default:
+			return nil, fmt.Errorf("unexpected cmd: %s %v", name, args)
+		}
+	}
+
+	res, err := km.StageForReboot("")
+	if err != nil {
+		t.Fatalf("StageForReboot after ActivateSlot(B) failed: %v", err)
+	}
+	if res.Target != "Slot B" {
+		t.Fatalf("expected Target Slot B, got %q", res.Target)
+	}
+	if !strings.Contains(mountedSrc, "axon_root_b") {
+		t.Fatalf("expected mount of axon_root_b device, got %q", mountedSrc)
+	}
+	if !strings.Contains(loadedCmdline, "slot=B") || !strings.Contains(loadedCmdline, "root=LABEL=axon_root_b") || !strings.Contains(loadedCmdline, "vmlinuz-6.12.15") {
+		t.Fatalf("unexpected A/B staged cmdline: %q", loadedCmdline)
+	}
+	envAfter := we.ReadGrubEnv()
+	if envAfter["bootcount"] != "1" {
+		t.Fatalf("expected grubenv bootcount=1 after kexec stage, got %q", envAfter["bootcount"])
+	}
+
+	// Verify mockability of setGrubBootCount and unload-on-failure behavior
+	km.setGrubBootCount = func(next int) error {
+		return fmt.Errorf("mock bootcount failure (%d)", next)
+	}
+	var unloadCalled bool
+	km.kexecFileLoad = func(kfd, ifd int, cmdline string, flags uintptr) error {
+		if flags == kexecFileUnload {
+			unloadCalled = true
+		}
+		return nil
+	}
+	if _, err := km.StageForReboot("B"); err == nil || !strings.Contains(err.Error(), "mock bootcount failure") {
+		t.Fatalf("expected mock bootcount failure, got %v", err)
+	}
+	if !unloadCalled {
+		t.Fatal("expected Unload() when bootcount update fails")
+	}
+
+	// 2. Btrfs snapshot boot: StageForReboot mounts subvol=@ of axon_btrfs RO and rewrites cmdline
+	btrfsCmdlinePath := filepath.Join(t.TempDir(), "btrfs_cmdline")
+	_ = os.WriteFile(btrfsCmdlinePath, []byte("BOOT_IMAGE=/@snapshots/9/snapshot/boot/vmlinuz root=LABEL=axon_btrfs rootflags=subvol=@snapshots/9/snapshot axonwall.btrfs_overlay=1 ro rootfstype=btrfs\n"), 0o644)
+	weBtrfs := NewWatchdogEngineCustom(filepath.Join(t.TempDir(), "grubenv"), btrfsCmdlinePath)
+	defer weBtrfs.Stop()
+	weBtrfs.mu.Lock()
+	weBtrfs.status.InstallMode = "btrfs"
+	weBtrfs.mu.Unlock()
+
+	kmBtrfs := NewKexecManager(weBtrfs)
+	kmBtrfs.procCmdlinePath = btrfsCmdlinePath
+	kmBtrfs.sysKexecLoadedPath = kloaded
+
+	var btrfsLoadedCmd string
+	var btrfsMountArgs []string
+	kmBtrfs.kexecFileLoad = func(kfd, ifd int, cmdline string, flags uintptr) error {
+		if flags == 0 {
+			btrfsLoadedCmd = cmdline
+		}
+		return nil
+	}
+	kmBtrfs.runCmd = func(name string, args ...string) ([]byte, error) {
+		switch name {
+		case "mount":
+			btrfsMountArgs = append([]string(nil), args...)
+			setupBootRoot(t, args[len(args)-1], "6.12.15")
+			return nil, nil
+		case "umount":
+			_ = os.RemoveAll(filepath.Join(args[0], "boot"))
+			return nil, nil
+		default:
+			return nil, fmt.Errorf("unexpected cmd: %s %v", name, args)
+		}
+	}
+
+	resBtrfs, err := kmBtrfs.StageForReboot("")
+	if err != nil {
+		t.Fatalf("btrfs StageForReboot failed: %v", err)
+	}
+	if resBtrfs.InstallMode != "btrfs" {
+		t.Fatalf("expected btrfs InstallMode, got %q", resBtrfs.InstallMode)
+	}
+	if strings.Join(btrfsMountArgs[:4], " ") != "-t btrfs -o ro,subvol=@" || !strings.Contains(btrfsMountArgs[4], "axon_btrfs") {
+		t.Fatalf("expected mount -t btrfs -o ro,subvol=@ <axon_btrfs>, got %v", btrfsMountArgs)
+	}
+	if !strings.Contains(btrfsLoadedCmd, "rootflags=subvol=@") ||
+		strings.Contains(btrfsLoadedCmd, "@snapshots") ||
+		strings.Contains(btrfsLoadedCmd, "axonwall.btrfs_overlay=1") ||
+		!strings.Contains(btrfsLoadedCmd, "BOOT_IMAGE=/@/boot/vmlinuz-6.12.15") {
+		t.Fatalf("unexpected btrfs staged cmdline: %q", btrfsLoadedCmd)
 	}
 }

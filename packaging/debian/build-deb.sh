@@ -447,6 +447,8 @@ if [[ "${EDITION}" == "axonwall" ]]; then
     axonwall-import
     axonwall-ha-notify
   )
+  cp "${ROOT_DIR}/packaging/k3s-storage/axonwall-k3s-sync-staged" "${WORK_DIR}/usr/local/bin/axonwall-k3s-sync-staged"
+  chmod 755 "${WORK_DIR}/usr/local/bin/axonwall-k3s-sync-staged"
 fi
 for bin_script in "${BIN_SCRIPTS[@]}"; do
   if [[ -f "${CHROOT_SRC}/usr/local/bin/${bin_script}" ]]; then
@@ -476,7 +478,7 @@ if [[ "${EDITION}" == "vault" ]]; then
     fi
   done
 elif [[ "${EDITION}" == "k3s-storage" ]]; then
-  for k3s_bin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status; do
+  for k3s_bin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status axonwall-k3s-sync-staged; do
     if [[ -f "${ROOT_DIR}/packaging/k3s-storage/${k3s_bin}" ]]; then
       cp "${ROOT_DIR}/packaging/k3s-storage/${k3s_bin}" "${WORK_DIR}/usr/local/bin/"
       chmod 755 "${WORK_DIR}/usr/local/bin/${k3s_bin}"
@@ -782,6 +784,9 @@ else
 fi
 if [[ -f "${ROOT_DIR}/apps/axonwall-controller/dist/axonwallctl.js" ]]; then
   cp "${ROOT_DIR}/apps/axonwall-controller/dist/axonwallctl.js" "${WORK_DIR}/opt/axonwall/apps/axonwall-controller/dist/"
+fi
+if [[ -f "${ROOT_DIR}/apps/axonwall-controller/dist/axonwall-mcp.js" ]]; then
+  cp "${ROOT_DIR}/apps/axonwall-controller/dist/axonwall-mcp.js" "${WORK_DIR}/opt/axonwall/apps/axonwall-controller/dist/"
 fi
 if [[ -f "${ROOT_DIR}/apps/axonwall-controller/dist/axonwall-tui.js" ]]; then
   cp "${ROOT_DIR}/apps/axonwall-controller/dist/axonwall-tui.js" "${WORK_DIR}/opt/axonwall/apps/axonwall-controller/dist/"

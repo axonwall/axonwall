@@ -250,6 +250,15 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 
 	// 4. Configure default route if Gateway is specified
 	if gw != "" {
+		if _, ipNet, err := net.ParseCIDR(addr); err == nil {
+			if ones, bits := ipNet.Mask.Size(); bits == 32 && ones == 32 {
+				if gwIP := net.ParseIP(gw); gwIP != nil && gwIP.To4() != nil && !gwIP.Equal(ipNet.IP) {
+					if err := e.addOnLinkHostRoute(dev, gwIP); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		route := EdgeRouteSpec{
 			Destination: "default",
 			Gateway:     gw,
@@ -600,6 +609,63 @@ func addRouteNetlink(route EdgeRouteSpec) error {
 		return err
 	}
 	return sendNetlinkRouteMessage(msg)
+}
+
+func (e *EdgeNetworkEngine) addOnLinkHostRoute(dev string, dstIP net.IP) error {
+	msg, err := buildOnLinkHostRouteNetlinkMessage(dev, dstIP)
+	if err != nil {
+		return err
+	}
+	if err := sendNetlinkRouteMessage(msg); err != nil {
+		if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
+			dst4 := dstIP.To4()
+			if out, cmdErr := exec.Command(ipBin, "route", "replace", dst4.String()+"/32", "dev", strings.TrimSpace(dev), "scope", "link").CombinedOutput(); cmdErr != nil {
+				return fmt.Errorf("failed to add on-link host route %s/32 dev %s: %v (%s)", dst4.String(), dev, cmdErr, string(out))
+			}
+			return nil
+		}
+		return fmt.Errorf("netlink on-link host route add failed (%s/32 dev %s): %w", dstIP.String(), dev, err)
+	}
+	slog.Info("Installed on-link /32 gateway host route", "gateway", dstIP.String(), "device", dev)
+	return nil
+}
+
+func buildOnLinkHostRouteNetlinkMessage(dev string, dstIP net.IP) ([]byte, error) {
+	dst4 := dstIP.To4()
+	if dst4 == nil {
+		return nil, fmt.Errorf("on-link /32 host route requires IPv4 address, got %q", dstIP)
+	}
+	dev = strings.TrimSpace(dev)
+	if dev == "" {
+		return nil, fmt.Errorf("on-link /32 host route requires a device")
+	}
+	iface, err := net.InterfaceByName(dev)
+	if err != nil {
+		return nil, fmt.Errorf("route device %q does not exist: %w", dev, err)
+	}
+
+	// nlmsghdr (16 bytes) + rtmsg (12 bytes)
+	msg := make([]byte, 28)
+	msg[16] = uint8(syscall.AF_INET)
+	msg[17] = 32 // /32 host route
+	msg[18] = 0  // src_len
+	msg[19] = 0  // tos
+	msg[20] = syscall.RT_TABLE_MAIN
+	msg[21] = syscall.RTPROT_STATIC
+	msg[22] = syscall.RT_SCOPE_LINK
+	msg[23] = syscall.RTN_UNICAST
+
+	msg = addRouteAttr(msg, syscall.RTA_DST, dst4)
+	oif := make([]byte, 4)
+	binary.NativeEndian.PutUint32(oif, uint32(iface.Index))
+	msg = addRouteAttr(msg, syscall.RTA_OIF, oif)
+
+	binary.NativeEndian.PutUint32(msg[0:4], uint32(len(msg)))
+	binary.NativeEndian.PutUint16(msg[4:6], uint16(syscall.RTM_NEWROUTE))
+	binary.NativeEndian.PutUint16(msg[6:8], uint16(syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE|syscall.NLM_F_REPLACE|syscall.NLM_F_ACK))
+	binary.NativeEndian.PutUint32(msg[8:12], nlSeq.Add(1))
+	binary.NativeEndian.PutUint32(msg[12:16], uint32(os.Getpid()))
+	return msg, nil
 }
 
 // buildRouteNetlinkMessage serializes an RTM_NEWROUTE request for

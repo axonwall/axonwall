@@ -2390,7 +2390,7 @@ elif [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ]; then
     [ -f "${KSTAGE}/k3s-storage.modules.conf" ] && cp -f "${KSTAGE}/k3s-storage.modules.conf" /mnt/slot_a/etc/modules-load.d/k3s-storage.conf
     [ -f "${KSTAGE}/nftables.conf" ] && cp -f "${KSTAGE}/nftables.conf" /mnt/slot_a/etc/nftables.conf
     [ -f "${KSTAGE}/zfs-operator.yaml" ] && cp -f "${KSTAGE}/zfs-operator.yaml" /mnt/slot_a/usr/share/axonwall/k3s/zfs-operator.yaml
-    for kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status; do
+    for kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status axonwall-k3s-sync-staged; do
       if [ -f "${KSTAGE}/${kbin}" ]; then
         cp -f "${KSTAGE}/${kbin}" "/mnt/slot_a/usr/local/bin/${kbin}"
         chmod 0755 "/mnt/slot_a/usr/local/bin/${kbin}"

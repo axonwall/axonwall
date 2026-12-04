@@ -2151,6 +2151,25 @@ func (we *WatchdogEngine) readGrubEnvInternal() map[string]string {
 	return readGrubEnvAtPath(we.grubenvPath)
 }
 
+// ReadGrubEnv returns a snapshot of GRUB environment key/value pairs under the engine mutex.
+func (we *WatchdogEngine) ReadGrubEnv() map[string]string {
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	return we.readGrubEnvInternal()
+}
+
+// SetGrubBootCount updates bootcount in grubenv (mirroring to Slot A when running on Slot B)
+// and updates the cached status BootCount under the engine mutex.
+func (we *WatchdogEngine) SetGrubBootCount(bootCount int) error {
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	if err := we.writeGrubEnvKey("bootcount", strconv.Itoa(bootCount)); err != nil {
+		return err
+	}
+	we.status.BootCount = bootCount
+	return nil
+}
+
 // readGrubEnvAtPath parses GRUB key=value pairs from the environment
 // block at envPath.
 func readGrubEnvAtPath(envPath string) map[string]string {

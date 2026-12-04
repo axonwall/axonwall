@@ -1,9 +1,8 @@
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
-import { resolveControllerDirs } from '../dev-paths.js';
+import { readAgentToken as readValidatedAgentToken, resolveControllerDirs } from '../dev-paths.js';
 import * as crypto from 'node:crypto';
-import * as dns from 'node:dns';
 import * as net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import {
@@ -44,30 +43,17 @@ import { serializeDesiredStateToYamlFiles } from '@axonwall/lib/yaml';
 import { hasMcpScope } from './authz.js';
 import { acquireMcpLockFile, desiredStateLockPath } from './lockfile.js';
 export { desiredStateLockPath } from './lockfile.js';
-import { recordMcpAuditEntry, queryMcpAuditEntries } from './audit.js';
+import { assertMcpAuditWritable, recordMcpAuditEntry, queryMcpAuditEntries } from './audit.js';
 import { readCanonicalConfig, writeCanonicalConfig, writeFileAtomicSync } from '../atomic-config.js';
 import {
+  assertSafeObservabilityDns,
+  requestObservabilityPinned,
   resolveControllerObservabilityTargets,
   validateObservabilityTargetUrl,
-  isDisallowedObservabilityIp,
 } from '../telemetry-bridge.js';
 
 function readAgentToken(): string {
-  if (process.env.AXONWALL_AGENT_TOKEN) {
-    return process.env.AXONWALL_AGENT_TOKEN.trim();
-  }
-  const tokenPaths = resolveControllerDirs().agentTokenPaths;
-  for (const p of tokenPaths) {
-    try {
-      if (fs.existsSync(p)) {
-        const tok = fs.readFileSync(p, 'utf8').trim();
-        if (tok) return tok;
-      }
-    } catch {
-      // Try next path
-    }
-  }
-  return '';
+  return readValidatedAgentToken(resolveControllerDirs()) ?? '';
 }
 
 // B2-M2: apply job ids. The daemon requires an exact job-id
@@ -970,38 +956,6 @@ function validateImportedNatRuleAgainstGuard(
 function isSafeVirtName(val: string): boolean {
   const trimmed = val.trim();
   return Boolean(trimmed) && !trimmed.includes('..') && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(trimmed);
-}
-
-// B19: local mirror of telemetry-bridge.ts's (unexported)
-// assertSafeObservabilityDns. The bridge's copy is module-private, so
-// server.ts cannot import it; this is the same logic (literal-IP and
-// localhost hosts are safe by construction because
-// validateObservabilityTargetUrl already rejects disallowed literal
-// IPs; hostnames are resolved and rejected when they answer with a
-// disallowed IP). Shares the bridge's known check-then-fetch TOCTOU
-// limitation (audit B27) — it narrows, but does not eliminate, the
-// rebinding window.
-async function assertSafeObservabilityDns(targetUrl: string): Promise<boolean> {
-  let host = '';
-  try {
-    host = new URL(targetUrl).hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
-  } catch {
-    return false;
-  }
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || net.isIP(host) !== 0) {
-    return true;
-  }
-  try {
-    const records = await dns.promises.lookup(host, { all: true });
-    for (const rec of records) {
-      if (isDisallowedObservabilityIp(rec.address)) {
-        return false;
-      }
-    }
-  } catch {
-    // Allow fetch to handle unresolvable hostnames normally (mirrors telemetry-bridge).
-  }
-  return true;
 }
 
 // B25: per-key/per-tool in-flight cap for long-running daemon
@@ -2578,40 +2532,37 @@ async function handleMcpCallToolInner(
     return { matched };
   };
 
-  // B14: audit-before-action. Privileged/mutating tools used to call the
-  // daemon first and record the audit entry afterwards, so when audit
-  // recording failed the action still happened and the success response
-  // merely carried auditRecorded:false. Record an intent entry BEFORE
-  // the daemon call (or the first on-disk mutation) and fail closed —
-  // deny, do not call the daemon — when it is not recorded. The
-  // post-action entry below is still recorded as the outcome record; a
-  // daemon rejection after the gate is reported by deny(), which records
-  // its own denied entry.
+  // B14: audit-before-action. Privileged/mutating tools verify that
+  // the audit log is writable and its HMAC key is loadable BEFORE
+  // calling the daemon or mutating disk, failing closed without
+  // emitting a premature 'allowed' entry or re-calling
+  // recordMcpAuditEntry() on failure.
   const requireAuditWritable = (
-    requiredScope: string,
-    paramsSummary: Record<string, unknown>,
-    auditMeta?: any
-  ): ReturnType<typeof deny> | null => {
-    const preEntry = recordMcpAuditEntry({
-      keyId: env.key.id,
-      keyName: env.key.name,
-      agentType: env.key.agentType,
-      clientIp: env.clientIp,
-      toolName,
-      requiredScope,
-      decision: 'allowed',
-      paramsSummary: redactSensitiveArgs(paramsSummary) as Record<string, unknown>,
-      // B29: redact caller-supplied audit metadata before storing.
-      auditMetadata: auditMeta === undefined ? undefined : (redactSensitiveArgs(auditMeta) as typeof auditMeta),
-    });
-    if (!preEntry.recorded) {
-      return deny(
-        requiredScope,
-        'Audit recording failed: privileged action denied because the audit entry could not be recorded before the action',
-        auditMeta
-      );
+    _requiredScope: string,
+    _paramsSummary: Record<string, unknown>,
+    _auditMeta?: any
+  ): { content: { type: 'text'; text: string }[]; isError: boolean } | null => {
+    try {
+      assertMcpAuditWritable();
+      return null;
+    } catch (err: any) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify(
+              {
+                success: false,
+                error: `Audit recording failed: privileged action denied because the audit entry could not be recorded before the action (${err?.message || err})`,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
     }
-    return null;
   };
 
   // B14: a post-action audit failure is an error, not a success field.
@@ -4101,29 +4052,29 @@ async function handleMcpCallToolInner(
         return deny('mcp:virt:manage', safetyCheck.reason || 'Virtualization action blocked by anti-lockout guard', req.audit);
       }
 
-      // B14: audit-before-action — fail closed when the audit trail cannot record this virt
-      // operation, before any backup/restore/clone/migrate daemon call below.
-      const auditGateErr = requireAuditWritable(
-        'mcp:virt:manage',
-        { workloadType: req.workloadType, id: req.id, action: req.action, force: req.force },
-        req.audit
-      );
-      if (auditGateErr) return auditGateErr;
+      let virtDispatch:
+        | { kind: 'call'; method: 'GET' | 'POST'; path: string; body?: unknown; timeoutMs?: number }
+        | { kind: 'container_reboot' };
 
-      let daemonRes: { ok: boolean; status: number; data: any };
       if (req.action === 'backup') {
         const poolName = req.storagePool || 'tank';
         const poolCheck = validateZfsResourcePath(poolName, false);
         if (!poolCheck.valid) {
           return deny('mcp:virt:manage', poolCheck.reason || 'Invalid backup storagePool', req.audit);
         }
-        daemonRes = await callAxonwalldApi('POST', '/v1/virt/backups', {
-          action: 'run',
-          targetType: req.workloadType,
-          targetId: req.id,
-          pool: poolCheck.normalizedTarget,
-          destType: 'local',
-        }, 120_000);
+        virtDispatch = {
+          kind: 'call',
+          method: 'POST',
+          path: '/v1/virt/backups',
+          body: {
+            action: 'run',
+            targetType: req.workloadType,
+            targetId: req.id,
+            pool: poolCheck.normalizedTarget,
+            destType: 'local',
+          },
+          timeoutMs: 120_000,
+        };
       } else if (req.action === 'restore') {
         if (!req.backupArchivePath) {
           return deny('mcp:virt:manage', 'backupArchivePath (.vma.zst filename) is required for restore action', req.audit);
@@ -4137,34 +4088,51 @@ async function handleMcpCallToolInner(
         if (!poolCheck.valid) {
           return deny('mcp:virt:manage', poolCheck.reason || 'Invalid restore storagePool', req.audit);
         }
-        daemonRes = await callAxonwalldApi('POST', '/v1/virt/backups', {
-          action: 'restore',
-          archiveName: archiveCheck.archiveName,
-          targetType: req.workloadType,
-          targetId: req.id,
-          pool: poolCheck.normalizedTarget,
-        }, 120_000);
+        virtDispatch = {
+          kind: 'call',
+          method: 'POST',
+          path: '/v1/virt/backups',
+          body: {
+            action: 'restore',
+            archiveName: archiveCheck.archiveName,
+            targetType: req.workloadType,
+            targetId: req.id,
+            pool: poolCheck.normalizedTarget,
+          },
+          timeoutMs: 120_000,
+        };
       } else if (req.action === 'snapshot' || req.action === 'rollback') {
         const label = req.snapshotName ? req.snapshotName.trim() : (req.action === 'snapshot' ? `mcp-${Date.now()}` : '');
         if (!label || !isSafeVirtName(label)) {
           return deny('mcp:virt:manage', 'snapshotName is required and must be a valid safe identifier for snapshot/rollback action', req.audit);
         }
-        daemonRes = await callAxonwalldApi('POST', '/v1/virt/snapshots', {
-          action: req.action === 'snapshot' ? 'create' : 'rollback',
-          targetType: req.workloadType,
-          targetId: req.id,
-          label,
-        });
+        virtDispatch = {
+          kind: 'call',
+          method: 'POST',
+          path: '/v1/virt/snapshots',
+          body: {
+            action: req.action === 'snapshot' ? 'create' : 'rollback',
+            targetType: req.workloadType,
+            targetId: req.id,
+            label,
+          },
+        };
       } else if (req.action === 'clone') {
         if (req.workloadType !== 'vm' || !req.newId) {
           return deny('mcp:virt:manage', 'clone requires workloadType="vm" and newId (100-99999)', req.audit);
         }
-        daemonRes = await callAxonwalldApi('POST', '/v1/virt/clone', {
-          sourceVmid: req.id,
-          newVmid: req.newId,
-          newName: req.newName ? req.newName.trim() : '',
-          linked: req.linkedClone !== false,
-        }, 120_000);
+        virtDispatch = {
+          kind: 'call',
+          method: 'POST',
+          path: '/v1/virt/clone',
+          body: {
+            sourceVmid: req.id,
+            newVmid: req.newId,
+            newName: req.newName ? req.newName.trim() : '',
+            linked: req.linkedClone !== false,
+          },
+          timeoutMs: 120_000,
+        };
       } else if (req.action === 'live_migrate') {
         if (req.workloadType !== 'vm' || !req.targetHostIp) {
           return deny('mcp:virt:manage', 'live_migrate requires workloadType="vm" and targetHostIp', req.audit);
@@ -4181,46 +4149,91 @@ async function handleMcpCallToolInner(
             req.audit,
           );
         }
-        daemonRes = await callAxonwalldApi('POST', '/v1/virt/migrate', {
-          vmid: req.id,
-          targetPeerIp: parsedTarget.address,
-        }, 120_000);
+        virtDispatch = {
+          kind: 'call',
+          method: 'POST',
+          path: '/v1/virt/migrate',
+          body: {
+            vmid: req.id,
+            targetPeerIp: parsedTarget.address,
+          },
+          timeoutMs: 120_000,
+        };
       } else if (req.action === 'qga_interfaces') {
-        daemonRes = await callAxonwalldApi('GET', `/v1/virt/qga?vmid=${encodeURIComponent(String(req.id))}`);
+        virtDispatch = {
+          kind: 'call',
+          method: 'GET',
+          path: `/v1/virt/qga?vmid=${encodeURIComponent(String(req.id))}`,
+        };
       } else if (req.action === 'export_libvirt_xml') {
-        daemonRes = await callAxonwalldApi('GET', `/v1/virt/libvirt-xml?vmid=${encodeURIComponent(String(req.id))}`);
+        virtDispatch = {
+          kind: 'call',
+          method: 'GET',
+          path: `/v1/virt/libvirt-xml?vmid=${encodeURIComponent(String(req.id))}`,
+        };
       } else if (req.workloadType === 'vm') {
         const vmAction = req.action === 'reboot' ? 'reset' : req.action;
-        daemonRes = await callAxonwalldApi('POST', '/v1/virt/vms', {
-          action: vmAction,
-          vmid: req.id,
-          force: req.force,
-        });
+        virtDispatch = {
+          kind: 'call',
+          method: 'POST',
+          path: '/v1/virt/vms',
+          body: {
+            action: vmAction,
+            vmid: req.id,
+            force: req.force,
+          },
+        };
       } else {
         if (req.action === 'pause' || req.action === 'resume') {
           return deny('mcp:virt:manage', `Action '${req.action}' is only supported on KVM VMs, not LXC containers`, req.audit);
         }
         if (req.action === 'reboot') {
-          const stopRes = await callAxonwalldApi('POST', '/v1/virt/containers', {
-            action: 'stop',
-            ctid: req.id,
-            force: req.force,
-          });
-          if (!stopRes.ok) {
-            return deny('mcp:virt:manage', stopRes.data?.error || `Failed to stop LXC CT ${req.id} during reboot`, req.audit);
-          }
-          daemonRes = await callAxonwalldApi('POST', '/v1/virt/containers', {
-            action: 'start',
-            ctid: req.id,
-            force: false,
-          });
+          virtDispatch = { kind: 'container_reboot' };
         } else {
-          daemonRes = await callAxonwalldApi('POST', '/v1/virt/containers', {
-            action: req.action,
-            ctid: req.id,
-            force: req.force,
-          });
+          virtDispatch = {
+            kind: 'call',
+            method: 'POST',
+            path: '/v1/virt/containers',
+            body: {
+              action: req.action,
+              ctid: req.id,
+              force: req.force,
+            },
+          };
         }
+      }
+
+      // B14: audit-before-action — fail closed when the audit trail cannot record this virt
+      // operation, after all input validation and peer allowlist checks pass.
+      const auditGateErr = requireAuditWritable(
+        'mcp:virt:manage',
+        { workloadType: req.workloadType, id: req.id, action: req.action, force: req.force },
+        req.audit
+      );
+      if (auditGateErr) return auditGateErr;
+
+      let daemonRes: { ok: boolean; status: number; data: any };
+      if (virtDispatch.kind === 'container_reboot') {
+        const stopRes = await callAxonwalldApi('POST', '/v1/virt/containers', {
+          action: 'stop',
+          ctid: req.id,
+          force: req.force,
+        });
+        if (!stopRes.ok) {
+          return deny('mcp:virt:manage', stopRes.data?.error || `Failed to stop LXC CT ${req.id} during reboot`, req.audit);
+        }
+        daemonRes = await callAxonwalldApi('POST', '/v1/virt/containers', {
+          action: 'start',
+          ctid: req.id,
+          force: false,
+        });
+      } else {
+        daemonRes = await callAxonwalldApi(
+          virtDispatch.method,
+          virtDispatch.path,
+          virtDispatch.body,
+          virtDispatch.timeoutMs
+        );
       }
 
       if (!daemonRes.ok) {
@@ -4286,15 +4299,6 @@ async function handleMcpCallToolInner(
         }
       }
 
-      // B14: audit-before-action — fail closed when the audit trail cannot record this
-      // delegation change, before the DesiredState lock/mutate/persist window below.
-      const auditGateErr = requireAuditWritable(
-        'mcp:ebpf:manage',
-        { ctid: req.ctid, enabled: req.enabled, preset: req.preset },
-        req.audit
-      );
-      if (auditGateErr) return auditGateErr;
-
       let compiledConfig = '';
       // B-H5 (round 3, both sides): hoisted so the daemon-failure
       // branch below can restore the previous delegation. Main's
@@ -4358,6 +4362,16 @@ async function handleMcpCallToolInner(
 
         const compiled = compileLxcContainer(ct);
         compiledConfig = compiled.lxcConfig;
+
+        // B14: audit-before-action — fail closed when the audit trail cannot record this
+        // delegation change, after validation and before persisting to disk.
+        const auditGateErr = requireAuditWritable(
+          'mcp:ebpf:manage',
+          { ctid: req.ctid, enabled: req.enabled, preset: req.preset },
+          req.audit
+        );
+        if (auditGateErr) return auditGateErr;
+
         // B-M4: fail closed when the delegation cannot be persisted —
         // the daemon sync below must not run for a delegation disk
         // never recorded, and success must not be reported for it.
@@ -4673,20 +4687,9 @@ async function handleMcpCallToolInner(
       const scopeErr = requireScope('mcp:nas:manage', req.audit);
       if (scopeErr) return scopeErr;
 
-      // B14: audit-before-action — fail closed when the audit trail cannot record this NAS
-      // action. Gated here, before the action switch, because every branch below calls the
-      // daemon; branch validation still denies invalid requests after the gate (deny()
-      // records its own denied entry).
-      const auditGateErr = requireAuditWritable(
-        'mcp:nas:manage',
-        { action: req.action, target: req.target },
-        req.audit
-      );
-      if (auditGateErr) return auditGateErr;
-
-      let daemonRes: { ok: boolean; status: number; data: any };
       const summaryParams: Record<string, unknown> = { action: req.action, target: req.target };
       const protectedSystemPools = getProtectedSystemZfsPools();
+      let nasRequest: { method: 'POST' | 'DELETE'; path: string; body?: unknown; timeoutMs?: number };
 
       switch (req.action) {
         case 'snapshot': {
@@ -4700,10 +4703,14 @@ async function handleMcpCallToolInner(
           if (!labelCheck.valid) return deny('mcp:nas:manage', labelCheck.reason || 'Invalid ZFS snapshot label', req.audit);
           summaryParams.dataset = targetCheck.normalizedTarget;
           summaryParams.label = labelCheck.normalizedTarget;
-          daemonRes = await callAxonwalldApi('POST', '/v1/nas/snapshots', {
-            dataset: targetCheck.normalizedTarget,
-            label: labelCheck.normalizedTarget,
-          });
+          nasRequest = {
+            method: 'POST',
+            path: '/v1/nas/snapshots',
+            body: {
+              dataset: targetCheck.normalizedTarget,
+              label: labelCheck.normalizedTarget,
+            },
+          };
           break;
         }
         case 'rollback':
@@ -4726,10 +4733,10 @@ async function handleMcpCallToolInner(
             );
           }
           const fullSnap = `${dsCheck.normalizedTarget}@${lblCheck.normalizedTarget}`;
-          daemonRes =
+          nasRequest =
             req.action === 'rollback'
-              ? await callAxonwalldApi('POST', '/v1/nas/snapshots/rollback', { snapshot: fullSnap, destroyNewer: false })
-              : await callAxonwalldApi('DELETE', `/v1/nas/snapshots?snapshot=${encodeURIComponent(fullSnap)}`);
+              ? { method: 'POST', path: '/v1/nas/snapshots/rollback', body: { snapshot: fullSnap, destroyNewer: false } }
+              : { method: 'DELETE', path: `/v1/nas/snapshots?snapshot=${encodeURIComponent(fullSnap)}` };
           break;
         }
         case 'scrub':
@@ -4749,14 +4756,18 @@ async function handleMcpCallToolInner(
             );
           }
           if (req.action === 'scrub') {
-            daemonRes = await callAxonwalldApi('POST', '/v1/nas/scrub', { pool });
+            nasRequest = { method: 'POST', path: '/v1/nas/scrub', body: { pool } };
           } else if (req.action === 'trim') {
-            daemonRes = await callAxonwalldApi('POST', '/v1/nas/trim', { pool });
+            nasRequest = { method: 'POST', path: '/v1/nas/trim', body: { pool } };
           } else {
-            daemonRes = await callAxonwalldApi('POST', '/v1/nas/checkpoint', {
-              pool,
-              discard: req.action === 'discard_checkpoint',
-            });
+            nasRequest = {
+              method: 'POST',
+              path: '/v1/nas/checkpoint',
+              body: {
+                pool,
+                discard: req.action === 'discard_checkpoint',
+              },
+            };
           }
           break;
         }
@@ -4774,21 +4785,29 @@ async function handleMcpCallToolInner(
               req.audit,
             );
           }
-          daemonRes = await callAxonwalldApi('POST', '/v1/nas/encryption', {
-            dataset: dsCheck.normalizedTarget,
-            action: req.action === 'unlock_dataset' ? 'load-key' : 'unload-key',
-            keyMaterial: req.keyMaterial || '',
-          });
+          nasRequest = {
+            method: 'POST',
+            path: '/v1/nas/encryption',
+            body: {
+              dataset: dsCheck.normalizedTarget,
+              action: req.action === 'unlock_dataset' ? 'load-key' : 'unload-key',
+              keyMaterial: req.keyMaterial || '',
+            },
+          };
           break;
         }
         case 'smart_test': {
           if (!/^\/dev\/(sd[a-z]+|vd[a-z]+|nvme[0-9]+n[0-9]+|disk\/by-id\/[A-Za-z0-9_.-]+)$/.test(req.target.trim())) {
             return deny('mcp:nas:manage', `Disallowed SMART block device path '${req.target}'`, req.audit);
           }
-          daemonRes = await callAxonwalldApi('POST', '/v1/nas/smart-test', {
-            device: req.target.trim(),
-            testType: req.smartTestType || 'short',
-          });
+          nasRequest = {
+            method: 'POST',
+            path: '/v1/nas/smart-test',
+            body: {
+              device: req.target.trim(),
+              testType: req.smartTestType || 'short',
+            },
+          };
           break;
         }
         case 'cloud_sync': {
@@ -4796,12 +4815,29 @@ async function handleMcpCallToolInner(
           if (cloudTarget.includes('..') || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(cloudTarget)) {
             return deny('mcp:nas:manage', `Invalid cloud sync task name '${req.target}'`, req.audit);
           }
-          daemonRes = await callAxonwalldApi('POST', '/v1/nas/cloudsync', {
-            taskName: cloudTarget,
-          }, 120_000);
+          nasRequest = {
+            method: 'POST',
+            path: '/v1/nas/cloudsync',
+            body: {
+              taskName: cloudTarget,
+            },
+            timeoutMs: 120_000,
+          };
           break;
         }
       }
+
+      // B14: audit-before-action — fail closed when the audit trail cannot record this NAS
+      // action, after all input validation and protected-pool checks pass.
+      const auditGateErr = requireAuditWritable('mcp:nas:manage', summaryParams, req.audit);
+      if (auditGateErr) return auditGateErr;
+
+      const daemonRes = await callAxonwalldApi(
+        nasRequest.method,
+        nasRequest.path,
+        nasRequest.body,
+        nasRequest.timeoutMs
+      );
 
       if (!daemonRes.ok) {
         return deny('mcp:nas:manage', daemonRes.data?.error || daemonRes.data?.raw || `Daemon rejected NAS action '${req.action}'`, req.audit);
@@ -4949,15 +4985,6 @@ async function handleMcpCallToolInner(
       const scopeErr = requireScope('mcp:firewall:write', req.audit);
       if (scopeErr) return scopeErr;
 
-      // B14: audit-before-action — fail closed when the audit trail cannot record this import,
-      // before any staging into DesiredState below.
-      const auditGateErr = requireAuditWritable(
-        'mcp:firewall:write',
-        { vendor: req.vendor, stageToDesiredState: req.stageToDesiredState },
-        req.audit
-      );
-      if (auditGateErr) return auditGateErr;
-
       let report;
       try {
         report = importFirewallConfig(req.rawConfig, req.vendor);
@@ -5094,6 +5121,15 @@ async function handleMcpCallToolInner(
             );
           }
 
+          // B14: audit-before-action — fail closed when the audit trail cannot record this import,
+          // after all scope/guard/schema validation and before any staging into DesiredState below.
+          const auditGateErr = requireAuditWritable(
+            'mcp:firewall:write',
+            { vendor: req.vendor, stageToDesiredState: req.stageToDesiredState },
+            req.audit
+          );
+          if (auditGateErr) return auditGateErr;
+
           // B-M4: fail closed when the import cannot be persisted —
           // staging must not be reported for a merge disk never recorded.
           if (!persistDesiredStateToDisk(validatedState.data)) {
@@ -5103,6 +5139,13 @@ async function handleMcpCallToolInner(
         } finally {
           releaseLock?.();
         }
+      } else {
+        const auditGateErr = requireAuditWritable(
+          'mcp:firewall:write',
+          { vendor: req.vendor, stageToDesiredState: req.stageToDesiredState },
+          req.audit
+        );
+        if (auditGateErr) return auditGateErr;
       }
 
       const auditEntry = recordMcpAuditEntry({
@@ -5174,11 +5217,11 @@ async function handleMcpCallToolInner(
         qs.set('step', String(typeof args.step === 'number' ? Math.max(5, Math.floor(args.step)) : 60));
       }
       const endpoint = `${vmBase}/api/v1/${hasRange ? 'query_range' : 'query'}?${qs.toString()}`;
-      const vmToken = targets.vmBearerToken || targets.bearerToken;
-      // B19: mirror telemetry-bridge — validate the target URL and check its DNS before fetching,
-      // and never follow redirects (a redirect would carry the bearer token to another host).
+      const vmToken = targets.vmBearerToken ?? targets.bearerToken;
+      // B19/B27: validate URL, fail closed on DNS error/disallowed IP, and dial the validated IP directly.
       const vmUrlCheck = validateObservabilityTargetUrl(endpoint);
-      if (!vmUrlCheck.ok || !(await assertSafeObservabilityDns(vmUrlCheck.url))) {
+      const vmDns = vmUrlCheck.ok ? await assertSafeObservabilityDns(vmUrlCheck.url) : { ok: false, addresses: [] as string[] };
+      if (!vmUrlCheck.ok || !vmDns.ok) {
         return {
           isError: true,
           content: [
@@ -5186,7 +5229,7 @@ async function handleMcpCallToolInner(
               type: 'text',
               text: JSON.stringify({
                 success: false,
-                error: `Refused unsafe VictoriaMetrics endpoint: ${!vmUrlCheck.ok ? vmUrlCheck.reason : 'DNS resolved to a disallowed IP'}`,
+                error: `Refused unsafe VictoriaMetrics endpoint: ${!vmUrlCheck.ok ? vmUrlCheck.reason : 'DNS resolution failed or resolved to a disallowed IP'}`,
               }),
             },
           ],
@@ -5194,12 +5237,18 @@ async function handleMcpCallToolInner(
       }
       let resultPayload: unknown;
       try {
-        const res = await fetch(vmUrlCheck.url, {
-          redirect: 'error',
+        const res = await requestObservabilityPinned(vmUrlCheck.url, vmDns.addresses, {
+          method: 'GET',
           headers: vmToken ? { Authorization: `Bearer ${vmToken}` } : undefined,
-          signal: AbortSignal.timeout(5000),
+          timeoutMs: 5000,
         });
-        resultPayload = res.ok ? await res.json() : { status: 'error', httpStatus: res.status };
+        if (res.status === 0) {
+          resultPayload = { status: 'error', error: res.error || 'VictoriaMetrics unreachable' };
+        } else if (!res.ok) {
+          resultPayload = { status: 'error', httpStatus: res.status };
+        } else {
+          resultPayload = JSON.parse(res.text);
+        }
       } catch (err: any) {
         resultPayload = { status: 'error', error: err?.message || 'VictoriaMetrics unreachable' };
       }
@@ -5249,12 +5298,12 @@ async function handleMcpCallToolInner(
       const form = new URLSearchParams({ query: logsql, limit: String(limit) });
       if (typeof args.start === 'string' && args.start.trim()) form.set('start', args.start.trim());
 
-      const vlToken = targets.vlBearerToken || targets.bearerToken;
-      // B19: mirror telemetry-bridge — validate the target URL and check its DNS before fetching,
-      // and never follow redirects (a redirect would carry the bearer token to another host).
+      const vlToken = targets.vlBearerToken ?? targets.bearerToken;
+      // B19/B27: validate URL, fail closed on DNS error/disallowed IP, and dial the validated IP directly.
       const vlQueryUrl = `${vlBase}/select/logsql/query`;
       const vlUrlCheck = validateObservabilityTargetUrl(vlQueryUrl);
-      if (!vlUrlCheck.ok || !(await assertSafeObservabilityDns(vlUrlCheck.url))) {
+      const vlDns = vlUrlCheck.ok ? await assertSafeObservabilityDns(vlUrlCheck.url) : { ok: false, addresses: [] as string[] };
+      if (!vlUrlCheck.ok || !vlDns.ok) {
         return {
           isError: true,
           content: [
@@ -5263,7 +5312,7 @@ async function handleMcpCallToolInner(
               text: JSON.stringify({
                 success: false,
                 entries: [],
-                error: `Refused unsafe VictoriaLogs endpoint: ${!vlUrlCheck.ok ? vlUrlCheck.reason : 'DNS resolved to a disallowed IP'}`,
+                error: `Refused unsafe VictoriaLogs endpoint: ${!vlUrlCheck.ok ? vlUrlCheck.reason : 'DNS resolution failed or resolved to a disallowed IP'}`,
               }),
             },
           ],
@@ -5271,21 +5320,21 @@ async function handleMcpCallToolInner(
       }
       let outPayload: unknown;
       try {
-        const res = await fetch(vlQueryUrl, {
+        const res = await requestObservabilityPinned(vlUrlCheck.url, vlDns.addresses, {
           method: 'POST',
-          redirect: 'error',
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
             ...(vlToken ? { Authorization: `Bearer ${vlToken}` } : {}),
           },
           body: form.toString(),
-          signal: AbortSignal.timeout(5000),
+          timeoutMs: 5000,
         });
-        if (!res.ok) {
+        if (res.status === 0) {
+          outPayload = { status: 'error', entries: [], error: res.error || 'VictoriaLogs unreachable' };
+        } else if (!res.ok) {
           outPayload = { status: 'error', httpStatus: res.status, entries: [] };
         } else {
-          const rawText = await res.text();
-          const entries = rawText
+          const entries = res.text
             .split('\n')
             .map((l) => l.trim())
             .filter(Boolean)

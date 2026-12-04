@@ -203,9 +203,12 @@ function parseScriptElement(rawScript: any): NmapScript | null {
   if (rawScript.elem) {
     const rawElems = ensureArray(rawScript.elem);
     for (const elem of rawElems) {
-      const key = String(elem['@_key'] || 'val');
+      const key = String((elem && typeof elem === 'object' ? elem['@_key'] : null) || 'val');
       if (FORBIDDEN_ELEMENT_KEYS.has(key)) continue;
-      elements[key] = String(elem['#text'] || elem || '');
+      elements[key] =
+        elem !== null && typeof elem === 'object'
+          ? String(elem['#text'] ?? '')
+          : String(elem ?? '');
     }
   }
 

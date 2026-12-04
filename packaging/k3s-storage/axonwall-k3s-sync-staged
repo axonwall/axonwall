@@ -1,0 +1,62 @@
+#!/bin/sh
+# axonwall-k3s-sync-staged -- Atomically sync offline-staged core-k3s payload
+# from /usr/lib/axonwall/core-k3s into /var/lib/axonwall/core-k3s when present
+# and differing from the currently activated bundled.json.
+set -eu
+
+STAGED_DIR="${AXONWALL_K3S_STAGED_DIR:-/usr/lib/axonwall/core-k3s}"
+TARGET_DIR="${AXONWALL_K3S_TARGET_DIR:-/var/lib/axonwall/core-k3s}"
+
+[ -f "${STAGED_DIR}/bundled.json" ] || exit 0
+
+if [ -f "${TARGET_DIR}/bundled.json" ] && cmp -s "${STAGED_DIR}/bundled.json" "${TARGET_DIR}/bundled.json" 2>/dev/null; then
+    if [ ! -e "${STAGED_DIR}/bin/k3s" ] || [ -x "${TARGET_DIR}/bin/k3s" ]; then
+        exit 0
+    fi
+fi
+
+TARGET_PARENT="$(dirname "${TARGET_DIR}")"
+mkdir -p "${TARGET_PARENT}"
+
+TMP_STAGE="$(mktemp -d "${TARGET_PARENT}/.core-k3s.staged.XXXXXX")"
+OLD_BACKUP=""
+
+cleanup() {
+    [ -n "${TMP_STAGE}" ] && rm -rf "${TMP_STAGE}" 2>/dev/null || true
+    if [ -n "${OLD_BACKUP}" ] && [ -e "${OLD_BACKUP}" ]; then
+        if [ ! -e "${TARGET_DIR}" ]; then
+            mv "${OLD_BACKUP}" "${TARGET_DIR}" 2>/dev/null || true
+        else
+            rm -rf "${OLD_BACKUP}" 2>/dev/null || true
+        fi
+    fi
+}
+trap cleanup EXIT INT TERM
+
+if ! cp -a "${STAGED_DIR}/." "${TMP_STAGE}/"; then
+    echo "[axonwall-k3s-sync-staged] ERROR: failed to copy ${STAGED_DIR} into ${TMP_STAGE}" >&2
+    exit 1
+fi
+
+if [ -e "${TARGET_DIR}" ]; then
+    OLD_BACKUP="${TARGET_PARENT}/.core-k3s.old.$$"
+    rm -rf "${OLD_BACKUP}" 2>/dev/null || true
+    if ! mv "${TARGET_DIR}" "${OLD_BACKUP}"; then
+        OLD_BACKUP=""
+        echo "[axonwall-k3s-sync-staged] ERROR: failed to move existing ${TARGET_DIR} aside" >&2
+        exit 1
+    fi
+fi
+
+if ! mv "${TMP_STAGE}" "${TARGET_DIR}"; then
+    echo "[axonwall-k3s-sync-staged] ERROR: failed to activate ${TMP_STAGE} at ${TARGET_DIR}" >&2
+    exit 1
+fi
+TMP_STAGE=""
+
+if [ -n "${OLD_BACKUP}" ] && [ -e "${OLD_BACKUP}" ]; then
+    rm -rf "${OLD_BACKUP}" 2>/dev/null || true
+fi
+OLD_BACKUP=""
+trap - EXIT INT TERM
+exit 0

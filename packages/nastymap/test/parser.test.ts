@@ -53,6 +53,34 @@ describe('NastyMap XML Parser', () => {
     expect(scan.hosts[0].status.state).toBe('up');
     expect(scan.hosts[0].ports.length).toBe(0);
   });
+
+  it('parses empty and zero-valued NSE script <elem> elements cleanly', () => {
+    const xml = `<?xml version="1.0"?>
+    <nmaprun scanner="nmap" args="nmap --script test 192.168.1.5">
+      <host>
+        <status state="up"/>
+        <address addr="192.168.1.5" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="80">
+            <state state="open" reason="syn-ack"/>
+            <script id="test-script" output="ok">
+              <elem key="empty"/>
+              <elem key="zero">0</elem>
+              <elem key="label">hello</elem>
+            </script>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>`;
+
+    const scan = parseNmapXml(xml);
+    const elements = scan.hosts[0].ports[0].scripts?.[0]?.elements;
+    expect(elements).toEqual({
+      empty: '',
+      zero: '0',
+      label: 'hello',
+    });
+  });
 });
 
 describe('NastyMap Diff Engine', () => {

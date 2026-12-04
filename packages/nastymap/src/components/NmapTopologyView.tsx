@@ -19,7 +19,11 @@ import {
   stepPhysicsSimulation,
 } from '../topology/topology-engine';
 import { exportSvgElement, exportToPng, generateHtmlReport } from '../export/exporter';
-import { HostDetailDrawer } from './HostDetailDrawer';
+import {
+  HostDetailDrawer,
+  isEditableKeyboardTarget,
+  matchesHostActionShortcut,
+} from './HostDetailDrawer';
 import { getHostIcon } from '../icons/index';
 import {
   Network,
@@ -213,41 +217,47 @@ export function NmapTopologyView({
   // Context Menu State
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; node: TopologyNode } | null>(null);
 
-  // Keyboard shortcut listener for selected node on canvas
+  const executeHostAction = async (action: HostAction, targetNode: TopologyNode) => {
+    const host = targetNode.hostRef;
+    if (!host) return;
+    if (action.isDisabled && action.isDisabled(host)) return;
+    try {
+      const res = await action.onClick(host, {
+        node: targetNode,
+        updateHost: (updater) => {
+          if (onUpdateHost) onUpdateHost(host.id, updater);
+        },
+        notify: () => {},
+        closeDrawer: () => setSelectedNode(null),
+        scan,
+      });
+      if (res && onUpdateHost) {
+        onUpdateHost(host.id, () => res);
+      }
+    } catch (err) {
+      console.error('[NastyMap] Host action failed:', err);
+    }
+  };
+
+  // Keyboard shortcut listener for selected node on canvas (skipped when built-in HostDetailDrawer handles shortcuts)
   useEffect(() => {
+    if (!onSelectHost) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (isEditableKeyboardTarget(e.target)) return;
       if (!selectedNode || !selectedNode.hostRef) return;
 
-      for (const action of customActions) {
-        if (!action.shortcut) continue;
-        const s = action.shortcut.toLowerCase();
-        const matches =
-          e.key.toLowerCase() === s ||
-          (e.shiftKey && `shift+${e.key.toLowerCase()}` === s) ||
-          (e.ctrlKey && `ctrl+${e.key.toLowerCase()}` === s);
-
-        if (matches) {
-          e.preventDefault();
-          const host = selectedNode.hostRef;
-          action.onClick(host, {
-            node: selectedNode,
-            updateHost: (updater) => {
-              if (onUpdateHost) onUpdateHost(host.id, updater);
-            },
-            notify: () => {},
-            closeDrawer: () => setSelectedNode(null),
-            scan,
-          });
-          break;
-        }
+      const matchedAction = customActions.find(
+        (action) => action.shortcut && matchesHostActionShortcut(e, action.shortcut)
+      );
+      if (matchedAction) {
+        e.preventDefault();
+        void executeHostAction(matchedAction, selectedNode);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedNode, customActions, onUpdateHost, scan]);
+  }, [selectedNode, customActions, onSelectHost, onUpdateHost, scan]);
 
   // Node Selection
   const handleNodeClick = (node: TopologyNode, e: React.MouseEvent) => {
@@ -910,20 +920,10 @@ export function NmapTopologyView({
                   <button
                     key={action.id}
                     disabled={disabled}
-                    onClick={async () => {
+                    onClick={() => {
+                      const targetNode = contextMenu.node;
                       setContextMenu(null);
-                      const res = await action.onClick(host, {
-                        node: contextMenu.node,
-                        updateHost: (updater) => {
-                          if (onUpdateHost) onUpdateHost(host.id, updater);
-                        },
-                        notify: () => {},
-                        closeDrawer: () => setSelectedNode(null),
-                        scan,
-                      });
-                      if (res && onUpdateHost) {
-                        onUpdateHost(host.id, () => res);
-                      }
+                      void executeHostAction(action, targetNode);
                     }}
                     className={`w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-zinc-200 flex items-center justify-between transition-colors ${
                       disabled ? 'opacity-50 cursor-not-allowed' : ''
@@ -954,22 +954,6 @@ export function NmapTopologyView({
           onUpdateHost={onUpdateHost}
           customActions={customActions}
           customTabs={customTabs}
-          onUpdateComment={(hostId, comment) => {
-            if (selectedNode && selectedNode.hostRef) {
-              selectedNode.hostRef.comments = comment;
-            }
-            if (onUpdateHost) {
-              onUpdateHost(hostId, (prev) => ({ ...prev, comments: comment }));
-            }
-          }}
-          onUpdateTags={(hostId, tags) => {
-            if (selectedNode && selectedNode.hostRef) {
-              selectedNode.hostRef.tags = tags;
-            }
-            if (onUpdateHost) {
-              onUpdateHost(hostId, (prev) => ({ ...prev, tags }));
-            }
-          }}
         />
       )}
     </div>

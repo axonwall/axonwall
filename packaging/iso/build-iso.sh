@@ -309,6 +309,9 @@ if [[ "${FLAVOR}" == "axonwall" ]]; then
   cp "${SCRIPT_DIR}/../debian/k3s.service" config/includes.chroot/etc/systemd/system/
   rm -f config/includes.chroot/etc/systemd/system/multi-user.target.wants/headscale.service \
         config/includes.chroot/etc/systemd/system/multi-user.target.wants/k3s.service
+  mkdir -p config/includes.chroot/usr/local/bin
+  cp "${SCRIPT_DIR}/../k3s-storage/axonwall-k3s-sync-staged" config/includes.chroot/usr/local/bin/axonwall-k3s-sync-staged
+  chmod +x config/includes.chroot/usr/local/bin/axonwall-k3s-sync-staged
 
   mkdir -p config/includes.chroot/etc/headscale
   cp "${SCRIPT_DIR}/../debian/headscale-config.yaml" config/includes.chroot/etc/headscale/config.yaml
@@ -335,7 +338,7 @@ elif [[ "${FLAVOR}" == "k3s-storage" ]]; then
   done
   ln -sf /lib/systemd/system/nftables.service config/includes.chroot/etc/systemd/system/multi-user.target.wants/nftables.service
   mkdir -p config/includes.chroot/usr/local/bin
-  for kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status; do
+  for kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status axonwall-k3s-sync-staged; do
     cp "${SCRIPT_DIR}/../k3s-storage/${kbin}" "config/includes.chroot/usr/local/bin/${kbin}"
     chmod +x "config/includes.chroot/usr/local/bin/${kbin}"
   done
@@ -658,10 +661,12 @@ chmod +x config/includes.chroot/usr/share/axonwall/vault/axonwall-vault-provisio
      "${SCRIPT_DIR}/../k3s-storage/axonwall-k3s-firstboot" \
      "${SCRIPT_DIR}/../k3s-storage/axonwall-k3s-verify" \
      "${SCRIPT_DIR}/../k3s-storage/axonwall-k3s-status" \
+     "${SCRIPT_DIR}/../k3s-storage/axonwall-k3s-sync-staged" \
      config/includes.chroot/usr/share/axonwall/k3s-storage/
   chmod +x config/includes.chroot/usr/share/axonwall/k3s-storage/axonwall-k3s-firstboot \
            config/includes.chroot/usr/share/axonwall/k3s-storage/axonwall-k3s-verify \
-           config/includes.chroot/usr/share/axonwall/k3s-storage/axonwall-k3s-status
+           config/includes.chroot/usr/share/axonwall/k3s-storage/axonwall-k3s-status \
+           config/includes.chroot/usr/share/axonwall/k3s-storage/axonwall-k3s-sync-staged
   cp "${SCRIPT_DIR}/../k3s-storage/zfs-operator.yaml" config/includes.chroot/usr/share/axonwall/k3s/zfs-operator.yaml
 elif [[ "${FLAVOR}" == "k3s-storage" ]]; then
   # Fetch K3s binary for Barebones K3s + OpenZFS Storage Host
@@ -795,6 +800,9 @@ else
 fi
 if [[ -f "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/axonwallctl.js" ]]; then
   cp "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/axonwallctl.js" config/includes.chroot/opt/axonwall/apps/axonwall-controller/dist/
+fi
+if [[ -f "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/axonwall-mcp.js" ]]; then
+  cp "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/axonwall-mcp.js" config/includes.chroot/opt/axonwall/apps/axonwall-controller/dist/
 fi
 if [[ -f "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/axonwall-tui.js" ]]; then
   cp "${SCRIPT_DIR}/../../apps/axonwall-controller/dist/axonwall-tui.js" config/includes.chroot/opt/axonwall/apps/axonwall-controller/dist/

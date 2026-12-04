@@ -387,8 +387,16 @@ describe('Phase 5 Web Console security & bug-hunt regressions', () => {
     fs.writeFileSync(mfaPath, 'LOCAL_ADMIN_MFA_SECRET=ON_DISK_SECRET\n', 'utf8');
     expect(getMfaSecret()).toBe('ON_DISK_SECRET');
 
-    // Break-glass reset removes all mfa.env files -> must NOT resurrect stale secret unless non-file env-only
-    fs.writeFileSync(mfaPath, 'LOCAL_ADMIN_MFA_LAST_STEP=123\n', 'utf8');
+    // Per-user MFA or LAST_STEP entries in mfa.env must NOT disable process.env.LOCAL_ADMIN_MFA_SECRET
+    fs.writeFileSync(
+      mfaPath,
+      'LOCAL_ADMIN_MFA_LAST_STEP=123\nMFA_SECRET_LDAP_616C696365=USERSECRET\n',
+      'utf8'
+    );
+    expect(getMfaSecret()).toBe('JBSWY3DPEHPK3PXP');
+
+    // Explicit break-glass disable marker suppresses process.env secret immediately
+    fs.writeFileSync(mfaPath, 'LOCAL_ADMIN_MFA_DISABLED=1\n', 'utf8');
     expect(getMfaSecret()).toBeUndefined();
     fs.rmSync(mfaPath, { force: true });
     delete process.env.LOCAL_ADMIN_MFA_SECRET;

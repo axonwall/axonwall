@@ -638,9 +638,21 @@ export function generateNetworkScenario(options: ScenarioGeneratorOptions = {}):
     ? options.gatewayIp
     : `${subnetBase}.1`;
   const totalCount = Math.max(1, Math.min(options.totalHosts || 22, 250));
-  const threatCount = Math.min(options.threatCount !== undefined ? options.threatCount : 2, 5);
+  const threatCount = Math.max(
+    0,
+    Math.min(
+      options.threatCount !== undefined ? options.threatCount : 2,
+      5,
+      Math.max(0, totalCount - 1),
+    ),
+  );
 
-  const usedHostOctets = new Set<number>([1]); // 1 reserved for gateway
+  const gatewayOctet = Number(gatewayIp.split('.')[3]);
+  const reservedGatewayOctet =
+    Number.isInteger(gatewayOctet) && gatewayOctet >= 1 && gatewayOctet <= 254
+      ? gatewayOctet
+      : 1;
+  const usedHostOctets = new Set<number>([reservedGatewayOctet]); // Reserved for gateway
   const getUniqueOctet = (): number => {
     if (usedHostOctets.size >= 253) {
       for (let i = 2; i <= 254; i++) {

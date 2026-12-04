@@ -40,6 +40,39 @@ export interface HostDetailDrawerProps {
   renderHostActions?: (host: NmapHost, context: HostActionContext) => React.ReactNode;
 }
 
+export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  const tag = el.tagName?.toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  return Boolean(el.isContentEditable);
+}
+
+export function matchesHostActionShortcut(e: KeyboardEvent, shortcut?: string): boolean {
+  if (!shortcut) return false;
+  const parts = shortcut.toLowerCase().split('+').map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return false;
+
+  const expectedKey = parts[parts.length - 1];
+  const mods = new Set(parts.slice(0, -1));
+  const wantCtrl = mods.has('ctrl') || mods.has('control');
+  const wantAlt = mods.has('alt');
+  const wantMeta = mods.has('meta') || mods.has('cmd');
+  const wantShift = mods.has('shift');
+
+  if (e.ctrlKey !== wantCtrl || e.altKey !== wantAlt || e.metaKey !== wantMeta) {
+    return false;
+  }
+  if (e.key.toLowerCase() !== expectedKey) return false;
+
+  // Bare shifted punctuation (e.g. '?') fires with shiftKey=true without 'shift+'
+  const isBarePunctuation = !wantShift && parts.length === 1 && !/^[a-z0-9]$/.test(expectedKey);
+  if (!isBarePunctuation && e.shiftKey !== wantShift) {
+    return false;
+  }
+  return true;
+}
+
 export function HostDetailDrawer({
   node,
   onClose,
@@ -130,19 +163,17 @@ export function HostDetailDrawer({
         onClose();
         return;
       }
-      const target = e.target as HTMLElement;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      if (isEditableKeyboardTarget(e.target)) {
         return;
       }
 
-      const pressedKey = e.key.toLowerCase();
       const matchedAction = customActions.find(
-        (a) => a.shortcut && a.shortcut.toLowerCase() === pressedKey
+        (a) => a.shortcut && matchesHostActionShortcut(e, a.shortcut)
       );
 
       if (matchedAction) {
         e.preventDefault();
-        handleExecuteAction(matchedAction);
+        void handleExecuteAction(matchedAction);
       }
     };
 
@@ -169,11 +200,12 @@ export function HostDetailDrawer({
   const IconComp = getHostIcon(node.osFamily, node.deviceType, node.nodeType);
 
   const handleSaveComment = () => {
-    if (onUpdateComment && host) {
-      onUpdateComment(host.id, commentText);
-    }
-    if (onUpdateHost && host) {
-      onUpdateHost(host.id, (prev) => ({ comments: commentText }));
+    if (host) {
+      if (onUpdateComment) {
+        onUpdateComment(host.id, commentText);
+      } else if (onUpdateHost) {
+        onUpdateHost(host.id, (prev) => ({ ...prev, comments: commentText }));
+      }
     }
     notify('Security notes saved', 'success');
   };
@@ -183,11 +215,12 @@ export function HostDetailDrawer({
       const newTags = Array.from(new Set([...tags, tagInput.trim()]));
       setTags(newTags);
       setTagInput('');
-      if (onUpdateTags && host) {
-        onUpdateTags(host.id, newTags);
-      }
-      if (onUpdateHost && host) {
-        onUpdateHost(host.id, (prev) => ({ tags: newTags }));
+      if (host) {
+        if (onUpdateTags) {
+          onUpdateTags(host.id, newTags);
+        } else if (onUpdateHost) {
+          onUpdateHost(host.id, (prev) => ({ ...prev, tags: newTags }));
+        }
       }
     }
   };
@@ -195,11 +228,12 @@ export function HostDetailDrawer({
   const handleRemoveTag = (tagToRemove: string) => {
     const newTags = tags.filter((t) => t !== tagToRemove);
     setTags(newTags);
-    if (onUpdateTags && host) {
-      onUpdateTags(host.id, newTags);
-    }
-    if (onUpdateHost && host) {
-      onUpdateHost(host.id, (prev) => ({ tags: newTags }));
+    if (host) {
+      if (onUpdateTags) {
+        onUpdateTags(host.id, newTags);
+      } else if (onUpdateHost) {
+        onUpdateHost(host.id, (prev) => ({ ...prev, tags: newTags }));
+      }
     }
   };
 
@@ -474,7 +508,7 @@ export function HostDetailDrawer({
                   <span className="text-zinc-400 block text-[10px] uppercase tracking-wider font-sans font-semibold">
                     Latency / RTT
                   </span>
-                  <p className="font-bold text-amber-400 text-xs">{host?.latencyMs ? `${host.latencyMs} ms` : 'Local / Unknown'}</p>
+                  <p className="font-bold text-amber-400 text-xs">{host?.latencyMs !== undefined ? `${host.latencyMs} ms` : 'Local / Unknown'}</p>
                 </div>
                 <div className="p-3 rounded-xl bg-zinc-900 border border-zinc-800 space-y-1">
                   <span className="text-zinc-400 block text-[10px] uppercase tracking-wider font-sans font-semibold">

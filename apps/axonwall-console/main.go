@@ -50,7 +50,13 @@ func consoleLockoutDelay() time.Duration {
 		return consoleLockoutBase
 	}
 	extra := consoleLoginFailures - consoleMaxFailures
-	d := consoleLockoutBase << uint(extra)
+	d := consoleLockoutBase
+	for i := 0; i < extra; i++ {
+		if d >= consoleLockoutMax || d > consoleLockoutMax/2 {
+			return consoleLockoutMax
+		}
+		d *= 2
+	}
 	if d > consoleLockoutMax {
 		d = consoleLockoutMax
 	}

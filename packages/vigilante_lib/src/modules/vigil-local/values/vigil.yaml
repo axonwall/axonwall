@@ -104,14 +104,14 @@ ingress:
   annotations:
     traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
   hosts:
-    - host: "vigil.{{DOMAIN}}"
+    - host: "{{INGRESS_HOST}}"
       paths:
         - path: /
           pathType: Prefix
   tls:
     - secretName: "{{TLS_SECRET}}"
       hosts:
-        - "vigil.{{DOMAIN}}"
+        - "{{INGRESS_HOST}}"
 
 secrets:
   # Provisioned automatically per deployment via Kubernetes Secret (secrets.existingSecret)

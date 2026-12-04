@@ -515,6 +515,74 @@ func TestDHCPv4PacketRoundtrip(t *testing.T) {
 	if msgType != dhcpMsgOffer || lease.CIDR != "203.0.113.42/24" || lease.Gateway != "203.0.113.1" {
 		t.Fatalf("unexpected parsed DHCP lease: msgType=%d lease=%+v", msgType, lease)
 	}
+	if err := ValidateDHCPv4Lease(lease); err != nil {
+		t.Fatalf("ValidateDHCPv4Lease(/24) failed: %v", err)
+	}
+}
+
+func TestDHCPv4Slash32LeaseAndOnLinkHostRoute(t *testing.T) {
+	xid := uint32(0x12345678)
+	reply := make([]byte, 300)
+	reply[0] = bootpReply
+	binary.BigEndian.PutUint32(reply[4:8], xid)
+	copy(reply[16:20], net.IPv4(203, 0, 113, 42).To4())
+	binary.BigEndian.PutUint32(reply[236:240], dhcpMagicCookie)
+	opt := 240
+	reply[opt], reply[opt+1], reply[opt+2] = dhcpOptMsgType, 1, dhcpMsgAck
+	opt += 3
+	reply[opt], reply[opt+1] = dhcpOptSubnetMask, 4
+	copy(reply[opt+2:opt+6], []byte{255, 255, 255, 255})
+	opt += 6
+	reply[opt], reply[opt+1] = dhcpOptRouter, 4
+	copy(reply[opt+2:opt+6], []byte{169, 254, 0, 1})
+	opt += 6
+	reply[opt] = dhcpOptEnd
+
+	msgType, lease, err := ParseDHCPv4Packet(reply, xid)
+	if err != nil {
+		t.Fatalf("ParseDHCPv4Packet(/32) failed: %v", err)
+	}
+	if msgType != dhcpMsgAck || lease.CIDR != "203.0.113.42/32" || lease.Gateway != "169.254.0.1" {
+		t.Fatalf("unexpected /32 DHCP lease: msgType=%d lease=%+v", msgType, lease)
+	}
+	if err := ValidateDHCPv4Lease(lease); err != nil {
+		t.Fatalf("expected /32 lease with off-subnet unicast gateway to validate, got %v", err)
+	}
+
+	// Also allow off-subnet public unicast gateway on /32
+	leasePubGw := lease
+	leasePubGw.Gateway = "203.0.113.1"
+	if err := ValidateDHCPv4Lease(leasePubGw); err != nil {
+		t.Fatalf("expected /32 lease with 203.0.113.1 gateway to validate, got %v", err)
+	}
+
+	// Reject /32 lease when gateway equals offered IP
+	leaseSelfGw := lease
+	leaseSelfGw.Gateway = "203.0.113.42"
+	if err := ValidateDHCPv4Lease(leaseSelfGw); err == nil {
+		t.Fatal("expected /32 lease with gateway == offered IP to fail validation")
+	}
+
+	// Reject non-IPv4 or broadcast gateway on /32
+	for _, badGw := range []string{"2001:db8::1", "255.255.255.255", "127.0.0.1", "224.0.0.1"} {
+		bad := lease
+		bad.Gateway = badGw
+		if err := ValidateDHCPv4Lease(bad); err == nil {
+			t.Fatalf("expected /32 lease with invalid gateway %q to fail validation", badGw)
+		}
+	}
+
+	// Verify /32 on-link host route netlink message uses RT_SCOPE_LINK and /32 dst without gateway
+	msg, err := buildOnLinkHostRouteNetlinkMessage("lo", net.ParseIP("169.254.0.1"))
+	if err != nil {
+		t.Fatalf("buildOnLinkHostRouteNetlinkMessage failed: %v", err)
+	}
+	if msg[17] != 32 || msg[22] != 253 { // syscall.RT_SCOPE_LINK == 253
+		t.Fatalf("expected dstPrefixLen=32 and RT_SCOPE_LINK (253), got len=%d scope=%d", msg[17], msg[22])
+	}
+	if _, hasOIF := routeMessageOIF(t, msg); !hasOIF {
+		t.Fatal("expected /32 on-link host route message to carry RTA_OIF")
+	}
 }
 
 func TestCloudInitUserDataAndCerts(t *testing.T) {
@@ -652,8 +720,8 @@ func TestCloudInitIMDSFetchEC2v2(t *testing.T) {
 	if err := MergeCloudInitIntoBootConfig(&bootCfg, payload, t.TempDir()); err != nil {
 		t.Fatalf("MergeCloudInitIntoBootConfig(IMDS) failed: %v", err)
 	}
-	if bootCfg.SatelliteID != "edge-ec2-us-east-1a" || bootCfg.ZtpToken != "ztp_axon_imds_ec2" {
-		t.Fatalf("unexpected merged IMDS config: %+v", bootCfg)
+	if bootCfg.SatelliteID != "edge-ec2-us-east-1a" || bootCfg.ZtpToken != "" || bootCfg.HubURL != "" {
+		t.Fatalf("unexpected merged IMDS config (Audit C1 must block IMDS hub/token): %+v", bootCfg)
 	}
 }
 

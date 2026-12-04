@@ -1153,7 +1153,8 @@ export async function authenticateLdapUser(username, password, configOverrides =
 
   const sessionOpts = {
     ...(configOverrides.maxBufferBytes ? { maxBufferBytes: configOverrides.maxBufferBytes } : {}),
-    ...(configOverrides.dnsLookup ? { dnsLookup: configOverrides.dnsLookup } : {})
+    ...(configOverrides.dnsLookup ? { dnsLookup: configOverrides.dnsLookup } : {}),
+    ...(cfg.tlsCaFile ? { caFile: cfg.tlsCaFile } : {})
   };
   const hasServiceBind = Boolean(cfg.bindDN && cfg.bindPassword);
   const lookupSession = hasServiceBind
@@ -1563,14 +1564,27 @@ export async function listLdapUsersForVigilSync(configOverrides = {}) {
       };
     }
 
+    const vigilGroupLower = vigilGroup.toLowerCase();
     const groupMembersMap = new Map();
+    const lowerToCanonicalGroup = new Map();
+    const getOrCreateGroupSet = (rawCn) => {
+      const cleanCn = String(rawCn || '').trim();
+      const lower = cleanCn.toLowerCase();
+      let canonical = lowerToCanonicalGroup.get(lower);
+      if (!canonical) {
+        canonical = cleanCn;
+        lowerToCanonicalGroup.set(lower, canonical);
+      }
+      if (!groupMembersMap.has(canonical)) {
+        groupMembersMap.set(canonical, new Set());
+      }
+      return { canonical, set: groupMembersMap.get(canonical) };
+    };
+
     for (const entry of groupRes.entries || []) {
       const cn = entry.attributes?.cn?.[0] ? String(entry.attributes.cn[0]).trim() : '';
       if (!cn) continue;
-      if (!groupMembersMap.has(cn)) {
-        groupMembersMap.set(cn, new Set());
-      }
-      const set = groupMembersMap.get(cn);
+      const { set } = getOrCreateGroupSet(cn);
       for (const m of extractMemberUsernamesFromGroupEntry(entry)) {
         set.add(m);
       }
@@ -1600,11 +1614,9 @@ export async function listLdapUsersForVigilSync(configOverrides = {}) {
       for (const mo of attrs.memberof || []) {
         const cn = extractCnName(mo);
         if (cn) {
-          userGroups.add(cn);
-          if (!groupMembersMap.has(cn)) {
-            groupMembersMap.set(cn, new Set());
-          }
-          groupMembersMap.get(cn).add(uid);
+          const { canonical, set } = getOrCreateGroupSet(cn);
+          userGroups.add(canonical);
+          set.add(uid);
         }
       }
       for (const [groupCn, memberSet] of groupMembersMap.entries()) {
@@ -1628,7 +1640,7 @@ export async function listLdapUsersForVigilSync(configOverrides = {}) {
         email,
         locked,
         groups,
-        inVigilGroup: groups.includes(vigilGroup)
+        inVigilGroup: groups.some(g => g.toLowerCase() === vigilGroupLower)
       });
     }
 
@@ -1639,13 +1651,15 @@ export async function listLdapUsersForVigilSync(configOverrides = {}) {
       groupsObj[cn] = Array.from(memberSet).sort();
     }
 
+    const matchedVigilCanonical = lowerToCanonicalGroup.get(vigilGroupLower) || null;
+
     return {
       ok: true,
       baseDN: cfg.baseDN,
       vigilGroup,
-      vigilGroupFound: groupMembersMap.has(vigilGroup),
+      vigilGroupFound: Boolean(matchedVigilCanonical),
       users,
-      vigilMembers: groupsObj[vigilGroup] || [],
+      vigilMembers: matchedVigilCanonical ? (groupsObj[matchedVigilCanonical] || []) : [],
       groups: groupsObj,
       source: cfg.source
     };

@@ -485,8 +485,8 @@ export interface RecordAuditInput {
   leaseId?: string;
 }
 
-function buildAuditEntry(input: RecordAuditInput, prevHash: string): McpAuditLogEntry {
-  const partial: Omit<McpAuditLogEntry, 'entryHash'> = {
+function buildAuditPartial(input: RecordAuditInput, prevHash: string): Omit<McpAuditLogEntry, 'entryHash'> {
+  return {
     id: `mcp_aud_${crypto.randomBytes(6).toString('hex')}`,
     timestamp: new Date().toISOString(),
     keyId: capField(String(input.keyId || ''), MAX_FIELD_CHARS),
@@ -498,7 +498,7 @@ function buildAuditEntry(input: RecordAuditInput, prevHash: string): McpAuditLog
     decision: input.decision,
     denialReason:
       input.denialReason !== undefined ? capField(String(input.denialReason), MAX_DENIAL_REASON_CHARS) : undefined,
-    paramsSummary: redactSensitiveAuditValue(sanitizeAndCapParamsSummary(input.paramsSummary)),
+    paramsSummary: sanitizeAndCapParamsSummary(redactSensitiveAuditValue(input.paramsSummary)),
     auditMetadata:
       input.auditMetadata === undefined
         ? undefined
@@ -506,12 +506,50 @@ function buildAuditEntry(input: RecordAuditInput, prevHash: string): McpAuditLog
     leaseId: input.leaseId !== undefined ? capField(String(input.leaseId), MAX_FIELD_CHARS) : undefined,
     prevHash,
   };
+}
 
+function buildAuditEntry(input: RecordAuditInput, prevHash: string): McpAuditLogEntry {
+  const partial = buildAuditPartial(input, prevHash);
   const entryHash = computeEntryHash(partial);
   return {
     ...partial,
     entryHash,
   };
+}
+
+function buildUnrecordedAuditEntry(input: RecordAuditInput, prevHash: string): RecordedMcpAuditEntry {
+  try {
+    return { ...buildAuditEntry(input, prevHash), recorded: false };
+  } catch (err) {
+    console.error('[MCP Audit] Failed to sign unrecorded audit entry:', err);
+    return { ...buildAuditPartial(input, prevHash), entryHash: '', recorded: false };
+  }
+}
+
+export function assertMcpAuditWritable(): void {
+  const auditPath = resolveMcpAuditPath();
+  loadAuditHmacKey();
+  const auditDir = path.dirname(auditPath);
+  fs.mkdirSync(auditDir, { recursive: true, mode: 0o775 });
+  fs.accessSync(auditDir, fs.constants.W_OK);
+  assertAuditFileIsRegularOwned(auditPath);
+
+  const lockPath = `${auditPath}.lock`;
+  try {
+    const lockStat = fs.lstatSync(lockPath);
+    if (lockStat.isSymbolicLink() || !lockStat.isFile()) {
+      throw new Error(`Refusing non-regular MCP audit lockfile: ${lockPath}`);
+    }
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+
+  try {
+    fs.lstatSync(auditPath);
+    fs.accessSync(auditPath, fs.constants.W_OK);
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
 }
 
 function writeFileAtomicSync(filePath: string, data: string, mode = 0o660): void {
@@ -604,7 +642,7 @@ export function recordMcpAuditEntry(input: RecordAuditInput): RecordedMcpAuditEn
     auditPath = resolveMcpAuditPath();
   } catch (err) {
     console.error('[MCP Audit] Failed to resolve secure audit path; entry not recorded:', err);
-    return { ...buildAuditEntry(input, GENESIS_HASH), recorded: false };
+    return buildUnrecordedAuditEntry(input, GENESIS_HASH);
   }
 
   // B-S2: appending is read-last-hash + append, and at least two
@@ -630,7 +668,7 @@ export function recordMcpAuditEntry(input: RecordAuditInput): RecordedMcpAuditEn
     } catch {
       tailHash = GENESIS_HASH;
     }
-    return { ...buildAuditEntry(input, tailHash), recorded: false };
+    return buildUnrecordedAuditEntry(input, tailHash);
   }
 
   try {
@@ -640,9 +678,15 @@ export function recordMcpAuditEntry(input: RecordAuditInput): RecordedMcpAuditEn
       prevHash = rotatedHead ?? getLastHash(auditPath);
     } catch (err) {
       console.error('[MCP Audit] Cannot read tail hash / rotate non-empty audit log; entry not recorded:', err);
-      return { ...buildAuditEntry(input, GENESIS_HASH), recorded: false };
+      return buildUnrecordedAuditEntry(input, GENESIS_HASH);
     }
-    const fullEntry = buildAuditEntry(input, prevHash);
+    let fullEntry: McpAuditLogEntry;
+    try {
+      fullEntry = buildAuditEntry(input, prevHash);
+    } catch (err) {
+      console.error('[MCP Audit] Failed to build/sign audit entry; entry not recorded:', err);
+      return { ...buildAuditPartial(input, prevHash), entryHash: '', recorded: false };
+    }
     try {
       fs.mkdirSync(path.dirname(auditPath), { recursive: true, mode: 0o775 });
       // Audit B8: re-validate the path (lstat) and then the opened

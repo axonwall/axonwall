@@ -181,6 +181,7 @@ export async function runBenchmark(host, {
     for (let i = 0; i < probeCount; i++) {
       curlPromises.push(execa('curl', [
         '-s',
+        '--noproxy', '*',
         '--proto', '=http,https',
         '--max-redirs', '0',
         ...resolveArgs,
@@ -313,6 +314,7 @@ export async function runCurlHeaders(host, { port = null, isHttps = false, path 
       '-I',
       '-sS',
       '-k',
+      '--noproxy', '*',
       '--proto', '=http,https',
       '--max-redirs', '0',
       ...resolveArgs,

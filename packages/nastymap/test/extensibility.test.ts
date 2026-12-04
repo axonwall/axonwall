@@ -9,6 +9,7 @@ import {
   GLOBAL_PERIMETER_XML,
 } from '../src/index';
 import type { NmapHost, HostAction } from '../src/types/nmap';
+import { matchesHostActionShortcut } from '../src/components/HostDetailDrawer';
 
 describe('NastyMap Extensibility & Scan Mutation Engine', () => {
   it('updates a specific host in an NmapRun object immutably', () => {
@@ -115,5 +116,25 @@ describe('NastyMap Extensibility & Scan Mutation Engine', () => {
     const checkHost = updatedScan.hosts.find((h) => h.id === host.id)!;
     expect(checkHost.tags).toContain('deep-scanned');
     expect(checkHost.customData?.deepScanTimestamp).toBe(123456);
+  });
+
+  it('matches host action shortcuts strictly by modifier keys', () => {
+    const mkEvent = (key: string, mods: Partial<KeyboardEvent> = {}) =>
+      ({
+        key,
+        ctrlKey: false,
+        altKey: false,
+        metaKey: false,
+        shiftKey: false,
+        ...mods,
+      }) as KeyboardEvent;
+
+    expect(matchesHostActionShortcut(mkEvent('k'), 'k')).toBe(true);
+    expect(matchesHostActionShortcut(mkEvent('k', { ctrlKey: true }), 'k')).toBe(false);
+    expect(matchesHostActionShortcut(mkEvent('k', { shiftKey: true }), 'k')).toBe(false);
+    expect(matchesHostActionShortcut(mkEvent('k', { metaKey: true }), 'k')).toBe(false);
+    expect(matchesHostActionShortcut(mkEvent('k', { shiftKey: true }), 'shift+k')).toBe(true);
+    expect(matchesHostActionShortcut(mkEvent('k', { ctrlKey: true }), 'ctrl+k')).toBe(true);
+    expect(matchesHostActionShortcut(mkEvent('?', { shiftKey: true }), '?')).toBe(true);
   });
 });

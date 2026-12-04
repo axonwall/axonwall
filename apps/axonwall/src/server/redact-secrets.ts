@@ -12,9 +12,9 @@
 export const REDACT_MASK = '********';
 
 const RECURSIVE_SECRET_KEY_PATTERN =
-  /(?:password|passphrase|secret|token|salt|apiKey|accessKey|accessKeyId|presharedKey|psk|privateKey|encryptionKey|hmacKey|secretKey|mtlsKey|serverKey|caKey|tlsAuthKey|authKey|authPass|privPass|cryptoPass|webhookUrl|customUpdateUrl|externalDatastoreEndpoint)(?:Base64|Pem)?$/i;
+  /(?:password|passphrase|secret|token|salt|community|apiKey|accessKey|accessKeyId|presharedKey|psk|privateKey|encryptionKey|hmacKey|secretKey|mtlsKey|serverKey|caKey|tlsAuthKey|authKey|authPass|privPass|cryptoPass|webhookUrl|customUpdateUrl|externalDatastoreEndpoint|geoipCityDownloadUrl|geoipAsnDownloadUrl)(?:Base64|Pem)?$/i;
 const SENSITIVE_URI_PARAM_PATTERN =
-  /^(?:token|secret|password|pass|apikey|api_key|access_key|secret_key|key|sig|signature|auth)$/i;
+  /^(?:token|secret|password|pass|apikey|api_key|access_key|secret_key|key|sig|signature|auth|license_key)$/i;
 const NON_REDACT_KEY_NAMES = new Set([
   'keyPreview',
   'publicKey',
@@ -26,6 +26,11 @@ const NON_REDACT_KEY_NAMES = new Set([
   'keyType',
   'keySize',
 ]);
+const STABLE_ARRAY_KEYS = ['id', 'name', 'hostname', 'iqn', 'username', 'vmid'] as const;
+
+function isSecretKeyName(key: string): boolean {
+  return !NON_REDACT_KEY_NAMES.has(key) && RECURSIVE_SECRET_KEY_PATTERN.test(key);
+}
 
 function redactCredentialUri(value: string): string {
   if (!value.includes('://')) {
@@ -50,6 +55,35 @@ function redactCredentialUri(value: string): string {
     }
     return value;
   }
+}
+
+function restoreCredentialUri(candVal: string, liveVal: string): string {
+  if (candVal === REDACT_MASK) {
+    return redactCredentialUri(liveVal) === REDACT_MASK ? liveVal : candVal;
+  }
+  if (!candVal.includes(REDACT_MASK) || !candVal.includes('://') || !liveVal.includes('://')) {
+    return candVal;
+  }
+  try {
+    const candUrl = new URL(candVal);
+    const liveUrl = new URL(liveVal);
+    if (candUrl.origin === liveUrl.origin && candUrl.pathname === liveUrl.pathname) {
+      let changed = false;
+      for (const [k, v] of candUrl.searchParams.entries()) {
+        if (v === REDACT_MASK && SENSITIVE_URI_PARAM_PATTERN.test(k)) {
+          const liveParam = liveUrl.searchParams.get(k);
+          if (liveParam && liveParam !== REDACT_MASK) {
+            candUrl.searchParams.set(k, liveParam);
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        return candUrl.toString();
+      }
+    }
+  } catch {}
+  return redactCredentialUri(liveVal) === candVal ? liveVal : candVal;
 }
 
 export function redactSecretsRecursively(node: unknown, visited = new Set<object>()): void {
@@ -79,7 +113,7 @@ export function redactSecretsRecursively(node: unknown, visited = new Set<object
       if (val.length === 0 || val === REDACT_MASK) {
         continue;
       }
-      if (!NON_REDACT_KEY_NAMES.has(key) && RECURSIVE_SECRET_KEY_PATTERN.test(key)) {
+      if (isSecretKeyName(key)) {
         record[key] = REDACT_MASK;
       } else {
         record[key] = redactCredentialUri(val);
@@ -88,4 +122,171 @@ export function redactSecretsRecursively(node: unknown, visited = new Set<object
       redactSecretsRecursively(val, visited);
     }
   }
+}
+
+export function redactDesiredStateSecrets<T>(state: T): T {
+  const redacted = structuredClone(state);
+  if (redacted && typeof redacted === 'object') {
+    const portKnocking = (redacted as Record<string, any>)?.headscale?.wanInvite?.portKnocking;
+    if (portKnocking && typeof portKnocking === 'object' && Array.isArray(portKnocking.sequence)) {
+      portKnocking.sequence = [];
+    }
+    redactSecretsRecursively(redacted);
+  }
+  return redacted;
+}
+
+export function hasRedactedSecrets(node: unknown, visited = new Set<object>()): boolean {
+  if (!node || typeof node !== 'object') {
+    return typeof node === 'string' && node.includes(REDACT_MASK);
+  }
+  if (visited.has(node)) {
+    return false;
+  }
+  visited.add(node);
+
+  const knockSeq = (node as Record<string, any>)?.headscale?.wanInvite?.portKnocking?.sequence;
+  if (Array.isArray(knockSeq) && knockSeq.length === 0) {
+    return true;
+  }
+
+  if (Array.isArray(node)) {
+    return node.some((item) => hasRedactedSecrets(item, visited));
+  }
+
+  for (const val of Object.values(node as Record<string, unknown>)) {
+    if (hasRedactedSecrets(val, visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findMatchingArrayElement(
+  candItem: Record<string, unknown>,
+  fallbackIndex: number,
+  liveArr: unknown[]
+): unknown {
+  for (const k of STABLE_ARRAY_KEYS) {
+    const cVal = candItem[k];
+    if ((typeof cVal !== 'string' && typeof cVal !== 'number') || cVal === '') {
+      continue;
+    }
+    const match = liveArr.find((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+      return (entry as Record<string, unknown>)[k] === cVal;
+    });
+    if (match !== undefined) {
+      return match;
+    }
+  }
+
+  const fallback = liveArr[fallbackIndex];
+  if (!fallback || typeof fallback !== 'object' || Array.isArray(fallback)) {
+    return undefined;
+  }
+  const fallbackRec = fallback as Record<string, unknown>;
+  const hasConflictingKey = STABLE_ARRAY_KEYS.some((k) => {
+    const cVal = candItem[k];
+    const lVal = fallbackRec[k];
+    return (
+      (typeof cVal === 'string' || typeof cVal === 'number') &&
+      cVal !== '' &&
+      (typeof lVal === 'string' || typeof lVal === 'number') &&
+      lVal !== '' &&
+      cVal !== lVal
+    );
+  });
+  return hasConflictingKey ? undefined : fallback;
+}
+
+function restoreSecretsNode(
+  candNode: unknown,
+  liveNode: unknown,
+  visited = new Set<object>()
+): void {
+  if (!candNode || typeof candNode !== 'object') {
+    return;
+  }
+  if (visited.has(candNode)) {
+    return;
+  }
+  visited.add(candNode);
+
+  if (Array.isArray(candNode)) {
+    if (!Array.isArray(liveNode)) {
+      return;
+    }
+    for (let i = 0; i < candNode.length; i += 1) {
+      const candItem = candNode[i];
+      if (typeof candItem === 'string') {
+        const liveItem = liveNode[i];
+        if (typeof liveItem === 'string' && liveItem !== REDACT_MASK) {
+          candNode[i] = restoreCredentialUri(candItem, liveItem);
+        }
+      } else if (candItem && typeof candItem === 'object' && !Array.isArray(candItem)) {
+        const liveMatch = findMatchingArrayElement(
+          candItem as Record<string, unknown>,
+          i,
+          liveNode
+        );
+        if (liveMatch !== undefined) {
+          restoreSecretsNode(candItem, liveMatch, visited);
+        }
+      } else if (Array.isArray(candItem)) {
+        restoreSecretsNode(candItem, liveNode[i], visited);
+      }
+    }
+    return;
+  }
+
+  if (!liveNode || typeof liveNode !== 'object' || Array.isArray(liveNode)) {
+    return;
+  }
+  const candRec = candNode as Record<string, unknown>;
+  const liveRec = liveNode as Record<string, unknown>;
+  for (const [key, candVal] of Object.entries(candRec)) {
+    const liveVal = liveRec[key];
+    if (typeof candVal === 'string') {
+      if (typeof liveVal !== 'string' || liveVal === REDACT_MASK) {
+        continue;
+      }
+      if (candVal === REDACT_MASK) {
+        if (isSecretKeyName(key)) {
+          candRec[key] = liveVal;
+        } else {
+          candRec[key] = restoreCredentialUri(candVal, liveVal);
+        }
+      } else if (candVal.includes(REDACT_MASK)) {
+        candRec[key] = restoreCredentialUri(candVal, liveVal);
+      }
+    } else if (candVal && typeof candVal === 'object') {
+      restoreSecretsNode(candVal, liveVal, visited);
+    }
+  }
+}
+
+export function restoreRedactedSecrets<T>(candidate: T, liveState: unknown): T {
+  if (!candidate || typeof candidate !== 'object') {
+    return candidate;
+  }
+
+  const candKnock = (candidate as Record<string, any>)?.headscale?.wanInvite?.portKnocking;
+  if (
+    candKnock &&
+    typeof candKnock === 'object' &&
+    Array.isArray(candKnock.sequence) &&
+    candKnock.sequence.length === 0
+  ) {
+    const liveSeq = (liveState as Record<string, any> | null | undefined)?.headscale?.wanInvite
+      ?.portKnocking?.sequence;
+    if (Array.isArray(liveSeq) && liveSeq.length > 0) {
+      candKnock.sequence = [...liveSeq];
+    } else {
+      delete candKnock.sequence;
+    }
+  }
+
+  restoreSecretsNode(candidate, liveState);
+  return candidate;
 }

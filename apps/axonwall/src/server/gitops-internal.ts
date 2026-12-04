@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import type { DesiredState } from '@axonwall/lib/schemas';
+import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
 import { AXONWALL_YAML_FILENAMES, serializeDesiredStateToYamlFiles } from '@axonwall/lib/yaml';
 
 export const GITOPS_DIR = process.env.GITOPS_DIR || '/var/lib/axonwall/gitops';
@@ -60,15 +60,15 @@ export async function recordGitOpsChangeInternal(
     // fails, refuse to commit rather than risk writing secrets.
     let redactedState: DesiredState;
     try {
-      const { redactSecretsRecursively } = await import('./redact-secrets');
-      redactedState = structuredClone(state);
-      redactSecretsRecursively(redactedState);
+      const validState = DesiredStateSchema.parse(state);
+      const { redactDesiredStateSecrets } = await import('./redact-secrets');
+      redactedState = redactDesiredStateSecrets(validState);
     } catch {
       console.error('[gitops] Refusing to commit: secret redactor unavailable (Audit D1)');
       return null;
     }
     ensureGitOpsRepo();
-    const yamlFiles = serializeDesiredStateToYamlFiles(redactedState);
+    const yamlFiles = serializeDesiredStateToYamlFiles(redactedState, { skipSchemaValidation: true });
     for (const [filename, content] of Object.entries(yamlFiles)) {
       fs.writeFileSync(path.join(GITOPS_DIR, filename), content, { mode: 0o660 });
     }

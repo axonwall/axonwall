@@ -51,6 +51,7 @@ type KexecManager struct {
 	watchdog           *WatchdogEngine
 	kexecFileLoad      func(kernelFd, initrdFd int, cmdline string, flags uintptr) error
 	runCmd             func(name string, args ...string) ([]byte, error)
+	setGrubBootCount   func(bootCount int) error
 	procCmdlinePath    string
 	sysKexecLoadedPath string
 	sysLockdownPath    string
@@ -241,14 +242,33 @@ func BuildTargetCmdline(installMode, runningCmdline, targetTarget, kernelFileNam
 			tokens = append(tokens, "slot="+upper)
 		}
 
-	case "btrfs", "rolling", "host", "":
+	case "btrfs":
+		filtered := make([]string, 0, len(tokens))
+		for _, tok := range tokens {
+			if tok == "axonwall.btrfs_overlay=1" {
+				continue
+			}
+			if strings.HasPrefix(tok, "BOOT_IMAGE=") && baseKernel != "" && baseKernel != "." {
+				tok = "BOOT_IMAGE=/@/boot/" + baseKernel
+			} else if strings.HasPrefix(tok, "rootflags=") {
+				flags := strings.Split(strings.TrimPrefix(tok, "rootflags="), ",")
+				for idx, f := range flags {
+					if strings.HasPrefix(f, "subvol=@snapshots/") || strings.HasPrefix(f, "subvol=/@snapshots/") {
+						flags[idx] = "subvol=@"
+					}
+				}
+				tok = "rootflags=" + strings.Join(flags, ",")
+			} else if strings.HasPrefix(tok, "subvol=@snapshots/") || strings.HasPrefix(tok, "subvol=/@snapshots/") {
+				tok = "subvol=@"
+			}
+			filtered = append(filtered, tok)
+		}
+		tokens = filtered
+
+	case "rolling", "host", "":
 		for i, tok := range tokens {
 			if strings.HasPrefix(tok, "BOOT_IMAGE=") && baseKernel != "" && baseKernel != "." {
-				if installMode == "btrfs" {
-					tokens[i] = "BOOT_IMAGE=/@/boot/" + baseKernel
-				} else {
-					tokens[i] = "BOOT_IMAGE=/boot/" + baseKernel
-				}
+				tokens[i] = "BOOT_IMAGE=/boot/" + baseKernel
 			}
 		}
 
@@ -296,9 +316,11 @@ func ResolveKernelAndInitrd(rootDir string) (string, string, error) {
 		}
 	}
 
-	// 2. Fall back to highest versioned /boot/vmlinuz-* and matching initrd.img-* / initramfs-*.img.
+	// 2. Fall back to highest versioned /boot/vmlinuz-* and matching initrd.img-* / initramfs-*.
 	matches, _ := filepath.Glob(filepath.Join(bootDir, "vmlinuz-*"))
-	sort.Strings(matches)
+	sort.Slice(matches, func(i, j int) bool {
+		return compareNaturalVersion(filepath.Base(matches[i]), filepath.Base(matches[j])) < 0
+	})
 	for i := len(matches) - 1; i >= 0; i-- {
 		kMatch := matches[i]
 		if strings.HasSuffix(kMatch, ".bak") || strings.HasSuffix(kMatch, ".old") {
@@ -312,6 +334,7 @@ func ResolveKernelAndInitrd(rootDir string) (string, string, error) {
 		for _, initName := range []string{
 			"initrd.img-" + verSuffix,
 			"initramfs-" + verSuffix + ".img",
+			"initramfs-" + verSuffix,
 		} {
 			if iReal, iErr := verifyInsideBoot(filepath.Join(bootDir, initName)); iErr == nil {
 				return kReal, iReal, nil
@@ -320,6 +343,68 @@ func ResolveKernelAndInitrd(rootDir string) (string, string, error) {
 	}
 
 	return "", "", fmt.Errorf("no valid vmlinuz + initrd pair found under %s", bootDir)
+}
+
+func splitNaturalRuns(s string) []string {
+	if s == "" {
+		return nil
+	}
+	isDigit := func(b byte) bool { return b >= '0' && b <= '9' }
+	var runs []string
+	start := 0
+	curDigit := isDigit(s[0])
+	for i := 1; i < len(s); i++ {
+		if isDigit(s[i]) != curDigit {
+			runs = append(runs, s[start:i])
+			start = i
+			curDigit = !curDigit
+		}
+	}
+	runs = append(runs, s[start:])
+	return runs
+}
+
+func compareNaturalVersion(a, b string) int {
+	ra := splitNaturalRuns(a)
+	rb := splitNaturalRuns(b)
+	n := len(ra)
+	if len(rb) < n {
+		n = len(rb)
+	}
+	isNum := func(s string) bool { return len(s) > 0 && s[0] >= '0' && s[0] <= '9' }
+	for i := 0; i < n; i++ {
+		xa, xb := ra[i], rb[i]
+		if isNum(xa) && isNum(xb) {
+			ta := strings.TrimLeft(xa, "0")
+			tb := strings.TrimLeft(xb, "0")
+			if len(ta) != len(tb) {
+				if len(ta) < len(tb) {
+					return -1
+				}
+				return 1
+			}
+			if ta != tb {
+				if ta < tb {
+					return -1
+				}
+				return 1
+			}
+			continue
+		}
+		if xa != xb {
+			if xa < xb {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(ra) != len(rb) {
+		if len(ra) < len(rb) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
 }
 
 // StageForReboot stages the target kernel, initrd, and cmdline via kexec_file_load(2).
@@ -350,12 +435,45 @@ func (km *KexecManager) StageForReboot(targetSlot string) (*KexecStageResult, er
 	case "zbm":
 		return km.stageZBM(runningCmdline, activeRoot)
 	case "ab":
-		return km.stageAB(runningCmdline, targetSlot, activeSlot)
-	case "btrfs", "rolling", "host":
+		runningSlot, ok := detectRunningSlotFromCmdline(km.procCmdlinePath)
+		if !ok {
+			runningSlot = activeSlot
+		}
+		return km.stageAB(runningCmdline, targetSlot, runningSlot, activeSlot)
+	case "btrfs":
+		return km.stageBtrfs(runningCmdline)
+	case "rolling", "host":
 		return km.stageFromRoot(km.rootDir, mode, activeRoot, runningCmdline, "", nil)
 	default:
 		return nil, fmt.Errorf("unsupported install mode %q for kexec", mode)
 	}
+}
+
+func (km *KexecManager) stageBtrfs(runningCmdline string) (*KexecStageResult, error) {
+	devPath := resolveLabelDevice("axon_btrfs")
+	mntDir, err := os.MkdirTemp(km.mountDirBase, "axonwall-kexec-btrfs.")
+	if err != nil {
+		return nil, fmt.Errorf("create temp btrfs mountpoint: %w", err)
+	}
+	_ = os.Chmod(mntDir, 0o700)
+
+	mounted := false
+	defer func() {
+		if mounted {
+			if out, uerr := km.runCmd("umount", mntDir); uerr != nil {
+				log.Printf("[Kexec] Warning: failed to unmount %s: %v (%s)", mntDir, uerr, strings.TrimSpace(string(out)))
+				return
+			}
+		}
+		_ = os.Remove(mntDir)
+	}()
+
+	if out, err := km.runCmd("mount", "-t", "btrfs", "-o", "ro,subvol=@", devPath, mntDir); err != nil {
+		return nil, fmt.Errorf("mount target btrfs @ (%s) ro: %w (%s)", devPath, err, strings.TrimSpace(string(out)))
+	}
+	mounted = true
+
+	return km.stageFromRoot(mntDir, "btrfs", "", runningCmdline, "btrfs", nil)
 }
 
 func (km *KexecManager) stageZBM(runningCmdline, runningBE string) (*KexecStageResult, error) {
@@ -434,14 +552,24 @@ func (km *KexecManager) stageZBM(runningCmdline, runningBE string) (*KexecStageR
 	return km.stageFromRoot(mntDir, "zbm", targetBE, runningCmdline, targetBE, bumpBootcount)
 }
 
-func (km *KexecManager) stageAB(runningCmdline, requestedSlot, activeSlot string) (*KexecStageResult, error) {
+func (km *KexecManager) stageAB(runningCmdline, requestedSlot, runningSlot, statusActiveSlot string) (*KexecStageResult, error) {
+	if runningSlot == "" {
+		if detected, ok := detectRunningSlotFromCmdline(km.procCmdlinePath); ok {
+			runningSlot = detected
+		} else {
+			runningSlot = statusActiveSlot
+		}
+	}
 	grubEnv := km.readGrubEnvMap()
 	target := strings.ToUpper(strings.TrimSpace(requestedSlot))
 	if target != "A" && target != "B" {
 		target = strings.ToUpper(strings.TrimSpace(grubEnv["active_slot"]))
 	}
 	if target != "A" && target != "B" {
-		target = activeSlot
+		target = strings.ToUpper(strings.TrimSpace(statusActiveSlot))
+	}
+	if target != "A" && target != "B" {
+		target = runningSlot
 	}
 	if target != "A" && target != "B" {
 		return nil, fmt.Errorf("unable to determine target A/B slot")
@@ -452,27 +580,32 @@ func (km *KexecManager) stageAB(runningCmdline, requestedSlot, activeSlot string
 	if bootLimit <= 0 {
 		bootLimit = 3
 	}
-	switching := activeSlot != "" && target != activeSlot
+	switching := runningSlot != "" && target != runningSlot
 	if switching && bootCount >= bootLimit {
 		return nil, fmt.Errorf("slot %s bootcount %d >= bootlimit %d; use cold reboot for GRUB fallback", target, bootCount, bootLimit)
 	}
 
 	var bumpBootcount func() error
-	if switching && km.watchdog != nil && km.watchdog.grubenvPath != "" {
+	if switching && (km.setGrubBootCount != nil || (km.watchdog != nil && km.watchdog.grubenvPath != "")) {
 		bumpBootcount = func() error {
-			out, err := km.runCmd("grub-editenv", km.watchdog.grubenvPath, "set", fmt.Sprintf("bootcount=%d", bootCount+1))
-			if err != nil {
-				return fmt.Errorf("increment grubenv bootcount: %w (%s)", err, strings.TrimSpace(string(out)))
+			if km.setGrubBootCount != nil {
+				if err := km.setGrubBootCount(bootCount + 1); err != nil {
+					return fmt.Errorf("increment grubenv bootcount: %w", err)
+				}
+				return nil
+			}
+			if err := km.watchdog.SetGrubBootCount(bootCount + 1); err != nil {
+				return fmt.Errorf("increment grubenv bootcount: %w", err)
 			}
 			return nil
 		}
 	}
 
-	if activeSlot != "" && target == activeSlot {
+	if runningSlot != "" && target == runningSlot {
 		return km.stageFromRoot(km.rootDir, "ab", target, runningCmdline, "Slot "+target, bumpBootcount)
 	}
 
-	devPath := filepath.Join("/dev/disk/by-label", "axon_root_"+strings.ToLower(target))
+	devPath := resolveLabelDevice("axon_root_" + strings.ToLower(target))
 	mntDir, err := os.MkdirTemp(km.mountDirBase, "axonwall-kexec-slot.")
 	if err != nil {
 		return nil, fmt.Errorf("create temp slot mountpoint: %w", err)
@@ -503,16 +636,15 @@ func (km *KexecManager) readGrubEnvMap() map[string]string {
 	if km.watchdog == nil || km.watchdog.grubenvPath == "" {
 		return res
 	}
-	out, err := km.runCmd("grub-editenv", km.watchdog.grubenvPath, "list")
-	if err != nil {
+	if out, err := km.runCmd("grub-editenv", km.watchdog.grubenvPath, "list"); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			if k, v, ok := strings.Cut(line, "="); ok {
+				res[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
 		return res
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if k, v, ok := strings.Cut(line, "="); ok {
-			res[strings.TrimSpace(k)] = strings.TrimSpace(v)
-		}
-	}
-	return res
+	return km.watchdog.ReadGrubEnv()
 }
 
 func (km *KexecManager) stageFromRoot(

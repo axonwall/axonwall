@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
-import { performAuthentication } from '../../../../server/auth-internal';
+import { extractClientIpFromHeaders, performAuthentication } from '../../../../server/auth-internal';
 import { getJwtSecret, SESSION_COOKIE } from '../../../../server/auth-constants';
 import { isVpnPortalOnlyUser } from '../../../../server/auth-guard';
 import { mintSupabaseToken } from '@axonwall/lib/ldap';
@@ -37,16 +37,10 @@ export async function POST(req: Request) {
       );
     }
 
-    // Audit A4: pass the client IP so failed logins count toward the
-    // per-IP lockout as well as the per-username one. Last
-    // X-Forwarded-For hop, mirroring agent.ts's enforceRateLimit; a
-    // spoofed header can only throttle the spoofed address, never
-    // another user's account, because the per-username lockout is
-    // independent.
-    const rawXff = req.headers.get('x-forwarded-for');
-    const clientIp = rawXff
-      ? rawXff.split(',').map((p) => p.trim()).filter(Boolean).pop()
-      : req.headers.get('x-real-ip') || undefined;
+    // Audit A4: pass the client IP (only trusting proxy forwarding headers
+    // when AXONWALL_TRUST_PROXY=1/true) so failed logins count toward the
+    // per-IP spray lockout as well as the per-username one.
+    const clientIp = extractClientIpFromHeaders(req.headers);
 
     const authRes = await performAuthentication(username, password, totpCode, clientIp);
     if (!authRes.success || !authRes.session) {

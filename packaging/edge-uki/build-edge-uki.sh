@@ -22,6 +22,8 @@ EXTRA_CMDLINE=""
 HUB_URL="wss://axonwall.local:2966/ws/satellite"
 KEXEC_SIGN_CERT="${AXONWALL_UKI_SIGN_CERT:-}"
 KEXEC_SIGN_KEY="${AXONWALL_UKI_SIGN_KEY:-}"
+RELEASE_PUBKEY="${AXONWALL_RELEASE_PUBKEY:-}"
+RELEASE_PUBKEY_EXPLICIT=0
 
 usage() {
   cat <<EOF
@@ -39,6 +41,7 @@ Options:
   --cmdline <args>        Additional kernel command-line arguments baked into UKI
   --kexec-sign-cert <pem> X.509 PEM cert embedded in CONFIG_SYSTEM_TRUSTED_KEYS for signed kexec_file_load
   --kexec-sign-key <key>  Private key PEM paired with --kexec-sign-cert to PE-sign full-uki with sbsign
+  --release-pubkey <pem>  Release signing public key PEM packaged at /etc/axonwall/certs/release-signing.pub
   --list-skus             List available hardware manufacturing SKU profiles
   -h, --help              Show this help message
 EOF
@@ -68,6 +71,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --kexec-sign-key)
       KEXEC_SIGN_KEY="${2:-}"
+      shift 2
+      ;;
+    --release-pubkey)
+      RELEASE_PUBKEY="${2:-}"
+      RELEASE_PUBKEY_EXPLICIT=1
       shift 2
       ;;
     --list-skus)
@@ -181,6 +189,20 @@ chmod 0755 "${INITRAMFS_ROOT}/init"
 if [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then
   cp /etc/ssl/certs/ca-certificates.crt "${INITRAMFS_ROOT}/etc/ssl/certs/ca-certificates.crt"
 fi
+DEFAULT_RELEASE_PUBKEY="${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/release-signing.pub"
+if [[ "${RELEASE_PUBKEY_EXPLICIT}" -eq 1 || -n "${RELEASE_PUBKEY}" ]]; then
+  if [[ ! -s "${RELEASE_PUBKEY}" ]]; then
+    echo "[!] ERROR: Missing or empty release signing public key: ${RELEASE_PUBKEY}" >&2
+    exit 1
+  fi
+  cp "${RELEASE_PUBKEY}" "${INITRAMFS_ROOT}/etc/axonwall/certs/release-signing.pub"
+  chmod 0644 "${INITRAMFS_ROOT}/etc/axonwall/certs/release-signing.pub"
+elif [[ -s "${DEFAULT_RELEASE_PUBKEY}" ]]; then
+  cp "${DEFAULT_RELEASE_PUBKEY}" "${INITRAMFS_ROOT}/etc/axonwall/certs/release-signing.pub"
+  chmod 0644 "${INITRAMFS_ROOT}/etc/axonwall/certs/release-signing.pub"
+else
+  echo "[!] WARNING: release-signing.pub not found at ${DEFAULT_RELEASE_PUBKEY}; edge UKI initramfs will omit /etc/axonwall/certs/release-signing.pub" >&2
+fi
 if [[ -f "${REPO_ROOT}/packaging/debian/lockdown.nft" ]]; then
   cp "${REPO_ROOT}/packaging/debian/lockdown.nft" "${INITRAMFS_ROOT}/etc/nftables.conf"
 fi
@@ -255,6 +277,20 @@ fi
 
 # 5. Optional Full Linux Kernel + Single-File EFI UKI compilation
 if [[ "${MODE}" == "full-uki" ]]; then
+  if [[ ( -n "${KEXEC_SIGN_CERT}" && -z "${KEXEC_SIGN_KEY}" ) || ( -z "${KEXEC_SIGN_CERT}" && -n "${KEXEC_SIGN_KEY}" ) ]]; then
+    echo "[!] ERROR: In full-uki mode, --kexec-sign-cert and --kexec-sign-key must be supplied together." >&2
+    exit 1
+  fi
+  if [[ -n "${KEXEC_SIGN_KEY}" ]]; then
+    if [[ ! -f "${KEXEC_SIGN_KEY}" ]]; then
+      echo "[!] ERROR: Missing kexec signing key: ${KEXEC_SIGN_KEY}" >&2
+      exit 1
+    fi
+    if ! command -v sbsign >/dev/null 2>&1; then
+      echo "[!] ERROR: sbsign is required to sign axonwall-edge-${SKU}.efi when --kexec-sign-key is set!" >&2
+      exit 1
+    fi
+  fi
   # D-M10: fail fast when the cross toolchain is absent, before spending
   # time downloading the kernel tarball.
   if [[ -n "${CROSS_COMPILE}" ]] && ! command -v "${CROSS_COMPILE}gcc" >/dev/null 2>&1; then
@@ -285,11 +321,22 @@ if [[ "${MODE}" == "full-uki" ]]; then
 
   # D-M10: the 64-bit symbol is arch-specific (CONFIG_64BIT on x86_64,
   # CONFIG_ARM64 on arm64); the rest are arch-neutral.
-  _required_syms=(CONFIG_EFI_STUB=y CONFIG_BLK_DEV_INITRD=y CONFIG_NF_TABLES=y CONFIG_WIREGUARD=y CONFIG_KEXEC_FILE=y)
+  _required_syms=(
+    CONFIG_EFI_STUB=y
+    CONFIG_BLK_DEV_INITRD=y
+    CONFIG_NF_TABLES=y
+    CONFIG_WIREGUARD=y
+    CONFIG_KEXEC_FILE=y
+    CONFIG_KEXEC_SIG=y
+    CONFIG_KEXEC_SIG_FORCE=y
+    CONFIG_SIGNED_PE_FILE_VERIFICATION=y
+    CONFIG_SYSTEM_TRUSTED_KEYRING=y
+    CONFIG_CRYPTO_SHA256=y
+  )
   if [[ "${KERNEL_ARCH}" == "arm64" ]]; then
-    _required_syms+=(CONFIG_ARM64=y)
+    _required_syms+=(CONFIG_ARM64=y CONFIG_KEXEC_IMAGE_VERIFY_SIG=y)
   else
-    _required_syms+=(CONFIG_64BIT=y)
+    _required_syms+=(CONFIG_64BIT=y CONFIG_KEXEC_BZIMAGE_VERIFY_SIG=y)
   fi
   for sym in "${_required_syms[@]}"; do
     if ! grep -q "^${sym}$" "${KSRC}/.config"; then
@@ -297,6 +344,12 @@ if [[ "${MODE}" == "full-uki" ]]; then
       exit 1
     fi
   done
+  if [[ -n "${KEXEC_SIGN_CERT}" ]]; then
+    if ! grep -qE '^CONFIG_SYSTEM_TRUSTED_KEYS="[^"]+"$' "${KSRC}/.config"; then
+      echo "[!] ERROR: Non-empty CONFIG_SYSTEM_TRUSTED_KEYS was dropped after olddefconfig!" >&2
+      exit 1
+    fi
+  fi
 
   echo "[+] Compiling Single-File EFI UKI (${KERNEL_IMAGE} with embedded PID 1 /init) using $(nproc) cores..."
   "${_kmake[@]}" -j"$(nproc)" KCFLAGS="${SKU_KCFLAGS}" "${KERNEL_IMAGE}"

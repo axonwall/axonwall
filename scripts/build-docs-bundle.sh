@@ -145,19 +145,37 @@ const __axonwallSandboxStorage = {
 const docsLayoutPath = path.join(work, "src/app/docs/layout.tsx");
 if (fs.existsSync(docsLayoutPath)) {
   let layout = fs.readFileSync(docsLayoutPath, "utf8");
-  layout = layout.replace("<Link href=\"/\" className=\"flex items-center gap-3 group\">", "<Link href=\"/docs/\" className=\"flex items-center gap-3 group\">");
-  layout = layout.replace(
-    `<Link\n            href="/"\n            className="hidden sm:flex items-center gap-1.5 text-slate-400 hover:text-white transition px-2.5 py-1.5 rounded-lg hover:bg-slate-800/50"\n          >\n            <ArrowLeft className="w-3.5 h-3.5" /> Back to Home\n          </Link>`,
-    `<a\n            href="https://axonwall.com"\n            target="_blank"\n            rel="noopener noreferrer"\n            className="hidden sm:flex items-center gap-1.5 text-slate-400 hover:text-white transition px-2.5 py-1.5 rounded-lg hover:bg-slate-800/50"\n          >\n            <ExternalLink className="w-3.5 h-3.5" /> axonwall.com\n          </a>`
-  );
-  layout = layout.replace(
-    `<Link\n            href="/architecture"\n            className="hidden sm:inline-block text-slate-400 hover:text-white transition px-2.5 py-1.5 rounded-lg hover:bg-slate-800/50"\n          >\n            Architecture\n          </Link>`,
-    `<a\n            href="https://axonwall.com/architecture"\n            target="_blank"\n            rel="noopener noreferrer"\n            className="hidden sm:inline-block text-slate-400 hover:text-white transition px-2.5 py-1.5 rounded-lg hover:bg-slate-800/50"\n          >\n            Architecture\n          </a>`
-  );
-  layout = layout.replace(
-    `<Link\n            href="/releases"\n            className="hidden sm:inline-block text-slate-400 hover:text-white transition px-2.5 py-1.5 rounded-lg hover:bg-slate-800/50"\n          >\n            Releases\n          </Link>`,
-    `<a\n            href="https://axonwall.com/releases"\n            target="_blank"\n            rel="noopener noreferrer"\n            className="hidden sm:inline-block text-slate-400 hover:text-white transition px-2.5 py-1.5 rounded-lg hover:bg-slate-800/50"\n          >\n            Releases\n          </a>`
-  );
+  const brandRe = /<Link\b([^>]*?)\bhref="\/"([^>]*)>(\s*<Logo\b)/;
+  if (!brandRe.test(layout)) {
+    throw new Error("docs bundle patch: failed to rewrite brand Link href=/ in docs/layout.tsx");
+  }
+  layout = layout.replace(brandRe, `<Link$1href="/docs/"$2>$3`);
+
+  const externalNavLinks = [
+    {
+      path: "/",
+      url: "https://axonwall.com",
+      rewriteBody: (body) => {
+        const arrowRe = /<ArrowLeft\b([^>]*)\/>\s*Back to Home/;
+        return arrowRe.test(body)
+          ? body.replace(arrowRe, `<ExternalLink$1/> axonwall.com`)
+          : body;
+      },
+    },
+    { path: "/architecture", url: "https://axonwall.com/architecture" },
+    { path: "/releases", url: "https://axonwall.com/releases" },
+  ];
+  for (const item of externalNavLinks) {
+    const esc = item.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`<Link\\b([^>]*?)\\bhref="${esc}"([^>]*)>([\\s\\S]*?)<\\/Link>`);
+    if (!re.test(layout)) {
+      throw new Error(`docs bundle patch: failed to rewrite nav Link href="${item.path}" in docs/layout.tsx`);
+    }
+    layout = layout.replace(re, (_m, before, after, body) => {
+      const nextBody = item.rewriteBody ? item.rewriteBody(body) : body;
+      return `<a${before}href="${item.url}" target="_blank" rel="noopener noreferrer"${after}>${nextBody}</a>`;
+    });
+  }
   fs.writeFileSync(docsLayoutPath, layout);
 }
 

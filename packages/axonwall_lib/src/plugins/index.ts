@@ -1373,7 +1373,16 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     privileges: ['system.users', 'system.config.write'],
     packages: {
       debian: ['slapd', 'ldap-utils', 'sssd-ldap', 'sssd-tools', 'libnss-sss', 'libpam-sss'],
-      alpine: ['openldap', 'sssd'],
+      alpine: [
+        'openldap',
+        'openldap-back-mdb',
+        'openldap-clients',
+        'openldap-overlay-syncprov',
+        'openldap-overlay-ppolicy',
+        'openldap-overlay-unique',
+        'openldap-overlay-accesslog',
+        'sssd',
+      ],
       arch: ['openldap', 'sssd'],
     },
     cliBinaries: ['slapd', 'ldapsearch', 'sssctl'],

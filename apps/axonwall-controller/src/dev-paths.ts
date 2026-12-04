@@ -334,13 +334,44 @@ export function readAgentToken(dirs: ControllerDirs = resolveControllerDirs()): 
   if (process.env.AXONWALL_AGENT_TOKEN) {
     return process.env.AXONWALL_AGENT_TOKEN.trim() || undefined;
   }
+  const controllerUid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   for (const candidate of dirs.agentTokenPaths) {
     try {
-      if (fs.existsSync(candidate)) {
-        const token = fs.readFileSync(candidate, 'utf8').trim();
-        if (token) return token;
+      const lstat = fs.lstatSync(candidate);
+      if (lstat.isSymbolicLink()) {
+        console.warn(`[Axonwall Controller] Refusing symlinked agent token file: ${candidate}`);
+        continue;
       }
-    } catch {}
+      if (!lstat.isFile()) continue;
+      if (lstat.uid !== 0 && lstat.uid !== controllerUid) {
+        console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: owned by uid ${lstat.uid}, not root or the controller uid (${controllerUid})`);
+        continue;
+      }
+      if ((lstat.mode & 0o077) !== 0) {
+        console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: permissions 0${(lstat.mode & 0o777).toString(8)} are more permissive than 0600`);
+        continue;
+      }
+      const fd = fs.openSync(candidate, openFlags);
+      try {
+        const fstat = fs.fstatSync(fd);
+        if (!fstat.isFile()) continue;
+        if (fstat.uid !== 0 && fstat.uid !== controllerUid) {
+          console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: owned by uid ${fstat.uid}, not root or the controller uid (${controllerUid})`);
+          continue;
+        }
+        if ((fstat.mode & 0o077) !== 0) {
+          console.warn(`[Axonwall Controller] Refusing agent token file ${candidate}: permissions 0${(fstat.mode & 0o777).toString(8)} are more permissive than 0600`);
+          continue;
+        }
+        const token = fs.readFileSync(fd, 'utf8').trim();
+        if (token) return token;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // Missing/unreadable/symlink candidate: try the next one.
+    }
   }
   return undefined;
 }

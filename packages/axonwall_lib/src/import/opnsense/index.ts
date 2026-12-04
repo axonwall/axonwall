@@ -1,31 +1,33 @@
 import { XMLParser } from 'fast-xml-parser';
-import type {
-  DesiredState,
-  Interface,
-  InterfaceRole,
-  Vlan,
-  Alias,
-  FirewallRule,
-  NatRule,
-  DhcpSubnet,
-  DnsHostOverride,
-  WireGuardConfig,
-  WireGuardPeer,
-  OpenVpnConfig,
-  OpenVpnServer,
-  DdnsConfig,
-  DdnsEntry,
-  AcmeConfig,
-  AcmeAccount,
-  AcmeCertificate,
-  HaProxyPluginConfig,
-  HaProxyFrontend,
-  HaProxyBackend,
-  HaProxyBackendServer,
-  HaProxyHostRule,
-  HaProxyPathRule,
+import {
+  isValidFirewallEndpoint,
+  isValidPortSpec,
+  type DesiredState,
+  type Interface,
+  type InterfaceRole,
+  type Vlan,
+  type Alias,
+  type FirewallRule,
+  type NatRule,
+  type DhcpSubnet,
+  type DnsHostOverride,
+  type WireGuardConfig,
+  type WireGuardPeer,
+  type OpenVpnConfig,
+  type OpenVpnServer,
+  type DdnsConfig,
+  type DdnsEntry,
+  type AcmeConfig,
+  type AcmeAccount,
+  type AcmeCertificate,
+  type HaProxyPluginConfig,
+  type HaProxyFrontend,
+  type HaProxyBackend,
+  type HaProxyBackendServer,
+  type HaProxyHostRule,
+  type HaProxyPathRule,
 } from '../../schemas/index.js';
-import { isValidCIDR, isValidIPv4, isValidIPv6, isValidMAC } from '../../util/index.js';
+import { isValidCIDR, isValidIPv4, isValidIPv6, isValidMAC, isValidPortRange } from '../../util/index.js';
 import type { ImportReport, ImportReviewItem } from '../types.js';
 
 export type { ImportReport } from '../types.js';
@@ -51,6 +53,17 @@ function unwrapPath(rootNode: any, ...keys: string[]): any[] {
   return nodes;
 }
 
+function firstString(val: unknown): string {
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      const s = typeof item === 'string' || typeof item === 'number' ? String(item).trim() : '';
+      if (s) return s;
+    }
+    return '';
+  }
+  return typeof val === 'string' || typeof val === 'number' ? String(val).trim() : '';
+}
+
 function sanitizeSafeIdentifier(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
@@ -59,12 +72,57 @@ function ipv4ToSubnetCidr(ipStr: string, rawPrefix: unknown): string | null {
   const ip = ipStr.trim();
   if (!isValidIPv4(ip)) return null;
   const parsed = Number.parseInt(String(rawPrefix ?? '24').trim(), 10);
-  const prefix = Number.isInteger(parsed) && parsed >= 1 && parsed <= 32 ? parsed : 24;
+  const prefix = Number.isInteger(parsed) && parsed >= 0 && parsed <= 32 ? parsed : 24;
   const octets = ip.split('.').map((o) => Number.parseInt(o, 10));
   const ipNum = ((octets[0]! << 24) | (octets[1]! << 16) | (octets[2]! << 8) | octets[3]!) >>> 0;
   const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
   const netNum = (ipNum & mask) >>> 0;
   return `${(netNum >>> 24) & 255}.${(netNum >>> 16) & 255}.${(netNum >>> 8) & 255}.${netNum & 255}/${prefix}`;
+}
+
+function ipv6ToSubnetCidr(ipStr: string, rawPrefix: unknown): string | null {
+  const cleanIp = ipStr.trim().split('%')[0]!;
+  if (!isValidIPv6(cleanIp)) return null;
+  const parsed = Number.parseInt(String(rawPrefix ?? '64').trim(), 10);
+  const prefix = Number.isInteger(parsed) && parsed >= 0 && parsed <= 128 ? parsed : 64;
+  const halves = cleanIp.split('::');
+  if (halves.length > 2) return null;
+  const expandV4Tail = (parts: string[]): string[] => {
+    const out: string[] = [];
+    for (const p of parts) {
+      if (p.includes('.')) {
+        const octets = p.split('.').map((o) => Number.parseInt(o, 10));
+        if (octets.length === 4 && octets.every((o) => o >= 0 && o <= 255)) {
+          out.push(((octets[0]! << 8) | octets[1]!).toString(16));
+          out.push(((octets[2]! << 8) | octets[3]!).toString(16));
+        }
+      } else {
+        out.push(p);
+      }
+    }
+    return out;
+  };
+  const leftHex = expandV4Tail(halves[0] ? halves[0].split(':').filter(Boolean) : []);
+  const rightHex = expandV4Tail(halves[1] ? halves[1].split(':').filter(Boolean) : []);
+  const missing = 8 - (leftHex.length + rightHex.length);
+  if (missing < 0) return null;
+  const groups = [
+    ...leftHex.map((h) => Number.parseInt(h, 16)),
+    ...Array<number>(missing).fill(0),
+    ...rightHex.map((h) => Number.parseInt(h, 16)),
+  ];
+  if (groups.length !== 8 || groups.some((g) => Number.isNaN(g))) return null;
+  let val = 0n;
+  for (const g of groups) {
+    val = (val << 16n) | BigInt(g);
+  }
+  const hostBits = BigInt(128 - prefix);
+  const masked = (val >> hostBits) << hostBits;
+  const outGroups: string[] = [];
+  for (let i = 7; i >= 0; i -= 1) {
+    outGroups.push(Number((masked >> BigInt(i * 16)) & 0xffffn).toString(16));
+  }
+  return `${outGroups.join(':')}/${prefix}`;
 }
 
 function defaultPoolRangeForSubnet(subnetCidr: string, ifaceIp?: string): { from: string; to: string } {
@@ -82,79 +140,186 @@ function defaultPoolRangeForSubnet(subnetCidr: string, ifaceIp?: string): { from
   return { from: '192.168.1.100', to: '192.168.1.200' };
 }
 
+const OPNSENSE_NAMED_PORTS: Record<string, string> = {
+  'ftp-data': '20',
+  ftp: '21',
+  ssh: '22',
+  telnet: '23',
+  smtp: '25',
+  tacacs: '49',
+  domain: '53',
+  dns: '53',
+  bootps: '67',
+  bootpc: '68',
+  tftp: '69',
+  http: '80',
+  kerberos: '88',
+  pop3: '110',
+  sunrpc: '111',
+  nntp: '119',
+  ntp: '123',
+  epmap: '135',
+  'netbios-ns': '137',
+  'netbios-dgm': '138',
+  'netbios-ssn': '139',
+  imap: '143',
+  snmp: '161',
+  snmptrap: '162',
+  bgp: '179',
+  ldap: '389',
+  https: '443',
+  'microsoft-ds': '445',
+  smb: '445',
+  smtps: '465',
+  isakmp: '500',
+  syslog: '514',
+  rtsp: '554',
+  submission: '587',
+  ldaps: '636',
+  'ftps-data': '989',
+  ftps: '990',
+  imaps: '993',
+  pop3s: '995',
+  openvpn: '1194',
+  l2tp: '1701',
+  pptp: '1723',
+  radius: '1812',
+  'radius-acct': '1813',
+  nfs: '2049',
+  mysql: '3306',
+  rdp: '3389',
+  'ms-wbt-server': '3389',
+  'ipsec-nat-t': '4500',
+  sip: '5060',
+  sips: '5061',
+  postgresql: '5432',
+  postgres: '5432',
+  vnc: '5900',
+  redis: '6379',
+  'http-alt': '8080',
+  'https-alt': '8443',
+};
+
 function normalizeXmlPort(raw: unknown, aliasMap: Map<string, string>): string {
   const s = String(raw ?? '').trim();
   if (!s) return '';
   const alias = aliasMap.get(s);
   if (alias) return `$${alias}`;
   const lower = s.toLowerCase();
-  const named: Record<string, string> = {
-    http: '80',
-    https: '443',
-    ssh: '22',
-    telnet: '23',
-    smtp: '25',
-    domain: '53',
-    dns: '53',
-    bootps: '67',
-    bootpc: '68',
-    tftp: '69',
-    ntp: '123',
-    snmp: '161',
-    ldap: '389',
-    ldaps: '636',
-    rdp: '3389',
-    'ms-wbt-server': '3389',
-  };
-  if (named[lower]) return named[lower];
-  return s.replace(/:/g, '-');
+  if (OPNSENSE_NAMED_PORTS[lower]) return OPNSENSE_NAMED_PORTS[lower]!;
+  if (s.includes(':')) {
+    const parts = s.split(':').map((part) => {
+      const p = part.trim();
+      return OPNSENSE_NAMED_PORTS[p.toLowerCase()] ?? p;
+    });
+    return parts.join('-');
+  }
+  return s;
 }
+
+interface EndpointContext {
+  aliasMap: Map<string, string>;
+  interfaceSubnets: Map<string, string[]>;
+  interfaceIps: Map<string, string>;
+  synthesizeNetworkAlias: (ifaceKey: string, cidrs: string[]) => string;
+}
+
+const OPNSENSE_BUILTIN_NETWORK_TOKENS = new Set([
+  'bogons',
+  'bogonsv6',
+  'virusprot',
+  'sshlockout',
+]);
 
 function parseXmlEndpoint(
   endpoint: any,
-  aliasMap: Map<string, string>,
+  ctx: EndpointContext,
   defaultAddr: string,
-  mapWanIp = false,
-): { addr: string; port: string; negated: boolean } {
+): { addr: string; port: string; negated: boolean; unresolvedToken?: string } {
   let addr = defaultAddr;
   let port = '';
   let negated = false;
+  let unresolvedToken: string | undefined;
+
+  const resolveTokenOrAddress = (rawVal: string): void => {
+    const aliasMatch = ctx.aliasMap.get(rawVal);
+    if (aliasMatch) {
+      addr = `$${aliasMatch}`;
+      return;
+    }
+    if (isValidFirewallEndpoint(rawVal)) {
+      addr = rawVal;
+      return;
+    }
+    addr = defaultAddr;
+    unresolvedToken = rawVal;
+  };
 
   if (typeof endpoint === 'string') {
     const rawAddr = endpoint.trim();
     if (rawAddr) {
-      const aliasMatch = aliasMap.get(rawAddr);
-      addr = aliasMatch ? `$${aliasMatch}` : rawAddr;
+      resolveTokenOrAddress(rawAddr);
     }
-    return { addr, port, negated };
+    return { addr, port, negated, unresolvedToken };
   }
 
   if (endpoint && typeof endpoint === 'object') {
-    if (endpoint.any !== undefined) {
+    if (isXmlFlagSet(endpoint.any)) {
       addr = defaultAddr;
-    } else if (endpoint.network) {
+    } else if (endpoint.network !== undefined && String(endpoint.network).trim() !== '') {
       const rawNet = String(endpoint.network).trim();
-      if (rawNet === '(self)') {
+      const netLower = rawNet.toLowerCase();
+      if (netLower === '(self)' || netLower === 'self') {
         addr = 'self';
-      } else if (mapWanIp && (rawNet.toLowerCase() === 'wanip' || rawNet.toLowerCase() === 'wan_ip')) {
+      } else if (netLower === 'any') {
+        addr = 'any';
+      } else if (netLower === 'wanip' || netLower === 'wan_ip') {
         addr = 'wan_ip';
+      } else if (netLower === 'lan' || netLower === 'lan_net') {
+        addr = 'lan_net';
+      } else if (OPNSENSE_BUILTIN_NETWORK_TOKENS.has(netLower) || /^__.*_network$/i.test(rawNet)) {
+        addr = 'any';
+        unresolvedToken = rawNet;
+      } else if (ctx.aliasMap.has(rawNet)) {
+        addr = `$${ctx.aliasMap.get(rawNet)!}`;
+      } else if (netLower.endsWith('ip') && netLower.length > 2) {
+        const baseIf = netLower.slice(0, -2);
+        const mappedIp = ctx.interfaceIps.get(baseIf);
+        if (baseIf === 'wan') {
+          addr = 'wan_ip';
+        } else if (mappedIp) {
+          addr = mappedIp;
+        } else {
+          addr = 'any';
+          unresolvedToken = rawNet;
+        }
+      } else if (ctx.interfaceSubnets.has(netLower)) {
+        const cidrs = ctx.interfaceSubnets.get(netLower) ?? [];
+        if (cidrs.length === 1) {
+          addr = cidrs[0]!;
+        } else if (cidrs.length > 1) {
+          addr = `$${ctx.synthesizeNetworkAlias(netLower, cidrs)}`;
+        } else {
+          addr = 'any';
+          unresolvedToken = rawNet;
+        }
       } else {
-        addr = `$${rawNet.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+        addr = 'any';
+        unresolvedToken = rawNet;
       }
-    } else if (endpoint.address) {
+    } else if (endpoint.address !== undefined && String(endpoint.address).trim() !== '') {
       const rawAddr = String(endpoint.address).trim();
-      const aliasMatch = aliasMap.get(rawAddr);
-      addr = aliasMatch ? `$${aliasMatch}` : rawAddr;
+      resolveTokenOrAddress(rawAddr);
     }
-    if (endpoint.not !== undefined && addr !== 'any' && addr !== 'wan_ip') {
+    if (isXmlFlagSet(endpoint.not) && addr !== 'any' && addr !== 'wan_ip' && !unresolvedToken) {
       negated = true;
     }
     if (endpoint.port) {
-      port = normalizeXmlPort(endpoint.port, aliasMap);
+      port = normalizeXmlPort(endpoint.port, ctx.aliasMap);
     }
   }
 
-  return { addr, port, negated };
+  return { addr, port, negated, unresolvedToken };
 }
 
 export function importOpnsenseConfig(xmlContent: string): ImportReport {
@@ -222,8 +387,10 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     }
   }
 
-  // Track original OPNsense interface metadata for DHCP subnet/router derivation
+  // Track original OPNsense interface metadata for DHCP subnet/router derivation and <network> resolution
   const rawInterfaceMeta = new Map<string, { ipaddr?: string; subnet?: string }>();
+  const interfaceSubnets = new Map<string, string[]>();
+  const interfaceIps = new Map<string, string>();
 
   // 1. Interfaces
   const interfaces: Interface[] = [];
@@ -245,21 +412,30 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         continue;
       }
 
-      rawInterfaceMeta.set(keyLower, {
-        ipaddr: ifData.ipaddr ? String(ifData.ipaddr).trim() : undefined,
-        subnet: ifData.subnet ? String(ifData.subnet).trim() : undefined,
-      });
-
       const rawIp4 = ifData.ipaddr ? String(ifData.ipaddr).trim() : '';
+      let validSubnet4 = '24';
       let ip4 = '';
       if (rawIp4 && rawIp4 !== 'dhcp' && rawIp4 !== 'none' && isValidIPv4(rawIp4)) {
-        const subnet = String(ifData.subnet || '24').trim();
-        ip4 = `${rawIp4}/${subnet}`;
+        const parsedSubnet = Number.parseInt(String(ifData.subnet ?? '24').trim(), 10);
+        if (Number.isInteger(parsedSubnet) && parsedSubnet >= 0 && parsedSubnet <= 32) {
+          validSubnet4 = String(parsedSubnet);
+        } else if (ifData.subnet !== undefined && String(ifData.subnet).trim() !== '') {
+          warnings.push(
+            `Interface "${keyLower}" had invalid IPv4 subnet prefix "${ifData.subnet}"; defaulted to /24.`,
+          );
+        }
+        ip4 = `${rawIp4}/${validSubnet4}`;
       }
+
+      rawInterfaceMeta.set(keyLower, {
+        ipaddr: rawIp4 || undefined,
+        subnet: validSubnet4,
+      });
 
       const rawIp6 = ifData.ipaddrv6 ? String(ifData.ipaddrv6).trim() : '';
       let ipv6Mode: Interface['ipv6Mode'];
       let ipv6Address: string | undefined;
+      let validSubnet6 = '64';
       if (rawIp6 === 'dhcp6') {
         ipv6Mode = 'auto';
       } else if (rawIp6 === 'track6') {
@@ -267,10 +443,29 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
       } else if (rawIp6 === 'none') {
         ipv6Mode = 'disabled';
       } else if (rawIp6 && isValidIPv6(rawIp6)) {
-        const subnet6 = String(ifData.subnetv6 || '64').trim();
+        const parsedSubnet6 = Number.parseInt(String(ifData.subnetv6 ?? '64').trim(), 10);
+        if (Number.isInteger(parsedSubnet6) && parsedSubnet6 >= 0 && parsedSubnet6 <= 128) {
+          validSubnet6 = String(parsedSubnet6);
+        } else if (ifData.subnetv6 !== undefined && String(ifData.subnetv6).trim() !== '') {
+          warnings.push(
+            `Interface "${keyLower}" had invalid IPv6 subnet prefix "${ifData.subnetv6}"; defaulted to /64.`,
+          );
+        }
         ipv6Mode = 'static';
-        ipv6Address = `${rawIp6}/${subnet6}`;
+        ipv6Address = `${rawIp6}/${validSubnet6}`;
       }
+
+      const cidrs: string[] = [];
+      if (ip4) {
+        interfaceIps.set(keyLower, rawIp4);
+        const net4 = ipv4ToSubnetCidr(rawIp4, validSubnet4);
+        if (net4) cidrs.push(net4);
+      }
+      if (ipv6Address && rawIp6) {
+        const net6 = ipv6ToSubnetCidr(rawIp6, validSubnet6);
+        if (net6) cidrs.push(net6);
+      }
+      interfaceSubnets.set(keyLower, cidrs);
 
       let role: InterfaceRole = 'opt';
       if (keyLower === 'wan' || keyLower.startsWith('wan')) {
@@ -289,6 +484,9 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         ifType = 'track6';
       }
 
+      const parsedMtu = ifData.mtu ? Number.parseInt(String(ifData.mtu), 10) : 1500;
+      const mtu = Number.isInteger(parsedMtu) ? Math.max(576, Math.min(65535, parsedMtu)) : 1500;
+
       interfaces.push({
         name: keyLower,
         device: device.slice(0, 15),
@@ -297,10 +495,10 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         ...(hasActiveDhcp ? { dhcpServer: true } : {}),
         type: ifType,
         enabled: ifData.enable === undefined ? true : isXmlEnableActive(ifData.enable),
-        description: descr || key.toUpperCase(),
+        description: (descr || key.toUpperCase()).slice(0, 255),
         ipv4Address: ip4 || undefined,
         ...(ipv6Address ? { ipv6Address } : {}),
-        mtu: ifData.mtu ? Number.parseInt(String(ifData.mtu), 10) || 1500 : 1500,
+        mtu,
       });
     }
   }
@@ -323,7 +521,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         parentInterface: parentIf,
         vlanInterface: vlanIf,
         priority,
-        description: t.descr ? String(t.descr) : `VLAN ${tagNum}`,
+        description: (t.descr ? String(t.descr) : `VLAN ${tagNum}`).slice(0, 255),
       });
     }
   }
@@ -357,7 +555,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     else if (opnType.includes('url') || opnType === 'external') aliasType = 'urltable';
 
     const entries = aliasType === 'port' ? rawEntries.map((e) => e.replace(/:/g, '-')) : rawEntries;
-    let enabled = a.enabled !== '0' && a.enabled !== 0 && a.enabled !== 'no';
+    let enabled = a.enabled === undefined ? true : isXmlEnableActive(a.enabled);
     if (opnType === 'external' && entries.length === 0) {
       enabled = false;
       warnings.push(
@@ -365,7 +563,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
       );
     }
 
-    const descr = a.descr ? String(a.descr) : a.description ? String(a.description) : '';
+    const descr = (a.descr ? String(a.descr) : a.description ? String(a.description) : '').slice(0, 255);
     const existingIdx = aliases.findIndex((item) => item.name === safeName);
     const aliasObj: Alias = {
       name: safeName,
@@ -381,6 +579,33 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     }
     aliasEntriesBySafeName.set(safeName, { entries, type: aliasType, enabled });
   }
+
+  const synthesizedNetAliases = new Map<string, string>();
+  const endpointCtx: EndpointContext = {
+    aliasMap,
+    interfaceSubnets,
+    interfaceIps,
+    synthesizeNetworkAlias: (ifaceKey: string, cidrs: string[]) => {
+      const existing = synthesizedNetAliases.get(ifaceKey);
+      if (existing) return existing;
+      const base = `${ifaceKey.replace(/[^a-zA-Z0-9_]/g, '_')}_net`;
+      let candidate = base;
+      let suffix = 1;
+      while (aliasEntriesBySafeName.has(candidate)) {
+        candidate = `${base}_${suffix++}`;
+      }
+      aliases.push({
+        name: candidate,
+        type: 'network',
+        entries: cidrs,
+        description: `Imported ${ifaceKey} interface network`.slice(0, 255),
+        enabled: true,
+      });
+      aliasEntriesBySafeName.set(candidate, { entries: cidrs, type: 'network', enabled: true });
+      synthesizedNetAliases.set(ifaceKey, candidate);
+      return candidate;
+    },
+  };
 
   // 4. Firewall Rules
   const rules: FirewallRule[] = [];
@@ -419,16 +644,29 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
       const descr = r.descr ? String(r.descr) : '';
 
       // Parse source & destination
-      const parsedSrc = parseXmlEndpoint(r.source, aliasMap, 'any');
-      const parsedDst = parseXmlEndpoint(r.destination, aliasMap, 'any');
+      const parsedSrc = parseXmlEndpoint(r.source, endpointCtx, 'any');
+      const parsedDst = parseXmlEndpoint(r.destination, endpointCtx, 'any');
       const src = parsedSrc.addr;
-      const srcPort = parsedSrc.port;
+      let srcPort = parsedSrc.port;
       const negatedSrc = parsedSrc.negated;
       const dst = parsedDst.addr;
-      const dstPort = parsedDst.port;
+      let dstPort = parsedDst.port;
       const negatedDst = parsedDst.negated;
 
+      const unresolvedTokens: string[] = [];
+      if (parsedSrc.unresolvedToken) unresolvedTokens.push(`source "${parsedSrc.unresolvedToken}"`);
+      if (parsedDst.unresolvedToken) unresolvedTokens.push(`destination "${parsedDst.unresolvedToken}"`);
+      if (srcPort && srcPort !== 'any' && !isValidPortSpec(srcPort)) {
+        unresolvedTokens.push(`source port "${srcPort}"`);
+        srcPort = '';
+      }
+      if (dstPort && dstPort !== 'any' && !isValidPortSpec(dstPort)) {
+        unresolvedTokens.push(`destination port "${dstPort}"`);
+        dstPort = '';
+      }
+
       const hasNegation = negatedSrc || negatedDst;
+      const hasUnresolved = unresolvedTokens.length > 0;
       const ifaceList = String(r.interface || 'any')
         .split(',')
         .map((s) => s.trim().toLowerCase())
@@ -440,13 +678,31 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         const reviewPrefixes: string[] = [];
         if (hasUnknownType) reviewPrefixes.push(`Unknown rule type "${rawType || 'missing'}"`);
         if (hasNegation) reviewPrefixes.push('Negated match');
-        const finalDescr = reviewPrefixes.length > 0 ? `[REVIEW: ${reviewPrefixes.join('; ')}] ${descr}`.trim() : descr;
-        const isEnabled = hasNegation || hasUnknownType ? false : !isXmlFlagSet(r.disabled);
+        if (hasUnresolved) reviewPrefixes.push(`Unresolved ${unresolvedTokens.join(', ')}`);
+        const finalDescr = (
+          reviewPrefixes.length > 0 ? `[REVIEW: ${reviewPrefixes.join('; ')}] ${descr}`.trim() : descr
+        ).slice(0, 255);
+        const isEnabled = hasNegation || hasUnknownType || hasUnresolved ? false : !isXmlFlagSet(r.disabled);
 
         if (hasUnknownType) {
           const matchSummary = `TYPE=${rawType || 'missing'} ${proto} from ${src} to ${dst}`;
           const explanation = `OPNsense rule "${descr || sortOrder}" has unrecognized or missing <type> "${rawType || 'missing'}" (${matchSummary}). Imported fail-closed with action: block and enabled: false.`;
           const suggestedResolution = `Verify the intended rule action (pass, block, or reject) in OPNsense before enabling.`;
+          warnings.push(explanation + ' ' + suggestedResolution);
+          reviewItems.push({
+            ruleId: String(r['@_uuid'] || r.uuid || `rule-${ruleIndex + 1}`),
+            ruleIndex,
+            reason: 'manual_review',
+            originalMatchSummary: matchSummary,
+            explanation,
+            suggestedResolution,
+          });
+        }
+
+        if (hasUnresolved) {
+          const matchSummary = `${action.toUpperCase()} ${proto} unresolved (${unresolvedTokens.join(', ')})`;
+          const explanation = `OPNsense rule "${descr || sortOrder}" references built-in or unresolved token (${unresolvedTokens.join(', ')}). Imported with enabled: false to prevent broadening match to "any".`;
+          const suggestedResolution = `Replace the OPNsense token with an explicit CIDR, alias, or GeoIP/threat feed before enabling.`;
           warnings.push(explanation + ' ' + suggestedResolution);
           reviewItems.push({
             ruleId: String(r['@_uuid'] || r.uuid || `rule-${ruleIndex + 1}`),
@@ -484,7 +740,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
           action,
           direction: rawDir === 'out' ? 'out' : 'in',
           interface: singleIface,
-          quick: r.quick !== '0' && r.quick !== 0,
+          quick: r.quick === undefined ? true : isXmlEnableActive(r.quick),
           protocol: (proto as any) || 'any',
           source: src,
           sourcePort: srcPort,
@@ -513,8 +769,8 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
       let natProto = rawNatProto === 'tcp/udp' || rawNatProto === 'tcp_udp' ? 'tcp_udp' : rawNatProto === 'icmpv6' ? 'ipv6-icmp' : rawNatProto;
       if (!validNatProtos.has(natProto)) natProto = 'tcp';
 
-      const dnatSrc = parseXmlEndpoint(n.source, aliasMap, 'any');
-      const dnatDst = parseXmlEndpoint(n.destination, aliasMap, 'wan_ip', true);
+      const dnatSrc = parseXmlEndpoint(n.source, endpointCtx, 'any');
+      const dnatDst = parseXmlEndpoint(n.destination, endpointCtx, 'wan_ip');
       const isNoRdr = n.nordr !== undefined && isXmlFlagSet(n.nordr);
       const baseNatDescr = n.descr ? String(n.descr) : '';
 
@@ -541,31 +797,106 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         }
       }
 
-      const hasNatReview = dnatSrc.negated || dnatDst.negated || isNoRdr || targetAliasUnresolved;
+      const rawLocalPort = n['local-port'] ?? n.local_port ?? '';
+      const rawDstPort = n.destination?.port ?? rawLocalPort;
+
+      let resolvedDstPort = normalizeXmlPort(rawDstPort, aliasMap);
+      let natPortUnresolved = false;
+      if (resolvedDstPort && resolvedDstPort !== 'any' && !isValidPortSpec(resolvedDstPort)) {
+        warnings.push(
+          `OPNsense DNAT rule "${baseNatDescr || sortOrder}" destination port "${rawDstPort}" is invalid; imported with enabled: false.`,
+        );
+        resolvedDstPort = '';
+        natPortUnresolved = true;
+      }
+
+      let resolvedSrcPort = dnatSrc.port;
+      if (resolvedSrcPort && resolvedSrcPort !== 'any' && !isValidPortSpec(resolvedSrcPort)) {
+        warnings.push(
+          `OPNsense DNAT rule "${baseNatDescr || sortOrder}" source port "${resolvedSrcPort}" is invalid; imported with enabled: false.`,
+        );
+        resolvedSrcPort = '';
+        natPortUnresolved = true;
+      }
+
+      let resolvedTargetPort = normalizeXmlPort(rawLocalPort, aliasMap);
+      let targetPortUnresolved = false;
+      if (resolvedTargetPort.startsWith('$')) {
+        const aliasSafeName = resolvedTargetPort.slice(1);
+        const aliasInfo = aliasEntriesBySafeName.get(aliasSafeName);
+        if (aliasInfo?.type === 'port' && aliasInfo.entries.length === 1) {
+          const candidate = normalizeXmlPort(aliasInfo.entries[0]!, new Map());
+          if (candidate && !candidate.includes(',') && !candidate.startsWith('$') && isValidPortRange(candidate)) {
+            resolvedTargetPort = candidate;
+          } else {
+            resolvedTargetPort = '';
+            targetPortUnresolved = true;
+          }
+        } else {
+          resolvedTargetPort = '';
+          targetPortUnresolved = true;
+        }
+      } else if (
+        resolvedTargetPort &&
+        resolvedTargetPort !== 'any' &&
+        (resolvedTargetPort.includes(',') || !isValidPortRange(resolvedTargetPort))
+      ) {
+        resolvedTargetPort = '';
+        targetPortUnresolved = true;
+      }
+
+      if (targetPortUnresolved) {
+        warnings.push(
+          `OPNsense DNAT rule "${baseNatDescr || sortOrder}" <local-port> "${rawLocalPort}" could not resolve to a single valid port or range; imported with targetPort: '' and enabled: false.`,
+        );
+      }
+
+      const natUnresolvedEndpoint = Boolean(dnatSrc.unresolvedToken || dnatDst.unresolvedToken);
+      if (natUnresolvedEndpoint) {
+        warnings.push(
+          `OPNsense DNAT rule "${baseNatDescr || sortOrder}" references unresolved endpoint (${[dnatSrc.unresolvedToken, dnatDst.unresolvedToken].filter(Boolean).join(', ')}); imported with enabled: false.`,
+        );
+      }
+
+      const hasNatReview =
+        dnatSrc.negated ||
+        dnatDst.negated ||
+        isNoRdr ||
+        targetAliasUnresolved ||
+        targetPortUnresolved ||
+        natPortUnresolved ||
+        natUnresolvedEndpoint;
       if (dnatSrc.negated || dnatDst.negated || isNoRdr) {
         warnings.push(
           `OPNsense DNAT rule "${baseNatDescr || sortOrder}" uses ${isNoRdr ? '<nordr/> exclusion' : 'negated source/destination matching'} which cannot be safely activated as a standard forward; imported with enabled: false.`,
         );
       }
 
-      const rawLocalPort = n['local-port'] ?? n.local_port ?? '';
-      const rawDstPort = n.destination?.port ?? rawLocalPort;
+      const reviewReason = isNoRdr
+        ? 'No-RDR'
+        : targetAliasUnresolved
+          ? 'Unresolved Target'
+          : targetPortUnresolved
+            ? 'Unresolved Target Port'
+            : natUnresolvedEndpoint || natPortUnresolved
+              ? 'Unresolved Endpoint'
+              : 'Negated NAT';
 
       nat.push({
         type: 'dnat',
         interface: String(n.interface || 'wan').trim().toLowerCase(),
         protocol: natProto as any,
         source: dnatSrc.addr,
-        sourcePort: dnatSrc.port,
+        sourcePort: resolvedSrcPort,
         destination: dnatDst.addr,
-        destinationPort: normalizeXmlPort(rawDstPort, aliasMap),
+        destinationPort: resolvedDstPort,
         targetIp: resolvedTargetIp,
-        targetPort: normalizeXmlPort(rawLocalPort, aliasMap),
+        targetPort: resolvedTargetPort,
         log: isXmlFlagSet(n.log),
         enabled: hasNatReview ? false : !isXmlFlagSet(n.disabled),
-        description: hasNatReview
-          ? `[REVIEW: ${isNoRdr ? 'No-RDR' : targetAliasUnresolved ? 'Unresolved Target' : 'Negated NAT'}] ${baseNatDescr}`.trim()
-          : baseNatDescr,
+        description: (
+          hasNatReview ? `[REVIEW: ${reviewReason}] ${baseNatDescr}`.trim() : baseNatDescr
+        ).slice(0, 255),
         sortOrder,
       });
       sortOrder += 10;
@@ -599,7 +930,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
               mac,
               ip,
               hostname: m.hostname ? String(m.hostname).trim() : '',
-              description: m.descr ? String(m.descr).trim() : '',
+              description: (m.descr ? String(m.descr).trim() : '').slice(0, 255),
             });
           }
         }
@@ -654,8 +985,13 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     const entries =
       Array.isArray(hc?.host) || (hc?.host && typeof hc.host === 'object') ? asArray(hc.host) : [hc];
     for (const h of entries) {
-      if (!h || h?.enabled === '0') continue;
-      addHostOverride(h?.hostname ?? h?.host, h?.domain, h?.server ?? h?.ip, h?.description ?? h?.descr);
+      if (!h || (h.enabled !== undefined && !isXmlEnableActive(h.enabled))) continue;
+      addHostOverride(
+        firstString(h?.hostname) || firstString(h?.host),
+        firstString(h?.domain),
+        firstString(h?.server) || firstString(h?.ip),
+        firstString(h?.description) || firstString(h?.descr),
+      );
     }
   }
   for (const h of asArray(root.dnsmasq?.hosts)) {
@@ -669,9 +1005,30 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     );
   }
 
-  const mvcDotServers = asArray(root.OPNsense?.unboundplus?.dots?.dot)
-    .filter((d) => d?.enabled !== '0' && d?.server)
-    .map((d) => `${String(d.server).trim()}@${String(d.port || '853').trim()}${d.verify ? `#${String(d.verify).trim()}` : ''}`);
+  const mvcDotServers: string[] = [];
+  for (const d of asArray(root.OPNsense?.unboundplus?.dots?.dot)) {
+    if (!d || (d.enabled !== undefined && !isXmlEnableActive(d.enabled))) continue;
+    const server = firstString(d.server);
+    if (!server || (!isValidIPv4(server) && !isValidIPv6(server))) {
+      if (server) {
+        warnings.push(`Skipped OPNsense Unbound upstream with invalid server IP "${server}".`);
+      }
+      continue;
+    }
+    const dotType = firstString(d.type).toLowerCase();
+    if (dotType === 'forward') {
+      if (!dnsServers.includes(server)) {
+        dnsServers.push(server);
+      }
+      continue;
+    }
+    const rawPort = firstString(d.port) || '853';
+    const parsedDotPort = Number.parseInt(rawPort, 10);
+    const port =
+      /^\d+$/.test(rawPort) && parsedDotPort >= 1 && parsedDotPort <= 65535 ? String(parsedDotPort) : '853';
+    const verify = firstString(d.verify);
+    mvcDotServers.push(`${server}@${port}${verify ? `#${verify}` : ''}`);
+  }
   const dotEnabled = mvcDotServers.length > 0 || dnsServers.length === 0;
   const dotUpstreams =
     mvcDotServers.length > 0
@@ -724,8 +1081,18 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         if (pubKey.length < 32 || allowedIps.length === 0) continue;
         const rawPsk = c.psk ? String(c.psk).trim() : '';
         const srvAddr = c.serveraddress ? String(c.serveraddress).trim() : '';
-        const srvPort = c.serverport ? String(c.serverport).trim() : '';
-        const endpoint = srvAddr && srvPort ? `${srvAddr}:${srvPort}` : srvAddr || undefined;
+        const srvPortRaw = c.serverport ? String(c.serverport).trim() : '';
+        const srvPortNum = Number.parseInt(srvPortRaw, 10);
+        const hasValidPort = /^\d+$/.test(srvPortRaw) && srvPortNum >= 1 && srvPortNum <= 65535;
+        let endpoint: string | undefined;
+        if (srvAddr && hasValidPort) {
+          const cleanAddr = srvAddr.replace(/^\[|\]$/g, '');
+          endpoint = isValidIPv6(cleanAddr) ? `[${cleanAddr}]:${srvPortNum}` : `${srvAddr}:${srvPortNum}`;
+        } else if (srvAddr && !hasValidPort) {
+          warnings.push(
+            `WireGuard peer "${String(c.name || peerUuid).trim() || peerUuid}" specified endpoint "${srvAddr}" without a valid port; omitted endpoint.`,
+          );
+        }
         const rawKeepalive = c.keepalive !== undefined && c.keepalive !== '' ? Number.parseInt(String(c.keepalive), 10) : 25;
         const persistentKeepalive = Number.isInteger(rawKeepalive)
           ? Math.max(0, Math.min(3600, rawKeepalive))
@@ -811,7 +1178,10 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
 
   // 10. DynDNS (OPNsense MVC DynDNS)
   let ddns: DdnsConfig | undefined;
-  const ddnsAccounts = asArray(root.OPNsense?.DynDNS?.accounts?.account).filter(
+  const ddnsSection = root.OPNsense?.DynDNS;
+  const ddnsGeneralEnabled =
+    ddnsSection?.general?.enabled === undefined ? true : isXmlEnableActive(ddnsSection.general.enabled);
+  const ddnsAccounts = asArray(ddnsSection?.accounts?.account).filter(
     (a) => a && isXmlEnableActive(a.enabled),
   );
   if (ddnsAccounts.length > 0) {
@@ -840,16 +1210,16 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
           hostname: host,
           ...(acc.zone ? { zone: String(acc.zone).trim() } : {}),
           interface: String(acc.interface || 'wan').trim().toLowerCase(),
-          ipVersion: acc.dynipv6host ? 'dual' : 'ipv4',
+          ipVersion: isXmlEnableActive(acc.dynipv6host) ? 'dual' : 'ipv4',
           ...(acc.password ? { apiToken: String(acc.password).trim() } : {}),
           checkIntervalSeconds,
           proxied: false,
-          enabled: isKnown,
+          enabled: ddnsGeneralEnabled && isKnown,
         });
       }
     }
     if (entries.length > 0) {
-      ddns = { enabled: entries.some((e) => e.enabled), entries };
+      ddns = { enabled: ddnsGeneralEnabled && entries.some((e) => e.enabled), entries };
     }
   }
 
@@ -858,7 +1228,11 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
   const acmeSection = root.OPNsense?.AcmeClient;
   const DOMAIN_RE = /^(?:\*\.)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (acmeSection && (isXmlEnableActive(acmeSection.settings?.enabled) || acmeSection.certificates?.certificate)) {
+  const acmeSettingsEnabled =
+    acmeSection?.settings?.enabled === undefined
+      ? undefined
+      : isXmlEnableActive(acmeSection.settings.enabled);
+  if (acmeSection && (acmeSettingsEnabled === true || acmeSection.certificates?.certificate || acmeSection.accounts?.account)) {
     const validationsByUuid = new Map<string, any>();
     for (const v of asArray(acmeSection.validations?.validation)) {
       if (v?.['@_uuid']) validationsByUuid.set(String(v['@_uuid']), v);
@@ -907,7 +1281,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         ...(challengeType === 'dns-01' && valMethod?.dns_service
           ? { dnsProvider: String(valMethod.dns_service).replace(/^dns_/, '').replace(/[^a-zA-Z0-9_-]/g, '_') }
           : {}),
-        autoRenew: c.autoRenewal !== '0',
+        autoRenew: c.autoRenewal === undefined ? true : isXmlEnableActive(c.autoRenewal),
         renewDaysBeforeExpiry: Number.isInteger(renewInterval) && renewInterval > 0 ? renewInterval : 30,
         deployServices: ['haproxy'],
         status: String(c.statusCode || '') === '200' ? 'valid' : 'pending',
@@ -916,7 +1290,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
 
     if (accounts.length > 0 || certificates.length > 0) {
       acme = {
-        enabled: isXmlEnableActive(acmeSection.settings?.enabled) || certificates.length > 0,
+        enabled: acmeSettingsEnabled ?? certificates.length > 0,
         accounts,
         certificates,
         internalCAs: [],

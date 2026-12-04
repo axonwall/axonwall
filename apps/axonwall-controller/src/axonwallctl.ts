@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as http from 'node:http';
 import * as crypto from 'node:crypto';
+import * as tty from 'node:tty';
 import * as zlib from 'node:zlib';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { detectHostOSFamily, findWorkspaceRoot, readAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions } from './dev-paths.js';
@@ -314,6 +315,14 @@ function loadFallbackState(): DesiredState {
   });
 }
 
+function systemAccountExists(db: 'passwd' | 'group', name: string): boolean {
+  try {
+    return spawnSync('getent', [db, name], { stdio: 'ignore' }).status === 0;
+  } catch {
+    return false;
+  }
+}
+
 function fixSharedConfigOwnership(): void {
   if (typeof process.getuid === 'function' && process.getuid() === 0) {
     try {
@@ -323,27 +332,41 @@ function fixSharedConfigOwnership(): void {
         { stdio: 'ignore' }
       );
     } catch {}
-    // B20: credential files must not be left group-owned by axonwall-api.
-    // The recursive chgrp above would leave admin.env / controller.env
-    // group-readable by the API group (and, at 0660, group-writable);
-    // restore them to root-only. admin.env is 0600 root:root,
-    // controller.env 0640 root:root. If the daemon/API ever needs to
-    // read these as a non-root group member, restore 0640
-    // root:axonwall-api instead — that read path is not visible in
-    // this file, so verify it before deploying (see report).
-    try {
-      for (const cred of [
-        path.join(ETC_DIR, 'admin.env'),
-        path.join(PERSIST_YAML_DIR, 'admin.env'),
-        path.join(ETC_DIR, 'controller.env'),
-        path.join(PERSIST_YAML_DIR, 'controller.env'),
-      ]) {
+    // B20: preserve service-split ownership after recursive chgrp:
+    // admin.env -> axonwall:axonwall 0600 (when axonwall exists, else root:root 0600)
+    // controller.env -> root:axonwall-controller 0640 (fallback root:axonwall-api, else root:root)
+    const hasAxonwallUserGroup =
+      systemAccountExists('passwd', 'axonwall') && systemAccountExists('group', 'axonwall');
+    const controllerGroup = systemAccountExists('group', 'axonwall-controller')
+      ? 'axonwall-controller'
+      : systemAccountExists('group', 'axonwall-api')
+        ? 'axonwall-api'
+        : 'root';
+    const adminOwner = hasAxonwallUserGroup ? 'axonwall:axonwall' : 'root:root';
+    const controllerOwner = `root:${controllerGroup}`;
+
+    for (const cred of [
+      path.join(ETC_DIR, 'admin.env'),
+      path.join(PERSIST_YAML_DIR, 'admin.env'),
+    ]) {
+      try {
         if (fs.existsSync(cred)) {
-          execFileSync('chown', ['root:root', cred], { stdio: 'ignore' });
-          fs.chmodSync(cred, cred.endsWith('admin.env') ? 0o600 : 0o640);
+          execFileSync('chown', [adminOwner, cred], { stdio: 'ignore' });
+          fs.chmodSync(cred, 0o600);
         }
-      }
-    } catch {}
+      } catch {}
+    }
+    for (const cred of [
+      path.join(ETC_DIR, 'controller.env'),
+      path.join(PERSIST_YAML_DIR, 'controller.env'),
+    ]) {
+      try {
+        if (fs.existsSync(cred)) {
+          execFileSync('chown', [controllerOwner, cred], { stdio: 'ignore' });
+          fs.chmodSync(cred, 0o640);
+        }
+      } catch {}
+    }
     try {
       if (fs.existsSync(GITOPS_DIR)) {
         execFileSync('chown', ['-R', 'axonwall:axonwall-api', GITOPS_DIR], { stdio: 'ignore' });
@@ -1691,28 +1714,13 @@ async function cmdCloudInit(userArgs: string[]) {
   }
 
   console.log(`${cCyan}${cBold}[Axonwall Cloud-Init] Found cloud-config at ${resolvedPath}${cReset}`);
-  const rawContent = fs.readFileSync(resolvedPath, 'utf-8');
-
-  let cloudConfig: FullCloudInit;
-  try {
-    cloudConfig = parseCloudInitYaml(rawContent);
-  } catch (err: any) {
-    console.error(`${cRed}[✗] Failed to parse cloud-config YAML: ${err.message}${cReset}`);
-    process.exit(1);
-  }
 
   const isRoot = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
   const isDryRun = userArgs.includes('--dry-run');
 
-  // B15: the seed is unsigned — no signature scheme for cloud-init
-  // seeds exists anywhere in this file, so provenance is ownership +
-  // mode only (see report: an unsigned seed is still trusted by
-  // provenance, not authenticated). Refuse symlinks, non-invoker
-  // ownership, and any group/world write or world access (0600/0640).
-  // A seed planted in the group-writable /etc/axonwall tree by a
-  // group member is refused here.
-  const seedHash = crypto.createHash('sha256').update(rawContent, 'utf-8').digest('hex');
-  const appliedSeedsPath = path.join(ETC_DIR, '.cloudinit-applied-seeds');
+  // B15: validate provenance (lstatSync + O_NOFOLLOW + fstatSync ownership/mode)
+  // BEFORE reading file contents so symlinks, non-regular files, or untrusted
+  // seeds are never opened or parsed.
   let seedStat: fs.Stats | null = null;
   try {
     seedStat = fs.lstatSync(resolvedPath);
@@ -1732,6 +1740,43 @@ async function cmdCloudInit(userArgs: string[]) {
     console.error(`${cRed}Refusing cloud-init seed at ${resolvedPath}: must not be group/world-writable or world-accessible (0600/0640)${cReset}`);
     process.exit(1);
   }
+
+  let rawContent: string;
+  try {
+    const fd = fs.openSync(resolvedPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const fdStat = fs.fstatSync(fd);
+      if (!fdStat.isFile()) {
+        console.error(`${cRed}Refusing cloud-init seed at ${resolvedPath}: not a regular file${cReset}`);
+        process.exit(1);
+      }
+      if (fdStat.uid !== expectedSeedUid) {
+        console.error(`${cRed}Refusing cloud-init seed at ${resolvedPath}: owned by uid ${fdStat.uid}, expected uid ${expectedSeedUid}${cReset}`);
+        process.exit(1);
+      }
+      if ((fdStat.mode & 0o022) !== 0 || (fdStat.mode & 0o007) !== 0) {
+        console.error(`${cRed}Refusing cloud-init seed at ${resolvedPath}: must not be group/world-writable or world-accessible (0600/0640)${cReset}`);
+        process.exit(1);
+      }
+      rawContent = fs.readFileSync(fd, 'utf-8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err: any) {
+    console.error(`${cRed}Refusing cloud-init seed at ${resolvedPath}: ${err?.message || err}${cReset}`);
+    process.exit(1);
+  }
+
+  let cloudConfig: FullCloudInit;
+  try {
+    cloudConfig = parseCloudInitYaml(rawContent);
+  } catch (err: any) {
+    console.error(`${cRed}[✗] Failed to parse cloud-config YAML: ${err.message}${cReset}`);
+    process.exit(1);
+  }
+
+  const seedHash = crypto.createHash('sha256').update(rawContent, 'utf-8').digest('hex');
+  const appliedSeedsPath = path.join(ETC_DIR, '.cloudinit-applied-seeds');
   // B15: one-time seed — refuse to re-apply an already-consumed seed.
   // Dry runs are read-only and are not blocked by the marker.
   if (!isDryRun && fs.existsSync(appliedSeedsPath)) {
@@ -2071,9 +2116,10 @@ async function cmdCloudInit(userArgs: string[]) {
     console.log(`${cYellow}Cloud-init reconciled but NOT applied (no --apply given). Re-run with --apply to compile and apply.${cReset}`);
   }
 
-  // B15: record this seed as consumed (one-time seeds only; not a
-  // signature — see report). Real runs only, never dry runs.
-  if (!isDryRun) {
+  // B15: record this seed as consumed only when actually applied
+  // (--apply and not --dry-run), so previewing without --apply never
+  // locks out the real --apply run.
+  if (autoApply && !isDryRun) {
     try {
       fs.mkdirSync(ETC_DIR, { recursive: true, mode: 0o775 });
       fs.appendFileSync(appliedSeedsPath, `${seedHash}\n`, { mode: 0o600 });
@@ -3634,24 +3680,23 @@ async function cmdHarvester(args: string[]) {
       const raw = Boolean(flags.raw);
       const outPath = positionals[1] || 'axonwall-threat-corpus.tar.zst';
       try {
-        if (fs.lstatSync(outPath).isSymbolicLink()) {
-          console.error(`${cRed}Refusing to write harvester export to symbolic link: ${outPath}${cReset}`);
+        const st = fs.lstatSync(outPath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          console.error(`${cRed}Refusing to write harvester export to non-regular file or symbolic link: ${outPath}${cReset}`);
           process.exit(1);
         }
-      } catch {
-        // File does not exist yet
+      } catch (err: any) {
+        if (err?.code !== 'ENOENT') {
+          console.error(`${cRed}Cannot inspect harvester export target ${outPath}: ${err?.message || err}${cReset}`);
+          process.exit(1);
+        }
       }
       const bundle = await sendAgentSocketBuffer(
         `/v1/security/threat-harvester/export?anonymize=${raw ? 'false' : 'true'}`,
         'GET',
         60000,
       );
-      fs.writeFileSync(outPath, bundle, { mode: 0o600 });
-      try {
-        if (fs.lstatSync(outPath).isFile()) {
-          fs.chmodSync(outPath, 0o600);
-        }
-      } catch {}
+      writeFileNoFollow(outPath, bundle, 0o600);
       console.log(
         `${cGreen}✓ Exported ${bundle.byteLength} bytes (${raw ? 'raw un-anonymized' : 'Crypto-PAn + HMAC anonymized'}) to ${outPath}${cReset}`,
       );
@@ -3687,26 +3732,44 @@ async function cmdHarvester(args: string[]) {
 // logging the keyMaterial it receives.
 function readPassphraseFromStdinTty(): string {
   const MAX_PASSPHRASE_BYTES = 4096;
-  const isTty = Boolean(process.stdin && (process.stdin as any).isTTY);
+  // Use tty.isatty(0) instead of accessing process.stdin, which puts fd 0
+  // into O_NONBLOCK mode and causes fs.readSync(0, ...) to fail with EAGAIN.
+  const isTty = tty.isatty(0);
+  let inputFd = 0;
+  let openedTtyFd: number | null = null;
   let echoDisabled = false;
   if (isTty) {
+    try {
+      openedTtyFd = fs.openSync('/dev/tty', 'r');
+      inputFd = openedTtyFd;
+    } catch {
+      inputFd = 0;
+    }
     // Disable echo on the controlling TTY so the passphrase is not
     // displayed. Fail closed if stty cannot do it.
-    const res = spawnSync('stty', ['-echo'], { stdio: 'inherit' });
+    const res = spawnSync('stty', ['-echo'], { stdio: [inputFd, 'inherit', 'inherit'] });
     if (res.status !== 0 || res.error) {
+      if (openedTtyFd !== null) {
+        try { fs.closeSync(openedTtyFd); } catch {}
+      }
       throw new Error('Could not disable TTY echo (stty -echo failed); refusing to read passphrase with echo enabled');
     }
     echoDisabled = true;
-    try { process.stderr.write('ZFS passphrase: '); } catch {}
+    try { fs.writeSync(2, 'ZFS passphrase: '); } catch {}
   }
+  const sleepView = new Int32Array(new SharedArrayBuffer(4));
   try {
     const bytes: number[] = [];
     const buf = Buffer.alloc(1);
     for (;;) {
       let n: number;
       try {
-        n = fs.readSync(0, buf, 0, 1, null); // null position: read from the current offset
-      } catch {
+        n = fs.readSync(inputFd, buf, 0, 1, null); // null position: read from the current offset
+      } catch (err: any) {
+        if (err?.code === 'EAGAIN' || err?.code === 'EINTR') {
+          Atomics.wait(sleepView, 0, 0, 10);
+          continue;
+        }
         break;
       }
       if (n === 0) break;
@@ -3721,8 +3784,11 @@ function readPassphraseFromStdinTty(): string {
     return Buffer.from(bytes).toString('utf-8');
   } finally {
     if (echoDisabled) {
-      try { spawnSync('stty', ['echo'], { stdio: 'inherit' }); } catch {}
-      try { process.stderr.write('\n'); } catch {}
+      try { spawnSync('stty', ['echo'], { stdio: [inputFd, 'inherit', 'inherit'] }); } catch {}
+      try { fs.writeSync(2, '\n'); } catch {}
+    }
+    if (openedTtyFd !== null) {
+      try { fs.closeSync(openedTtyFd); } catch {}
     }
   }
 }

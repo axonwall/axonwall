@@ -197,13 +197,23 @@ func ValidateDHCPv4Lease(lease DHCPv4Lease) error {
 	}
 	if lease.Gateway != "" {
 		gw := net.ParseIP(lease.Gateway)
-		if gw == nil || gw.IsUnspecified() || gw.IsLoopback() || gw.IsMulticast() {
+		if gw == nil {
 			return fmt.Errorf("DHCP lease has invalid gateway %q", lease.Gateway)
 		}
-		// Gateway must be on-link in the offered subnet.
-		_, subnet, err := net.ParseCIDR(lease.CIDR)
-		if err != nil || !subnet.Contains(gw) {
-			return fmt.Errorf("DHCP gateway %q is not in offered subnet %q", lease.Gateway, lease.CIDR)
+		gw4 := gw.To4()
+		if gw4 == nil || gw4.IsUnspecified() || gw4.IsLoopback() || gw4.IsMulticast() || gw4.Equal(net.IPv4bcast) {
+			return fmt.Errorf("DHCP lease has invalid gateway %q", lease.Gateway)
+		}
+		if ones == 32 {
+			if gw4.Equal(lease.IP) {
+				return fmt.Errorf("DHCP /32 gateway %q cannot equal offered IP %q", lease.Gateway, lease.IP)
+			}
+		} else {
+			// Gateway must be on-link in the offered subnet.
+			_, subnet, err := net.ParseCIDR(lease.CIDR)
+			if err != nil || !subnet.Contains(gw) {
+				return fmt.Errorf("DHCP gateway %q is not in offered subnet %q", lease.Gateway, lease.CIDR)
+			}
 		}
 	}
 	for _, dns := range lease.DNS {

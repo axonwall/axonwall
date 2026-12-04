@@ -301,7 +301,7 @@ func listAllScim[T any](ctx context.Context, c *scimClient, endpoint string) ([]
 			return nil, err
 		}
 		all = append(all, page.Resources...)
-		if len(page.Resources) == 0 || len(all) >= page.TotalResults || len(page.Resources) < pageSize {
+		if len(page.Resources) == 0 || (page.TotalResults > 0 && len(all) >= page.TotalResults) || (page.TotalResults <= 0 && len(page.Resources) < pageSize) {
 			break
 		}
 		startIndex += len(page.Resources)
@@ -562,20 +562,34 @@ func ReconcileVigilSCIM(
 
 	ldapMembersByGroup := make(map[string][]string, len(ldapGroups))
 	for _, lg := range ldapGroups {
-		ldapMembersByGroup[lg.Name] = lg.Members
+		key := strings.ToLower(strings.TrimSpace(lg.Name))
+		if key != "" {
+			ldapMembersByGroup[key] = append(ldapMembersByGroup[key], lg.Members...)
+		}
 	}
 
-	trackedGroups := append([]string{}, vigilRoleGroupOrder...)
-	if vigilGroup != DefaultVigilGroupName {
-		trackedGroups = append(trackedGroups, vigilGroup)
+	trackedGroups := make([]string, 0, len(vigilRoleGroupOrder)+1)
+	seenGroups := make(map[string]bool, len(vigilRoleGroupOrder)+1)
+	addTrackedGroup := func(name string) {
+		trimmed := strings.TrimSpace(name)
+		lower := strings.ToLower(trimmed)
+		if lower == "" || seenGroups[lower] {
+			return
+		}
+		seenGroups[lower] = true
+		trackedGroups = append(trackedGroups, trimmed)
 	}
+	for _, g := range vigilRoleGroupOrder {
+		addTrackedGroup(g)
+	}
+	addTrackedGroup(vigilGroup)
 
 	for _, groupCN := range trackedGroups {
 		desiredIDSet := make(map[string]bool)
 		var desiredIDs []string
 		membersPayload := make([]map[string]any, 0)
 
-		for _, uname := range ldapMembersByGroup[groupCN] {
+		for _, uname := range ldapMembersByGroup[strings.ToLower(groupCN)] {
 			if scimUID, ok := activeUserIDByUsername[uname]; ok && scimUID != "" && !desiredIDSet[scimUID] {
 				desiredIDSet[scimUID] = true
 				desiredIDs = append(desiredIDs, scimUID)

@@ -102,7 +102,17 @@ function assertConfigFileSafe(filePath: string, label: string): fs.Stats {
  */
 export function readCanonicalConfig<T>(opts: CanonicalConfigRead<T>): T | null {
   const { canonicalPath, mirrorPaths, parse, label } = opts;
-  if (fs.existsSync(canonicalPath)) {
+  let canonicalExists = false;
+  try {
+    // Use lstatSync so dangling symlinks cannot bypass assertConfigFileSafe.
+    fs.lstatSync(canonicalPath);
+    canonicalExists = true;
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') {
+      canonicalExists = true;
+    }
+  }
+  if (canonicalExists) {
     try {
       // Audit B12: the canonical file must be a regular file owned
       // by the controller UID — never a symlink (or a device, FIFO,

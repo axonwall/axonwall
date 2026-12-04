@@ -1609,7 +1609,7 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			SystemdUnits:     []string{"slapd.service", "sssd.service"},
 			Privileges:       []string{"system.users", "system.config.write"},
 			DebianPackages:   []string{"slapd", "ldap-utils", "sssd-ldap", "sssd-tools", "libnss-sss", "libpam-sss"},
-			AlpinePackages:   []string{"openldap", "sssd"},
+			AlpinePackages:   []string{"openldap", "openldap-back-mdb", "openldap-clients", "openldap-overlay-syncprov", "openldap-overlay-ppolicy", "openldap-overlay-unique", "openldap-overlay-accesslog", "sssd"},
 			ArchPackages:     []string{"openldap", "sssd"},
 			RequiredBinaries: []string{"slapd"},
 		},
@@ -3438,6 +3438,37 @@ func (pm *PluginManager) verifyBundledBinaries(def PluginDefinition) error {
 // systemd is present; on a non-systemd (OpenRC) host there is no
 // unit file to inspect, so the check is skipped there — the OpenRC
 // enable path is unaffected.
+var systemdUnitSearchDirs = []string{
+	"/etc/systemd/system",
+	"/lib/systemd/system",
+	"/usr/lib/systemd/system",
+}
+
+func resolveSystemdUnitFile(unit string) (string, []byte, error) {
+	candidates := []string{unit}
+	if at := strings.IndexByte(unit, '@'); at >= 0 {
+		after := unit[at+1:]
+		if dot := strings.LastIndexByte(after, '.'); dot >= 0 {
+			tmpl := unit[:at+1] + after[dot:]
+			if tmpl != unit {
+				candidates = append(candidates, tmpl)
+			}
+		}
+	}
+	var lastErr error
+	for _, cand := range candidates {
+		for _, dir := range systemdUnitSearchDirs {
+			unitPath := filepath.Join(dir, cand)
+			data, err := os.ReadFile(unitPath)
+			if err == nil {
+				return unitPath, data, nil
+			}
+			lastErr = err
+		}
+	}
+	return filepath.Join(systemdUnitSearchDirs[0], unit), nil, lastErr
+}
+
 func (pm *PluginManager) verifyPluginUnitBinaries(def PluginDefinition) error {
 	if err := pm.verifyBundledBinaries(def); err != nil {
 		return err
@@ -3449,6 +3480,10 @@ func (pm *PluginManager) verifyPluginUnitBinaries(def PluginDefinition) error {
 	if err != nil {
 		return err
 	}
+	pluginDirReal := pluginDir
+	if eval, evalErr := filepath.EvalSymlinks(pluginDir); evalErr == nil {
+		pluginDirReal = eval
+	}
 	// Absolute paths covered by the bundled record that
 	// verifyBundledBinaries just checked (hashes included).
 	verified := make(map[string]bool)
@@ -3459,19 +3494,23 @@ func (pm *PluginManager) verifyPluginUnitBinaries(def PluginDefinition) error {
 				if r.Path == "" || filepath.IsAbs(r.Path) || strings.Contains(r.Path, "..") {
 					continue
 				}
-				verified[filepath.Join(pluginDir, filepath.FromSlash(r.Path))] = true
+				p := filepath.Join(pluginDir, filepath.FromSlash(r.Path))
+				verified[p] = true
+				verified[filepath.Join(pluginDirReal, filepath.FromSlash(r.Path))] = true
+				if evalP, evalErr := filepath.EvalSymlinks(p); evalErr == nil {
+					verified[evalP] = true
+				}
 			}
 		}
 	}
 	for _, unit := range def.SystemdUnits {
-		unitPath := filepath.Join("/etc/systemd/system", unit)
-		data, err := os.ReadFile(unitPath)
+		unitPath, data, err := resolveSystemdUnitFile(unit)
 		if err != nil {
 			if !systemctlAvailable() {
 				// Non-systemd host: no unit file to inspect.
 				continue
 			}
-			return fmt.Errorf("plugin %q: systemd unit %s is not installed at %s: %w; refusing to enable a plugin whose units cannot be inspected", def.ID, unit, unitPath, err)
+			return fmt.Errorf("plugin %q: systemd unit %s is not installed (checked %s; last path %s): %w; refusing to enable a plugin whose units cannot be inspected", def.ID, unit, strings.Join(systemdUnitSearchDirs, ", "), unitPath, err)
 		}
 		for _, line := range strings.Split(string(data), "\n") {
 			line = strings.TrimSpace(line)
@@ -3500,8 +3539,8 @@ func (pm *PluginManager) verifyPluginUnitBinaries(def PluginDefinition) error {
 			if eval, err := filepath.EvalSymlinks(bin); err == nil {
 				resolved = eval
 			}
-			inPluginDir := resolved == pluginDir ||
-				strings.HasPrefix(resolved, pluginDir+string(filepath.Separator))
+			inPluginDir := resolved == pluginDirReal ||
+				strings.HasPrefix(resolved, pluginDirReal+string(filepath.Separator))
 			if inPluginDir {
 				if !verified[bin] && !verified[resolved] {
 					return fmt.Errorf("plugin %q: unit %s executes plugin-dir binary %q that is not recorded in bundled.json; refusing to enable an unverified binary", def.ID, unit, bin)

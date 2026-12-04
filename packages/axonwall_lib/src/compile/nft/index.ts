@@ -1388,7 +1388,7 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
       files.push({
         path: '/etc/haproxy/haproxy.cfg',
         content: compileHaProxy({ ...baseHaproxy, enabled: true, frontends: mergedFrontends, backends: mergedBackends }),
-        fileMode: 0o644,
+        fileMode: 0o640,
       });
       reloadServices.push('haproxy');
     }

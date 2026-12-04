@@ -84,8 +84,10 @@ case "$_target_edition" in
     exit 1
     ;;
 esac
-mkdir -p /target/etc/axonwall
-printf '%s\n' "${INSTALL_EDITION:-axonwall}" > /target/etc/axonwall/edition
+if [ "${INSTALL_EDITION:-axonwall}" != "minimal" ]; then
+  mkdir -p /target/etc/axonwall
+  printf '%s\n' "${INSTALL_EDITION:-axonwall}" > /target/etc/axonwall/edition
+fi
 
 if [ "$PARTITION_MODE" = "rolling" ]; then
   INSTALL_MODE="rolling"
@@ -678,7 +680,7 @@ elif [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ]; then
     [ -f "${KSTAGE}/k3s-storage.modules.conf" ] && cp -f "${KSTAGE}/k3s-storage.modules.conf" /target/etc/modules-load.d/k3s-storage.conf
     [ -f "${KSTAGE}/nftables.conf" ] && cp -f "${KSTAGE}/nftables.conf" /target/etc/nftables.conf
     [ -f "${KSTAGE}/zfs-operator.yaml" ] && cp -f "${KSTAGE}/zfs-operator.yaml" /target/usr/share/axonwall/k3s/zfs-operator.yaml
-    for kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status; do
+    for kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status axonwall-k3s-sync-staged; do
       if [ -f "${KSTAGE}/${kbin}" ]; then
         cp -f "${KSTAGE}/${kbin}" "/target/usr/local/bin/${kbin}"
         chmod 0755 "/target/usr/local/bin/${kbin}"
@@ -696,7 +698,7 @@ elif [ "${INSTALL_EDITION:-axonwall}" = "k3s-storage" ]; then
   for kunit in k3s.service k3s-agent.service axonwall-k3s-firstboot.service axonwall-k3s-verify.service; do
     [ -f "/target/etc/systemd/system/${kunit}" ] || _k3s_missing="${_k3s_missing} /target/etc/systemd/system/${kunit}"
   done
-  for kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status; do
+  for kbin in axonwall-k3s-firstboot axonwall-k3s-verify axonwall-k3s-status axonwall-k3s-sync-staged; do
     [ -x "/target/usr/local/bin/${kbin}" ] || _k3s_missing="${_k3s_missing} /target/usr/local/bin/${kbin}"
   done
   if [ -n "$_k3s_missing" ]; then
@@ -1576,8 +1578,32 @@ ZFS_JSON_EOF
             chmod 3775 /mnt/zbm_root/var/lib/axonwall 2>/dev/null || true
             BE_COPY_OK=1
           fi
-        else
-          if cp -a /target/. /mnt/zbm_root/ 2>/dev/null; then
+        elif command -v tar >/dev/null 2>&1; then
+          _tar_xdev=""
+          _tar_num=""
+          tar --help 2>&1 | grep -q -- '--one-file-system' && _tar_xdev="--one-file-system"
+          tar --help 2>&1 | grep -q -- '--numeric-owner' && _tar_num="--numeric-owner"
+          _tar_status="$(mktemp /tmp/zbm-tar-rc.XXXXXX)"
+          _untar_rc=0
+          (
+            _rc=0
+            tar ${_tar_xdev} ${_tar_num} \
+              --exclude='./proc/*' \
+              --exclude='./sys/*' \
+              --exclude='./dev/*' \
+              --exclude='./run/*' \
+              --exclude='./tmp/*' \
+              --exclude='./mnt/*' \
+              --exclude='./boot/efi/*' \
+              --exclude='./var/lib/axonwall/*' \
+              -cf - -C /target . 2>/dev/null || _rc=$?
+            printf '%s' "${_rc}" > "${_tar_status}"
+          ) | tar ${_tar_num} -xpf - -C /mnt/zbm_root 2>/dev/null || _untar_rc=$?
+          _tar_rc="$(cat "${_tar_status}" 2>/dev/null || echo 1)"
+          rm -f "${_tar_status}"
+          if [ "${_tar_rc}" = "0" ] && [ "${_untar_rc}" -eq 0 ]; then
+            mkdir -p /mnt/zbm_root/var/lib/axonwall /mnt/zbm_root/boot/efi /mnt/zbm_root/var/log
+            chmod 3775 /mnt/zbm_root/var/lib/axonwall 2>/dev/null || true
             BE_COPY_OK=1
           fi
         fi

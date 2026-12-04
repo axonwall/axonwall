@@ -30,4 +30,5 @@ Restart=always
 RestartSec=5s
 ExecStartPre=-/usr/sbin/modprobe br_netfilter
 ExecStartPre=-/usr/sbin/modprobe overlay
+ExecStartPre=/usr/local/bin/axonwall-k3s-sync-staged
 ExecStart=/var/lib/axonwall/core-k3s/bin/k3s server --prefer-bundled-bin

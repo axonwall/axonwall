@@ -6,7 +6,7 @@ import { compileNftables, type CompileNftablesOptions } from '@axonwall/lib/comp
 import { lintRuleset } from '@axonwall/lib/lint';
 import type { DesiredState } from '@axonwall/lib/schemas';
 import { callAgentApi, callAgentApiDetailed } from './agent-client';
-import { isApplianceRuntime, isDevRuntime, readHostOSRelease } from './dev-paths';
+import { getEtcConfigDir, isApplianceRuntime, isDevRuntime, readHostOSRelease } from './dev-paths';
 import {
   invalidateDesiredStateCacheInternal,
   persistDesiredStateToDisk,
@@ -31,7 +31,7 @@ function readEnvFileVar(filePath: string, key: string): string | undefined {
 }
 
 export function resolveHostedEdgeCompileOptions(): CompileNftablesOptions {
-  const etcDir = '/etc/axonwall';
+  const etcDir = getEtcConfigDir();
   const ztpToken =
     process.env.AXONWALL_ZTP_TOKEN?.trim() ||
     readEnvFileVar(path.join(etcDir, 'controller.env'), 'AXONWALL_ZTP_TOKEN');

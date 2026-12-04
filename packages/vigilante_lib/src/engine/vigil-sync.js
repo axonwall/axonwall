@@ -62,6 +62,7 @@ require_sso = bool(payload.get("requireSso", False))
 bg_username = payload.get("breakGlassUsername", "vigil-breakglass")
 bg_password = payload["breakGlassPassword"]
 bg_recovery_codes = payload["breakGlassRecoveryCodes"]
+reset_bg_password = bool(payload.get("resetBreakGlassPassword", False))
 force_remint = bool(payload.get("forceRemint", False))
 
 resolved_issuer = expected_issuer
@@ -103,9 +104,9 @@ with unit_of_work() as session:
         bg_user.is_active = True
         if bg_user.break_glass_at is None:
             bg_user.break_glass_at = utcnow()
-        if not bg_user.password_hash:
+        if reset_bg_password or not bg_user.password_hash:
             bg_user.password_hash = password_hash.hash(bg_password)
-        if not bg_user.mfa_recovery_codes:
+        if reset_bg_password or not bg_user.mfa_recovery_codes:
             bg_user.mfa_recovery_codes = password_hash.hash_set(bg_recovery_codes)
         session.flush()
 
@@ -247,6 +248,12 @@ function pickHostBridgeIpv4() {
   return candidates[0]?.address || null;
 }
 
+export function formatHostPort(host, port) {
+  const cleanHost = String(host || '').trim().replace(/^\[|\]$/g, '');
+  const formattedHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost;
+  return `${formattedHost}:${port}`;
+}
+
 /**
  * Resolve an OpenLDAP target reachable from Kubernetes pods in the cluster.
  */
@@ -276,7 +283,7 @@ export function resolvePodReachableLdapTarget(ldapCfg, provider = null) {
   }
 
   return {
-    uri: `${scheme}://${host}:${parsed.port}`,
+    uri: `${scheme}://${formatHostPort(host, parsed.port)}`,
     scheme,
     host,
     port: parsed.port,
@@ -432,7 +439,7 @@ export function buildDexManifests({
   const callbackUrl = `https://${ingressHost}/api/auth/sso/callback`;
 
   const ldapConnectorConfig = {
-    host: `${podLdapTarget.host}:${podLdapTarget.port}`,
+    host: formatHostPort(podLdapTarget.host, podLdapTarget.port),
     insecureNoSSL: !podLdapTarget.useTls,
     insecureSkipVerify: ldapCfg?.tlsRejectUnauthorized === false,
     ...(podLdapTarget.useTls ? { rootCA: '/etc/dex/ca/ca.crt' } : {}),
@@ -450,7 +457,8 @@ export function buildDexManifests({
       filter: '(|(objectClass=posixGroup)(objectClass=groupOfNames)(objectClass=groupOfUniqueNames))',
       userMatchers: [
         { userAttr: 'uid', groupAttr: 'memberUid' },
-        { userAttr: 'DN', groupAttr: 'member' }
+        { userAttr: 'DN', groupAttr: 'member' },
+        { userAttr: 'DN', groupAttr: 'uniqueMember' }
       ],
       nameAttr: 'cn'
     }
@@ -644,7 +652,7 @@ export function buildDexManifests({
   return [secretDoc, configMapDoc, deploymentDoc, serviceDoc, ingressDoc].map(d => yamlDump(d)).join('\n---\n');
 }
 
-function buildInClusterSyncScriptSource() {
+export function buildInClusterSyncScriptSource() {
   return String.raw`import fs from 'node:fs';
 import net from 'node:net';
 import tls from 'node:tls';
@@ -662,6 +670,7 @@ const SCIM_TOKEN = process.env.SCIM_TOKEN || '';
 const REJECT_UNAUTH = process.env.LDAP_TLS_REJECT_UNAUTHORIZED !== 'false';
 const CA_FILE = process.env.LDAP_TLS_CA_FILE || '';
 const ROLE_GROUPS = ${JSON.stringify(DEFAULT_VIGIL_GROUP_ROLES.map(r => r.group))};
+const LDAP_TIMEOUT_MS = 15000;
 
 if (!SCIM_BASE || !SCIM_TOKEN) {
   console.error('[vigil-ldap-sync] Missing SCIM_BASE_URL or SCIM_TOKEN');
@@ -690,23 +699,28 @@ function berInt(n) {
 function berOct(s) { return berEl(0x04, Buffer.from(String(s || ''), 'utf8')); }
 function berSeq(parts) { return berEl(0x30, Buffer.concat(parts)); }
 function berDecLen(buf, o) {
+  if (o >= buf.length) return null;
   const f = buf[o];
   if (f < 0x80) return { len: f, next: o + 1 };
   const c = f & 0x7f;
+  if (c === 0 || c > 4 || o + 1 + c > buf.length) return null;
   let l = 0;
   for (let i = 0; i < c; i++) l = (l << 8) | buf[o + 1 + i];
-  return { len: l, next: o + 1 + c };
+  return { len: l >>> 0, next: o + 1 + c };
 }
 function berDecEl(buf, o = 0) {
+  if (o >= buf.length) return null;
   const tag = buf[o];
-  const { len, next } = berDecLen(buf, o + 1);
-  return { tag, value: buf.subarray(next, next + len), nextOffset: next + len };
+  const dec = berDecLen(buf, o + 1);
+  if (!dec || dec.next + dec.len > buf.length) return null;
+  return { tag, value: buf.subarray(dec.next, dec.next + dec.len), nextOffset: dec.next + dec.len };
 }
 function berChildren(buf) {
   const out = [];
   let o = 0;
   while (o < buf.length) {
     const el = berDecEl(buf, o);
+    if (!el) break;
     out.push(el);
     o = el.nextOffset;
   }
@@ -726,39 +740,88 @@ async function ldapQueryAll() {
   const u = new URL(LDAP_URI);
   const isTls = u.protocol === 'ldaps:';
   const port = u.port ? Number(u.port) : (isTls ? 636 : 389);
-  const host = u.hostname;
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  let pending = null;
+  const rejectPending = (err) => {
+    if (pending) {
+      const p = pending;
+      pending = null;
+      if (p.timer) clearTimeout(p.timer);
+      p.reject(err);
+    }
+  };
+
   const sock = await new Promise((resolve, reject) => {
     let s;
-    const onErr = (e) => reject(e);
+    let settled = false;
+    const connectTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { s?.destroy(); } catch {}
+        reject(new Error('LDAP connection timed out'));
+      }
+    }, LDAP_TIMEOUT_MS);
+    const onConnectErr = (e) => {
+      clearTimeout(connectTimer);
+      if (!settled) {
+        settled = true;
+        reject(e);
+      }
+    };
+    const onConnected = () => {
+      clearTimeout(connectTimer);
+      if (!settled) {
+        settled = true;
+        s.off('error', onConnectErr);
+        resolve(s);
+      }
+    };
     if (isTls) {
       const opts = { host, port, rejectUnauthorized: REJECT_UNAUTH };
       if (CA_FILE && fs.existsSync(CA_FILE)) opts.ca = [fs.readFileSync(CA_FILE)];
-      s = tls.connect(opts, () => resolve(s));
+      s = tls.connect(opts, onConnected);
     } else {
-      s = net.connect({ host, port }, () => resolve(s));
+      s = net.connect({ host, port }, onConnected);
     }
-    s.on('error', onErr);
+    s.setTimeout(LDAP_TIMEOUT_MS);
+    s.on('error', onConnectErr);
+    s.once('timeout', () => {
+      onConnectErr(new Error('LDAP socket connect timed out'));
+      try { s.destroy(); } catch {}
+    });
+    s.once('close', () => {
+      onConnectErr(new Error('LDAP socket closed before connection established'));
+    });
+  });
+
+  sock.setTimeout(LDAP_TIMEOUT_MS);
+  sock.on('error', (err) => rejectPending(err));
+  sock.on('close', () => rejectPending(new Error('LDAP socket closed unexpectedly')));
+  sock.on('timeout', () => {
+    rejectPending(new Error('LDAP socket idle timed out'));
+    try { sock.destroy(); } catch {}
   });
 
   let buf = Buffer.alloc(0);
   let msgId = 1;
-  let pending = null;
   sock.on('data', (chunk) => {
     buf = Buffer.concat([buf, chunk]);
     while (buf.length >= 2) {
-      let l;
-      try { l = berDecLen(buf, 1); } catch { return; }
+      const l = berDecLen(buf, 1);
+      if (!l) return;
       const total = l.next + l.len;
       if (buf.length < total) return;
       const msg = buf.subarray(0, total);
       buf = buf.subarray(total);
       const top = berDecEl(msg, 0);
+      if (!top) continue;
       const ch = berChildren(top.value);
       const op = ch[1];
       if (!pending || !op) continue;
       if (op.tag === 0x61 && pending.type === 'bind') {
-        const rc = berChildren(op.value)[0].value[0] || 0;
+        const rc = berChildren(op.value)[0]?.value?.[0] || 0;
         const p = pending; pending = null;
+        if (p.timer) clearTimeout(p.timer);
         p.resolve(rc);
       } else if (op.tag === 0x64 && pending.type === 'search') {
         const sc = berChildren(op.value);
@@ -770,22 +833,31 @@ async function ldapQueryAll() {
         }
         pending.entries.push({ dn, attrs });
       } else if (op.tag === 0x65 && pending.type === 'search') {
-        const rc = berChildren(op.value)[0].value[0] || 0;
+        const rc = berChildren(op.value)[0]?.value?.[0] || 0;
         const p = pending; pending = null;
+        if (p.timer) clearTimeout(p.timer);
         p.resolve({ resultCode: rc, entries: p.entries });
       }
     }
   });
 
-  const bind = () => new Promise((resolve) => {
+  const bind = () => new Promise((resolve, reject) => {
     const id = msgId++;
-    pending = { type: 'bind', resolve };
+    const timer = setTimeout(() => {
+      if (pending?.id === id) pending = null;
+      reject(new Error('LDAP bind request timed out'));
+    }, LDAP_TIMEOUT_MS);
+    pending = { id, type: 'bind', resolve, reject, timer };
     const req = berEl(0x60, Buffer.concat([berInt(3), berOct(BIND_DN), berEl(0x80, Buffer.from(BIND_PW, 'utf8'))]));
     sock.write(berSeq([berInt(id), req]));
   });
-  const search = (base, filter, attributes) => new Promise((resolve) => {
+  const search = (base, filter, attributes) => new Promise((resolve, reject) => {
     const id = msgId++;
-    pending = { type: 'search', entries: [], resolve };
+    const timer = setTimeout(() => {
+      if (pending?.id === id) pending = null;
+      reject(new Error('LDAP search request timed out'));
+    }, LDAP_TIMEOUT_MS);
+    pending = { id, type: 'search', entries: [], resolve, reject, timer };
     const req = berEl(0x63, Buffer.concat([
       berOct(base), berEl(0x0a, Buffer.from([2])), berEl(0x0a, Buffer.from([0])),
       berInt(0), berInt(15), berEl(0x01, Buffer.from([0])),
@@ -806,6 +878,7 @@ async function ldapQueryAll() {
     }
     return { groups: gRes.entries, users: uRes.entries };
   } finally {
+    rejectPending(new Error('LDAP session closed'));
     sock.destroy();
   }
 }
@@ -835,7 +908,12 @@ async function scimFetch(method, rel, body, etag) {
     const clean = String(etag).trim().replace(/^W\//, '').replace(/^"+|"+$/g, '');
     if (clean) headers['If-Match'] = '"' + clean + '"';
   }
-  const res = await fetch(SCIM_BASE + rel, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const res = await fetch(SCIM_BASE + rel, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(20000)
+  });
   const text = await res.text();
   if (!res.ok) {
     const err = new Error('SCIM ' + method + ' ' + rel + ' HTTP ' + res.status + ': ' + text);
@@ -860,20 +938,33 @@ async function listAll(ep) {
 
 const { groups, users } = await ldapQueryAll();
 const groupMap = new Map();
+const groupKeyByLower = new Map();
+const ensureGroupSet = (rawCn) => {
+  const cleanCn = String(rawCn || '').trim();
+  const lower = cleanCn.toLowerCase();
+  let canonical = groupKeyByLower.get(lower);
+  if (!canonical) {
+    canonical = cleanCn;
+    groupKeyByLower.set(lower, canonical);
+  }
+  if (!groupMap.has(canonical)) groupMap.set(canonical, new Set());
+  return { canonical, set: groupMap.get(canonical) };
+};
 for (const ge of groups) {
   const cn = ge.attrs.cn?.[0]?.trim();
   if (!cn) continue;
-  if (!groupMap.has(cn)) groupMap.set(cn, new Set());
-  for (const m of ge.attrs.memberuid || []) if (m.trim()) groupMap.get(cn).add(m.trim());
+  const { set } = ensureGroupSet(cn);
+  for (const m of ge.attrs.memberuid || []) if (m.trim()) set.add(m.trim());
   for (const d of [...(ge.attrs.member || []), ...(ge.attrs.uniquemember || [])]) {
     const m = /^(?:uid|cn)=([^,]+)/i.exec(d.trim());
-    if (m) groupMap.get(cn).add(m[1].trim());
+    if (m) set.add(m[1].trim());
   }
 }
 
 const domain = deriveDomain(BASE_DN);
 const desired = new Map();
 const desiredByUid = new Map();
+const vigilGroupLower = VIGIL_GROUP.toLowerCase();
 for (const ue of users) {
   const uid = ue.attrs.uid?.[0]?.trim();
   if (!uid || (ue.attrs.pwdaccountlockedtime || []).length > 0) continue;
@@ -881,10 +972,14 @@ for (const ue of users) {
   for (const mo of ue.attrs.memberof || []) {
     const m = /^cn=([^,]+)/i.exec(mo.trim());
     const cn = m ? m[1].trim() : mo.trim();
-    if (cn) userGroups.add(cn);
+    if (cn) {
+      const { canonical, set } = ensureGroupSet(cn);
+      userGroups.add(canonical);
+      set.add(uid);
+    }
   }
   for (const [cn, set] of groupMap.entries()) if (set.has(uid)) userGroups.add(cn);
-  if (!userGroups.has(VIGIL_GROUP)) continue;
+  if (!Array.from(userGroups).some(g => g.toLowerCase() === vigilGroupLower)) continue;
   const extId = dexSub(uid);
   const rawMail = ue.attrs.mail?.[0]?.trim() || '';
   const email = rawMail.includes('@') ? rawMail : uid + '@' + domain;
@@ -902,13 +997,17 @@ let created = 0, updated = 0, deactivated = 0, groupsSynced = 0;
 for (const [extId, du] of [...desired.entries()].sort((a, b) => a[1].uid.localeCompare(b[1].uid))) {
   const ex = existingByExt.get(extId);
   if (!ex) {
-    const res = await scimFetch('POST', '/Users', {
-      schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
-      externalId: extId, userName: du.uid, displayName: du.display,
-      name: { formatted: du.display }, emails: [{ value: du.email, type: 'work', primary: true }], active: true
-    });
-    created++;
-    if (res.data?.id) activeScimIds.set(du.uid, res.data.id);
+    try {
+      const res = await scimFetch('POST', '/Users', {
+        schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
+        externalId: extId, userName: du.uid, displayName: du.display,
+        name: { formatted: du.display }, emails: [{ value: du.email, type: 'work', primary: true }], active: true
+      });
+      created++;
+      if (res.data?.id) activeScimIds.set(du.uid, res.data.id);
+    } catch (e) {
+      console.warn('[vigil-ldap-sync] failed creating user', du.uid, e.message);
+    }
     continue;
   }
   activeScimIds.set(du.uid, ex.id);
@@ -924,10 +1023,14 @@ for (const [extId, du] of [...desired.entries()].sort((a, b) => a[1].uid.localeC
     ops.push({ op: 'replace', path: 'displayName', value: du.display });
   }
   if (ops.length) {
-    await scimFetch('PATCH', '/Users/' + encodeURIComponent(ex.id), {
-      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'], Operations: ops
-    }, ex.meta?.version);
-    updated++;
+    try {
+      await scimFetch('PATCH', '/Users/' + encodeURIComponent(ex.id), {
+        schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'], Operations: ops
+      }, ex.meta?.version);
+      updated++;
+    } catch (e) {
+      console.warn('[vigil-ldap-sync] failed updating user', du.uid, e.message);
+    }
   }
 }
 
@@ -938,7 +1041,7 @@ for (const ex of existingUsers) {
     deactivated++;
   } catch (e) {
     if (e.status === 409) console.warn('[vigil-ldap-sync] skipped deactivation of', ex.userName, '(409 last_manager)');
-    else throw e;
+    else console.warn('[vigil-ldap-sync] failed deactivating user', ex.userName || ex.id, e.message);
   }
 }
 
@@ -946,28 +1049,44 @@ const existingGroups = await listAll('/Groups');
 const groupByExt = new Map(existingGroups.filter(g => g.externalId).map(g => [g.externalId, g]));
 const tracked = Array.from(new Set([...ROLE_GROUPS, VIGIL_GROUP]));
 for (const gCn of tracked) {
+  const canonicalKey = groupKeyByLower.get(gCn.toLowerCase()) || gCn;
   const members = [];
-  for (const uid of [...(groupMap.get(gCn) || [])].sort()) {
+  for (const uid of [...(groupMap.get(canonicalKey) || [])].sort()) {
     const id = activeScimIds.get(uid);
     if (id) members.push({ value: id, display: desiredByUid.get(uid)?.display || uid });
   }
   const cur = groupByExt.get(gCn);
   if (!cur) {
     if (!members.length) continue;
-    await scimFetch('POST', '/Groups', {
-      schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'],
-      externalId: gCn, displayName: gCn, members
-    });
-    groupsSynced++;
+    try {
+      await scimFetch('POST', '/Groups', {
+        schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'],
+        externalId: gCn, displayName: gCn, members
+      });
+      groupsSynced++;
+    } catch (e) {
+      console.warn('[vigil-ldap-sync] failed creating group', gCn, e.message);
+    }
   } else {
     const curIds = (cur.members || []).map(m => m.value).sort().join(',');
     const newIds = members.map(m => m.value).sort().join(',');
-    if (curIds !== newIds || cur.displayName !== gCn) {
-      await scimFetch('PATCH', '/Groups/' + encodeURIComponent(cur.id), {
-        schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
-        Operations: [{ op: 'replace', path: 'members', value: members }]
-      }, cur.meta?.version);
-      groupsSynced++;
+    const groupOps = [];
+    if (cur.displayName !== gCn) {
+      groupOps.push({ op: 'replace', path: 'displayName', value: gCn });
+    }
+    if (curIds !== newIds) {
+      groupOps.push({ op: 'replace', path: 'members', value: members });
+    }
+    if (groupOps.length) {
+      try {
+        await scimFetch('PATCH', '/Groups/' + encodeURIComponent(cur.id), {
+          schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+          Operations: groupOps
+        }, cur.meta?.version);
+        groupsSynced++;
+      } catch (e) {
+        console.warn('[vigil-ldap-sync] failed updating group', gCn, e.message);
+      }
     }
   }
 }
@@ -1040,6 +1159,7 @@ export function buildVigilSyncCronJobManifests({
       failedJobsHistoryLimit: 3,
       jobTemplate: {
         spec: {
+          activeDeadlineSeconds: 110,
           template: {
             metadata: {
               labels: { app: 'vigil-ldap-sync' }
@@ -1231,6 +1351,30 @@ async function writePrivateJsonFile(filePath, obj) {
   } catch {
     // ignore chmod failure on non-posix filesystems
   }
+}
+
+async function writeCaBundleHostFile(namespace, caBundlePem) {
+  const safeNs = String(namespace || 'vigil-soc').replace(/[^a-zA-Z0-9._-]/g, '-');
+  const pem = String(caBundlePem || '').trim();
+  if (!pem) return null;
+  const content = `${pem}\n`;
+
+  const axonDir = path.dirname(DEFAULT_AXONWALL_SCIM_CONFIG_PATH);
+  const axonBundlePath = path.join(axonDir, 'vigil-ca-bundle.pem');
+  if (fsSync.existsSync(axonDir) || fsSync.existsSync('/var/lib/axonwall')) {
+    try {
+      await fs.mkdir(axonDir, { recursive: true, mode: 0o755 });
+      await fs.writeFile(axonBundlePath, content, { mode: 0o644 });
+      return axonBundlePath;
+    } catch {
+      // Non-writable /var/lib/axonwall: fall back to user vigil-sync config dir
+    }
+  }
+
+  const localBundlePath = path.join(getVigilanteConfigDir(), 'vigil-sync', `${safeNs}-ca-bundle.pem`);
+  await fs.mkdir(path.dirname(localBundlePath), { recursive: true, mode: 0o700 });
+  await fs.writeFile(localBundlePath, content, { mode: 0o644 });
+  return localBundlePath;
 }
 
 function normalizeScimUsernameLocalPart(raw) {
@@ -1511,9 +1655,13 @@ export async function reconcileLdapUsersToVigilScim({
   const trackedGroups = Array.from(
     new Set([...DEFAULT_VIGIL_GROUP_ROLES.map(r => r.group), vigilGroup].filter(Boolean))
   );
+  const ldapGroupKeyByLower = new Map(
+    Object.keys(ldapGroups || {}).map(k => [k.toLowerCase(), k])
+  );
 
   for (const groupCn of trackedGroups) {
-    const rawMembers = Array.isArray(ldapGroups?.[groupCn]) ? ldapGroups[groupCn] : [];
+    const resolvedKey = ldapGroupKeyByLower.get(groupCn.toLowerCase()) || groupCn;
+    const rawMembers = Array.isArray(ldapGroups?.[resolvedKey]) ? ldapGroups[resolvedKey] : [];
     const seenIds = new Set();
     const desiredIds = [];
     const membersPayload = [];
@@ -1601,6 +1749,23 @@ async function readK8sSecretKey({ namespace, secretName, key, clusterName, provi
   return Buffer.from(res.stdout.trim(), 'base64').toString('utf8');
 }
 
+async function readK8sConfigMapKey({ namespace, configMapName, key, clusterName, provider = null }) {
+  const kubeEnv = getKubeExecutionEnv();
+  const ctxArgs = await getClusterContextArgs(clusterName, provider);
+  const res = await execa(
+    'kubectl',
+    [...ctxArgs, 'get', 'configmap', configMapName, '-n', namespace, '-o', 'json'],
+    { env: kubeEnv, reject: false }
+  );
+  if (res.exitCode !== 0 || !res.stdout.trim()) return null;
+  try {
+    const parsed = JSON.parse(res.stdout);
+    return typeof parsed?.data?.[key] === 'string' ? parsed.data[key] : null;
+  } catch {
+    return null;
+  }
+}
+
 function generateSecretToken(bytes = 24) {
   return crypto.randomBytes(bytes).toString('base64url');
 }
@@ -1640,6 +1805,7 @@ async function persistSyncConfigs({
     scimToken: scimToken || '',
     dexConnectorId: DEFAULT_DEX_CONNECTOR_ID,
     vigilGroup: ldapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP,
+    ...(caBundleFilePath ? { caFile: caBundleFilePath } : {}),
     updatedAt: now,
     ...(lastSummary ? { lastSyncAt: now, lastSummary } : {})
   };
@@ -1681,10 +1847,11 @@ export async function bootstrapVigilSsoAndScim({
   releaseName = 'vigil',
   ingressHost,
   domain = null,
+  certPath = null,
   clusterName = 'vigilante-dev',
   provider = null,
   clientId = DEFAULT_DEX_CLIENT_ID,
-  vigilGroup = DEFAULT_VIGIL_GROUP,
+  vigilGroup = null,
   defaultRoleId = 'role-analyst',
   requireSso = false,
   forceRemint = false,
@@ -1696,6 +1863,7 @@ export async function bootstrapVigilSsoAndScim({
   const ctxArgs = await getClusterContextArgs(clusterName, provider);
   const backendDeploy = resolveVigilBackendServiceName(releaseName);
   const ldapCfg = resolveVigilanteLdapConfig();
+  const effectiveVigilGroup = vigilGroup || ldapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP;
 
   if (onLog) onLog(`[vigil-sync] Waiting for Dex and Vigil backend (${backendDeploy}) readiness...`);
   await execa(
@@ -1731,8 +1899,8 @@ export async function bootstrapVigilSsoAndScim({
   const bgRecoveryCodes = generateRecoveryCodes(8);
 
   const trackedRoles = [
-    ...DEFAULT_VIGIL_GROUP_ROLES.filter(r => r.group !== vigilGroup),
-    { group: vigilGroup || DEFAULT_VIGIL_GROUP, role_id: defaultRoleId }
+    ...DEFAULT_VIGIL_GROUP_ROLES.filter(r => r.group !== effectiveVigilGroup),
+    { group: effectiveVigilGroup, role_id: defaultRoleId }
   ];
 
   const payload = {
@@ -1745,6 +1913,7 @@ export async function bootstrapVigilSsoAndScim({
     breakGlassUsername: 'vigil-breakglass',
     breakGlassPassword: bgPassword,
     breakGlassRecoveryCodes: bgRecoveryCodes,
+    resetBreakGlassPassword: !existingBgPass,
     forceRemint: forceRemint || !existingScimToken
   };
 
@@ -1777,6 +1946,31 @@ export async function bootstrapVigilSsoAndScim({
     throw new Error('Vigil SSO/SCIM bootstrap completed without returning or preserving a SCIM token');
   }
 
+  if (parsed.scimToken) {
+    const existingBindPass = await readK8sSecretKey({
+      namespace,
+      secretName: 'vigil-ldap-sync-auth',
+      key: 'LDAP_BIND_PASSWORD',
+      clusterName,
+      provider
+    });
+    const syncAuthSecretYaml = yamlDump({
+      apiVersion: 'v1',
+      kind: 'Secret',
+      metadata: {
+        name: 'vigil-ldap-sync-auth',
+        namespace,
+        labels: { 'app.kubernetes.io/part-of': 'vigil-ldap-integration' }
+      },
+      type: 'Opaque',
+      stringData: {
+        SCIM_TOKEN: String(parsed.scimToken),
+        LDAP_BIND_PASSWORD: String(existingBindPass ?? ldapCfg?.bindPassword ?? '')
+      }
+    });
+    await safeKubectlApply(syncAuthSecretYaml, { clusterName, provider });
+  }
+
   if (parsed.breakGlassCreated || !existingBgPass) {
     const bgSecretYaml = yamlDump({
       apiVersion: 'v1',
@@ -1796,13 +1990,29 @@ export async function bootstrapVigilSsoAndScim({
     await safeKubectlApply(bgSecretYaml, { clusterName, provider });
   }
 
+  const cmCaBundlePem = await readK8sConfigMapKey({
+    namespace,
+    configMapName: 'vigil-ca-bundle',
+    key: 'ca.crt',
+    clusterName,
+    provider
+  });
+  const caBundlePem =
+    cmCaBundlePem ||
+    (await buildCombinedCaBundlePem({
+      certPath,
+      extraCaFiles: ldapCfg?.tlsCaFile ? [ldapCfg.tlsCaFile] : []
+    }));
+  const caBundleFilePath = await writeCaBundleHostFile(namespace, caBundlePem);
+
   await persistSyncConfigs({
     namespace,
     releaseName,
     domain,
     ingressHost,
     scimToken,
-    ldapCfg
+    ldapCfg,
+    caBundleFilePath
   });
 
   if (onLog) {
@@ -1820,11 +2030,11 @@ async function openBackendPortForward({ namespace, backendServiceName, backendPo
   const ctxArgs = await getClusterContextArgs(clusterName, provider);
   const proc = execa(
     'kubectl',
-    [...ctxArgs, 'port-forward', `svc/${backendServiceName}`, `0:${backendPort}`, '-n', namespace],
+    [...ctxArgs, 'port-forward', '--address', '127.0.0.1', `svc/${backendServiceName}`, `0:${backendPort}`, '-n', namespace],
     { env: kubeEnv, buffer: false }
   );
 
-  const localPort = await new Promise((resolve, reject) => {
+  const forwarded = await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       proc.kill('SIGTERM');
       reject(new Error(`Timed out waiting for kubectl port-forward to svc/${backendServiceName}`));
@@ -1833,10 +2043,10 @@ async function openBackendPortForward({ namespace, backendServiceName, backendPo
     let collected = '';
     const onData = (chunk) => {
       collected += chunk.toString('utf8');
-      const m = /Forwarding from (?:127\.0\.0\.1|\[::1\]):(\d+)\s+->/i.exec(collected);
+      const m = /Forwarding from (127\.0\.0\.1|\[::1\]):(\d+)\s+->/i.exec(collected);
       if (m) {
         clearTimeout(timeout);
-        resolve(Number(m[1]));
+        resolve({ host: m[1], port: Number(m[2]) });
       }
     };
     proc.stdout?.on('data', onData);
@@ -1848,7 +2058,7 @@ async function openBackendPortForward({ namespace, backendServiceName, backendPo
   });
 
   return {
-    baseUrl: `http://127.0.0.1:${localPort}/scim/v2`,
+    baseUrl: `http://${forwarded.host}:${forwarded.port}/scim/v2`,
     close: async () => {
       try {
         proc.kill('SIGTERM');
@@ -2095,6 +2305,7 @@ export async function prepareVigilSocLdapPreHelm({
     namespace,
     releaseName,
     ingressHost,
+    certPath,
     helmValuesFile,
     ldapCfg,
     podLdapTarget,
@@ -2118,6 +2329,7 @@ export async function finalizeVigilSocLdapPostHelm({
   releaseName = 'vigil',
   ingressHost,
   domain = null,
+  certPath = null,
   clusterName = 'vigilante-dev',
   provider = null,
   ldapCfg,
@@ -2129,6 +2341,7 @@ export async function finalizeVigilSocLdapPostHelm({
     releaseName,
     ingressHost,
     domain,
+    certPath,
     clusterName,
     provider,
     vigilGroup: ldapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP,

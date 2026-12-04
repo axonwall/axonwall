@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -57,6 +58,36 @@ func TestBuildEdgeKexecCmdline(t *testing.T) {
 	if _, err := BuildEdgeKexecCmdline(running, "quiet lockdown=none"); err == nil {
 		t.Fatal("expected lockdown=none override rejection")
 	}
+	if _, err := BuildEdgeKexecCmdline(running, "quiet lockdown=integrity"); err == nil {
+		t.Fatal("expected lockdown=integrity override rejection when running lacks integrity/none")
+	}
+	if _, err := BuildEdgeKexecCmdline(running, "quiet lsm=yama,bpf"); err == nil {
+		t.Fatal("expected lsm=yama,bpf override rejection without lockdown")
+	}
+	if _, err := BuildEdgeKexecCmdline("quiet axonwall.sku=sku-vm-virtio", "quiet lsm=yama,bpf"); err == nil {
+		t.Fatal("expected lsm=yama,bpf override rejection when running did not omit lockdown")
+	}
+	if _, err := BuildEdgeKexecCmdline(running, "quiet axonwall.imds=1"); err == nil {
+		t.Fatal("expected axonwall.imds=1 override rejection")
+	}
+	if _, err := BuildEdgeKexecCmdline(running, "quiet axonwall.imds=true"); err == nil {
+		t.Fatal("expected axonwall.imds=true override rejection")
+	}
+	if _, err := BuildEdgeKexecCmdline(running, "quiet axonwall.imds=yes"); err == nil {
+		t.Fatal("expected axonwall.imds=yes override rejection")
+	}
+	if _, err := BuildEdgeKexecCmdline("quiet lsm=lockdown,yama lockdown=confidentiality", "quiet lockdown=integrity"); err == nil {
+		t.Fatal("expected downgrade from lockdown=confidentiality to lockdown=integrity to be rejected")
+	}
+	if _, err := BuildEdgeKexecCmdline("quiet lsm=lockdown,yama lockdown=integrity", "quiet lockdown=integrity"); err != nil {
+		t.Fatalf("unexpected error preserving lockdown=integrity: %v", err)
+	}
+	if _, err := BuildEdgeKexecCmdline("quiet axonwall.imds=1", "quiet axonwall.imds=1"); err != nil {
+		t.Fatalf("unexpected error preserving axonwall.imds=1: %v", err)
+	}
+	if _, err := BuildEdgeKexecCmdline(running, "quiet lsm=lockdown,yama,bpf"); err != nil {
+		t.Fatalf("unexpected error preserving lockdown in lsm=: %v", err)
+	}
 	okOverride, err := BuildEdgeKexecCmdline(running, "quiet axonwall.slot=B")
 	if err != nil {
 		t.Fatalf("unexpected error for valid override: %v", err)
@@ -90,6 +121,7 @@ func TestKexecEngineStageValidationAndSigning(t *testing.T) {
 
 	var calls []string
 	var seenCmdline string
+	var seenAccMode int
 	makeEngine := func(usePubKey bool) *KexecEngine {
 		ke := NewKexecEngine(nil)
 		ke.httpClient = srv.Client()
@@ -105,6 +137,11 @@ func TestKexecEngineStageValidationAndSigning(t *testing.T) {
 			case kexecFileNoInitramfs:
 				calls = append(calls, "load")
 				seenCmdline = cmdline
+				fl, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(kernelFd), syscall.F_GETFL, 0)
+				if errno != 0 {
+					return errno
+				}
+				seenAccMode = int(fl & syscall.O_ACCMODE)
 			case kexecFileUnload:
 				calls = append(calls, "unload")
 			default:
@@ -193,6 +230,21 @@ func TestKexecEngineStageValidationAndSigning(t *testing.T) {
 	}
 	if gotCmdline != "quiet axonwall.sku=sku-vm-virtio" || seenCmdline != gotCmdline {
 		t.Fatalf("unexpected cmdline got=%q seen=%q", gotCmdline, seenCmdline)
+	}
+	if seenAccMode != syscall.O_RDONLY {
+		t.Fatalf("expected kexecFileLoad kernelFd to be opened O_RDONLY (%d), got access mode %d", syscall.O_RDONLY, seenAccMode)
+	}
+
+	// Whitespace-only Cmdline override with missing procCmdlinePath must fail
+	keMissingProc := makeEngine(true)
+	keMissingProc.procCmdlinePath = filepath.Join(t.TempDir(), "missing-cmdline")
+	if _, err := keMissingProc.StageUpdate(context.Background(), KexecUpdatePayload{
+		ImageURL:        srv.URL + "/uki.efi",
+		Sha256:          hexSum,
+		SignatureBase64: sigB64,
+		Cmdline:         "   \t  ",
+	}); err == nil {
+		t.Fatal("expected error for whitespace-only Cmdline when procCmdlinePath is unreadable")
 	}
 }
 

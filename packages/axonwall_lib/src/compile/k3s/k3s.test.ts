@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import { DesiredStateSchema } from '../../schemas/index.js';
 import { compileK3s } from './index.js';
+import { resolveApplianceLanIp } from './helpers.js';
 
 describe('compileK3s (standard & barebones-storage profiles, server & agent roles)', () => {
   it('maintains full backward compatibility for standard server profile', () => {
@@ -169,5 +170,33 @@ describe('compileK3s (standard & barebones-storage profiles, server & agent role
     const cfgToken = parseYaml(compiledWithToken.k3sConfigYaml) as Record<string, any>;
     expect(cfgToken.token).toBe('K10agentsecret::server:12345');
     expect(cfgToken['token-file']).toBeUndefined();
+  });
+
+  it('resolveApplianceLanIp uses inferInterfaceRole to prefer lan and exclude wan before VIP/fallback', () => {
+    expect(
+      resolveApplianceLanIp({
+        interfaces: [
+          { name: 'wan', device: 'eth0', type: 'static', enabled: true, ipv4Address: '203.0.113.10/24', description: '', mtu: 1500 },
+          { name: 'lan', device: 'eth1', type: 'static', enabled: true, ipv4Address: '10.44.0.1/24', description: '', mtu: 1500 },
+        ],
+      }),
+    ).toBe('10.44.0.1');
+
+    expect(
+      resolveApplianceLanIp({
+        interfaces: [
+          { name: 'wan1', device: 'eth0', role: 'wan-delegated', type: 'static', enabled: true, ipv4Address: '198.51.100.5/24', description: '', mtu: 1500 },
+          { name: 'opt1', device: 'eth2', role: 'opt', type: 'static', enabled: true, ipv4Address: '10.55.0.1/24', description: '', mtu: 1500 },
+        ],
+      }),
+    ).toBe('10.55.0.1');
+
+    expect(
+      resolveApplianceLanIp({
+        interfaces: [
+          { name: 'wan', device: 'eth0', type: 'static', enabled: true, ipv4Address: '203.0.113.10/24', description: '', mtu: 1500 },
+        ],
+      }),
+    ).toBe('192.168.1.1');
   });
 });

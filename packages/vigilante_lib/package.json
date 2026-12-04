@@ -6,6 +6,12 @@
   },
   "type": "module",
   "main": "./src/index.js",
+  "bin": {
+    "vigilante-vigil": "./src/cli/vigil.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "exports": {
     ".": "./src/index.js",
     "./engine/*": "./src/engine/*",

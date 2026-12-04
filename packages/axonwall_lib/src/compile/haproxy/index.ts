@@ -24,8 +24,34 @@ function safeHaProxyPath(raw: string): string {
   return clean;
 }
 
-function safeHaProxyCredentialToken(raw: string): string {
-  return raw.replace(/[\r\n\x00\s]+/g, '');
+function validateHaProxyUsername(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return '';
+  return /^[a-zA-Z0-9._@+-]+$/.test(trimmed) ? trimmed : '';
+}
+
+function escapeHaProxyPassword(raw: string): string {
+  const clean = raw.replace(/[\r\n\x00]+/g, '');
+  if (!clean.trim()) return '';
+  const escaped = clean
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/'/g, "\\'")
+    .replace(/#/g, '\\#')
+    .replace(/\$/g, '\\$');
+  return `"${escaped}"`;
+}
+
+function getValidBasicAuthUsers(be: HaProxyPluginConfig['backends'][number]): Array<{ username: string; password: string }> {
+  if (be.mode !== 'http' || !be.basicAuthUsers || be.basicAuthUsers.length === 0) {
+    return [];
+  }
+  return be.basicAuthUsers
+    .map((u) => ({
+      username: validateHaProxyUsername(u.username),
+      password: escapeHaProxyPassword(u.password),
+    }))
+    .filter((u) => Boolean(u.username && u.password));
 }
 
 export function compileHaProxy(config: HaProxyPluginConfig): string {
@@ -61,13 +87,7 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
   lines.push('');
 
   for (const be of config.backends) {
-    if (!be.basicAuthUsers || be.basicAuthUsers.length === 0) continue;
-    const validUsers = be.basicAuthUsers
-      .map((u) => ({
-        username: safeHaProxyCredentialToken(u.username),
-        password: safeHaProxyCredentialToken(u.password),
-      }))
-      .filter((u) => u.username && u.password);
+    const validUsers = getValidBasicAuthUsers(be);
     if (validUsers.length === 0) continue;
     const safeBeName = safeIdentifier(be.name);
     lines.push(`userlist auth_${safeBeName}`);
@@ -87,10 +107,10 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
     }
     lines.push(bindLine);
     lines.push(`    mode ${safeConfigMode}`);
-    if (fe.hsts && fe.ssl) {
-      lines.push('    http-response set-header Strict-Transport-Security "max-age=15768000; includeSubDomains; preload"');
-    }
     if (safeConfigMode === 'http') {
+      if (fe.hsts && fe.ssl) {
+        lines.push('    http-response set-header Strict-Transport-Security "max-age=15768000; includeSubDomains; preload"');
+      }
       const safeStrictHost = sanitizeHaProxyHostname(fe.strictHost);
       if (safeStrictHost) {
         if (fe.ssl) {
@@ -179,11 +199,7 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
       const checkPath = be.healthCheckPath ? safeHaProxyPath(be.healthCheckPath) || '/' : '/';
       lines.push(`    option httpchk GET ${checkPath}`);
     }
-    const hasBasicAuth = Boolean(
-      be.basicAuthUsers?.some(
-        (u) => safeHaProxyCredentialToken(u.username) && safeHaProxyCredentialToken(u.password),
-      ),
-    );
+    const hasBasicAuth = getValidBasicAuthUsers(be).length > 0;
     if (hasBasicAuth) {
       lines.push(`    acl auth_ok http_auth(auth_${safeBeName})`);
       lines.push('    http-request auth if !auth_ok');
@@ -196,6 +212,8 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
         srvLine += ' ssl';
         if (srv.sslVerify === 'none') {
           srvLine += ' verify none';
+        } else {
+          srvLine += ' verify required ca-file /etc/ssl/certs/ca-certificates.crt';
         }
       }
       if (srv.check) {

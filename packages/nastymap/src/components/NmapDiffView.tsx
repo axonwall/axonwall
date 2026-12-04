@@ -4,7 +4,7 @@ import React, { useState, useEffect } from 'react';
 import type { NmapRun, NmapScanDiff } from '../types/nmap';
 import { compareNmapScans } from '../diff/scan-diff';
 import { SAMPLE_SCANS } from '../data/sample-scans';
-import { parseNmapXml } from '../parser/nmap-xml-parser';
+import { MAX_NMAP_XML_BYTES, parseNmapXml } from '../parser/nmap-xml-parser';
 import {
   GitCompare,
   PlusCircle,
@@ -51,33 +51,31 @@ export function NmapDiffView({ scanA: propScanA, scanB: propScanB, className = '
     setScanB(parseNmapXml(SAMPLE_SCANS.breachDiff.xmlB));
   };
 
-  const handleUploadA = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const uploadScanFile = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    label: string,
+    onLoaded: (parsed: NmapRun) => void
+  ) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_NMAP_XML_BYTES) {
+      alert(`Failed to load ${label}: Nmap XML payload exceeds maximum allowed size of ${MAX_NMAP_XML_BYTES} bytes (25 MB).`);
+      return;
+    }
     const reader = new FileReader();
     reader.onload = (event) => {
       try {
-        setScanA(parseNmapXml(event.target?.result as string));
+        onLoaded(parseNmapXml(event.target?.result as string));
       } catch (err: any) {
-        alert(`Failed to parse Scan A: ${err.message}`);
+        alert(`Failed to parse ${label}: ${err.message}`);
       }
     };
     reader.readAsText(file);
   };
 
-  const handleUploadB = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        setScanB(parseNmapXml(event.target?.result as string));
-      } catch (err: any) {
-        alert(`Failed to parse Scan B: ${err.message}`);
-      }
-    };
-    reader.readAsText(file);
-  };
+  const handleUploadA = (e: React.ChangeEvent<HTMLInputElement>) => uploadScanFile(e, 'Scan A', setScanA);
+
+  const handleUploadB = (e: React.ChangeEvent<HTMLInputElement>) => uploadScanFile(e, 'Scan B', setScanB);
 
   return (
     <div className={`space-y-6 ${className}`}>
@@ -245,7 +243,7 @@ export function NmapDiffView({ scanA: propScanA, scanB: propScanB, className = '
                   <div className="flex flex-wrap gap-2">
                     {host.portDiffs.map((p) => (
                       <span
-                        key={p.portid}
+                        key={`${p.protocol}-${p.portid}`}
                         className="px-2 py-0.5 rounded bg-emerald-950/80 text-emerald-300 text-xs font-mono border border-emerald-800/60"
                       >
                         +{p.portid}/{p.protocol} ({p.newPort?.service?.name || 'unknown'}{p.newPort?.service?.extrainfo && ` - ${p.newPort.service.extrainfo}`})
@@ -317,7 +315,7 @@ export function NmapDiffView({ scanA: propScanA, scanB: propScanB, className = '
                   .filter((p) => p.changeType !== 'unchanged')
                   .map((p) => (
                     <div
-                      key={p.portid}
+                      key={`${p.protocol}-${p.portid}`}
                       className={`p-2 rounded text-xs font-mono flex items-center justify-between ${
                         p.changeType === 'added'
                           ? 'bg-emerald-950/50 text-emerald-300 border border-emerald-800/40'

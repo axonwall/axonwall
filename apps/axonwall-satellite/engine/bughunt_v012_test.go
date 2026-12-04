@@ -164,7 +164,7 @@ write_files:
 `
 	var cfg EdgeBootConfig
 	if err := MergeCloudInitIntoBootConfig(&cfg, CloudInitPayload{
-		Datasource:    "imds:test",
+		Datasource:    "nocloud:test",
 		UserData:      userData,
 		MetaData:      metaData,
 		NetworkConfig: netCfg,

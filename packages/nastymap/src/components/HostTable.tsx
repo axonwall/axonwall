@@ -85,8 +85,8 @@ export function HostTable({
           valB = b.ports.filter((p) => p.state === 'open').length;
           break;
         case 'latency':
-          valA = a.latencyMs || 99999;
-          valB = b.latencyMs || 99999;
+          valA = a.latencyMs ?? 99999;
+          valB = b.latencyMs ?? 99999;
           break;
       }
 
@@ -286,7 +286,7 @@ export function HostTable({
                       ) : (
                         openPorts.slice(0, 4).map((p) => (
                           <span
-                            key={p.portid}
+                            key={`${p.protocol}-${p.portid}`}
                             className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300 font-mono text-[10px]"
                           >
                             {p.portid}/{p.protocol}
@@ -314,16 +314,20 @@ export function HostTable({
                             disabled={disabled}
                             onClick={async (e) => {
                               e.stopPropagation();
-                              const res = await action.onClick(host, {
-                                updateHost: (updater) => {
-                                  if (onUpdateHost) onUpdateHost(host.id, updater);
-                                },
-                                scan,
-                                notify: () => {},
-                                closeDrawer: () => {},
-                              });
-                              if (res && onUpdateHost) {
-                                onUpdateHost(host.id, () => res);
+                              try {
+                                const res = await action.onClick(host, {
+                                  updateHost: (updater) => {
+                                    if (onUpdateHost) onUpdateHost(host.id, updater);
+                                  },
+                                  scan,
+                                  notify: () => {},
+                                  closeDrawer: () => {},
+                                });
+                                if (res && onUpdateHost) {
+                                  onUpdateHost(host.id, () => res);
+                                }
+                              } catch (err) {
+                                console.error('[NastyMap] Host action failed:', err);
                               }
                             }}
                             className={`p-1.5 rounded text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors ${

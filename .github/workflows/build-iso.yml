@@ -267,7 +267,7 @@ jobs:
         # verification. This step runs the real builder
         # (packaging/alpine/build-alpine-iso.sh, default profile virt,
         # minimal). On a non-Alpine host the builder delegates to an
-        # alpine:3.21 Docker container, which the ubuntu-24.04 runner
+        # alpine:3.23 Docker container, which the ubuntu-24.04 runner
         # provides, so the real build runs in CI -- not a smoke check.
         # The builder verifies the pinned base-ISO SHA-256 and fails
         # closed on any step, so a successful step means a real ISO was
@@ -371,20 +371,6 @@ jobs:
           sudo bash -c 'if [ -d packaging/alpine/output ]; then cd packaging/alpine/output && for iso in *.iso; do if [ -f "$iso" ] && [ ! -s "${iso}.sha256" ]; then sha256sum "$iso" > "${iso}.sha256" && chmod 644 "${iso}.sha256"; fi; done; fi'
           sudo chown -R $USER:$USER packaging/iso/output packaging/debian/output packaging/cloud-image/output packaging/edge-uki/output packaging/alpine/output 2>/dev/null || true
 
-      - name: Sign ISO, Cloud Image & Edge UKI Checksums (if signing key configured)
-        env:
-          AXONWALL_RELEASE_SIGNING_KEY: ${{ secrets.AXONWALL_RELEASE_SIGNING_KEY }}
-        if: env.AXONWALL_RELEASE_SIGNING_KEY != ''
-        run: |
-          key_file="$(mktemp)"
-          trap 'rm -f "$key_file"' EXIT
-          printf '%s' "$AXONWALL_RELEASE_SIGNING_KEY" > "$key_file"
-          for sha in packaging/iso/output/*.iso.sha256 packaging/alpine/output/*.iso.sha256 packaging/cloud-image/output/*.qcow2.sha256 packaging/edge-uki/output/*.sha256; do
-            if [ -f "$sha" ]; then
-              openssl dgst -sha256 -sign "$key_file" -out "${sha}.sig" "$sha"
-            fi
-          done
-
       - name: Upload Super-Slim Edge NGFW UKI Artifact (release handoff)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -428,7 +414,6 @@ jobs:
           path: |
             packaging/iso/output/axonwall-vault-debian13-amd64.iso
             packaging/iso/output/axonwall-vault-debian13-amd64.iso.sha256
-            packaging/iso/output/axonwall-vault-debian13-amd64.iso.sha256.sig
           retention-days: 1
 
       - name: Upload Vault Alpine ISO Artifact (release handoff)
@@ -438,7 +423,6 @@ jobs:
           path: |
             packaging/alpine/output/axonwall-vault-alpine-virt-amd64.iso
             packaging/alpine/output/axonwall-vault-alpine-virt-amd64.iso.sha256
-            packaging/alpine/output/axonwall-vault-alpine-virt-amd64.iso.sha256.sig
           retention-days: 1
 
       - name: Upload Cloud Appliance QCOW2 Artifact (release handoff)
@@ -735,6 +719,12 @@ jobs:
               exit 1
             fi
           done
+          (
+            cd release-assets
+            for sha in *.sha256; do
+              sha256sum -c "$sha"
+            done
+          )
 
       # Audit C3: rolling releases were previously published unsigned, with
       # only self-generated .sha256 files. Sign them exactly like tagged

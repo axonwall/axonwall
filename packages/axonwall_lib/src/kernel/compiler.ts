@@ -791,6 +791,7 @@ export function compileCustomKernelArtifacts(
       ? {
           CONFIG_SIGNED_PE_FILE_VERIFICATION: 'y',
           ...(spec.arch === 'amd64' ? { CONFIG_KEXEC_BZIMAGE_VERIFY_SIG: 'y' } : {}),
+          ...(spec.arch === 'arm64' ? { CONFIG_KEXEC_IMAGE_VERIFY_SIG: 'y' } : {}),
         }
       : {}),
     CONFIG_HIBERNATION: 'n',

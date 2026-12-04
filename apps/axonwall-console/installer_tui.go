@@ -2475,6 +2475,8 @@ func collectCloudInitAndConsoleCaptureLines() []string {
 
 // ShipInstallerDiagnosticsBundle ships the full diagnostics bundle to an HTTP(S) endpoint,
 // syslogserver (UDP/TCP host:port), or SCP target (user@host:/path).
+var diagnosticsHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
 func ShipInstallerDiagnosticsBundle(endpoint string, cfg InstallerConfig, eval HardwareEvaluation, rawLines []string) (string, error) {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
@@ -2491,14 +2493,13 @@ func ShipInstallerDiagnosticsBundle(endpoint string, cfg InstallerConfig, eval H
 		return "", fmt.Errorf("refusing to ship diagnostics over plaintext http://; use https://")
 	}
 	if strings.HasPrefix(endpoint, "https://") {
-		client := &http.Client{Timeout: 10 * time.Second}
 		req, err := http.NewRequest("POST", endpoint, bytes.NewBufferString(bundle))
 		if err != nil {
 			return "", err
 		}
 		req.Header.Set("Content-Type", "text/plain; charset=utf-8")
 		req.Header.Set("X-Axonwall-Hostname", cfg.Hostname)
-		resp, err := client.Do(req)
+		resp, err := diagnosticsHTTPClient.Do(req)
 		if err != nil {
 			return "", err
 		}

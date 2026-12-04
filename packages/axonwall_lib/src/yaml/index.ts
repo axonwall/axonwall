@@ -154,9 +154,10 @@ function buildHeaderComment(domain: DomainYamlDefinition): string {
  * Serializes a validated DesiredState into the 10 modular /etc/axonwall/*.yaml files.
  */
 export function serializeDesiredStateToYamlFiles(
-  inputState: DesiredState
+  inputState: DesiredState,
+  options?: { skipSchemaValidation?: boolean }
 ): Record<AxonwallYamlDomainFile, string> {
-  const state = DesiredStateSchema.parse(inputState);
+  const state = options?.skipSchemaValidation ? inputState : DesiredStateSchema.parse(inputState);
   const result = {} as Record<AxonwallYamlDomainFile, string>;
 
   for (const domain of AXONWALL_YAML_DOMAINS) {
@@ -237,14 +238,14 @@ function deepMergeConfig(target: Record<string, unknown>, source: Record<string,
   }
 }
 
-/**
- * Parses and merges a map of YAML filename -> YAML content into a validated DesiredState.
- * Supports both the 10 modular domain files and optional conf.d/*.yaml or axonwall.yaml overrides.
- */
-export function validateYamlConfigFiles(
+function mergeRawYamlConfigFiles(
   files: Record<string, string>,
   fallbackState?: Partial<DesiredState>
-): YamlValidationResult {
+): {
+  mergedRaw: Record<string, unknown>;
+  errors: YamlValidationIssue[];
+  keyToSourceFile: Map<string, string>;
+} {
   const mergedRaw: Record<string, unknown> = fallbackState ? structuredClone(fallbackState) : {};
   const errors: YamlValidationIssue[] = [];
   const keyToSourceFile = new Map<string, string>();
@@ -280,6 +281,38 @@ export function validateYamlConfigFiles(
       });
     }
   }
+
+  return { mergedRaw, errors, keyToSourceFile };
+}
+
+/**
+ * Parses and merges a map of YAML filename -> YAML content into an unvalidated raw object,
+ * throwing if any file has invalid YAML syntax. Useful when callers must restore redacted
+ * placeholders before DesiredStateSchema validation.
+ */
+export function parseRawDesiredStateFromYamlFiles(
+  files: Record<string, string>,
+  fallbackState?: Partial<DesiredState>
+): Record<string, unknown> {
+  const { mergedRaw, errors } = mergeRawYamlConfigFiles(files, fallbackState);
+  if (errors.length > 0) {
+    const summary = errors
+      .map((e) => `[${e.file}${e.path ? ` -> ${e.path}` : ''}] ${e.message}`)
+      .join('; ');
+    throw new Error(`Invalid Axonwall YAML configuration: ${summary}`);
+  }
+  return mergedRaw;
+}
+
+/**
+ * Parses and merges a map of YAML filename -> YAML content into a validated DesiredState.
+ * Supports both the 10 modular domain files and optional conf.d/*.yaml or axonwall.yaml overrides.
+ */
+export function validateYamlConfigFiles(
+  files: Record<string, string>,
+  fallbackState?: Partial<DesiredState>
+): YamlValidationResult {
+  const { mergedRaw, errors, keyToSourceFile } = mergeRawYamlConfigFiles(files, fallbackState);
 
   if (errors.length > 0) {
     return { valid: false, errors };

@@ -5,34 +5,41 @@
 #
 # Why it exists
 # ------------
-# axonwalld verifies detached Ed25519 signatures on docs-bundle
-# checksums (see apps/axonwalld/engine/plugins_docs.go,
-# collectReleaseSigningPubkeys / verifyDetachedReleaseSignature)
+# axonwalld verifies detached SHA-256 signatures on release checksum files
+# (docs-bundle, appliance updates, etc.) using `plugins_docs.go`
+# (`collectReleaseSigningPubkeys` / `verifyDetachedReleaseSignature`)
 # against the public key(s) in:
 #   /etc/axonwall/release-signing.pub
 #   /etc/axonwall/release-signing.d/*.pub
-# No real release signing key is shipped in the repo, so that
-# verification was inert on every install. The daemon now fails
-# closed on downloads with no key configured (unless the operator
-# explicitly sets AXONWALL_DOCS_ALLOW_UNSIGNED=1), and build-deb.sh
-# warns when it builds a .deb without a key.
+# Note: `openssl dgst -sha256` and `plugins_docs.go` support RSA and ECDSA
+# keys (Ed25519 does not support SHA-256 digest signing with `openssl dgst`
+# and is rejected). Because `apps/axonwall-satellite/engine/kexec.go` also
+# verifies signed images with RSA PKCS#1 v1.5, use RSA-4096 for the primary
+# key (or ECDSA P-256 / P-384 for secondary docs-only keys).
 #
-# What the maintainer must do
-# ----------------------------
-# 1. Generate an Ed25519 release signing keypair OFFLINE and store
-#    the private key in the release-signing vault (never in git).
-# 2. Sign every docs-bundle checksum file (axonwall-docs-*.tar.gz.sha256)
-#    with the private key, publishing the detached signature as
-#    axonwall-docs-*.tar.gz.sha256.sig alongside it.
+# Status
+# ------
+# The repository now ships the active RSA-4096 release-signing public key at:
+#   packaging/iso/config/includes.chroot/etc/axonwall/release-signing.pub
+# (and build-deb.sh / build-alpine-iso.sh / build-edge-uki.sh package it
+# into `/etc/axonwall/release-signing.pub`, or `/etc/axonwall/certs/release-signing.pub`
+# in Edge UKI initramfs). Additional keys or rotation anchors go in:
+#   packaging/iso/config/includes.chroot/etc/axonwall/release-signing.d/*.pub
+#
+# Rotation / Regeneration procedure
+# ---------------------------------
+# 1. Generate an RSA-4096 (recommended) or ECDSA P-256 / P-384 keypair OFFLINE
+#    and store the private key in the release-signing vault / GitHub Actions
+#    secret `AXONWALL_RELEASE_SIGNING_KEY` (never in git).
+#      openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out release-signing.key
+#      openssl pkey -in release-signing.key -pubout -out release-signing.pub
+# 2. Sign every checksum file (`*.sha256`) with `openssl dgst -sha256 -sign`
+#    and publish the detached binary `.sig` alongside it (`*.sha256.sig`).
 # 3. Place the PUBLIC key (PEM, "-----BEGIN PUBLIC KEY-----") at
-#    packaging source includes.chroot/etc/axonwall/release-signing.pub
-#    (and/or additional keys in release-signing.d/) so build-deb.sh
-#    ships it in the .deb. See release-signing.d/README.md for the
-#    key-rotation procedure.
-# 4. Remove the placeholder markers in packaging/alpine/build-alpine-iso.sh
-#    only after the real digests are pinned — the two placeholders are
-#    independent, but both block a signed release.
+#    packaging/iso/config/includes.chroot/etc/axonwall/release-signing.pub
+#    (and/or rotated keys in release-signing.d/*.pub); see
+#    release-signing.d/README.md for the overlap/grace rotation procedure.
 #
-# Key format: the daemon expects a PEM-encoded Ed25519 public key.
-# Verify a provisioned key with:
+# Key format: PEM-encoded SubjectPublicKeyInfo RSA (4096-bit) or ECDSA
+# (P-256 / P-384) public key. Verify a provisioned key with:
 #   openssl pkey -pubin -in /etc/axonwall/release-signing.pub -text -noout

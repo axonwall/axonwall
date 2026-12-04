@@ -143,31 +143,18 @@ print(hmac.new(k4, sts, hashlib.sha256).hexdigest())
     [ -n "$_query" ] && _url="$_url?$_query"
     [ -n "${S3_HDRS:-}" ] && rm -f "$S3_HDRS"
     S3_HDRS="$(mktemp)"
-    _curl_hdr_args=""
+    _resp_body_tmp="$(mktemp)"
+    # Build the curl invocation with one -H per signed header using POSIX positional args:
+    set -- -s -D "$S3_HDRS" -o "$_resp_body_tmp" -w "%{http_code}" -X "$_method"
+    [ -n "$CACERT" ] && set -- "$@" --cacert "$CACERT"
+    set -- "$@" -H "Authorization: $_auth"
     while IFS= read -r _line; do
-        _curl_hdr_args="$_curl_hdr_args
-$_line"
+        [ -n "$_line" ] && set -- "$@" -H "$_line"
     done < "$_hdr_file"
     rm -f "$_hdr_file" "$_canon_body"
-    _resp_body_tmp="$(mktemp)"
-    # Build the curl invocation with one -H per signed header, without eval:
-    _args_file="$(mktemp)"
-    {
-        echo "-s"
-        echo "-D"; echo "$S3_HDRS"
-        echo "-o"; echo "$_resp_body_tmp"
-        echo "-w"; echo "%{http_code}"
-        echo "-X"; echo "$_method"
-        [ -n "$CACERT" ] && { echo "--cacert"; echo "$CACERT"; }
-        echo "-H"; echo "Authorization: $_auth"
-        while IFS= read -r _line; do echo "-H"; echo "$_line"; done <<EOF
-$(printf '%s' "$_curl_hdr_args" | tail -n +2)
-EOF
-        [ -n "$_body" ] && { echo "--data-binary"; echo "@$_body"; }
-        echo "$_url"
-    } > "$_args_file"
-    S3_STATUS="$(xargs -a "$_args_file" -d '\n' curl 2>/dev/null)"
-    rm -f "$_args_file"
+    [ -n "$_body" ] && set -- "$@" --data-binary "@$_body"
+    set -- "$@" "$_url"
+    S3_STATUS="$(curl "$@" 2>/dev/null || true)"
     cat "$_resp_body_tmp"
     rm -f "$_resp_body_tmp"
 }
@@ -345,7 +332,7 @@ verify_posture() {
     load_creds
     wait_for_s3 || return 1
     _fail=0
-    _until="$(date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+1d +%Y-%m-%dT%H:%M:%SZ)"
+    _until="$(date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+1d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$(( $(date +%s) + 86400 ))" +%Y-%m-%dT%H:%M:%SZ)"
     _probe_body="$(mktemp)"; printf 'axonwall vault provision probe\n' > "$_probe_body"
     s3_req "$VAULT_WRITER_ACCESS_KEY" "$VAULT_WRITER_SECRET_KEY" PUT "/$BUCKET/$PROBE_KEY" "" "$_probe_body" \
         "x-amz-object-lock-mode:COMPLIANCE" "x-amz-object-lock-retain-until-date:$_until" >/dev/null

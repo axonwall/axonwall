@@ -251,6 +251,9 @@ restart_controller() {
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
             systemctl restart seaweedfs.service 2>/dev/null \
                 || echo "note: restart seaweedfs.service manually"
+        elif command -v rc-service >/dev/null 2>&1; then
+            rc-service seaweedfs restart 2>/dev/null \
+                || echo "note: restart seaweedfs service manually"
         fi
         return 0
     fi

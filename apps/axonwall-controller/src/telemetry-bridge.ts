@@ -191,7 +191,7 @@ export function validateObservabilityTargetUrl(rawUrl: unknown): ObservabilityUr
 // those addresses, so the checked address is the connected address.
 // IP-literal / localhost hosts return no addresses: an IP literal is
 // already pinned, and localhost is not attacker-controlled DNS.
-async function assertSafeObservabilityDns(targetUrl: string): Promise<{ ok: boolean; addresses: string[] }> {
+export async function assertSafeObservabilityDns(targetUrl: string): Promise<{ ok: boolean; addresses: string[] }> {
   let host = '';
   try {
     host = new URL(targetUrl).hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
@@ -223,24 +223,37 @@ async function assertSafeObservabilityDns(targetUrl: string): Promise<{ ok: bool
   }
 }
 
+export interface PinnedObservabilityResponse {
+  ok: boolean;
+  status: number;
+  text: string;
+  error?: string;
+}
+
 interface PinnedObservabilityPost {
   ok: boolean;
   status: number;
 }
 
-// B27: POST to a URL while dialling only a DNS-validated address.
-// The validated IP is used directly as the connection target (no
-// second DNS resolution), while the original hostname is preserved
-// in the Host header and, for https, in TLS SNI, so virtual hosting
-// and certificate verification keep working. With no pinned address
-// (IP-literal / localhost target) the URL host is dialled directly.
-// An injected fetchFn (tests) is not routed through here — see the
-// call sites, which keep using fetchImpl in that case.
-async function postObservabilityPinned(
+const MAX_OBSERVABILITY_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+// B27: HTTP(S) request to a URL while dialling only a DNS-validated address.
+// The validated IP is used directly as the connection target (no second DNS
+// resolution), while the original hostname is preserved in the Host header
+// and, for https, in TLS SNI, so virtual hosting and certificate verification
+// keep working. Redirects are never followed.
+export async function requestObservabilityPinned(
   targetUrl: string,
   pinnedAddresses: string[],
-  opts: { headers: Record<string, string>; body: string; timeoutMs?: number },
-): Promise<PinnedObservabilityPost> {
+  opts: {
+    method?: 'GET' | 'POST';
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+    discardBody?: boolean;
+    maxResponseBytes?: number;
+  } = {},
+): Promise<PinnedObservabilityResponse> {
   const parsed = new URL(targetUrl);
   const isHttps = parsed.protocol === 'https:';
   const originalHost = parsed.hostname.replace(/^\[|\]$/g, '');
@@ -251,31 +264,91 @@ async function postObservabilityPinned(
     net.isIP(originalHost) !== 0 && net.isIPv6(originalHost) ? `[${originalHost}]` : originalHost;
   const hostHeader = parsed.port ? `${hostForHeader}:${parsed.port}` : hostForHeader;
   const timeoutMs = opts.timeoutMs ?? 3000;
-  return new Promise<PinnedObservabilityPost>((resolve) => {
+  const maxBytes = opts.maxResponseBytes ?? MAX_OBSERVABILITY_RESPONSE_BYTES;
+  const method = opts.method ?? 'POST';
+
+  return new Promise<PinnedObservabilityResponse>((resolve) => {
+    let settled = false;
+    const finish = (result: PinnedObservabilityResponse) => {
+      if (!settled) {
+        settled = true;
+        resolve(result);
+      }
+    };
+
     const requestOptions: http.RequestOptions = {
       hostname: requestHost,
       port,
       path: `${parsed.pathname}${parsed.search}`,
-      method: 'POST',
-      headers: { ...opts.headers, Host: hostHeader },
+      method,
+      headers: { ...(opts.headers || {}), Host: hostHeader },
       timeout: timeoutMs,
       ...(isHttps && net.isIP(originalHost) === 0 ? { servername: originalHost } : {}),
     };
     const onResponse = (res: http.IncomingMessage) => {
       const status = res.statusCode ?? 500;
-      res.resume();
-      res.on('end', () => resolve({ ok: status >= 200 && status < 300, status }));
-      res.on('error', () => resolve({ ok: false, status }));
+      if (status >= 300 && status < 400) {
+        res.resume();
+        req.destroy();
+        finish({ ok: false, status: 0, text: '', error: `Redirect blocked (HTTP ${status})` });
+        return;
+      }
+      if (opts.discardBody) {
+        res.resume();
+        res.on('end', () => finish({ ok: status >= 200 && status < 300, status, text: '' }));
+        res.on('error', (err) => finish({ ok: false, status, text: '', error: err.message }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      res.on('data', (chunk: Buffer | string) => {
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+        totalBytes += buf.length;
+        if (totalBytes > maxBytes) {
+          req.destroy();
+          finish({ ok: false, status: 0, text: '', error: `Observability response exceeded ${maxBytes} bytes` });
+          return;
+        }
+        chunks.push(buf);
+      });
+      res.on('end', () =>
+        finish({
+          ok: status >= 200 && status < 300,
+          status,
+          text: Buffer.concat(chunks).toString('utf8'),
+        }),
+      );
+      res.on('error', (err) => finish({ ok: false, status: 0, text: '', error: err.message }));
     };
     const req = isHttps ? https.request(requestOptions, onResponse) : http.request(requestOptions, onResponse);
     req.on('timeout', () => {
       req.destroy();
-      resolve({ ok: false, status: 0 });
+      finish({ ok: false, status: 0, text: '', error: `Request timed out after ${timeoutMs}ms` });
     });
-    req.on('error', () => resolve({ ok: false, status: 0 }));
-    req.write(opts.body);
+    req.on('error', (err) => finish({ ok: false, status: 0, text: '', error: err.message }));
+    if (opts.body !== undefined) {
+      req.write(opts.body);
+    }
     req.end();
   });
+}
+
+// B27: POST to a URL while dialling only a DNS-validated address.
+// An injected fetchFn (tests) is not routed through here — see the
+// call sites, which keep using fetchImpl in that case.
+async function postObservabilityPinned(
+  targetUrl: string,
+  pinnedAddresses: string[],
+  opts: { headers: Record<string, string>; body: string; timeoutMs?: number },
+): Promise<PinnedObservabilityPost> {
+  const res = await requestObservabilityPinned(targetUrl, pinnedAddresses, {
+    method: 'POST',
+    headers: opts.headers,
+    body: opts.body,
+    timeoutMs: opts.timeoutMs,
+    discardBody: true,
+  });
+  return { ok: res.ok, status: res.status };
 }
 
 export interface TelemetryBridgeTargets {

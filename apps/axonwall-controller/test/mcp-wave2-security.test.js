@@ -653,7 +653,8 @@ test('SEC-H16/M20: audit paramsSummary cap, >256KB getLastHash, rotation + check
       leaseId: hugePartial.leaseId,
       prevHash: hugePartial.prevHash,
     });
-    const hugeHash = crypto.createHash('sha256').update(canonical).digest('hex');
+    const testHmacKey = crypto.createHash('sha256').update('axonwall-test-audit-hmac-key').digest();
+    const hugeHash = crypto.createHmac('sha256', testHmacKey).update(canonical).digest('hex');
     const hugeEntry = {
       id: hugePartial.id,
       timestamp: hugePartial.timestamp,
@@ -686,7 +687,8 @@ test('SEC-H16/M20: audit paramsSummary cap, >256KB getLastHash, rotation + check
     // 4c. Corrupt non-empty audit file never silently falls back to GENESIS_HASH
     const corruptAudit = path.join(auditTestDir, 'corrupt.jsonl');
     process.env.AXONWALL_MCP_AUDIT_PATH = corruptAudit;
-    fs.writeFileSync(corruptAudit, 'NOT_VALID_JSON_CORRUPT_LINE\n');
+    fs.writeFileSync(corruptAudit, 'NOT_VALID_JSON_CORRUPT_LINE\n', { mode: 0o600 });
+    fs.chmodSync(corruptAudit, 0o600);
     const failCorrupt = recordMcpAuditEntry({
       keyId: 'k-corrupt',
       keyName: 'corrupt',

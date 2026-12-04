@@ -651,8 +651,19 @@ test('SEC-H12 e2e: telemetry with invalid skuProfile and Infinity values never p
   fs.mkdirSync(certsDir, { recursive: true });
   try { fs.unlinkSync(haStatePath); } catch {}
 
+  const prevFleetAdminToken = process.env.AXONWALL_FLEET_ADMIN_TOKEN;
+  process.env.AXONWALL_FLEET_ADMIN_TOKEN = 'fleet_admin_wave2_secret';
+  t.after(() => {
+    if (prevFleetAdminToken === undefined) delete process.env.AXONWALL_FLEET_ADMIN_TOKEN;
+    else process.env.AXONWALL_FLEET_ADMIN_TOKEN = prevFleetAdminToken;
+  });
+
   const ctrl = await startControllerServer({ port: 0, host: '127.0.0.1' });
-  t.after(async () => { await ctrl.close(); });
+  t.after(async () => {
+    await ctrl.close();
+    fs.rmSync(certsDir, { recursive: true, force: true });
+    fs.mkdirSync(certsDir, { recursive: true });
+  });
 
   const sat = await connectWs(`wss://127.0.0.1:${ctrl.port}/ws/satellite`, {
     rejectUnauthorized: false,
@@ -693,7 +704,7 @@ test('SEC-H12 e2e: telemetry with invalid skuProfile and Infinity values never p
 
   await waitForMessage(sat.messages, (m) => m.type === 'PING');
 
-  const getJson = (urlPath) =>
+  const getJson = (urlPath, tlsOpts = {}) =>
     new Promise((resolve, reject) => {
       const req = https.request(
         {
@@ -703,7 +714,8 @@ test('SEC-H12 e2e: telemetry with invalid skuProfile and Infinity values never p
           method: 'GET',
           rejectUnauthorized: false,
           agent: false,
-          headers: { 'x-axonwall-ztp-token': process.env.AXONWALL_ZTP_TOKEN },
+          ...tlsOpts,
+          headers: { Authorization: `Bearer ${process.env.AXONWALL_FLEET_ADMIN_TOKEN}` },
         },
         (res) => {
           let b = '';
@@ -711,6 +723,7 @@ test('SEC-H12 e2e: telemetry with invalid skuProfile and Infinity values never p
           res.on('end', () => resolve({ status: res.statusCode, body: b }));
         }
       );
+      req.setTimeout(5000, () => req.destroy(new Error(`GET ${urlPath} timed out`)));
       req.on('error', reject);
       req.end();
     });
@@ -725,12 +738,29 @@ test('SEC-H12 e2e: telemetry with invalid skuProfile and Infinity values never p
   assert.equal(satEntry.metrics.rxBytesTotal, 0);
 
   const flowsRes = await getJson('/api/v1/fleet/flows');
+  assert.equal(flowsRes.status, 200);
   const nodeFlows = JSON.parse(flowsRes.body).nodes['sat-telemetry-1'];
   assert.equal('spoofProp' in nodeFlows.flows[0], false);
   assert.equal('extraLogProp' in nodeFlows.firewallLogs[0], false);
   assert.equal(nodeFlows.firewallLogs[0].node_id, 'sat-telemetry-1');
 
-  const metricsRes = await getJson('/metrics');
+  // Without a fleet mTLS CA/client cert, /metrics must respond 401 (never hang)
+  const unauthMetricsRes = await getJson('/metrics');
+  assert.equal(unauthMetricsRes.status, 401);
+
+  // Provision fleet CA & mTLS client certificate -> /metrics returns 200 without Inf/NaN
+  const pki = generateCaAndCerts(certsDir);
+  const metricsClient = pki.issueLeaf('metrics-client', '/CN=metrics-client', 'DNS:metrics-client');
+  ctrl.reloadTlsContext();
+
+  const noCertMetricsRes = await getJson('/metrics');
+  assert.equal(noCertMetricsRes.status, 401);
+
+  const metricsRes = await getJson('/metrics', {
+    ca: fs.readFileSync(pki.caCrt),
+    cert: fs.readFileSync(metricsClient.crt),
+    key: fs.readFileSync(metricsClient.key),
+  });
   assert.equal(metricsRes.status, 200);
   assert.doesNotMatch(metricsRes.body, /\+Inf|-Inf|NaN/);
 });
@@ -976,6 +1006,7 @@ test('SEC-L11: atomic-config readCanonicalConfig mirror adoption defaults to 060
     mirrorPaths: [mirror],
     parse: (raw) => JSON.parse(raw),
     label: 'default-mode.json',
+    onMirrorAdoption: () => true,
   });
   assert.deepEqual(val1, { secret: 'top' });
   assert.equal(fs.statSync(canonDefault).mode & 0o777, 0o600, 'default mirror adoption must use 0600');
@@ -987,6 +1018,7 @@ test('SEC-L11: atomic-config readCanonicalConfig mirror adoption defaults to 060
     parse: (raw) => JSON.parse(raw),
     label: 'explicit-mode.json',
     mode: 0o640,
+    onMirrorAdoption: () => true,
   });
   assert.deepEqual(val2, { secret: 'top' });
   assert.equal(fs.statSync(canonExplicit).mode & 0o777, 0o640, 'explicit mirror adoption mode must be honored');

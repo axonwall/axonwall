@@ -35,12 +35,20 @@ export function getKubeExecutionEnv() {
  * @returns {Promise<string>} - kubectl stdout
  */
 export async function safeKubectlApply(yamlContent, options = {}) {
-  const { maxRetries = 6, retryDelayMs = 1000, onLog = null } = options;
+  const {
+    maxRetries = 6,
+    retryDelayMs = 1000,
+    onLog = null,
+    clusterName = null,
+    provider = null
+  } = options;
+  const ctxArgs = (clusterName || provider) ? await getClusterContextArgs(clusterName ?? undefined, provider) : [];
 
   let lastError;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       const { stdout } = await execa('kubectl', [
+        ...ctxArgs,
         'apply',
         '--validate=false',
         '-f', '-'
@@ -92,19 +100,20 @@ export async function ensureNamespace(namespace = 'default', options = {}) {
     throw new Error(`Invalid namespace '${namespace}': expected a DNS label (lowercase alphanumerics and '-', 1-63 chars, starting and ending with an alphanumeric).`);
   }
 
-  const { onLog = null } = options;
+  const { onLog = null, clusterName = null, provider = null } = options;
   const kubeEnv = getKubeExecutionEnv();
+  const ctxArgs = (clusterName || provider) ? await getClusterContextArgs(clusterName ?? undefined, provider) : [];
 
   try {
     // Check if namespace already exists
-    await execa('kubectl', ['get', 'namespace', namespace, '--request-timeout=5s'], { env: kubeEnv });
+    await execa('kubectl', [...ctxArgs, 'get', 'namespace', namespace, '--request-timeout=5s'], { env: kubeEnv });
     return;
   } catch {
     // Namespace does not exist or API call failed; attempt creation
   }
 
   try {
-    await execa('kubectl', ['create', 'namespace', namespace], { env: kubeEnv });
+    await execa('kubectl', [...ctxArgs, 'create', 'namespace', namespace], { env: kubeEnv });
     if (onLog) onLog(`✔ Created Kubernetes namespace '${namespace}'.`);
   } catch (createErr) {
     const errMsg = createErr.message || '';
@@ -115,6 +124,7 @@ export async function ensureNamespace(namespace = 'default', options = {}) {
     // Fallback: apply via dry-run YAML with retries and --validate=false
     try {
       const { stdout } = await execa('kubectl', [
+        ...ctxArgs,
         'create', 'namespace', namespace,
         '--dry-run=client', '-o', 'yaml'
       ], { env: kubeEnv });

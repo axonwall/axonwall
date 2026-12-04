@@ -1,10 +1,13 @@
 'use server';
 
+import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
+import * as path from 'node:path';
 import { getSession } from './auth';
 import { assertActionPermitted } from './auth-guard';
 import { getAgentToken } from './agent-client';
+import { getEtcConfigDir, getStateDir } from './dev-paths';
 import { getDesiredStateInternal } from './desired-state-internal';
 import { assertPluginEnabled } from './plugin-guard';
 import { assertSafeOutboundUrl, createPinnedLookup } from './ssrf-guard';
@@ -46,14 +49,33 @@ export interface FleetApiEnvelope<T> {
   data?: T;
 }
 
+function readFleetAdminTokenFromDisk(): string | undefined {
+  const candidates = Array.from(
+    new Set([
+      path.join(getEtcConfigDir(), 'fleet-admin.token'),
+      path.join(getStateDir(), 'etc-axonwall', 'fleet-admin.token'),
+      '/etc/axonwall/fleet-admin.token',
+    ])
+  );
+  for (const filePath of candidates) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const val = fs.readFileSync(filePath, 'utf8').trim();
+      if (val) return val;
+    } catch {}
+  }
+  return undefined;
+}
+
 async function resolveControllerConnection(): Promise<{ baseUrl: string; token: string }> {
   const envUrl = process.env.CONTROLLER_URL?.trim();
   const state = envUrl ? null : await getDesiredStateInternal().catch(() => null);
   const port = state?.fleet?.listenPort ?? 2966;
   const baseUrl = (envUrl || `https://127.0.0.1:${port}`).replace(/\/+$/, '');
   const token =
+    process.env.AXONWALL_FLEET_ADMIN_TOKEN?.trim() ||
+    readFleetAdminTokenFromDisk() ||
     process.env.AXONWALL_FLEET_TOKEN?.trim() ||
-    process.env.AXONWALL_ZTP_TOKEN?.trim() ||
     getAgentToken() ||
     '';
   return { baseUrl, token };

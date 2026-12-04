@@ -464,7 +464,9 @@ describe('Virt / Hypervisor Compilers', () => {
       fwCfg: [{ name: 'opt/org.axonwall/meta', file: '/run/axonwall/fwcfg/vm-101.cfg' }],
       virtioFsShares: [{ tag: 'share0', hostPath: '/mnt/tank/shared', cacheMode: 'auto', readOnly: false }],
     };
-    expect(() => compileVmProcess(confinedVm)).not.toThrow();
+    const compiledConfined = compileVmProcess(confinedVm);
+    expect(compiledConfined.fwCfgFiles).toBeUndefined();
+    expect(compiledConfined.args.join(' ')).toContain('opt/org.axonwall/meta,file=/run/axonwall/fwcfg/vm-101.cfg');
 
     // VXLAN rejects leading '-'
     expect(() =>
@@ -576,5 +578,24 @@ describe('Virt / Hypervisor Compilers', () => {
     // compileSatelliteNftables scopes masquerade to IPv4 so global IPv6 is not NAT66'd
     const satOut = compileSatelliteNftables({ role: 'edge-ngfw', wanInterface: 'eth0', lanInterface: 'eth1' });
     expect(satOut.nftScript).toContain('meta nfproto ipv4 oifname "eth0" masquerade comment "edge-ngfw-wan-masquerade"');
+
+    // Disabled state.openvpn must NOT inject server tunnelNetwork routes into Hosted Edge user-data
+    const disabledOvpnState = DesiredStateSchema.parse({
+      ...state,
+      openvpn: {
+        enabled: false,
+        servers: [
+          {
+            name: 'ovpns1',
+            enabled: true,
+            port: 1194,
+            protocol: 'udp',
+            tunnelNetwork: '192.168.88.0/24',
+          },
+        ],
+      },
+    });
+    const compiledNoOvpn = compileHostedEdge(disabledOvpnState, { ztpToken: 'ztp_edge_test_123' });
+    expect(compiledNoOvpn.userData).not.toContain('192.168.88.0/24');
   });
 });

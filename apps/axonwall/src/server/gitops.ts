@@ -7,16 +7,18 @@ import { assertPluginEnabled } from './plugin-guard';
 import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
 import {
   AXONWALL_YAML_FILENAMES,
-  parseDesiredStateFromYamlFiles,
+  parseRawDesiredStateFromYamlFiles,
 } from '@axonwall/lib/yaml';
 import { applyDesiredState } from './agent';
 import { callAgentApi, callAgentApiResponse } from './agent-client';
+import { getDesiredStateInternal } from './desired-state-internal';
 import {
   GITOPS_DIR,
   GIT_BASE_ARGS,
   ensureGitOpsRepo,
   recordGitOpsChangeInternal,
 } from './gitops-internal';
+import { restoreRedactedSecrets } from './redact-secrets';
 
 export interface GitCommitRecord {
   hash: string;
@@ -327,7 +329,7 @@ export async function rollbackToGitOpsCommit(
   }
   const safeHash = trimmed;
   try {
-    let state: DesiredState | null = null;
+    let rawState: unknown = null;
     const yamlMap: Record<string, string> = {};
     for (const filename of AXONWALL_YAML_FILENAMES) {
       try {
@@ -342,7 +344,7 @@ export async function rollbackToGitOpsCommit(
     }
 
     if (Object.keys(yamlMap).length > 0) {
-      state = parseDesiredStateFromYamlFiles(yamlMap);
+      rawState = parseRawDesiredStateFromYamlFiles(yamlMap);
     } else {
       const rawJson = execFileSync('git', [...GIT_BASE_ARGS, 'show', `${safeHash}:state.json`], {
         cwd: GITOPS_DIR,
@@ -350,12 +352,25 @@ export async function rollbackToGitOpsCommit(
         timeout: 2000,
         stdio: ['ignore', 'pipe', 'ignore'],
       });
-      state = DesiredStateSchema.parse(JSON.parse(rawJson));
+      rawState = JSON.parse(rawJson);
     }
 
+    const liveState = await getDesiredStateInternal().catch(() => null);
+    rawState = restoreRedactedSecrets(rawState, liveState);
+    const state = DesiredStateSchema.parse(rawState);
+
     const res = await applyDesiredState(state, 120);
+    if (!res.success) {
+      return {
+        success: false,
+        message:
+          (res as { error?: string; message?: string }).error ||
+          res.message ||
+          'Failed to rollback to target commit',
+      };
+    }
     return {
-      success: res.success,
+      success: true,
       message: `Successfully rolled back /etc/axonwall/*.yaml state to commit ${safeHash.slice(0, 8)}. Safety rollback armed for 120s.`,
     };
   } catch (err: any) {

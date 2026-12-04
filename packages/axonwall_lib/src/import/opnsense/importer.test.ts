@@ -546,4 +546,166 @@ describe('OPNsense MVC & Real-World Top-of-Rack Importer', () => {
     expect(hapCfg).toContain('use_backend Gitea if host_rule_0');
     expect(hapCfg).toContain('use_backend web_default if allow_path_0');
   });
+
+  it('resolves <network> tokens, DNAT port aliases & service names, XML "0" flags, Unbound DoT/forward arrays, MTU/subnet/description limits, and IPv6 WireGuard endpoints', () => {
+    const longDesc = 'x'.repeat(320);
+    const edgeXml = `<?xml version="1.0"?>
+<opnsense version="24.7">
+  <interfaces>
+    <wan><if>vtnet0</if><enable>1</enable><ipaddr>dhcp</ipaddr><mtu>99999</mtu><descr>${longDesc}</descr></wan>
+    <lan><if>vtnet1</if><enable>1</enable><ipaddr>192.168.10.1</ipaddr><subnet>24</subnet><mtu>100</mtu></lan>
+    <opt1><if>vtnet2</if><enable>1</enable><ipaddr>10.11.7.1</ipaddr><subnet>24</subnet></opt1>
+    <opt2><if>vtnet3</if><enable>1</enable><ipaddr>10.11.8.1</ipaddr><subnet>99</subnet><ipaddrv6>2001:db8:8::1</ipaddrv6><subnetv6>999</subnetv6></opt2>
+  </interfaces>
+  <aliases>
+    <alias><name>app_port_single</name><type>port</type><address>8443</address></alias>
+    <alias><name>app_ports_multi</name><type>port</type><address>8080 8443</address></alias>
+    <alias><name>disabled_alias</name><type>host</type><address>10.0.0.99</address><enabled>0</enabled></alias>
+  </aliases>
+  <filter>
+    <rule>
+      <type>pass</type>
+      <interface>lan</interface>
+      <protocol>tcp</protocol>
+      <source><network>lan</network></source>
+      <destination><network>wanip</network><port>imaps</port></destination>
+      <descr>LAN to WANIP IMAPS</descr>
+    </rule>
+    <rule>
+      <type>pass</type>
+      <interface>opt1</interface>
+      <protocol>tcp</protocol>
+      <source><network>opt1</network><any>0</any><not>0</not></source>
+      <destination><address>10.11.8.10</address><port>submission</port></destination>
+      <descr>OPT1 subnet with zero any/not tags</descr>
+    </rule>
+    <rule>
+      <type>pass</type>
+      <interface>opt2</interface>
+      <protocol>udp</protocol>
+      <source><network>opt2</network></source>
+      <destination><any/></destination>
+      <descr>Dual-stack opt2 synthesized alias</descr>
+    </rule>
+    <rule>
+      <type>block</type>
+      <interface>wan</interface>
+      <source><network>bogons</network></source>
+      <destination><network>__opt1_network</network></destination>
+      <descr>Built-in OPNsense tables</descr>
+    </rule>
+  </filter>
+  <nat>
+    <rule>
+      <interface>wan</interface>
+      <protocol>tcp</protocol>
+      <destination><network>wanip</network><port>https</port></destination>
+      <target>192.168.10.50</target>
+      <local-port>app_port_single</local-port>
+      <descr>Single port alias DNAT</descr>
+    </rule>
+    <rule>
+      <interface>wan</interface>
+      <protocol>tcp</protocol>
+      <destination><port>ftp</port></destination>
+      <target>192.168.10.51</target>
+      <local-port>app_ports_multi</local-port>
+      <descr>Multi port alias DNAT</descr>
+    </rule>
+    <rule>
+      <interface>wan</interface>
+      <protocol>udp</protocol>
+      <destination><port>openvpn</port></destination>
+      <target>192.168.10.52</target>
+      <local-port>sip</local-port>
+      <descr>Named ports DNAT</descr>
+    </rule>
+  </nat>
+  <OPNsense>
+    <unboundplus>
+      <hosts>
+        <host><enabled>1</enabled><hostname>db</hostname><domain>lab.local</domain><server>192.168.10.20</server><description>${longDesc}</description></host>
+      </hosts>
+      <dots>
+        <dot><enabled>1</enabled><type>forward</type><server>10.0.0.53</server><port>53</port></dot>
+        <dot><enabled>1</enabled><type>dot</type><server/></dot>
+        <dot><enabled>1</enabled><type>dot</type><server>9.9.9.9</server><port>853</port><verify>dns.quad9.net</verify></dot>
+      </dots>
+    </unboundplus>
+    <wireguard>
+      <general><enabled>1</enabled></general>
+      <server><servers><server uuid="s0"><enabled>1</enabled><name>wg0</name><port>51820</port><tunneladdress>10.99.0.1/24</tunneladdress><peers>c1,c2</peers></server></servers></server>
+      <client><clients>
+        <client uuid="c1"><enabled>1</enabled><name>v6peer</name><pubkey>YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=</pubkey><tunneladdress>10.99.0.2/32</tunneladdress><serveraddress>2001:db8::10</serveraddress><serverport>51820</serverport></client>
+        <client uuid="c2"><enabled>1</enabled><name>noport</name><pubkey>YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=</pubkey><tunneladdress>10.99.0.3/32</tunneladdress><serveraddress>203.0.113.99</serveraddress></client>
+      </clients></client>
+    </wireguard>
+    <DynDNS>
+      <general><enabled>0</enabled></general>
+      <accounts><account uuid="d1"><enabled>1</enabled><service>cloudflare</service><hostnames>dyn.lab.local</hostnames><dynipv6host>0</dynipv6host></account></accounts>
+    </DynDNS>
+    <AcmeClient>
+      <settings><enabled>0</enabled></settings>
+      <certificates><certificate uuid="ac1"><enabled>1</enabled><name>cert.lab.local</name></certificate></certificates>
+    </AcmeClient>
+  </OPNsense>
+</opnsense>`;
+
+    const report = importOpnsenseConfig(edgeXml);
+    expect(() => DesiredStateSchema.parse(report.state)).not.toThrow();
+
+    // Interfaces: MTU clamped, invalid subnet/subnetv6 defaulted, description sliced
+    const wan = report.state.interfaces.find((i) => i.name === 'wan')!;
+    const lan = report.state.interfaces.find((i) => i.name === 'lan')!;
+    const opt2 = report.state.interfaces.find((i) => i.name === 'opt2')!;
+    expect(wan.mtu).toBe(65535);
+    expect(wan.description.length).toBe(255);
+    expect(lan.mtu).toBe(576);
+    expect(opt2.ipv4Address).toBe('10.11.8.1/24');
+    expect(opt2.ipv6Address).toBe('2001:db8:8::1/64');
+
+    // Aliases: enabled='0' respected
+    expect(report.state.aliases.find((a) => a.name === 'disabled_alias')?.enabled).toBe(false);
+
+    // Rules: <network> resolution + '0' <any>/<not> + built-in tokens disabled with warnings
+    expect(report.state.rules[0]!.source).toBe('lan_net');
+    expect(report.state.rules[0]!.destination).toBe('wan_ip');
+    expect(report.state.rules[0]!.destinationPort).toBe('993');
+    expect(report.state.rules[1]!.source).toBe('10.11.7.0/24');
+    expect(report.state.rules[1]!.invertSource).toBeUndefined();
+    expect(report.state.rules[1]!.destinationPort).toBe('587');
+    expect(report.state.rules[1]!.enabled).toBe(true);
+    expect(report.state.rules[2]!.source).toBe('$opt2_net');
+    expect(report.state.rules[3]!.source).toBe('any');
+    expect(report.state.rules[3]!.destination).toBe('any');
+    expect(report.state.rules[3]!.enabled).toBe(false);
+    expect(report.warnings.some((w) => w.includes('bogons') && w.includes('__opt1_network'))).toBe(true);
+
+    // NAT: single-port alias resolved, multi-port alias disabled with targetPort '', named ports expanded
+    expect(report.state.nat[0]!.destination).toBe('wan_ip');
+    expect(report.state.nat[0]!.destinationPort).toBe('443');
+    expect(report.state.nat[0]!.targetPort).toBe('8443');
+    expect(report.state.nat[0]!.enabled).toBe(true);
+    expect(report.state.nat[1]!.destinationPort).toBe('21');
+    expect(report.state.nat[1]!.targetPort).toBe('');
+    expect(report.state.nat[1]!.enabled).toBe(false);
+    expect(report.state.nat[2]!.destinationPort).toBe('1194');
+    expect(report.state.nat[2]!.targetPort).toBe('5060');
+
+    // Unbound host overrides + DoT unwrapped (forward not misclassified as DoT, empty server skipped)
+    expect(report.state.dns.hostOverrides[0]!.ip).toBe('192.168.10.20');
+    expect(report.state.dns.hostOverrides[0]!.description.length).toBe(255);
+    expect(report.state.dns.dotEnabled).toBe(true);
+    expect(report.state.dns.dotUpstreams).toEqual(['9.9.9.9@853#dns.quad9.net']);
+    expect(report.state.system.dnsServers).toContain('10.0.0.53');
+
+    // WireGuard IPv6 endpoint bracketed; missing port omits endpoint
+    expect(report.state.wireguard?.peers[0]!.endpoint).toBe('[2001:db8::10]:51820');
+    expect(report.state.wireguard?.peers[1]!.endpoint).toBeUndefined();
+
+    // XML '0' truthiness for DynDNS & AcmeClient
+    expect(report.state.ddns?.enabled).toBe(false);
+    expect(report.state.ddns?.entries[0]!.ipVersion).toBe('ipv4');
+    expect(report.state.acme?.enabled).toBe(false);
+  });
 });

@@ -85,6 +85,12 @@ gen_one() {
       if [ "$os_family" = "debian" ] && command -v dpkg-deb >/dev/null 2>&1; then
         pkg=$(dpkg-deb -f "$f" Package 2>/dev/null || true)
         depends=$(dpkg-deb -f "$f" Depends 2>/dev/null || true)
+      elif [ "$os_family" = "alpine" ] && command -v tar >/dev/null 2>&1; then
+        pkginfo=$(tar -ixOzf "$f" .PKGINFO 2>/dev/null || tar -xOzf "$f" .PKGINFO 2>/dev/null || true)
+        if [ -n "$pkginfo" ]; then
+          pkg=$(printf '%s\n' "$pkginfo" | sed -n 's/^pkgname *= *//p' | head -n 1 | tr -d '\r')
+          depends=$(printf '%s\n' "$pkginfo" | sed -n 's/^depend *= *//p' | tr -d '\r' | paste -sd ',' -)
+        fi
       fi
       if [ -z "$pkg" ]; then
         # Fall back to the filename convention: <pkg>_<version>_<arch>.deb
@@ -92,23 +98,39 @@ gen_one() {
         if [ "$os_family" = "debian" ]; then
           pkg=${name%%_*}
         else
-          pkg=${name%%-*}
+          pkg=$(printf '%s' "$name" | sed -E 's/-[0-9].*\.apk$//')
         fi
       fi
       if [ $first -eq 1 ]; then first=0; else printf ','; fi
       printf '\n    {"filename": "%s", "sha256": "%s", "package": "%s"' \
         "$(json_escape "$name")" "$sum" "$(json_escape "$pkg")"
       if [ -n "$depends" ]; then
-        # Depends is a comma-separated list ("libc6 (>= 2.36), libfoo");
+        # Depends/depend is comma-separated (plus Debian `|` alternatives);
         # keep only bare package names for the daemon's closure walk.
         dep_json=""
-        old_ifs=$IFS; IFS=','
+        seen_deps=""
+        old_ifs=$IFS; IFS=',|'
+        set -f
         for dep in $depends; do
           dep=$(printf '%s' "$dep" | awk '{print $1}' | tr -d ' ')
           [ -n "$dep" ] || continue
+          if [ "$os_family" = "debian" ]; then
+            dep=${dep%%:*}
+          else
+            case "$dep" in
+              '!'*) continue ;;
+            esac
+            dep=${dep%%[<>=~]*}
+          fi
+          [ -n "$dep" ] || continue
+          case ",$seen_deps," in
+            *,"$dep",*) continue ;;
+          esac
+          seen_deps="${seen_deps:+$seen_deps,}$dep"
           if [ -n "$dep_json" ]; then dep_json="$dep_json, "; fi
           dep_json="$dep_json\"$(json_escape "$dep")\""
         done
+        set +f
         IFS=$old_ifs
         if [ -n "$dep_json" ]; then
           printf ', "depends": [%s]' "$dep_json"

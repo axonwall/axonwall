@@ -17,8 +17,6 @@
 
 set -euo pipefail
 
-pnpm test
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -157,6 +155,9 @@ if [ "${RELEASE_TYPE}" == "major" ] || [ "${RELEASE_TYPE}" == "minor" ]; then
   fi
 fi
 
+echo ">> Running pre-release tests..."
+pnpm test
+
 echo ">> Updating VERSION file..."
 echo "${NEW_VERSION}" > "${VERSION_FILE}"
 
@@ -175,74 +176,74 @@ done
 
 echo ">> Updating Go and Makefile versions..."
 if [ -f apps/axonwall-satellite/Makefile ]; then
-  sed -i -E "s/VERSION := [0-9]+\.[0-9]+\.[0-9]+/VERSION := ${NEW_VERSION}/" apps/axonwall-satellite/Makefile
+  sed -i -E "s/VERSION := [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/VERSION := ${NEW_VERSION}/" apps/axonwall-satellite/Makefile
 fi
 
 if [ -f apps/axonwall-satellite/main.go ]; then
-  sed -i -E "s/\"version\", \"[0-9]+\.[0-9]+\.[0-9]+\"/\"version\", \"${NEW_VERSION}\"/" apps/axonwall-satellite/main.go
+  sed -i -E "s/\"version\", \"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/\"version\", \"${NEW_VERSION}\"/" apps/axonwall-satellite/main.go
 fi
 
 if [ -f apps/axonwalld/main.go ]; then
-  sed -i -E "s/Version: +\"[0-9]+\.[0-9]+\.[0-9]+\"/Version:             \"${NEW_VERSION}\"/" apps/axonwalld/main.go
+  sed -i -E "s/Version: +\"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/Version:             \"${NEW_VERSION}\"/" apps/axonwalld/main.go
 fi
 
 if [ -f apps/axonwalld/engine/watchdog.go ]; then
-  sed -i -E "s/appVer := \"[0-9]+\.[0-9]+\.[0-9]+\"/appVer := \"${NEW_VERSION}\"/" apps/axonwalld/engine/watchdog.go
+  sed -i -E "s/appVer := \"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/appVer := \"${NEW_VERSION}\"/" apps/axonwalld/engine/watchdog.go
 fi
 
 if [ -f packaging/debian/build-deb.sh ]; then
-  sed -i -E "s/echo \"[0-9]+\.[0-9]+\.[0-9]+\"/echo \"${NEW_VERSION}\"/" packaging/debian/build-deb.sh
+  sed -i -E "s/echo \"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/echo \"${NEW_VERSION}\"/" packaging/debian/build-deb.sh
 fi
 
 echo ">> Updating UI and Agent references..."
 if [ -f apps/axonwall/src/components/ConsoleHeader.tsx ]; then
-  sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+/v${NEW_VERSION}/" apps/axonwall/src/components/ConsoleHeader.tsx
+  sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/v${NEW_VERSION}/" apps/axonwall/src/components/ConsoleHeader.tsx
 fi
 
 if [ -f apps/axonwall/src/components/ConsoleSidebar.tsx ]; then
-  sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+/v${NEW_VERSION}/" apps/axonwall/src/components/ConsoleSidebar.tsx
+  sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/v${NEW_VERSION}/" apps/axonwall/src/components/ConsoleSidebar.tsx
 fi
 
 if [ -f apps/axonwall/src/app/api/v1/openapi.json/route.ts ]; then
-  sed -i -E "s/version: '[0-9]+\.[0-9]+\.[0-9]+'/version: '${NEW_VERSION}'/" apps/axonwall/src/app/api/v1/openapi.json/route.ts
+  sed -i -E "s/version: '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'/version: '${NEW_VERSION}'/" apps/axonwall/src/app/api/v1/openapi.json/route.ts
 fi
 
 UPDATES_PAGE="apps/axonwall/src/app/(console)/system/updates/page.tsx"
 if [ -f "${UPDATES_PAGE}" ]; then
-  sed -i -E "s/version: '[0-9]+\.[0-9]+\.[0-9]+( \(Standby\))?'/version: '${NEW_VERSION}\1'/g" "${UPDATES_PAGE}"
-  sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+/v${NEW_VERSION}/g" "${UPDATES_PAGE}"
+  sed -i -E "s/version: '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?( \(Standby\))?'/version: '${NEW_VERSION}\2'/g" "${UPDATES_PAGE}"
+  sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/v${NEW_VERSION}/g" "${UPDATES_PAGE}"
 fi
 
 AGENT_FILE="apps/axonwall/src/server/agent.ts"
 if [ -f "${AGENT_FILE}" ]; then
-  sed -i -E "s/Axonwall-Appliance-Updater\/[0-9]+\.[0-9]+\.[0-9]+/Axonwall-Appliance-Updater\/${NEW_VERSION}/g" "${AGENT_FILE}"
-  sed -i -E "s/version: daemonStatus\.version \|\| '[0-9]+\.[0-9]+\.[0-9]+'/version: daemonStatus.version || '${NEW_VERSION}'/" "${AGENT_FILE}"
-  sed -i -E "s/version: '[0-9]+\.[0-9]+\.[0-9]+',/version: '${NEW_VERSION}',/" "${AGENT_FILE}"
-  sed -i -E "s/return '[0-9]+\.[0-9]+\.[0-9]+';/return '${NEW_VERSION}';/" "${AGENT_FILE}"
-  sed -i -E "s/release\.latestVersion \|\| '[0-9]+\.[0-9]+\.[0-9]+'/release.latestVersion || '${NEW_VERSION}'/" "${AGENT_FILE}"
+  sed -i -E "s/Axonwall-Appliance-Updater\/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/Axonwall-Appliance-Updater\/${NEW_VERSION}/g" "${AGENT_FILE}"
+  sed -i -E "s/version: daemonStatus\.version \|\| '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'/version: daemonStatus.version || '${NEW_VERSION}'/" "${AGENT_FILE}"
+  sed -i -E "s/version: '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?',/version: '${NEW_VERSION}',/" "${AGENT_FILE}"
+  sed -i -E "s/return '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?';/return '${NEW_VERSION}';/" "${AGENT_FILE}"
+  sed -i -E "s/release\.latestVersion \|\| '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'/release.latestVersion || '${NEW_VERSION}'/" "${AGENT_FILE}"
 fi
 
 echo ">> Updating Kubernetes and Helm manifests..."
 if [ -f deploy/k8s/daemonset.yaml ]; then
-  sed -i -E "s/axonwalld:v[0-9]+\.[0-9]+\.[0-9]+/axonwalld:${TAG_NAME}/g" deploy/k8s/daemonset.yaml
+  sed -i -E "s/axonwalld:v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/axonwalld:${TAG_NAME}/g" deploy/k8s/daemonset.yaml
 fi
 
 if [ -f deploy/k8s/router-pod.yaml ]; then
-  sed -i -E "s/axonwalld:v[0-9]+\.[0-9]+\.[0-9]+/axonwalld:${TAG_NAME}/g" deploy/k8s/router-pod.yaml
+  sed -i -E "s/axonwalld:v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/axonwalld:${TAG_NAME}/g" deploy/k8s/router-pod.yaml
 fi
 
 if [ -f deploy/k8s/helm/axonwall/Chart.yaml ]; then
-  sed -i -E "s/^version: [0-9]+\.[0-9]+\.[0-9]+/version: ${NEW_VERSION}/" deploy/k8s/helm/axonwall/Chart.yaml
-  sed -i -E "s/^appVersion: [0-9]+\.[0-9]+\.[0-9]+/appVersion: ${NEW_VERSION}/" deploy/k8s/helm/axonwall/Chart.yaml
+  sed -i -E "s/^version: [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/version: ${NEW_VERSION}/" deploy/k8s/helm/axonwall/Chart.yaml
+  sed -i -E "s/^appVersion: [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/appVersion: ${NEW_VERSION}/" deploy/k8s/helm/axonwall/Chart.yaml
 fi
 
 if [ -f deploy/k8s/helm/axonwall/values.yaml ]; then
-  sed -i -E "s/tag: \"v[0-9]+\.[0-9]+\.[0-9]+\"/tag: \"${TAG_NAME}\"/g" deploy/k8s/helm/axonwall/values.yaml
+  sed -i -E "s/tag: \"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/tag: \"${TAG_NAME}\"/g" deploy/k8s/helm/axonwall/values.yaml
 fi
 
 if [ -f deploy/k8s/helm/axonwall-analytics/Chart.yaml ]; then
-  sed -i -E "s/^version: [0-9]+\.[0-9]+\.[0-9]+/version: ${NEW_VERSION}/" deploy/k8s/helm/axonwall-analytics/Chart.yaml
-  sed -i -E "s/^appVersion: \"?[0-9]+\.[0-9]+\.[0-9]+\"?/appVersion: \"${NEW_VERSION}\"/" deploy/k8s/helm/axonwall-analytics/Chart.yaml
+  sed -i -E "s/^version: [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/version: ${NEW_VERSION}/" deploy/k8s/helm/axonwall-analytics/Chart.yaml
+  sed -i -E "s/^appVersion: \"?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"?/appVersion: \"${NEW_VERSION}\"/" deploy/k8s/helm/axonwall-analytics/Chart.yaml
 fi
 
 if [ -f deploy/k8s/helm/axonwall-analytics/values.yaml ]; then
@@ -266,11 +267,11 @@ if [ -f deploy/k8s/helm/axonwall-analytics/values.yaml ]; then
 fi
 
 if [ -f packaging/k3s-storage/02-axonwall-analytics-helmchart.yaml.example ]; then
-  sed -i -E "s/^([[:space:]]*version: \")[0-9]+\.[0-9]+\.[0-9]+(\")/\1${NEW_VERSION}\2/" packaging/k3s-storage/02-axonwall-analytics-helmchart.yaml.example
+  sed -i -E "s/^([[:space:]]*version: \")[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\")/\1${NEW_VERSION}\3/" packaging/k3s-storage/02-axonwall-analytics-helmchart.yaml.example
 fi
 
 if [ -f packaging/k3s-storage/axonwall-k3s-firstboot ]; then
-  sed -i -E "s/^([[:space:]]*version: \")[0-9]+\.[0-9]+\.[0-9]+(\")/\1${NEW_VERSION}\2/" packaging/k3s-storage/axonwall-k3s-firstboot
+  sed -i -E "s/^([[:space:]]*version: \")[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\")/\1${NEW_VERSION}\3/" packaging/k3s-storage/axonwall-k3s-firstboot
 fi
 
 SITE_SYNCED=false
@@ -355,8 +356,8 @@ echo "============================================================"
 
 if [ "${PUSH_FLAG}" = true ]; then
   if [ "${SITE_SYNCED}" = true ]; then
-    echo ">> Pushing axonwall.com submodule to origin..."
-    git -C "${REPO_ROOT}/axonwall.com" push origin HEAD
+    echo ">> Pushing axonwall.com submodule to origin main..."
+    git -C "${REPO_ROOT}/axonwall.com" push origin HEAD:main
   fi
   echo ">> Pushing HEAD and tag to origin..."
   git push origin HEAD

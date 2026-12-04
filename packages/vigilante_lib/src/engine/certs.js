@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getInstanceCertsDir, ensureVigilanteConfig } from './config.js';
 import { ensureInstanceDirs } from './instances.js';
-import { ensureNamespace, safeKubectlApply, getKubeExecutionEnv } from './k8s.js';
+import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv, safeKubectlApply } from './k8s.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -149,13 +149,17 @@ export async function applyK8sTlsSecret({
   secretName = 'vigilante-tls',
   certPath,
   keyPath,
+  clusterName = null,
+  provider = null,
   onLog = null
 }) {
   // 1. Ensure namespace exists safely
-  await ensureNamespace(namespace, { onLog });
+  await ensureNamespace(namespace, { clusterName, provider, onLog });
 
   // 2. Create or update secret
+  const ctxArgs = (clusterName || provider) ? await getClusterContextArgs(clusterName ?? undefined, provider) : [];
   const { stdout: secretYaml } = await execa('kubectl', [
+    ...ctxArgs,
     'create', 'secret', 'tls', secretName,
     `--cert=${certPath}`,
     `--key=${keyPath}`,
@@ -163,7 +167,7 @@ export async function applyK8sTlsSecret({
     '--dry-run=client', '-o', 'yaml'
   ], { env: getKubeExecutionEnv() });
 
-  await safeKubectlApply(secretYaml, { onLog });
+  await safeKubectlApply(secretYaml, { clusterName, provider, onLog });
 
   return {
     namespace,

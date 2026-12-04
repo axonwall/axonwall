@@ -533,11 +533,6 @@ export function compileVmProcess(vm: VirtualMachine, opts?: VirtCompileOptions):
     resolvedMac: nic.mac || generateDeterministicMac(vm.vmid, idx),
   }));
 
-  const fwCfgFiles = (vm.fwCfg ?? []).map((entry) => ({
-    path: entry.file,
-    content: '',
-  }));
-
   return {
     ...(vm.id ? { id: vm.id } : {}),
     vmid: vm.vmid,
@@ -564,7 +559,6 @@ export function compileVmProcess(vm: VirtualMachine, opts?: VirtCompileOptions):
     virtioFsShares: vm.virtioFsShares ?? [],
     disks: resolvedDisks,
     nics: resolvedNics,
-    ...(fwCfgFiles.length > 0 ? { fwCfgFiles } : {}),
     libvirtXml: compileLibvirtDomainXml(vm, opts),
   };
 }
@@ -1207,10 +1201,12 @@ export function compileHostedEdge(
     }
   }
 
-  for (const srv of state.openvpn?.servers ?? []) {
-    if (!srv.enabled || !srv.tunnelNetwork) continue;
-    const net = ipv4CidrToNetwork(srv.tunnelNetwork);
-    if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+  if (state.openvpn?.enabled) {
+    for (const srv of state.openvpn.servers ?? []) {
+      if (!srv.enabled || !srv.tunnelNetwork) continue;
+      const net = ipv4CidrToNetwork(srv.tunnelNetwork);
+      if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+    }
   }
 
   if (edgeRoutesByDest.size > 0) {

@@ -47,6 +47,7 @@ SH_SCRIPTS=(
   packaging/iso/config/includes.chroot/usr/local/bin/axonwallctl
   packaging/k3s-storage/axonwall-k3s-firstboot
   packaging/k3s-storage/axonwall-k3s-verify
+  packaging/k3s-storage/axonwall-k3s-sync-staged
   packaging/vault/axonwall-vault-firstboot
   packaging/vault/axonwall-vault-provision
   packaging/vault/axonwall-vault-status

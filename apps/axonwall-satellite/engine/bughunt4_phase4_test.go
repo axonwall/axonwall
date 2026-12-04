@@ -174,12 +174,15 @@ func TestBugHunt4_CloudInitAllowlistAndJSON(t *testing.T) {
 		t.Fatalf("expected exact /etc/hosts to be permitted: %v", err)
 	}
 
-	rawJSON := `{"insecure_bootstrap": true, "ca_cert": "CERTDATA", "write_files": [{"path": "/etc/axonwall/test.conf", "content": "ok=1\n"}]}`
+	rawJSON := `{"watchdog_sec": 45, "insecure_bootstrap": true, "ca_cert": "CERTDATA", "write_files": [{"path": "/etc/axonwall/test.conf", "content": "ok=1\n"}]}`
 	if err := applyCloudInitJSON(cfg, rawJSON, root); err != nil {
 		t.Fatalf("applyCloudInitJSON: %v", err)
 	}
-	if !cfg.InsecureBootstrap {
-		t.Fatalf("expected top-level JSON bool insecure_bootstrap to apply")
+	if cfg.WatchdogSec != 45 {
+		t.Fatalf("expected JSON watchdog_sec to apply, got %d", cfg.WatchdogSec)
+	}
+	if cfg.InsecureBootstrap {
+		t.Fatalf("cloud-init JSON must not enable insecure_bootstrap (Audit C2)")
 	}
 	if _, err := os.Stat(filepath.Join(root, "etc/axonwall/certs/ca.crt")); err != nil {
 		t.Fatalf("expected JSON ca_cert written: %v", err)

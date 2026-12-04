@@ -59,6 +59,7 @@ services:
       #   JWT_SECRET=$(openssl rand -hex 32)
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set (see comment above)}
       - AXONWALL_AGENT_TOKEN=${AXONWALL_AGENT_TOKEN:?AXONWALL_AGENT_TOKEN must be set}
+      - AXONWALL_FLEET_ADMIN_TOKEN=${AXONWALL_FLEET_ADMIN_TOKEN:?AXONWALL_FLEET_ADMIN_TOKEN must be set}
       - LOCAL_ADMIN_USER=${LOCAL_ADMIN_USER:-admin}
       - LOCAL_ADMIN_PASSWORD=${LOCAL_ADMIN_PASSWORD:?LOCAL_ADMIN_PASSWORD must be set}
       - AGENT_SOCKET=/run/axonwalld/agent.sock
@@ -133,6 +134,7 @@ services:
       - AXONWALL_VM_IMPORT_URL=http://victoriametrics:8428/api/v1/import/prometheus
       - AXONWALL_VL_INSERT_URL=http://victorialogs:9428/insert/jsonline
       - AXONWALL_ZTP_TOKEN=${AXONWALL_ZTP_TOKEN:?AXONWALL_ZTP_TOKEN must be set}
+      - AXONWALL_FLEET_ADMIN_TOKEN=${AXONWALL_FLEET_ADMIN_TOKEN:?AXONWALL_FLEET_ADMIN_TOKEN must be set}
     volumes:
       - /run/axonwalld:/run/axonwalld
       - axonwall_certs:/etc/axonwall/certs

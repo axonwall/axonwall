@@ -63,7 +63,7 @@ func TestSecH05_PID1AppliesBaselineNftBeforeWANAndIMDS(t *testing.T) {
 		rootDir:     root,
 	}
 
-	bootCfg := engine.ParseKernelCmdline("")
+	bootCfg := engine.ParseKernelCmdline("axonwall.imds=1")
 	baselineScript, baselineApplied := applyPID1BaselineNft(defaultCoreURL, deps)
 	if !baselineApplied {
 		t.Fatalf("expected baseline nftables apply to succeed")
@@ -146,11 +146,11 @@ func TestSecH05_PID1SkipsIMDSWhenCmdlineOrFlagsSupplyHubOrToken(t *testing.T) {
 			wantProbe: false,
 		},
 		{
-			name:      "empty hub and token probes IMDS",
+			name:      "empty hub and token skips IMDS without axonwall.imds=1",
 			cmdline:   "",
 			flagCore:  defaultCoreURL,
 			flagToken: "",
-			wantProbe: true,
+			wantProbe: false,
 		},
 		{
 			name:      "cmdline hub with axonwall.imds=1 probes IMDS",

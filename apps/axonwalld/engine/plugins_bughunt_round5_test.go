@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -320,11 +321,28 @@ func TestR5AM4_CoreK3sDisableStopsUnit(t *testing.T) {
 func TestR5AM4_EnableDisablePluginUnitsUseSystemctl(t *testing.T) {
 	binDir, logPath, statePath := fakeSystemctl(t)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	def, ok := findPluginDefinition("core-k3s")
+	pm := newBundledTestPM(t)
+	pluginDir := stageCoreK3sTree(t, pm)
+	if err := pm.ensureCoreK3sBinSymlinks(); err != nil {
+		t.Fatalf("ensureCoreK3sBinSymlinks: %v", err)
+	}
+	if err := pm.recordGeneratedBundledFiles("core-k3s", []string{"bin/kubectl", "bin/crictl", "bin/ctr"}); err != nil {
+		t.Fatalf("recordGeneratedBundledFiles: %v", err)
+	}
+	unitDir := t.TempDir()
+	unitContent := fmt.Sprintf("[Service]\nExecStart=%s server\n", filepath.Join(pluginDir, "bin", "k3s"))
+	if err := os.WriteFile(filepath.Join(unitDir, "k3s.service"), []byte(unitContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	origDirs := systemdUnitSearchDirs
+	systemdUnitSearchDirs = []string{unitDir}
+	t.Cleanup(func() { systemdUnitSearchDirs = origDirs })
+
+	def, ok := lookupPluginDefinition("core-k3s")
 	if !ok {
 		t.Fatal("core-k3s definition not found")
 	}
-	if err := NewPluginManager(t.TempDir()).enablePluginUnits(def); err != nil {
+	if err := pm.enablePluginUnits(def); err != nil {
 		t.Fatalf("enablePluginUnits(core-k3s): %v", err)
 	}
 	if _, err := os.Stat(statePath); err != nil {
@@ -342,6 +360,70 @@ func TestR5AM4_EnableDisablePluginUnitsUseSystemctl(t *testing.T) {
 	}
 	if !strings.Contains(string(logBytes), "enable --now k3s.service") || !strings.Contains(string(logBytes), "disable --now k3s.service") {
 		t.Fatalf("expected enable --now and disable --now for k3s.service in systemctl log:\n%s", logBytes)
+	}
+}
+
+func TestVerifyPluginUnitBinaries_SearchOrderTemplateAndSymlinkCanonicalization(t *testing.T) {
+	binDir, _, _ := fakeSystemctl(t)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	etcDir := t.TempDir()
+	libDir := t.TempDir()
+	usrLibDir := t.TempDir()
+	origDirs := systemdUnitSearchDirs
+	systemdUnitSearchDirs = []string{etcDir, libDir, usrLibDir}
+	t.Cleanup(func() { systemdUnitSearchDirs = origDirs })
+
+	// 1. Precedence order + template unit fallback (<prefix>@.<suffix>)
+	execBin := filepath.Join(t.TempDir(), "wg-quick")
+	if err := os.WriteFile(execBin, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(usrLibDir, "wg-quick@.service"), []byte("[Service]\nExecStart="+execBin+" up %i\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// /etc override takes precedence over /usr/lib; an unexecutable path in /etc must fail even if /usr/lib is valid.
+	if err := os.WriteFile(filepath.Join(libDir, "override.service"), []byte("[Service]\nExecStart="+execBin+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etcDir, "override.service"), []byte("[Service]\nExecStart=/nonexistent/missing-bin\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	pm := newBundledTestPM(t)
+	tmplDef := PluginDefinition{ID: "test-wg-tmpl", SystemdUnits: []string{"wg-quick@wg0.service"}}
+	if err := pm.verifyPluginUnitBinaries(tmplDef); err != nil {
+		t.Fatalf("expected template unit in /usr/lib/systemd/system to verify: %v", err)
+	}
+	overrideDef := PluginDefinition{ID: "test-override", SystemdUnits: []string{"override.service"}}
+	if err := pm.verifyPluginUnitBinaries(overrideDef); err == nil {
+		t.Fatal("expected /etc/systemd/system unit to take precedence over /lib/systemd/system")
+	}
+
+	// 2. Canonicalized pluginDir via EvalSymlinks prevents bypassing bundled.json check
+	realRoot := t.TempDir()
+	linkRoot := filepath.Join(t.TempDir(), "axonwall-plugins-test-link")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+	pmSym := NewPluginManager(linkRoot)
+	pDir, err := pmSym.pluginDir("sym-plug")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pDir, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	unverifiedRealBin := filepath.Join(realRoot, "sym-plug", "bin", "rogue")
+	if err := os.WriteFile(unverifiedRealBin, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etcDir, "sym-plug.service"), []byte("[Service]\nExecStart="+unverifiedRealBin+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	symDef := PluginDefinition{ID: "sym-plug", SystemdUnits: []string{"sym-plug.service"}}
+	if err := pmSym.verifyPluginUnitBinaries(symDef); err == nil || !strings.Contains(err.Error(), "not recorded in bundled.json") {
+		t.Fatalf("expected symlink-canonicalized pluginDir to reject unverified binary, got err=%v", err)
 	}
 }
 
@@ -696,12 +778,19 @@ func TestR5AL3_DecompressionBombRefused(t *testing.T) {
 	// cap before the limiter trips, and the sandbox's /tmp is a 512M
 	// tmpfs, so the test would die with ENOSPC there instead of
 	// proving the cap. Both dirs are removed on cleanup.
-	pluginDir, err := os.MkdirTemp(".", "r5a-l3-bomb-plugin-*")
+	scratchBase := "."
+	var dotStat, tmpStat syscall.Statfs_t
+	if syscall.Statfs(".", &dotStat) == nil && syscall.Statfs(os.TempDir(), &tmpStat) == nil {
+		if tmpStat.Bavail*uint64(tmpStat.Bsize) > dotStat.Bavail*uint64(dotStat.Bsize) {
+			scratchBase = ""
+		}
+	}
+	pluginDir, err := os.MkdirTemp(scratchBase, "r5a-l3-bomb-plugin-*")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(pluginDir) })
-	zipDir, err := os.MkdirTemp(".", "r5a-l3-bomb-zip-*")
+	zipDir, err := os.MkdirTemp(scratchBase, "r5a-l3-bomb-zip-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -770,9 +859,9 @@ func TestR5AL6_HeadscaleBinaryMismatchRefused(t *testing.T) {
 
 func TestR5AL7_NoInitReportsHonestly(t *testing.T) {
 	t.Setenv("PATH", shOnlyPATH(t)) // only sh: no systemctl, no rc-service
-	def, ok := findPluginDefinition("core-k3s")
-	if !ok {
-		t.Fatal("core-k3s definition not found")
+	def := PluginDefinition{
+		ID:           "test-noinit-unit",
+		SystemdUnits: []string{"test-noinit.service"},
 	}
 	if err := NewPluginManager(t.TempDir()).enablePluginUnits(def); err == nil || !strings.Contains(err.Error(), "neither systemctl nor rc-service") {
 		t.Fatalf("enable without any init must fail honestly, got err=%v", err)

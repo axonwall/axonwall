@@ -782,13 +782,15 @@ func collectLocalInterfaceIPStrings(extraIPs []string) []string {
 // if cn=config does not already reference an existing HA/external TLS certificate.
 func EnsureStandaloneSlapdTLS(hostname string, extraIPs []string) (string, error) {
 	// Respect existing HA PKI or operator-provided TLS certificate if present on disk.
-	cmd := exec.Command("ldapsearch", "-LLL", "-Y", "EXTERNAL", "-H", "ldapi:///", "-b", "cn=config", "-s", "base", "olcTLSCertificateFile", "olcTLSCACertificateFile")
+	alreadyConfiguredLocalTLS := false
+	cmd := exec.Command("ldapsearch", "-LLL", "-Y", "EXTERNAL", "-H", "ldapi:///", "-b", "cn=config", "-s", "base", "olcTLSCertificateFile", "olcTLSCACertificateFile", "olcTLSCertificateKeyFile")
 	if out, err := cmd.CombinedOutput(); err == nil {
 		entries := ParseLDIFEntries(string(out))
 		if len(entries) > 0 {
 			existingCert := firstAttr(entries[0], "olcTLSCertificateFile")
 			existingCA := firstAttr(entries[0], "olcTLSCACertificateFile")
-			if existingCert != "" {
+			existingKey := firstAttr(entries[0], "olcTLSCertificateKeyFile")
+			if existingCert != "" && existingCert != LDAPLocalTLSCert {
 				if _, statErr := os.Stat(existingCert); statErr == nil {
 					if existingCA != "" {
 						return existingCA, nil
@@ -796,6 +798,9 @@ func EnsureStandaloneSlapdTLS(hostname string, extraIPs []string) (string, error
 					return existingCert, nil
 				}
 			}
+			alreadyConfiguredLocalTLS = existingCert == LDAPLocalTLSCert &&
+				existingCA == LDAPLocalTLSCACert &&
+				existingKey == LDAPLocalTLSKey
 		}
 	}
 
@@ -806,6 +811,8 @@ func EnsureStandaloneSlapdTLS(hostname string, extraIPs []string) (string, error
 			hostname = "axonwall-ldap"
 		}
 	}
+
+	prevCertBytes, _ := os.ReadFile(LDAPLocalTLSCert)
 
 	_ = os.MkdirAll(LDAPSecretsDir, 0700)
 	sanIPs := collectLocalInterfaceIPStrings(extraIPs)
@@ -824,13 +831,16 @@ func EnsureStandaloneSlapdTLS(hostname string, extraIPs []string) (string, error
 	}
 
 	chownOpenLDAPRecursive(LDAPLocalTLSDir)
-	_ = os.Chmod(LDAPLocalTLSDir, 0750)
+	_ = os.Chmod(LDAPLocalTLSDir, 0755)
 	_ = os.Chmod(LDAPLocalTLSCACert, 0644)
 	_ = os.Chmod(LDAPLocalTLSCert, 0644)
 	_ = os.Chmod(LDAPLocalTLSKey, 0600)
 	_ = os.Chmod(LDAPLocalTLSCAKey, 0600)
 
-	globalLDIF := fmt.Sprintf(`dn: cn=config
+	newCertBytes, _ := os.ReadFile(LDAPLocalTLSCert)
+	certRegenerated := !bytes.Equal(prevCertBytes, newCertBytes)
+	if !alreadyConfiguredLocalTLS || certRegenerated {
+		globalLDIF := fmt.Sprintf(`dn: cn=config
 changetype: modify
 replace: olcTLSCACertificateFile
 olcTLSCACertificateFile: %s
@@ -842,10 +852,11 @@ replace: olcTLSCertificateKeyFile
 olcTLSCertificateKeyFile: %s
 `, LDAPLocalTLSCACert, LDAPLocalTLSCert, LDAPLocalTLSKey)
 
-	modCmd := exec.Command("ldapmodify", "-Y", "EXTERNAL", "-H", "ldapi:///")
-	modCmd.Stdin = strings.NewReader(globalLDIF)
-	if out, err := modCmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("failed to configure slapd standalone TLS: %s (%w)", strings.TrimSpace(string(out)), err)
+		modCmd := exec.Command("ldapmodify", "-Y", "EXTERNAL", "-H", "ldapi:///")
+		modCmd.Stdin = strings.NewReader(globalLDIF)
+		if out, err := modCmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("failed to configure slapd standalone TLS: %s (%w)", strings.TrimSpace(string(out)), err)
+		}
 	}
 	return LDAPLocalTLSCACert, nil
 }

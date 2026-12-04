@@ -1,5 +1,6 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
+import * as net from 'node:net';
 import * as path from 'node:path';
 
 import {
@@ -97,27 +98,66 @@ export function readMfaEnv(): Map<string, string> {
   return values;
 }
 
+function normalizeIpLiteral(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const stripped =
+    trimmed.startsWith('::ffff:') && net.isIPv4(trimmed.slice(7)) ? trimmed.slice(7) : trimmed;
+  return net.isIP(stripped) ? stripped : '';
+}
+
+/**
+ * Extracts a client IP from request headers only when behind an explicitly
+ * trusted reverse proxy (`AXONWALL_TRUST_PROXY=1` or `true`), mirroring the
+ * proxy gate in `middleware.ts` and `oidc.ts`.
+ */
+export function extractClientIpFromHeaders(reqHeaders: Pick<Headers, 'get'>): string | undefined {
+  const trustProxy =
+    process.env.AXONWALL_TRUST_PROXY === '1' || process.env.AXONWALL_TRUST_PROXY === 'true';
+  if (!trustProxy) {
+    return undefined;
+  }
+  const rawXff = reqHeaders.get('x-forwarded-for');
+  if (rawXff) {
+    const parts = rawXff
+      .split(',')
+      .map((p) => normalizeIpLiteral(p))
+      .filter(Boolean);
+    const rightmost = parts[parts.length - 1];
+    if (rightmost) return rightmost;
+  }
+  const realIp = normalizeIpLiteral(reqHeaders.get('x-real-ip'));
+  return realIp || undefined;
+}
+
 /**
  * Resolves the local admin TOTP secret, always preferring on-disk mfa.env
- * over process.env so break-glass resets deleting mfa.env take effect immediately
- * without restarting axonwall-ui (W-H7).
+ * over process.env. An explicit LOCAL_ADMIN_MFA_DISABLED=1 marker in mfa.env
+ * suppresses process.env.LOCAL_ADMIN_MFA_SECRET (without being tripped by
+ * per-user MFA_SECRET_LOCAL_* / MFA_SECRET_LDAP_* or LAST_STEP entries).
  */
 export function getMfaSecret(): string | undefined {
-  const diskSecret = readMfaEnv().get('LOCAL_ADMIN_MFA_SECRET');
-  if (diskSecret && diskSecret.trim()) {
-    return diskSecret.trim();
+  const mfaEnv = readMfaEnv();
+  const disabled = mfaEnv.get('LOCAL_ADMIN_MFA_DISABLED')?.trim().toLowerCase();
+  if (disabled === '1' || disabled === 'true') {
+    return undefined;
   }
-  // If any mfa.env path exists without LOCAL_ADMIN_MFA_SECRET, or none exist after reset,
-  // only fall back to process.env if no mfa.env file management is active.
-  const hasAnyMfaFile = getMfaEnvPaths().some((p) => fs.existsSync(p));
-  if (hasAnyMfaFile) return undefined;
+  const diskSecret = mfaEnv.get('LOCAL_ADMIN_MFA_SECRET')?.trim();
+  if (diskSecret) {
+    return diskSecret;
+  }
   return process.env.LOCAL_ADMIN_MFA_SECRET?.trim() || undefined;
 }
 
-export function writeMfaEnv(updates: Record<string, string>): void {
+export function writeMfaEnv(updates: Record<string, string | undefined>): void {
   const values = readMfaEnv();
-  for (const [k, v] of Object.entries(updates)) values.set(k, v);
-  const content = [...values.entries()].map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+  for (const [k, v] of Object.entries(updates)) {
+    if (v === undefined) values.delete(k);
+    else values.set(k, v);
+  }
+  const entries = [...values.entries()].map(([k, v]) => `${k}=${v}`);
+  const content = entries.length > 0 ? entries.join('\n') + '\n' : '';
   let written = 0;
   let lastErr: unknown;
   for (const mfaPath of getMfaEnvPaths()) {
@@ -135,6 +175,14 @@ export function writeMfaEnv(updates: Record<string, string>): void {
   }
 }
 
+export function disableLocalAdminMfa(): void {
+  writeMfaEnv({
+    LOCAL_ADMIN_MFA_DISABLED: '1',
+    LOCAL_ADMIN_MFA_SECRET: undefined,
+    LOCAL_ADMIN_MFA_LAST_STEP: undefined,
+  });
+}
+
 export function totpPlugins() {
   const { NobleCryptoPlugin, ScureBase32Plugin } = require('otplib');
   return { crypto: new NobleCryptoPlugin(), base32: new ScureBase32Plugin() };
@@ -142,17 +190,14 @@ export function totpPlugins() {
 
 // Audit A3: per-user MFA secrets for 'local' and 'ldap' accounts, stored
 // in mfa.env alongside the break-glass admin's LOCAL_ADMIN_MFA_SECRET.
-// Keys are derived from source + username so one user's enrolment can
-// never collide with another's. The break-glass admin keeps its legacy
-// key (getMfaSecret) so existing enrolments and console resets keep
-// working.
+// Keys encode the normalized lowercase username bijectively in uppercase hex
+// so usernames differing only in punctuation (e.g. alice-bob vs alice_bob vs
+// alice.bob) never collide.
 function userMfaKey(username: string, source: string, kind: 'SECRET' | 'LAST_STEP'): string {
-  const safeUser = username
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '_')
-    .slice(0, 64);
-  return `MFA_${kind}_${source.toUpperCase()}_${safeUser}`;
+  const norm = username.trim().toLowerCase();
+  const hexUser = Buffer.from(norm, 'utf8').toString('hex').toUpperCase();
+  const safeSource = source.trim().toUpperCase().replace(/[^A-Z0-9]/g, '_');
+  return `MFA_${kind}_${safeSource}_${hexUser}`;
 }
 
 export function userMfaLastStepKey(username: string, source: string): string {
@@ -166,12 +211,28 @@ export function getUserMfaSecret(username: string, source: string): string | und
 }
 
 export function writeUserMfaSecret(username: string, source: string, secret: string): void {
+  const cleanSecret = secret.trim();
   if (source === 'local_admin') {
-    writeMfaEnv({ LOCAL_ADMIN_MFA_SECRET: secret, LOCAL_ADMIN_MFA_LAST_STEP: '0' });
+    if (!cleanSecret) {
+      disableLocalAdminMfa();
+      return;
+    }
+    writeMfaEnv({
+      LOCAL_ADMIN_MFA_SECRET: cleanSecret,
+      LOCAL_ADMIN_MFA_LAST_STEP: '0',
+      LOCAL_ADMIN_MFA_DISABLED: undefined,
+    });
+    return;
+  }
+  if (!cleanSecret) {
+    writeMfaEnv({
+      [userMfaKey(username, source, 'SECRET')]: undefined,
+      [userMfaKey(username, source, 'LAST_STEP')]: undefined,
+    });
     return;
   }
   writeMfaEnv({
-    [userMfaKey(username, source, 'SECRET')]: secret,
+    [userMfaKey(username, source, 'SECRET')]: cleanSecret,
     [userMfaKey(username, source, 'LAST_STEP')]: '0',
   });
 }
@@ -237,10 +298,9 @@ const loginInFlightCounts = new Map<string, number>();
 // alone lets an attacker spray one password across thousands of
 // usernames (and lets anyone lock the break-glass admin out at will);
 // a per-IP lockout throttles the spray itself. The IP is supplied by
-// the login route (last X-Forwarded-For hop, mirroring agent.ts's
-// enforceRateLimit); server actions pass undefined and rely on the
-// per-username lockout plus persistence below.
+// extractClientIpFromHeaders (when AXONWALL_TRUST_PROXY=1/true).
 const loginIpFailures = new Map<string, { count: number; lockedUntil: number; lastAttemptAt: number }>();
+const loginIpInFlightCounts = new Map<string, number>();
 
 export type AuthAttemptResult = AuthResult & { statusCode?: number };
 
@@ -248,6 +308,7 @@ export function resetLoginFailuresForTests(): void {
   loginFailures.clear();
   loginIpFailures.clear();
   loginInFlightCounts.clear();
+  loginIpInFlightCounts.clear();
   loginChains.clear();
 }
 
@@ -398,6 +459,13 @@ export async function performAuthentication(
       error: 'Too many authentication attempts. Try again in a few minutes.',
     };
   }
+  if (ipKey && !initialIpRecord && loginIpFailures.size >= LOGIN_FAILURE_MAX_ENTRIES) {
+    return {
+      success: false,
+      statusCode: 429,
+      error: 'Too many authentication attempts. Try again in a few minutes.',
+    };
+  }
 
   const activeCount = initialRecord && initialRecord.lockedUntil === 0 ? initialRecord.count : 0;
   const inFlight = loginInFlightCounts.get(key) ?? 0;
@@ -416,7 +484,29 @@ export async function performAuthentication(
     };
   }
 
+  const ipActiveCount = initialIpRecord && initialIpRecord.lockedUntil === 0 ? initialIpRecord.count : 0;
+  const ipInFlight = ipKey ? (loginIpInFlightCounts.get(ipKey) ?? 0) : 0;
+  if (ipKey) {
+    if (!loginIpInFlightCounts.has(ipKey) && loginIpInFlightCounts.size >= LOGIN_FAILURE_MAX_ENTRIES) {
+      return {
+        success: false,
+        statusCode: 429,
+        error: 'Too many authentication attempts. Try again in a few minutes.',
+      };
+    }
+    if (ipActiveCount + ipInFlight >= LOGIN_MAX_FAILURES) {
+      return {
+        success: false,
+        statusCode: 429,
+        error: 'Too many failed sign-in attempts. Try again in a few minutes.',
+      };
+    }
+  }
+
   loginInFlightCounts.set(key, inFlight + 1);
+  if (ipKey) {
+    loginIpInFlightCounts.set(ipKey, ipInFlight + 1);
+  }
   try {
     return await withSerializedAuthKey(key, async () => {
       const preNow = Date.now();
@@ -429,7 +519,22 @@ export async function performAuthentication(
           error: 'Too many failed sign-in attempts. Try again in a few minutes.',
         };
       }
+      const currentIpRec = ipKey ? loginIpFailures.get(ipKey) : undefined;
+      if (currentIpRec && currentIpRec.lockedUntil > preNow) {
+        return {
+          success: false,
+          statusCode: 429,
+          error: 'Too many failed sign-in attempts. Try again in a few minutes.',
+        };
+      }
       if (!currentRec && loginFailures.size >= LOGIN_FAILURE_MAX_ENTRIES) {
+        return {
+          success: false,
+          statusCode: 429,
+          error: 'Too many authentication attempts. Try again in a few minutes.',
+        };
+      }
+      if (ipKey && !currentIpRec && loginIpFailures.size >= LOGIN_FAILURE_MAX_ENTRIES) {
         return {
           success: false,
           statusCode: 429,
@@ -447,6 +552,14 @@ export async function performAuthentication(
           error: 'Too many failed sign-in attempts. Try again in a few minutes.',
         };
       }
+      const latestIpRecord = ipKey ? loginIpFailures.get(ipKey) : undefined;
+      if (latestIpRecord && latestIpRecord.lockedUntil > postNow) {
+        return {
+          success: false,
+          statusCode: 429,
+          error: 'Too many failed sign-in attempts. Try again in a few minutes.',
+        };
+      }
       if (result.success) {
         loginFailures.delete(key);
         // Audit A4: a success clears the username lockout (existing
@@ -457,6 +570,13 @@ export async function performAuthentication(
       } else {
         pruneExpiredLoginFailures(postNow);
         if (!loginFailures.has(key) && loginFailures.size >= LOGIN_FAILURE_MAX_ENTRIES) {
+          return {
+            success: false,
+            statusCode: 429,
+            error: 'Too many authentication attempts. Try again in a few minutes.',
+          };
+        }
+        if (ipKey && !loginIpFailures.has(ipKey) && loginIpFailures.size >= LOGIN_FAILURE_MAX_ENTRIES) {
           return {
             success: false,
             statusCode: 429,
@@ -480,16 +600,20 @@ export async function performAuthentication(
         // even though no single username reaches 5 failures.
         if (ipKey) {
           const ipLatest = loginIpFailures.get(ipKey);
-          const ipActiveCount = ipLatest && ipLatest.lockedUntil === 0 ? ipLatest.count : 0;
-          const ipCount = ipActiveCount + 1;
+          const ipStillLocked = Boolean(ipLatest && ipLatest.lockedUntil > postNow);
+          const ipActiveCountNow =
+            ipLatest && (ipLatest.lockedUntil === 0 || ipStillLocked) ? ipLatest.count : 0;
+          const ipCount = ipActiveCountNow + 1;
+          const computedLockUntil = ipCount >= LOGIN_MAX_FAILURES ? postNow + LOGIN_LOCKOUT_MS : 0;
+          const lockedUntil = ipStillLocked
+            ? Math.max(ipLatest!.lockedUntil, computedLockUntil)
+            : computedLockUntil;
           loginIpFailures.delete(ipKey);
-          if (loginIpFailures.size < LOGIN_FAILURE_MAX_ENTRIES) {
-            loginIpFailures.set(ipKey, {
-              count: ipCount,
-              lockedUntil: ipCount >= LOGIN_MAX_FAILURES ? postNow + LOGIN_LOCKOUT_MS : 0,
-              lastAttemptAt: postNow,
-            });
-          }
+          loginIpFailures.set(ipKey, {
+            count: ipCount,
+            lockedUntil,
+            lastAttemptAt: postNow,
+          });
         }
         persistLoginFailures();
       }
@@ -501,6 +625,14 @@ export async function performAuthentication(
       loginInFlightCounts.delete(key);
     } else {
       loginInFlightCounts.set(key, remaining);
+    }
+    if (ipKey) {
+      const ipRemaining = (loginIpInFlightCounts.get(ipKey) ?? 1) - 1;
+      if (ipRemaining <= 0) {
+        loginIpInFlightCounts.delete(ipKey);
+      } else {
+        loginIpInFlightCounts.set(ipKey, ipRemaining);
+      }
     }
   }
 }

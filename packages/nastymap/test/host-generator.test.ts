@@ -49,4 +49,25 @@ describe('Dynamic Host & Scenario Generator', () => {
       expect(h.ipv4?.startsWith('10.42.0.')).toBe(true);
     }
   });
+
+  it('reserves custom gatewayIp last octet and clamps threatCount when totalHosts <= 2', () => {
+    const customGw = generateNetworkScenario({
+      subnet: '10.99.0.0/24',
+      gatewayIp: '10.99.0.254',
+      totalHosts: 249,
+      threatCount: 2,
+    });
+    const gwIps = customGw.scan.hosts.map((h) => h.ipv4);
+    expect(customGw.scan.hosts.length).toBe(249);
+    expect(new Set(gwIps).size).toBe(249);
+    expect(gwIps.filter((ip) => ip === '10.99.0.254').length).toBe(1);
+
+    const singleHost = generateNetworkScenario({ totalHosts: 1, threatCount: 4 });
+    expect(singleHost.scan.hosts.length).toBe(1);
+    expect(singleHost.threats.length).toBe(0);
+
+    const twoHosts = generateNetworkScenario({ totalHosts: 2, threatCount: 5 });
+    expect(twoHosts.scan.hosts.length).toBe(2);
+    expect(twoHosts.threats.length).toBe(1);
+  });
 });
