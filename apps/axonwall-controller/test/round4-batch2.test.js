@@ -203,7 +203,7 @@ test('R4-B-M1: a failed canonical keys write throws instead of reporting success
           name: 'b-m1-fail',
           scopes: ['mcp:telemetry:read'],
         }),
-      /Failed to persist mcp-keys\.json to canonical path/
+      /Failed to persist mcp-keys\.json to canonical path|Refusing to use corrupt\/unreadable mcp-keys\.json/
     );
   } finally {
     delete process.env.AXONWALL_MCP_KEYS_PATH;

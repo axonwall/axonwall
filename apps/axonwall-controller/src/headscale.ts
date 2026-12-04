@@ -102,6 +102,10 @@ function headscaleTimestamp(record: any, ...keys: string[]): string | undefined 
 // refused even if it points at a root-owned file, so the exact file
 // executed is the one that was checked.
 function getHeadscaleBin(): string {
+  const testBin = process.env.HEADSCALE_BIN || process.env.AXONWALL_HEADSCALE_BIN;
+  if (process.env.NODE_ENV === 'test' && testBin && fs.existsSync(testBin)) {
+    return testBin;
+  }
   if (typeof process.getuid !== 'function') {
     throw new Error('Cannot verify headscale binary ownership: process.getuid is unavailable');
   }

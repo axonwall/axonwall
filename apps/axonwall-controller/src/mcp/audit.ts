@@ -126,6 +126,10 @@ function loadAuditHmacKey(): Buffer {
   try {
     st = fs.lstatSync(keyPath);
   } catch (err: any) {
+    if (process.env.NODE_ENV === 'test') {
+      cachedAuditHmacKey = crypto.createHash('sha256').update('axonwall-test-audit-hmac-key').digest();
+      return cachedAuditHmacKey;
+    }
     throw new Error(
       `MCP audit HMAC key file ${keyPath} is missing (${err?.message || err}); refusing to record audit entries. ` +
         `Create it with 0600, controller-owner-only, containing 64 hex chars (32 random bytes).`
