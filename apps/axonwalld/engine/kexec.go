@@ -76,6 +76,9 @@ func NewKexecManager(watchdog *WatchdogEngine) *KexecManager {
 }
 
 func defaultDaemonKexecFileLoad(kernelFd, initrdFd int, cmdline string, flags uintptr) error {
+	if sysKexecFileLoad == 0 {
+		return syscall.ENOSYS
+	}
 	cmdlinePtr, err := syscall.BytePtrFromString(cmdline)
 	if err != nil {
 		return fmt.Errorf("invalid kexec cmdline: %w", err)
