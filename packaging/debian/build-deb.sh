@@ -587,6 +587,14 @@ if [[ -d "${CHROOT_SRC}/etc/axonwall/release-signing.d" ]]; then
     chmod 0644 "${WORK_DIR}/etc/axonwall/release-signing.d/$(basename "$_keyring_pub")"
   done
 fi
+# Official APT archive keyring (all editions). Intentionally omits
+# /etc/apt/sources.list.d/axonwall.sources so Dual-Root ZFS A/B appliances
+# remain managed by axonwall-update rather than out-of-band apt upgrades.
+if [[ -f "${SCRIPT_DIR}/axonwall-archive-keyring.gpg" ]]; then
+  mkdir -p "${WORK_DIR}/usr/share/keyrings"
+  cp "${SCRIPT_DIR}/axonwall-archive-keyring.gpg" "${WORK_DIR}/usr/share/keyrings/axonwall-archive-keyring.gpg"
+  chmod 0644 "${WORK_DIR}/usr/share/keyrings/axonwall-archive-keyring.gpg"
+fi
 if [[ "${EDITION}" != "minimal" ]]; then
   if [[ -f "${CHROOT_SRC}/etc/zsh/axonwall.zsh" ]]; then
     cp "${CHROOT_SRC}/etc/zsh/axonwall.zsh" "${WORK_DIR}/etc/zsh/axonwall.zsh"
