@@ -590,7 +590,7 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 		cfg.ConntrackSync.Interface = cfg.SyncInterface
 	}
 
-	if cfg.SyncInterface == "" && cfg.PeerIp == "" && len(cfg.VRRPInstances) == 0 {
+	if cfg.SyncInterface == "" && cfg.PeerIp == "" && len(cfg.VRRPInstances) == 0 && cfg.ConntrackSync.Interface == "" {
 		e.mu.Lock()
 		e.config = cfg
 		dm := e.directoryManager

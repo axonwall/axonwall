@@ -632,7 +632,7 @@ func TestR2Batch6HAUnsetInterfaceKeepsEth0Default(t *testing.T) {
 	t.Cleanup(func() { keepalivedConfPath, conntrackdConfPath = origKeepalived, origConntrackd })
 
 	e := NewHAEngine(nil)
-	if err := e.Apply(HAConfig{Enabled: true, Role: "master"}); err != nil {
+	if err := e.Apply(HAConfig{Enabled: true, Role: "master", VRRPInstances: []VRRPInstanceConfig{{Name: "VI_1"}}}); err != nil {
 		t.Fatalf("Apply with an unset interface failed: %v", err)
 	}
 	conf, err := os.ReadFile(keepalivedConfPath)
