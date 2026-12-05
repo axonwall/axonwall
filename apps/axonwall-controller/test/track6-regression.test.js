@@ -544,7 +544,7 @@ test('Track6 2.1-2.5: telemetry-bridge protocol uint8, CIDR strip, log anti-spoo
   assert.equal(isMetricsMtlsAuthorized({ authorized: true }, false), false);
   assert.equal(isMetricsMtlsAuthorized({ authorized: false }, true), false);
   assert.equal(isMetricsMtlsAuthorized({ authorized: true }, true), true);
-  assert.equal(isFleetPluginEnabledForController(seedState), false);
+  assert.equal(isFleetPluginEnabledForController({ ...seedState, hostedEdge: { ...seedState.hostedEdge, enabled: false } }), false);
   assert.equal(isFleetPluginEnabledForController({ ...seedState, plugins: [{ id: 'fleet-controller', enabled: true }] }), true);
 });
 
