@@ -284,6 +284,52 @@ describe('Interface Commit-Confirm & Lockout Prevention', () => {
     expect(confContent).toContain('IFACE_LAN_IPV4_GATEWAY=\n');
   });
 
+  it('buildNetworkInterfacesFilesContent preserves wan-delegated role and excludes bridges/delegated WAN from /etc/network/interfaces', () => {
+    const state = DesiredStateSchema.parse({
+      version: 1,
+      interfaces: [
+        {
+          name: 'wan',
+          role: 'wan-delegated',
+          device: 'enp2s0',
+          type: 'dhcp',
+          enabled: true,
+        },
+        {
+          name: 'lan',
+          role: 'lan',
+          device: 'br-lan',
+          type: 'static',
+          ipv4Address: '10.11.5.2/24',
+          ipv4Gateway: '10.11.5.1',
+          enabled: true,
+        },
+        {
+          name: 'opt1',
+          role: 'opt',
+          device: 'enp4s0',
+          type: 'static',
+          ipv4Address: '10.11.7.1/24',
+          enabled: true,
+        },
+      ],
+      hostedEdge: {
+        enabled: true,
+        hostname: 'zeus',
+        wan: { hostDevice: 'enp2s0', bridgeName: 'br-wan' },
+        lan: { bridgeName: 'br-lan', hostDevices: ['enp3s0'], edgeAddress: '10.11.5.1/24', hostAddress: '10.11.5.2/24' },
+      },
+    });
+    const { ifacesContent, confContent } = buildNetworkInterfacesFilesContent(state);
+    expect(confContent).toContain('WAN_ROLE=wan-delegated\n');
+    expect(confContent).toContain('LAN_IPV4_GATEWAY=10.11.5.1\n');
+    expect(confContent).toContain('IFACE_WAN_ROLE=wan-delegated\n');
+    expect(confContent).toContain('IFACE_LAN_IPV4_GATEWAY=10.11.5.1\n');
+    expect(ifacesContent).not.toContain('enp2s0');
+    expect(ifacesContent).not.toContain('br-lan');
+    expect(ifacesContent).toContain('iface enp4s0 inet static\n    address 10.11.7.1\n');
+  });
+
   it('getDesiredStateInternal refuses to overwrite existing YAML configs with factory defaults on parse failure', async () => {
     const preInterfacesYaml = fs.readFileSync(path.join(etcDir, 'interfaces.yaml'), 'utf8');
     // Corrupt firewall.yaml and ensure fallback state.json cannot rescue it

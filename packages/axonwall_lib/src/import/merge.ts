@@ -310,8 +310,17 @@ export function mergeFirewallConfigs(
   if (imported.ddns?.enabled && !merged.ddns?.enabled) {
     merged.ddns = JSON.parse(JSON.stringify(imported.ddns));
   }
-  if (imported.acme?.enabled && !merged.acme?.enabled) {
+  if ((imported.acme?.enabled || (imported.acme?.importedCertificates?.length ?? 0) > 0) && !merged.acme?.enabled) {
     merged.acme = JSON.parse(JSON.stringify(imported.acme));
+  } else if (merged.acme && (imported.acme?.importedCertificates?.length ?? 0) > 0) {
+    const existingImported = new Set((merged.acme.importedCertificates ?? []).map((c) => c.name));
+    merged.acme.importedCertificates = merged.acme.importedCertificates ?? [];
+    for (const c of imported.acme!.importedCertificates!) {
+      if (!existingImported.has(c.name)) {
+        merged.acme.importedCertificates.push(JSON.parse(JSON.stringify(c)));
+        existingImported.add(c.name);
+      }
+    }
   }
   if (imported.haproxy?.enabled && !merged.haproxy?.enabled) {
     merged.haproxy = JSON.parse(JSON.stringify(imported.haproxy));
@@ -319,6 +328,30 @@ export function mergeFirewallConfigs(
     const haproxyPlugin = merged.plugins.find((p) => p.id === 'haproxy');
     if (haproxyPlugin) haproxyPlugin.enabled = true;
     else merged.plugins.push({ id: 'haproxy', enabled: true });
+  }
+  if (imported.crowdsec && !merged.crowdsec) {
+    merged.crowdsec = JSON.parse(JSON.stringify(imported.crowdsec));
+  }
+  if (imported.hostDefense && !merged.hostDefense) {
+    merged.hostDefense = JSON.parse(JSON.stringify(imported.hostDefense));
+  }
+  if (imported.observability && !merged.observability) {
+    merged.observability = JSON.parse(JSON.stringify(imported.observability));
+  }
+  if (imported.snmp && !merged.snmp) {
+    merged.snmp = JSON.parse(JSON.stringify(imported.snmp));
+  }
+  if (imported.mailGateway && !merged.mailGateway) {
+    merged.mailGateway = JSON.parse(JSON.stringify(imported.mailGateway));
+  }
+  if (imported.cachingProxy && !merged.cachingProxy) {
+    merged.cachingProxy = JSON.parse(JSON.stringify(imported.cachingProxy));
+  }
+  if (imported.netbootPxe && !merged.netbootPxe) {
+    merged.netbootPxe = JSON.parse(JSON.stringify(imported.netbootPxe));
+  }
+  if (imported.reverseProxyWaf && !merged.reverseProxyWaf) {
+    merged.reverseProxyWaf = JSON.parse(JSON.stringify(imported.reverseProxyWaf));
   }
 
   return merged;

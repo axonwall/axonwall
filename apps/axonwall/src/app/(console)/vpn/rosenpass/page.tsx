@@ -550,12 +550,101 @@ export default function RosenpassPage() {
                 </div>
                 <div>
                   <label className="block text-slate-400 mb-1">WireGuard Interface</label>
-                  <input
-                    type="text"
-                    value={config.wgDevice}
-                    onChange={(e) => setConfig({ ...config, wgDevice: e.target.value })}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-emerald-400 font-mono"
-                  />
+                  <div className="flex gap-2">
+                    <select
+                      value={config.wgDevice}
+                      onChange={(e) => setConfig({ ...config, wgDevice: e.target.value })}
+                      className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-emerald-400 font-mono"
+                    >
+                      {Array.from(
+                        new Set([
+                          'wg0',
+                          ...(fullState?.wireguard?.additionalInstances ?? []).map((i) => i.name),
+                          ...(config.wgDevice ? [config.wgDevice] : []),
+                        ]),
+                      ).map((dev) => (
+                        <option key={dev} value={dev}>
+                          {dev === 'wg0' ? 'wg0 (Primary)' : dev}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={async () => {
+                        if (!fullState) return;
+                        const existing = new Set([
+                          'wg0',
+                          ...(fullState.wireguard?.additionalInstances ?? []).map((i) => i.name),
+                        ]);
+                        let idx = 6;
+                        while (existing.has(`wg${idx}`) && idx < 99) idx += 1;
+                        const newDev = `wg${idx}`;
+                        const usedPorts = new Set([
+                          fullState.wireguard?.listenPort ?? 51820,
+                          ...(fullState.wireguard?.additionalInstances ?? []).map((i) => i.listenPort),
+                        ]);
+                        let port = 51289;
+                        while (usedPorts.has(port)) port += 1;
+                        const usedOctets = new Set([
+                          3,
+                          4,
+                          5,
+                          6,
+                          7,
+                          ...(fullState.wireguard?.additionalInstances ?? [])
+                            .map((i) => {
+                              const m = String(i.address || '').match(/^10\.11\.(\d+)\./);
+                              return m ? Number(m[1]) : -1;
+                            })
+                            .filter((n) => n >= 0),
+                        ]);
+                        let octet = 8;
+                        while (usedOctets.has(octet) && octet < 250) octet += 1;
+                        const newInst = {
+                          name: newDev,
+                          enabled: true,
+                          address: `10.11.${octet}.1/24`,
+                          listenPort: port,
+                          description: 'Dedicated Rosenpass PQ-VPN',
+                          tableOff: false,
+                          peers: [],
+                        };
+                        const nextCfg: RosenpassConfig = { ...config, wgDevice: newDev };
+                        const nextState = {
+                          ...fullState,
+                          wireguard: {
+                            ...(fullState.wireguard ?? { enabled: true, listenPort: 51820, address: '10.11.4.1/24', peers: [] }),
+                            enabled: true,
+                            additionalInstances: [
+                              ...(fullState.wireguard?.additionalInstances ?? []),
+                              newInst,
+                            ],
+                          },
+                          rosenpass: nextCfg,
+                        };
+                        setFullState(nextState);
+                        setConfig(nextCfg);
+                        setSaving(true);
+                        try {
+                          const res = await applyState(nextState);
+                          setStatusBanner({
+                            type: res.success ? 'success' : 'error',
+                            text: res.success
+                              ? `Created isolated ${newDev} (${newInst.address}, UDP ${port}) and bound Rosenpass to ${newDev}.`
+                              : res.message,
+                          });
+                          if (res.success) await refreshAll(newDev);
+                        } finally {
+                          setSaving(false);
+                        }
+                      }}
+                      title="Create a dedicated WireGuard interface so wg0 stays isolated for recovery"
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-950/70 hover:bg-emerald-900/80 border border-emerald-700/60 text-emerald-300 text-xs font-medium whitespace-nowrap disabled:opacity-50"
+                    >
+                      + Isolate WG
+                    </button>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-slate-400 mb-1">OSKK Rekey Interval (sec)</label>

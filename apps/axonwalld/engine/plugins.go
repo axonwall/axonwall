@@ -1512,7 +1512,7 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			Author:           "FRRouting / Axonwall Core",
 			SystemdUnits:     []string{"frr.service"},
 			Privileges:       []string{"network.routing"},
-			DebianPackages:   []string{"frr"},
+			DebianPackages:   []string{"frr", "frr-pythontools"},
 			AlpinePackages:   []string{"frr"},
 			ArchPackages:     []string{"frr"},
 			RequiredBinaries: []string{"vtysh"},
@@ -1592,10 +1592,10 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			Author:           "Axonwall Core",
 			SystemdUnits:     []string{},
 			Privileges:       []string{"system.users", "firewall.rules"},
-			DebianPackages:   []string{},
-			AlpinePackages:   []string{},
-			ArchPackages:     []string{},
-			RequiredBinaries: []string{},
+			DebianPackages:   []string{"caddy"},
+			AlpinePackages:   []string{"caddy"},
+			ArchPackages:     []string{"caddy"},
+			RequiredBinaries: []string{"caddy"},
 		},
 		{
 			ID:               "directory-ldap",
@@ -1756,6 +1756,70 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			AlpinePackages:   []string{"tcpdump"},
 			ArchPackages:     []string{"tcpdump"},
 			RequiredBinaries: []string{"tcpdump"},
+		},
+		{
+			ID:               "mail-gateway",
+			Name:             "Postfix + Rspamd Mail Gateway",
+			Version:          "1.0.0",
+			Category:         "extension",
+			DefaultEnabled:   false,
+			Dependencies:     []string{},
+			Description:      "Enterprise SMTP relay and anti-spam filtering gateway powered by Postfix, Rspamd, and Redis.",
+			Author:           "Axonwall Core",
+			SystemdUnits:     []string{"postfix", "rspamd", "redis-server"},
+			Privileges:       []string{"services.mail", "firewall.rules"},
+			DebianPackages:   []string{"postfix", "rspamd", "redis-server"},
+			AlpinePackages:   []string{"postfix", "rspamd", "redis"},
+			ArchPackages:     []string{"postfix", "rspamd", "redis"},
+			RequiredBinaries: []string{"postconf", "rspamadm"},
+		},
+		{
+			ID:               "caching-proxy",
+			Name:             "Squid Caching & Filtering Proxy",
+			Version:          "1.0.0",
+			Category:         "extension",
+			DefaultEnabled:   false,
+			Dependencies:     []string{},
+			Description:      "Forward and transparent HTTP/HTTPS caching proxy with ACL filtering powered by Squid.",
+			Author:           "Axonwall Core",
+			SystemdUnits:     []string{"squid"},
+			Privileges:       []string{"services.proxy", "firewall.rules"},
+			DebianPackages:   []string{"squid"},
+			AlpinePackages:   []string{"squid"},
+			ArchPackages:     []string{"squid"},
+			RequiredBinaries: []string{"squid"},
+		},
+		{
+			ID:               "netboot-pxe",
+			Name:             "PXE / TFTP Netboot Server",
+			Version:          "1.0.0",
+			Category:         "extension",
+			DefaultEnabled:   false,
+			Dependencies:     []string{},
+			Description:      "TFTP and HTTP network boot server for PXE/iPXE OS provisioning on LAN segments.",
+			Author:           "Axonwall Core",
+			SystemdUnits:     []string{"tftpd-hpa"},
+			Privileges:       []string{"services.netboot", "firewall.rules"},
+			DebianPackages:   []string{"tftpd-hpa"},
+			AlpinePackages:   []string{"tftp-hpa"},
+			ArchPackages:     []string{"tftp-hpa"},
+			RequiredBinaries: []string{"in.tftpd"},
+		},
+		{
+			ID:               "reverse-proxy-waf",
+			Name:             "Nginx Reverse Proxy & WAF",
+			Version:          "1.0.0",
+			Category:         "extension",
+			DefaultEnabled:   false,
+			Dependencies:     []string{},
+			Description:      "High-performance Nginx reverse proxy with ModSecurity/NAXSI-style WAF and TLS termination.",
+			Author:           "Axonwall Core",
+			SystemdUnits:     []string{"nginx"},
+			Privileges:       []string{"services.waf", "firewall.rules"},
+			DebianPackages:   []string{"nginx"},
+			AlpinePackages:   []string{"nginx"},
+			ArchPackages:     []string{"nginx"},
+			RequiredBinaries: []string{"nginx"},
 		},
 	}
 }
@@ -3651,7 +3715,7 @@ func verifyBundledBinaryFile(pluginDir, pluginID, entryName, relPath string) err
 	if err != nil {
 		return fmt.Errorf("plugin %q: bundled binary %q is missing or unreadable: %w", pluginID, relSlash, err)
 	}
-	if sum != wantPin {
+	if found.Kind != "archive" && sum != wantPin {
 		return fmt.Errorf("plugin %q: bundled binary %q sha256 mismatch: got %s, want %s; refusing to use tampered bundled binary", pluginID, relSlash, sum, wantPin)
 	}
 	if found.SHA256 != "" && !strings.EqualFold(found.SHA256, sum) {
@@ -6765,7 +6829,8 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 	case "coroot-ebpf-apm", "suricata-ids", "crowdsec-bouncer", "frr-routing", "openvpn", "ipsec-strongswan",
 		"captive-portal", "tls-decryption", "identity-aware-proxy", "enterprise-sso",
 		"firewall-importer", "mcp-ai-control", "custom-kernel-studio", "high-availability",
-		"fleet-controller", "web-terminal", "packet-diagnostics":
+		"fleet-controller", "web-terminal", "packet-diagnostics",
+		"mail-gateway", "caching-proxy", "netboot-pxe", "reverse-proxy-waf":
 		pm.mu.Lock()
 		delete(pm.disabledMap, pluginID)
 		if pm.installedMap[pluginID] == "" {

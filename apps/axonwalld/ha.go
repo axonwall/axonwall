@@ -25,20 +25,164 @@ import (
 // configs. Package variables (not constants) so tests can redirect
 // them into temp dirs; the production values are unchanged.
 var (
-	keepalivedConfPath    = "/etc/keepalived/keepalived.conf"
-	conntrackdConfPath    = "/etc/conntrackd/conntrackd.conf"
-	haEnsurePKICertsFn    = engine.EnsureHAPKICerts
-	haEnrollPKIFromPeerFn = engine.EnrollPKIFromPeer
-	haConfigureSyncreplFn = engine.ConfigureMultiProviderSyncrepl
+	keepalivedConfPath     = "/etc/keepalived/keepalived.conf"
+	conntrackdConfPath     = "/etc/conntrackd/conntrackd.conf"
+	edgeCheckScriptPath    = "/usr/local/bin/axonwall-check-edge-down"
+	hostedEdgeUserDataPath = "/run/axonwall/edge/user-data"
+	haEnsurePKICertsFn     = engine.EnsureHAPKICerts
+	haEnrollPKIFromPeerFn  = engine.EnrollPKIFromPeer
+	haConfigureSyncreplFn  = engine.ConfigureMultiProviderSyncrepl
 )
 
+func parseHostedEdgeEth1IPs(userDataRaw string) []string {
+	var ips []string
+	seen := make(map[string]bool)
+	addIP := func(raw string) {
+		token := strings.TrimSpace(strings.Trim(raw, `"'`))
+		token = strings.TrimPrefix(token, "- ")
+		token = strings.TrimSpace(strings.Trim(token, `"'`))
+		if token == "" || strings.EqualFold(token, "dhcp") {
+			return
+		}
+		if ipOnly, _, hasSlash := strings.Cut(token, "/"); hasSlash {
+			token = ipOnly
+		}
+		parsed := net.ParseIP(strings.TrimSpace(token))
+		if parsed == nil {
+			return
+		}
+		s := parsed.String()
+		if !seen[s] {
+			seen[s] = true
+			ips = append(ips, s)
+		}
+	}
+
+	inInterfaces := false
+	inEth1 := false
+	inExtra := false
+	for _, rawLine := range strings.Split(strings.ReplaceAll(userDataRaw, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if len(rawLine) > 0 && rawLine[0] != ' ' && rawLine[0] != '\t' {
+			if trimmed == "interfaces:" {
+				inInterfaces = true
+				continue
+			}
+			if trimmed != "axonwall:" {
+				inInterfaces = false
+				inEth1 = false
+				inExtra = false
+			}
+			continue
+		}
+		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+		if indent <= 2 && trimmed == "interfaces:" {
+			inInterfaces = true
+			inEth1 = false
+			inExtra = false
+			continue
+		}
+		if !inInterfaces {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "- ") && indent <= 4 {
+			inEth1 = false
+			inExtra = false
+			if strings.Contains(trimmed, "device:") && strings.Contains(trimmed, "eth1") {
+				inEth1 = true
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "device:") {
+			val := strings.TrimSpace(strings.Trim(strings.TrimPrefix(trimmed, "device:"), `"'`))
+			inEth1 = val == "eth1"
+			inExtra = false
+			continue
+		}
+		if !inEth1 {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "address:") {
+			inExtra = false
+			addIP(strings.TrimPrefix(trimmed, "address:"))
+			continue
+		}
+		if trimmed == "extra_addresses:" {
+			inExtra = true
+			continue
+		}
+		if inExtra {
+			if strings.HasPrefix(trimmed, "- ") {
+				addIP(trimmed)
+			} else if strings.Contains(trimmed, ":") {
+				inExtra = false
+			}
+		}
+	}
+	return ips
+}
+
+func inferHostedEdgeGuardForVRRP(inst VRRPInstanceConfig, userDataRaw string) (trackIP string, useEdgeVmProcCheck bool) {
+	if strings.TrimSpace(inst.TrackHostedEdgeIP) != "" || strings.TrimSpace(userDataRaw) == "" {
+		return "", false
+	}
+	eth1IPs := parseHostedEdgeEth1IPs(userDataRaw)
+	if len(eth1IPs) == 0 {
+		return "", false
+	}
+	eth1Set := make(map[string]bool, len(eth1IPs))
+	for _, ip := range eth1IPs {
+		eth1Set[ip] = true
+	}
+	for _, vip := range inst.VirtualIps {
+		fields := strings.Fields(strings.TrimSpace(vip))
+		if len(fields) == 0 {
+			continue
+		}
+		addrOnly, _, _ := strings.Cut(fields[0], "/")
+		parsed := net.ParseIP(strings.TrimSpace(addrOnly))
+		if parsed == nil {
+			continue
+		}
+		vipStr := parsed.String()
+		if !eth1Set[vipStr] {
+			continue
+		}
+		for _, candidate := range eth1IPs {
+			if candidate != vipStr {
+				return candidate, false
+			}
+		}
+		return "", true
+	}
+	return "", false
+}
+
 type VRRPInstanceConfig struct {
-	Name         string   `json:"name"`
-	Vrid         int      `json:"vrid"`
-	Interface    string   `json:"interface"`
-	Priority     int      `json:"priority"`
-	VirtualIps   []string `json:"virtualIps"`
-	AuthPassword string   `json:"authPassword"`
+	Name              string   `json:"name"`
+	Vrid              int      `json:"vrid"`
+	Interface         string   `json:"interface"`
+	Priority          int      `json:"priority"`
+	VirtualIps        []string `json:"virtualIps"`
+	AuthPassword      string   `json:"authPassword"`
+	TrackHostedEdgeIP string   `json:"trackHostedEdgeIp,omitempty"`
+}
+
+func hasTrackHostedEdgeIP(cfg HAConfig) bool {
+	for _, inst := range cfg.VRRPInstances {
+		if strings.TrimSpace(inst.TrackHostedEdgeIP) != "" {
+			return true
+		}
+	}
+	if len(cfg.VRRPInstances) == 0 && keepalivedConfPath != "" {
+		if data, err := os.ReadFile(keepalivedConfPath); err == nil && strings.Contains(string(data), "chk_edge_down_") {
+			return true
+		}
+	}
+	return false
 }
 
 type ConntrackSyncConfig struct {
@@ -306,14 +450,54 @@ func (e *HAEngine) OnTransition(state string) {
 	e.mu.Unlock()
 
 	slog.Info("HAEngine handling transition", "state", state)
-	if state == "BACKUP" || state == "FAULT" {
-		if err := engine.SetEdgeWanPortGate("tap-edge-wan", false); err != nil {
-			slog.Debug("HA WAN port gate disable skipped or failed", "error", err)
+	isSingleNodeEdgeGuard := hasTrackHostedEdgeIP(cfg) && strings.TrimSpace(cfg.PeerIp) == "" && strings.TrimSpace(cfg.PeerAddress) == ""
+	if isSingleNodeEdgeGuard {
+		slog.Info("Single-node Hosted Edge VRRP guard transition", "state", state)
+		if state == "FAULT" || state == "BACKUP" {
+			if currentRuntimeMode == engine.ModeAppliance {
+				for _, inst := range cfg.VRRPInstances {
+					iface := strings.TrimSpace(inst.Interface)
+					if iface == "" {
+						iface = "br-lan"
+					}
+					for _, vip := range inst.VirtualIps {
+						addrTok := strings.Fields(strings.TrimSpace(vip))
+						if len(addrTok) == 0 {
+							continue
+						}
+						vipIP := strings.SplitN(addrTok[0], "/", 2)[0]
+						if net.ParseIP(vipIP) != nil {
+							_ = exec.Command("ip", "neigh", "flush", "to", vipIP, "dev", iface).Run()
+						}
+					}
+				}
+				if err := applyBootInterfaces(); err != nil {
+					slog.Warn("Post-VRRP single-node boot interface reconcile warning", "error", err)
+				}
+				if err := ReconcileStaticRoutes(); err != nil {
+					slog.Warn("Post-VRRP single-node static route reconcile warning", "error", err)
+				}
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+					defer cancel()
+					_ = engine.SyncSubordinateEdgeViaController(ctx)
+				}()
+			}
 		}
-	} else if state == "MASTER" {
-		if err := engine.SetEdgeWanPortGate("tap-edge-wan", true); err != nil {
-			slog.Debug("HA WAN port gate enable skipped or failed", "error", err)
+		return
+	}
+	if !hasTrackHostedEdgeIP(cfg) {
+		if state == "BACKUP" || state == "FAULT" {
+			if err := engine.SetEdgeWanPortGate("tap-edge-wan", false); err != nil {
+				slog.Debug("HA WAN port gate disable skipped or failed", "error", err)
+			}
+		} else if state == "MASTER" {
+			if err := engine.SetEdgeWanPortGate("tap-edge-wan", true); err != nil {
+				slog.Debug("HA WAN port gate enable skipped or failed", "error", err)
+			}
 		}
+	} else {
+		slog.Debug("Preserving tap-edge-wan forwarding for local Hosted Edge failover", "state", state)
 	}
 
 	if cfg.Enabled && cfg.ConntrackSync.Enabled {
@@ -404,6 +588,22 @@ func (e *HAEngine) Apply(cfg HAConfig) error {
 	}
 	if cfg.ConntrackSync.Interface == "" && cfg.SyncInterface != "" {
 		cfg.ConntrackSync.Interface = cfg.SyncInterface
+	}
+
+	if cfg.SyncInterface == "" && cfg.PeerIp == "" && len(cfg.VRRPInstances) == 0 {
+		e.mu.Lock()
+		e.config = cfg
+		dm := e.directoryManager
+		e.mu.Unlock()
+
+		slog.Info("High Availability is enabled in plugin manifest but unconfigured (no VRRP instances, syncInterface, or peerIp); leaving keepalived and conntrackd stopped until configured.")
+		_, _ = stopSystemService("keepalived")
+		_, _ = stopSystemService("conntrackd")
+		e.sqliteSync.Stop()
+		if dm != nil {
+			dm.SetHAState(false, "MASTER", 1, "")
+		}
+		return nil
 	}
 
 	devMap := loadInterfaceDeviceMap()
@@ -655,6 +855,68 @@ func (e *HAEngine) generateKeepalived(cfg HAConfig) error {
 		groupInstances = append(groupInstances, instName)
 	}
 
+	var hostedEdgeUserDataRaw string
+	if hostedEdgeUserDataPath != "" {
+		if b, rErr := os.ReadFile(hostedEdgeUserDataPath); rErr == nil {
+			hostedEdgeUserDataRaw = string(b)
+		}
+	}
+
+	wroteEdgeCheckScript := false
+	scriptNames := make([]string, len(instances))
+	for i, inst := range instances {
+		rawTrack := strings.TrimSpace(inst.TrackHostedEdgeIP)
+		useEdgeVmProcCheck := false
+		if rawTrack == "" {
+			rawTrack, useEdgeVmProcCheck = inferHostedEdgeGuardForVRRP(inst, hostedEdgeUserDataRaw)
+			if rawTrack != "" {
+				slog.Info("HA auto-inferred Hosted Edge health track IP for VRRP instance", "instance", groupInstances[i], "trackIp", rawTrack)
+			} else if useEdgeVmProcCheck {
+				slog.Warn("HA auto-protected Hosted Edge VIP using VM process health check", "instance", groupInstances[i])
+			}
+		}
+		if rawTrack == "" && !useEdgeVmProcCheck {
+			continue
+		}
+		if useEdgeVmProcCheck {
+			scriptName := "chk_edge_down_" + groupInstances[i]
+			scriptNames[i] = scriptName
+			conf.WriteString(fmt.Sprintf(`vrrp_script %s {
+    script "/bin/sh -c '! /usr/bin/pgrep -f axonwall-vm-100 >/dev/null 2>&1'"
+    interval 2
+    fall 1
+    rise 2
+}
+
+`, scriptName))
+			continue
+		}
+		if strings.ContainsAny(rawTrack, "\n\r\"'{};#! \t") {
+			return fmt.Errorf("invalid VRRP instance %s trackHostedEdgeIp %q", groupInstances[i], inst.TrackHostedEdgeIP)
+		}
+		trackIP, _, _ := strings.Cut(rawTrack, "/")
+		parsedTrack := net.ParseIP(strings.TrimSpace(trackIP))
+		if parsedTrack == nil {
+			return fmt.Errorf("invalid VRRP instance %s trackHostedEdgeIp %q", groupInstances[i], inst.TrackHostedEdgeIP)
+		}
+		if !wroteEdgeCheckScript {
+			if err := ensureEdgeCheckScript(); err != nil {
+				return err
+			}
+			wroteEdgeCheckScript = true
+		}
+		scriptName := "chk_edge_down_" + groupInstances[i]
+		scriptNames[i] = scriptName
+		conf.WriteString(fmt.Sprintf(`vrrp_script %s {
+    script "%s %s"
+    interval 2
+    fall 1
+    rise 2
+}
+
+`, scriptName, edgeCheckScriptPath, parsedTrack.String()))
+	}
+
 	conf.WriteString("vrrp_sync_group VG1 {\n    group {\n")
 	for _, name := range groupInstances {
 		conf.WriteString(fmt.Sprintf("        %s\n", name))
@@ -760,6 +1022,9 @@ func (e *HAEngine) generateKeepalived(cfg HAConfig) error {
 			}
 			conf.WriteString("    }\n")
 		}
+		if scriptNames[i] != "" {
+			conf.WriteString(fmt.Sprintf("\n    track_script {\n        %s\n    }\n", scriptNames[i]))
+		}
 
 		conf.WriteString("}\n\n")
 	}
@@ -775,6 +1040,29 @@ func (e *HAEngine) generateKeepalived(cfg HAConfig) error {
 	defer f.Close()
 	_, err = f.WriteString(conf.String())
 	return err
+}
+
+func ensureEdgeCheckScript() error {
+	if err := os.MkdirAll(filepath.Dir(edgeCheckScriptPath), 0755); err != nil {
+		return fmt.Errorf("failed to prepare edge check script dir: %w", err)
+	}
+	scriptBody := `#!/bin/sh
+IP="$1"
+[ -n "$IP" ] || exit 1
+case "$IP" in
+  *:*) ! /usr/bin/ping -6 -c 1 -W 1 "$IP" >/dev/null 2>&1 ;;
+  *)   ! /usr/bin/ping -c 1 -W 1 "$IP" >/dev/null 2>&1 ;;
+esac
+`
+	f, err := os.OpenFile(edgeCheckScriptPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0755)
+	if err != nil {
+		return fmt.Errorf("failed to write %s: %w", edgeCheckScriptPath, err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(scriptBody); err != nil {
+		return err
+	}
+	return f.Chmod(0755)
 }
 
 func resolveInterfaceIP(ifaceName string, wantV6 bool) string {

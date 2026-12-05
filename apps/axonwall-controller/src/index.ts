@@ -1,5 +1,6 @@
 import promClient from 'prom-client';
 import { compileNftables, compileSatelliteNftables } from '@axonwall/lib/compile/nft';
+import { buildHostedEdgeSyncPlan } from '@axonwall/lib/compile/virt';
 import { lintRuleset } from '@axonwall/lib/lint';
 import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
 import * as crypto from 'node:crypto';
@@ -719,6 +720,8 @@ export type KexecUpdateValidation =
       cmdline?: string;
       signatureBase64?: string;
       dryRun: boolean;
+      persistEsp?: boolean;
+      targetSlot?: 'A' | 'B';
     }
   | { ok: false; status: 400; error: string };
 
@@ -768,6 +771,17 @@ export function validateKexecUpdatePayload(payload: any): KexecUpdateValidation 
   if (payload?.dryRun !== undefined && typeof payload.dryRun !== 'boolean') {
     return { ok: false, status: 400, error: 'dryRun must be a boolean' };
   }
+  if (payload?.persistEsp !== undefined && typeof payload.persistEsp !== 'boolean') {
+    return { ok: false, status: 400, error: 'persistEsp must be a boolean' };
+  }
+  let targetSlot: 'A' | 'B' | undefined;
+  if (payload?.targetSlot !== undefined) {
+    const slotUpper = typeof payload.targetSlot === 'string' ? payload.targetSlot.trim().toUpperCase() : '';
+    if (slotUpper !== 'A' && slotUpper !== 'B') {
+      return { ok: false, status: 400, error: 'targetSlot must be "A" or "B"' };
+    }
+    targetSlot = slotUpper;
+  }
 
   return {
     ok: true,
@@ -777,6 +791,8 @@ export function validateKexecUpdatePayload(payload: any): KexecUpdateValidation 
     ...(cmdline !== undefined ? { cmdline } : {}),
     ...(signatureBase64 !== undefined ? { signatureBase64 } : {}),
     dryRun: Boolean(payload?.dryRun),
+    ...(payload?.persistEsp !== undefined ? { persistEsp: payload.persistEsp } : {}),
+    ...(targetSlot !== undefined ? { targetSlot } : {}),
   };
 }
 
@@ -1136,7 +1152,16 @@ export const PENDING_COMMAND_STALE_MS = 5 * 60 * 1000;
 // threshold.
 export const PENDING_COMMAND_SHORT_STALE_MS = 60 * 1000;
 
-const SHORT_STALE_COMMANDS = new Set(['PROMOTE', 'DEMOTE', 'BLOCK_TARGET', 'UNBLOCK_TARGET', 'KEXEC_UPDATE']);
+const SHORT_STALE_COMMANDS = new Set([
+  'PROMOTE',
+  'DEMOTE',
+  'BLOCK_TARGET',
+  'UNBLOCK_TARGET',
+  'KEXEC_UPDATE',
+  'DIAGNOSE_EDGE',
+  'REPAIR_EDGE',
+  'COMMIT_UKI_SLOT',
+]);
 
 export function pendingCommandStaleMsFor(command: string): number {
   return SHORT_STALE_COMMANDS.has(command) ? PENDING_COMMAND_SHORT_STALE_MS : PENDING_COMMAND_STALE_MS;
@@ -1165,6 +1190,7 @@ export interface SatelliteCommandAck {
   commandId?: string;
   success: boolean;
   error?: string;
+  data?: unknown;
 }
 
 export function buildSatelliteCommandEnvelope(type: string, payload: unknown, commandId: string): string {
@@ -1869,6 +1895,8 @@ export async function startControllerServer(opts?: {
     wireguard?: { tunnelIp: string };
     ws?: WebSocket;
     headscaleEnrolled?: boolean;
+    tailscaleUnsupported?: boolean;
+    lastDiagnostics?: Record<string, unknown>;
     // B2-M1: the last hub-command failure this satellite reported,
     // via COMMAND_ACK or the telemetry lastApplyError fallback.
     // Surfaced in /fleet/satellites (the endpoint returns the rest
@@ -1907,6 +1935,14 @@ export async function startControllerServer(opts?: {
   // results; entries that never ack are swept by the heartbeat
   // timer instead of leaking forever.
   const pendingCommands = new Map<string, { satId: string; command: string; sentAt: number }>();
+  const pendingCommandWaiters = new Map<
+    string,
+    {
+      satId: string;
+      resolve: (ack: SatelliteCommandAck) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
   const sendToSatellite = (sat: SatelliteState, type: string, payload: unknown): string | null => {
     if (!sat.ws || sat.ws.readyState !== WebSocket.OPEN) return null;
     const commandId = `cmd_${crypto.randomUUID()}`;
@@ -1914,6 +1950,30 @@ export async function startControllerServer(opts?: {
     sat.ws.send(buildSatelliteCommandEnvelope(type, payload, commandId));
     return commandId;
   };
+  const sendAndAwaitSatelliteAck = (
+    sat: SatelliteState,
+    type: string,
+    payload: unknown,
+    timeoutMs = 8000,
+  ): Promise<SatelliteCommandAck> =>
+    new Promise((resolve) => {
+      const commandId = sendToSatellite(sat, type, payload);
+      if (!commandId) {
+        resolve({ command: type, success: false, error: 'Satellite WebSocket is not connected' });
+        return;
+      }
+      const timer = setTimeout(() => {
+        pendingCommandWaiters.delete(commandId);
+        resolve({
+          command: type,
+          commandId,
+          success: false,
+          error: `Timed out after ${timeoutMs}ms waiting for ${type} COMMAND_ACK from ${sat.id}`,
+        });
+      }, timeoutMs);
+      timer.unref?.();
+      pendingCommandWaiters.set(commandId, { satId: sat.id, resolve, timer });
+    });
 
   // B-H2b residual: the edge last promoted to active via
   // /fleet/ha-transition, reloaded from disk (see
@@ -2012,17 +2072,51 @@ export async function startControllerServer(opts?: {
   // stamps a commandId and tracks the pending ack). /fleet/sync
   // used to count every OPEN socket as synced even when the send
   // never went out.
+  const isHostedEdgeSubordinateForState = (satId: string, desired: DesiredState | null | undefined, pid1Mode?: boolean): boolean => {
+    if (!desired?.hostedEdge?.enabled) return false;
+    const plan = buildHostedEdgeSyncPlan(desired, { hostname: os.hostname() });
+    if (plan && plan.edgeIds.includes(satId)) return true;
+    return satId.startsWith('edge-') || satId === 'edge' || Boolean(pid1Mode);
+  };
+
+  const findSubordinateEdgeSatellite = (requestedId?: string): SatelliteState | undefined => {
+    if (requestedId) {
+      return activeSatellites.get(requestedId);
+    }
+    const localState = loadLocalDesiredState();
+    const plan = localState ? buildHostedEdgeSyncPlan(localState, { hostname: os.hostname() }) : null;
+    if (plan) {
+      for (const candidateId of plan.edgeIds) {
+        const s = activeSatellites.get(candidateId);
+        if (s?.ws && s.ws.readyState === WebSocket.OPEN) return s;
+      }
+    }
+    for (const s of activeSatellites.values()) {
+      if (s.ws && s.ws.readyState === WebSocket.OPEN && (s.role === 'edge-ngfw' || s.metrics?.pid1Mode)) {
+        return s;
+      }
+    }
+    return undefined;
+  };
+
   function syncSatelliteDesiredState(sat: SatelliteState, desiredState?: DesiredState | null): boolean {
     if (!sat.ws || sat.ws.readyState !== WebSocket.OPEN) return false;
 
     const localState = desiredState !== undefined && desiredState !== null ? desiredState : loadLocalDesiredState();
     const fleetNode = localState?.fleet?.nodes?.find((n) => n.id === sat.id);
     const hostedEdge = localState?.hostedEdge;
+    const hostedEdgePlan = localState ? buildHostedEdgeSyncPlan(localState, { hostname: os.hostname() }) : null;
+    const isHostedSubordinate = isHostedEdgeSubordinateForState(sat.id, localState, sat.metrics?.pid1Mode);
     // B-M5: role is derived from the fleet node's configured role on
-    // every sync (see deriveSatelliteRole). Telemetry and the id
-    // prefix are only fallbacks for unconfigured nodes, and a
-    // configured 'satellite' role clears a latched 'edge-ngfw'.
-    sat.role = deriveSatelliteRole({ configuredRole: fleetNode?.role, currentRole: sat.role, satelliteId: sat.id });
+    // every sync (see deriveSatelliteRole). A Hosted Edge UKI subordinate
+    // (including custom hostnames such as "zeus" without an "edge-" prefix)
+    // is always an 'edge-ngfw' unless explicitly overridden in fleet.nodes.
+    sat.role = deriveSatelliteRole({
+      configuredRole: fleetNode?.role ?? (isHostedSubordinate ? 'edge-ngfw' : undefined),
+      currentRole: sat.role,
+      satelliteId: sat.id,
+      pid1ModeReported: sat.metrics?.pid1Mode,
+    });
     const isEdge = sat.role === 'edge-ngfw';
 
     const resolvedWanInterface = fleetNode?.wanInterface || sat.wanInterface || 'eth0';
@@ -2055,32 +2149,13 @@ export async function startControllerServer(opts?: {
     // satellite's COMMAND_ACK correlates to this send.
     const nftSent = sendToSatellite(sat, 'SYNC_NFTABLES', { script: nftScript }) !== null;
 
-    // B2-M8 (SUSPECT, confirmed): with no DesiredState on disk
-    // there is nothing real to push for interfaces/routes — the
-    // old code fell through to hardcoded defaults (WAN DHCP, LAN
-    // 10.0.0.1/24) and reported success. Skip the edge block;
-    // SYNC_NFTABLES above still goes out, compiled from the
-    // satellite's own reported interfaces in mergedNode, not
-    // invented addressing.
     if (isEdge && localState === null) {
       console.warn(`[fleet] No DesiredState on disk for satellite ${sat.id}; skipping SYNC_INTERFACES/SYNC_ROUTES (nftables sync still sent)`);
       return nftSent;
     }
 
     if (isEdge) {
-      const wanDev = resolvedWanInterface;
-      const lanDev = resolvedLanInterface;
-      const wanAddress =
-        fleetNode?.wanAddress ||
-        (hostedEdge?.wan?.ipv4Mode === 'static' && hostedEdge.wan.ipv4Address
-          ? hostedEdge.wan.ipv4Address
-          : 'dhcp');
-      const wanGateway =
-        hostedEdge?.wan?.ipv4Mode === 'static' ? hostedEdge.wan.ipv4Gateway : undefined;
-      const lanAddress =
-        fleetNode?.lanAddress || hostedEdge?.lan?.edgeAddress || '10.0.0.1/24';
-
-      const interfaces: Array<{
+      let interfaces: Array<{
         name: string;
         device: string;
         address?: string;
@@ -2088,32 +2163,60 @@ export async function startControllerServer(opts?: {
         ipv6Mode?: string;
         mtu: number;
         enabled: boolean;
-      }> = [
-        {
-          name: 'wan',
-          device: wanDev,
-          address: wanAddress,
-          ...(wanGateway ? { gateway: wanGateway } : {}),
-          ipv6Mode: wanIpv6Mode,
-          mtu: 1500,
-          enabled: true,
-        },
-        {
-          name: 'lan',
-          device: lanDev,
-          address: lanAddress,
-          ipv6Mode: lanIpv6Mode,
-          mtu: 1500,
-          enabled: true,
-        },
-      ];
+      }>;
+      let enabledRoutes: Array<{ destination: string; gateway: string; device?: string }>;
+
+      if (isHostedSubordinate && hostedEdgePlan && !fleetNode) {
+        interfaces = [...hostedEdgePlan.interfaces];
+        enabledRoutes = [...hostedEdgePlan.routes];
+      } else {
+        const wanDev = resolvedWanInterface;
+        const lanDev = resolvedLanInterface;
+        const wanAddress =
+          fleetNode?.wanAddress ||
+          (hostedEdge?.wan?.ipv4Mode === 'static' && hostedEdge.wan.ipv4Address
+            ? hostedEdge.wan.ipv4Address
+            : 'dhcp');
+        const wanGateway =
+          hostedEdge?.wan?.ipv4Mode === 'static' ? hostedEdge.wan.ipv4Gateway : undefined;
+        const lanAddress =
+          fleetNode?.lanAddress || hostedEdge?.lan?.edgeAddress || '10.0.0.1/24';
+
+        interfaces = [
+          {
+            name: 'wan',
+            device: wanDev,
+            address: wanAddress,
+            ...(wanGateway ? { gateway: wanGateway } : {}),
+            ipv6Mode: wanIpv6Mode,
+            mtu: 1500,
+            enabled: true,
+          },
+          {
+            name: 'lan',
+            device: lanDev,
+            address: lanAddress,
+            ipv6Mode: lanIpv6Mode,
+            mtu: 1500,
+            enabled: true,
+          },
+        ];
+
+        enabledRoutes = (localState?.routes ?? [])
+          .filter((r) => r.enabled)
+          .map((r) => ({
+            destination: r.network,
+            gateway: r.gateway,
+            ...(r.interface ? { device: r.interface } : {}),
+          }));
+      }
 
       if (Array.isArray(mergedNode.zones)) {
         for (const z of mergedNode.zones) {
           if (z && typeof z.vlanId === 'number' && z.ipv4Cidr) {
             interfaces.push({
               name: z.name,
-              device: `${lanDev}.${z.vlanId}`,
+              device: `${resolvedLanInterface}.${z.vlanId}`,
               address: z.ipv4Cidr,
               ipv6Mode: z.ipv6Mode || 'delegated',
               mtu: 1500,
@@ -2125,30 +2228,9 @@ export async function startControllerServer(opts?: {
 
       sendToSatellite(sat, 'SYNC_INTERFACES', { interfaces });
 
-      const enabledRoutes = (localState?.routes ?? [])
-        .filter((r) => r.enabled)
-        .map((r) => ({
-          destination: r.network,
-          gateway: r.gateway,
-          ...(r.interface ? { device: r.interface } : {}),
-        }));
-      // B2-M7: delete routes that were pushed on an earlier sync
-      // but are no longer in the enabled set. The record is only
-      // updated when the send actually went out (sendToSatellite
-      // returns null on a dead socket); otherwise the next sync
-      // would believe the deletions had landed.
       const routesToDelete = computeRoutesToDelete(sat.lastSyncedRoutes ?? [], enabledRoutes);
       if (sendToSatellite(sat, 'SYNC_ROUTES', { routes: enabledRoutes, routesToDelete }) !== null) {
         sat.lastSyncedRoutes = enabledRoutes;
-        // B2-M7 follow-up: persist the record so a controller
-        // restart still knows what was pushed and can delete routes
-        // removed while it was down. Best-effort disk write; the
-        // in-memory record is authoritative for this lifetime.
-        // R4-B-L4: a failed persist is now loud (console.error
-        // inside persistSyncedRoutes) and visible here: the
-        // in-memory record still holds, but the next controller
-        // restart will NOT know these routes were pushed, so
-        // deletions of routes removed while down will not happen.
         persistedSyncedRoutes[sat.id] = enabledRoutes;
         if (!persistSyncedRoutes(persistedSyncedRoutes)) {
           console.error(`[Fleet Manager] Synced-routes record for satellite ${sat.id} was NOT persisted to disk; route deletions for this satellite will be lost on controller restart.`);
@@ -2654,6 +2736,8 @@ const fleetAuthFailureLimiter = createMcpAuthFailureLimiter();
             ...(validation.cmdline !== undefined ? { cmdline: validation.cmdline } : {}),
             ...(validation.signatureBase64 !== undefined ? { signatureBase64: validation.signatureBase64 } : {}),
             dryRun: validation.dryRun,
+            ...(validation.persistEsp !== undefined ? { persistEsp: validation.persistEsp } : {}),
+            ...(validation.targetSlot !== undefined ? { targetSlot: validation.targetSlot } : {}),
           });
           if (!commandId) {
             res.writeHead(502, { 'Content-Type': 'application/json' });
@@ -2673,6 +2757,237 @@ const fleetAuthFailureLimiter = createMcpAuthFailureLimiter();
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Invalid JSON' }));
         }
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/fleet/uki-images' && req.method === 'GET') {
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
+      const edgeBaseDir = process.env.AXONWALL_EDGE_IMAGES_DIR || '/usr/lib/axonwall/edge';
+      const images: Array<{ relPath: string; slot?: string; filename: string; sizeBytes: number; sha256: string }> = [];
+      for (const sub of ['', 'slot-A', 'slot-B']) {
+        const dirPath = sub ? path.join(edgeBaseDir, sub) : edgeBaseDir;
+        try {
+          if (!fs.existsSync(dirPath)) continue;
+          for (const entry of fs.readdirSync(dirPath)) {
+            if (!/^axonwall-edge-[a-zA-Z0-9._-]+\.efi$/.test(entry)) continue;
+            const fullPath = path.join(dirPath, entry);
+            const st = fs.lstatSync(fullPath);
+            if (!st.isFile() || st.isSymbolicLink()) continue;
+            const buf = fs.readFileSync(fullPath);
+            const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+            images.push({
+              relPath: sub ? `${sub}/${entry}` : entry,
+              ...(sub ? { slot: sub.replace('slot-', '') } : {}),
+              filename: entry,
+              sizeBytes: st.size,
+              sha256,
+            });
+          }
+        } catch {}
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, images }));
+      return;
+    }
+
+    if (pathname.startsWith('/api/v1/fleet/uki-images/') && req.method === 'GET') {
+      if (!requireFleetPluginEnabled(res)) return;
+      const tlsSocket = req.socket as any;
+      const hasMtlsClient = Boolean(tlsState.hasFleetMtlsCa && tlsSocket?.authorized === true);
+      const presentedZtp = (req.headers['x-axonwall-ztp-token'] as string) || '';
+      const expectedZtp = process.env.AXONWALL_ZTP_TOKEN || '';
+      const hasValidZtp = Boolean(expectedZtp && presentedZtp && secureTokenEquals(presentedZtp, expectedZtp));
+      if (!hasMtlsClient && !hasValidZtp) {
+        if (!verifyFleetAuth(req, res)) return;
+      }
+      const relRaw = decodeURIComponent(pathname.slice('/api/v1/fleet/uki-images/'.length));
+      if (!/^(?:slot-[AB]\/)?axonwall-edge-[a-zA-Z0-9._-]+\.efi$/.test(relRaw)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid UKI image filename' }));
+        return;
+      }
+      const edgeBaseDir = path.resolve(process.env.AXONWALL_EDGE_IMAGES_DIR || '/usr/lib/axonwall/edge');
+      const targetFile = path.resolve(edgeBaseDir, relRaw);
+      if (!targetFile.startsWith(edgeBaseDir + path.sep)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Forbidden path' }));
+        return;
+      }
+      try {
+        const st = fs.lstatSync(targetFile);
+        if (!st.isFile() || st.isSymbolicLink()) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'UKI image not found' }));
+          return;
+        }
+        const buf = fs.readFileSync(targetFile);
+        const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(buf.length),
+          'X-Axonwall-Sha256': sha256,
+        });
+        res.end(buf);
+      } catch {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'UKI image not found' }));
+      }
+      return;
+    }
+
+    if (pathname === '/api/v1/fleet/subordinate/diagnose' && req.method === 'GET') {
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
+      const reqUrl = new URL(req.url || '/', 'https://127.0.0.1');
+      const requestedId = (reqUrl.searchParams.get('satelliteId') || '').trim();
+      if (requestedId && !isValidSatelliteId(requestedId)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Invalid satelliteId' }));
+        return;
+      }
+      const target = findSubordinateEdgeSatellite(requestedId || undefined);
+      if (!target || !target.ws || target.ws.readyState !== WebSocket.OPEN) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: false,
+            connected: false,
+            error: requestedId
+              ? `Subordinate UKI "${requestedId}" is not connected`
+              : 'No connected Edge NGFW UKI subordinate found',
+          }),
+        );
+        return;
+      }
+      sendAndAwaitSatelliteAck(
+        target,
+        'DIAGNOSE_EDGE',
+        { wanDevice: target.wanInterface || 'eth0', lanDevice: target.lanInterface || 'eth1' },
+        8000,
+      ).then((ack) => {
+        res.writeHead(ack.success ? 200 : 502, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: ack.success,
+            connected: true,
+            satelliteId: target.id,
+            mtlsVerified: Boolean(target.mtlsVerified),
+            diagnostics: ack.data ?? target.lastDiagnostics ?? null,
+            ...(ack.error ? { error: ack.error } : {}),
+          }),
+        );
+      });
+      return;
+    }
+
+    if (pathname === '/api/v1/fleet/subordinate/repair' && req.method === 'POST') {
+      if (!verifyFleetAuth(req, res) || !requireFleetPluginEnabled(res)) return;
+      let body = '';
+      let aborted = false;
+      req.on('data', (chunk: any) => {
+        if (aborted) return;
+        body += chunk.toString();
+        if (body.length > 65536) {
+          aborted = true;
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Payload too large' }));
+          req.destroy();
+          return;
+        }
+      });
+      req.on('end', () => {
+        if (aborted) return;
+        let payload: any = {};
+        try {
+          payload = body ? JSON.parse(body) : {};
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: 'Invalid JSON' }));
+          return;
+        }
+        const requestedId = typeof payload?.satelliteId === 'string' ? payload.satelliteId.trim() : '';
+        if (requestedId && !isValidSatelliteId(requestedId)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: 'Invalid satelliteId' }));
+          return;
+        }
+        const target = findSubordinateEdgeSatellite(requestedId || undefined);
+        if (!target || !target.ws || target.ws.readyState !== WebSocket.OPEN) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: false,
+              connected: false,
+              error: requestedId
+                ? `Subordinate UKI "${requestedId}" is not connected`
+                : 'No connected Edge NGFW UKI subordinate found',
+            }),
+          );
+          return;
+        }
+
+        const localState = loadLocalDesiredState();
+        const fleetNode = localState?.fleet?.nodes?.find((n) => n.id === target.id);
+        const hostedEdge = localState?.hostedEdge;
+        const plan = localState ? buildHostedEdgeSyncPlan(localState, { hostname: os.hostname() }) : null;
+        const wanDev = fleetNode?.wanInterface || target.wanInterface || 'eth0';
+        const lanDev = fleetNode?.lanInterface || target.lanInterface || 'eth1';
+        const wanIpv6Mode = hostedEdge?.wan?.ipv6Mode || fleetNode?.ipv6Mode || 'auto';
+        const lanIpv6Mode = hostedEdge?.lan?.ipv6Mode || fleetNode?.ipv6Mode || 'delegated';
+
+        const mergedNode = {
+          ...fleetNode,
+          ...target,
+          role: 'edge-ngfw' as const,
+          skuProfile: fleetNode?.skuProfile || target.skuProfile || hostedEdge?.skuProfile || 'sku-vm-virtio',
+          wanInterface: wanDev,
+          lanInterface: lanDev,
+          portForwards: fleetNode?.portForwards || hostedEdge?.portForwards || [],
+          ipv6Allow: fleetNode?.ipv6Allow || hostedEdge?.ipv6Allow || [],
+          zones: fleetNode?.zones || [],
+          disabledIpv6Interfaces:
+            fleetNode?.disabledIpv6Interfaces ||
+            [
+              ...(wanIpv6Mode === 'disabled' ? [wanDev] : []),
+              ...(lanIpv6Mode === 'disabled' ? [lanDev] : []),
+            ],
+        };
+        const { nftScript } = compileSatelliteNftables(mergedNode);
+        const interfaces = plan && !fleetNode ? [...plan.interfaces] : [];
+        const routes = plan && !fleetNode ? [...plan.routes] : [];
+        const routesToDelete = computeRoutesToDelete(target.lastSyncedRoutes ?? [], routes);
+
+        sendAndAwaitSatelliteAck(
+          target,
+          'REPAIR_EDGE',
+          {
+            nftScript,
+            confirmNft: true,
+            forceWanDhcp: Boolean(payload?.forceWanDhcp),
+            wanDevice: wanDev,
+            lanDevice: lanDev,
+            ...(interfaces.length > 0 ? { interfaces } : {}),
+            ...(routes.length > 0 ? { routes } : {}),
+            ...(routesToDelete.length > 0 ? { routesToDelete } : {}),
+          },
+          15000,
+        ).then((ack) => {
+          if (ack.success && routes.length > 0) {
+            target.lastSyncedRoutes = routes;
+            persistedSyncedRoutes[target.id] = routes;
+            persistSyncedRoutes(persistedSyncedRoutes);
+          }
+          res.writeHead(ack.success ? 200 : 502, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: ack.success,
+              connected: true,
+              satelliteId: target.id,
+              diagnostics: ack.data ?? target.lastDiagnostics ?? null,
+              ...(ack.error ? { error: ack.error } : {}),
+            }),
+          );
+        });
       });
       return;
     }
@@ -3746,6 +4061,8 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       wireguard: { tunnelIp },
       ws: ws,
       headscaleEnrolled: existing?.headscaleEnrolled || false,
+      tailscaleUnsupported: existing?.tailscaleUnsupported || false,
+      lastDiagnostics: existing?.lastDiagnostics,
       // B2-M7 follow-up: seed from the persisted synced-routes
       // file when there is no live previous entry — i.e. after a
       // controller restart — so the first sync still deletes routes
@@ -3827,9 +4144,54 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
               pendingCommands.delete(commandId!);
               const success = ack.success === true;
               const error = typeof ack.error === 'string' ? ack.error : undefined;
-              recordCommandAck(state, { command, commandId, success, error });
-              if (!success) {
-                console.error(`[Fleet Manager] Satellite ${satId} failed ${command}${commandId ? ` (${commandId})` : ''}: ${error || 'failed'}`);
+              const ackData = ack.data !== undefined && typeof ack.data === 'object' && ack.data !== null ? (ack.data as Record<string, unknown>) : undefined;
+              if (ackData && (command === 'DIAGNOSE_EDGE' || command === 'REPAIR_EDGE')) {
+                state.lastDiagnostics = ackData;
+                if (
+                  state.mtlsVerified &&
+                  ackData.healthy === true &&
+                  typeof ackData.pendingEspSlot === 'string' &&
+                  ackData.pendingEspSlot.trim() !== ''
+                ) {
+                  console.log(`[Fleet Manager] Verified UKI ${satId} reconnected over mTLS with healthy pending ESP slot ${ackData.pendingEspSlot}; dispatching COMMIT_UKI_SLOT`);
+                  sendToSatellite(state, 'COMMIT_UKI_SLOT', {});
+                }
+              }
+              if (
+                command === 'SYNC_HEADSCALE' &&
+                !success &&
+                error &&
+                (error.includes('executable file not found') || error.includes('not present in zero-shell'))
+              ) {
+                state.tailscaleUnsupported = true;
+                if (headscaleRecheckTimer) {
+                  clearTimeout(headscaleRecheckTimer);
+                  headscaleRecheckTimer = null;
+                }
+                if (state.lastApplyError?.startsWith('SYNC_HEADSCALE:')) {
+                  delete state.lastApplyError;
+                }
+                console.log(`[Fleet Manager] Satellite ${satId} is a zero-shell UKI without a tailscale binary; suppressing further SYNC_HEADSCALE retries`);
+              } else {
+                recordCommandAck(state, { command, commandId, success, error, data: ackData });
+                if (!success) {
+                  console.error(`[Fleet Manager] Satellite ${satId} failed ${command}${commandId ? ` (${commandId})` : ''}: ${error || 'failed'}`);
+                }
+              }
+              if (command === 'SYNC_NFTABLES' && success) {
+                sendToSatellite(state, 'CONFIRM_NFTABLES', {});
+                if (state.role === 'edge-ngfw') {
+                  sendToSatellite(state, 'DIAGNOSE_EDGE', {
+                    wanDevice: state.wanInterface || 'eth0',
+                    lanDevice: state.lanInterface || 'eth1',
+                  });
+                }
+              }
+              const waiter = commandId ? pendingCommandWaiters.get(commandId) : undefined;
+              if (waiter && waiter.satId === satId) {
+                clearTimeout(waiter.timer);
+                pendingCommandWaiters.delete(commandId!);
+                waiter.resolve({ command, commandId, success, error, data: ackData });
               }
             }
           }
@@ -4001,6 +4363,13 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         clearTimeout(headscaleRecheckTimer);
         headscaleRecheckTimer = null;
       }
+      for (const [cmdId, waiter] of pendingCommandWaiters.entries()) {
+        if (waiter.satId === satId) {
+          clearTimeout(waiter.timer);
+          pendingCommandWaiters.delete(cmdId);
+          waiter.resolve({ command: 'DISCONNECTED', commandId: cmdId, success: false, error: 'Satellite disconnected before COMMAND_ACK arrived' });
+        }
+      }
       const current = activeSatellites.get(satId);
       if (current?.ws === ws) {
         satUptimeGauge.remove({ satellite_id: satId });
@@ -4066,7 +4435,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       headscaleRecheckTimer.unref?.();
     };
     const requestHeadscaleProvision = (): Promise<boolean> => {
-      if (!isHeadscalePluginEnabled()) {
+      if (!isHeadscalePluginEnabled() || state.tailscaleUnsupported) {
         return Promise.resolve(false);
       }
       if (headscaleProvisioning) return headscaleProvisioning;
@@ -4193,7 +4562,7 @@ export function isFleetPluginEnabledForController(state: DesiredState | null | u
   if (envFleet === 'true' || envFleet === '1') {
     return true;
   }
-  return Boolean(state && isPluginEnabled('fleet-controller', state));
+  return Boolean(state && (isPluginEnabled('fleet-controller', state) || state.hostedEdge?.enabled));
 }
 
 export function isMetricsMtlsAuthorized(

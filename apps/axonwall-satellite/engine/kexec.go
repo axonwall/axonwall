@@ -45,6 +45,8 @@ type KexecUpdatePayload struct {
 	Cmdline         string `json:"cmdline,omitempty"`
 	SignatureBase64 string `json:"signatureBase64,omitempty"`
 	DryRun          bool   `json:"dryRun,omitempty"`
+	PersistESP      bool   `json:"persistEsp,omitempty"`
+	TargetSlot      string `json:"targetSlot,omitempty"`
 }
 
 // KexecEngine downloads, verifies, and stages signed UKI images via kexec_file_load(2).
@@ -312,6 +314,21 @@ func (ke *KexecEngine) StageUpdate(ctx context.Context, p KexecUpdatePayload) (s
 	if p.DryRun {
 		if err := ke.Unload(); err != nil {
 			return "", fmt.Errorf("dry-run kexec unload failed: %w", err)
+		}
+		return cmdline, nil
+	}
+
+	// Stage verified UKI onto bare-metal EFI System Partition inactive slot (A/B)
+	// before kexec jump, leaving /EFI/BOOT/BOOTX64.EFI untouched until post-boot
+	// mTLS Hub confirmation (COMMIT_UKI_SLOT) so hardware watchdog resets roll back cleanly.
+	if p.PersistESP || DetectHardwareESPDevice() != "" {
+		if staged, slot, espErr := StageVerifiedUKIOnESP(tmpPath, actualSha, p.TargetSlot); espErr != nil {
+			if p.PersistESP {
+				_ = ke.Unload()
+				return "", fmt.Errorf("ESP A/B slot staging failed: %w", espErr)
+			}
+		} else if staged {
+			_ = slot
 		}
 	}
 

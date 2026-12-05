@@ -1186,6 +1186,27 @@ func updateStateJSONWithPaths(cfg NetworkConfig, etcDir, varDir, lockPath string
 	sysMap["antiLockout"] = alMap
 	state["system"] = sysMap
 
+	if _, hasRules := state["rules"]; !hasRules && cfg.LanDevice != "" {
+		state["rules"] = []interface{}{
+			map[string]interface{}{
+				"id":              "00000000-0000-4000-8000-000000000001",
+				"action":          "pass",
+				"direction":       "in",
+				"interface":       "lan",
+				"quick":           true,
+				"protocol":        "any",
+				"source":          "any",
+				"sourcePort":      "",
+				"destination":     "any",
+				"destinationPort": "",
+				"log":             false,
+				"enabled":         true,
+				"description":     "Default Allow LAN to Any",
+				"sortOrder":       100,
+			},
+		}
+	}
+
 	if out, err := json.MarshalIndent(state, "", "  "); err == nil {
 		writeSharedConfigFile(canonicalStatePath, out, 0660)
 		writeSharedConfigFile(etcStatePath, out, 0660)

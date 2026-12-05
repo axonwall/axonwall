@@ -63,7 +63,9 @@ func BuildWanBridgeHostIsolationNft(wanBridge string) string {
 	if !ValidNetdevName(wanBridge) {
 		wanBridge = "br-wan"
 	}
-	return fmt.Sprintf(`table bridge axonwall_wan {
+	return fmt.Sprintf(`table bridge axonwall_wan {}
+flush table bridge axonwall_wan
+table bridge axonwall_wan {
 	chain output {
 		type filter hook output priority 0; policy accept;
 		oifname %q drop comment "prevent-host-l3-leak-on-wan-bridge"
@@ -189,6 +191,10 @@ func EnsureBridge(spec BridgeSpec) error {
 		if _, err := net.InterfaceByName(member); err != nil {
 			return fmt.Errorf("bridge member interface %q does not exist: %w", member, err)
 		}
+		// Flush any stale host L3 addresses on a physical port being enslaved to a bridge
+		// so Linux does not hold duplicate IPs or blackhole reply traffic via the slave link.
+		_ = exec.Command("ip", "-4", "addr", "flush", "dev", member, "scope", "global").Run()
+		_ = exec.Command("ip", "-6", "addr", "flush", "dev", member, "scope", "global").Run()
 		if out, err := exec.Command("ip", "link", "set", "dev", member, "master", spec.Name).CombinedOutput(); err != nil {
 			return fmt.Errorf("failed to enslave %s to bridge %s: %s (%w)", member, spec.Name, strings.TrimSpace(string(out)), err)
 		}

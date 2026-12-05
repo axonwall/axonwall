@@ -254,10 +254,12 @@ write_files:
 func TestSecM07_RejectsUnknownSelectorsInsteadOfSilentMiscompile(t *testing.T) {
 	badRules := []string{
 		"ip protocol tcp drop",
-		"ip ttl 64 drop",
+		"ip frag-off 1 drop",
+		"ip ttl 999 drop",
 		"ip bogus 10.0.0.1 drop",
 		"ip6 nexthdr tcp drop",
-		"ip6 hoplimit 1 drop",
+		"ip6 flowlabel 1 drop",
+		"ip6 hoplimit 999 drop",
 		"ip6 bogus ::1 drop",
 		"tcp flags syn drop",
 		"tcp window 1024 drop",

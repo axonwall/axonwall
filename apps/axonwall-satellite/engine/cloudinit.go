@@ -1612,7 +1612,9 @@ func mergeInterfaceSpecs(existing, incoming []EdgeInterfaceSpec) []EdgeInterface
 	for _, inc := range incoming {
 		replaced := false
 		for i := range out {
-			if (inc.Device != "" && out[i].Device == inc.Device) || (inc.Name != "" && out[i].Name == inc.Name) {
+			sameName := inc.Name != "" && out[i].Name == inc.Name
+			bothUnnamedSameDev := inc.Name == "" && out[i].Name == "" && inc.Device != "" && out[i].Device == inc.Device
+			if sameName || bothUnnamedSameDev {
 				out[i] = inc
 				replaced = true
 				break

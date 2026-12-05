@@ -2,6 +2,8 @@ import { XMLParser } from 'fast-xml-parser';
 import {
   isValidFirewallEndpoint,
   isValidPortSpec,
+  HostMalwareDefenseConfigSchema,
+  ObservabilityOffloadSchema,
   type DesiredState,
   type Interface,
   type InterfaceRole,
@@ -12,6 +14,7 @@ import {
   type DhcpSubnet,
   type DnsHostOverride,
   type WireGuardConfig,
+  type WireGuardInstance,
   type WireGuardPeer,
   type OpenVpnConfig,
   type OpenVpnServer,
@@ -20,6 +23,7 @@ import {
   type AcmeConfig,
   type AcmeAccount,
   type AcmeCertificate,
+  type ImportedTlsCertificate,
   type HaProxyPluginConfig,
   type HaProxyFrontend,
   type HaProxyBackend,
@@ -43,6 +47,23 @@ function isXmlEnableActive(val: unknown): boolean {
 function asArray<T>(val: T | T[] | undefined | null): T[] {
   if (val === undefined || val === null) return [];
   return Array.isArray(val) ? val : [val];
+}
+
+function decodeXmlBase64Pem(val: unknown): string {
+  if (!val || typeof val !== 'string') return '';
+  const clean = val.trim();
+  if (!clean) return '';
+  try {
+    const decoded =
+      typeof Buffer !== 'undefined'
+        ? Buffer.from(clean, 'base64').toString('utf8').trim()
+        : typeof globalThis.atob === 'function'
+          ? globalThis.atob(clean).trim()
+          : '';
+    return decoded.includes('-----BEGIN ') ? decoded : '';
+  } catch {
+    return '';
+  }
 }
 
 function unwrapPath(rootNode: any, ...keys: string[]): any[] {
@@ -500,6 +521,67 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         ...(ipv6Address ? { ipv6Address } : {}),
         mtu,
       });
+    }
+  }
+
+  // Pre-register WireGuard and OpenVPN tunnel subnets/IPs so Section 4 rules using network:wireguard or network:openvpn resolve cleanly
+  const preWgSection = root.OPNsense?.wireguard;
+  if (preWgSection && isXmlEnableActive(preWgSection.general?.enabled)) {
+    const wgNetCidrs: string[] = [];
+    const wgIps: string[] = [];
+    for (const s of unwrapPath(preWgSection, 'server', 'servers', 'server')) {
+      if (!s || !isXmlEnableActive(s.enabled)) continue;
+      const instNum = Number.parseInt(String(s.instance ?? '0'), 10);
+      const instName = Number.isInteger(instNum) && instNum >= 0 ? `wg${instNum}` : 'wg0';
+      const instCidrs: string[] = [];
+      const instIps: string[] = [];
+      for (const rawT of String(s.tunneladdress || '').split(/[\s,]+/).filter(Boolean)) {
+        const [ipPart, maskPart] = rawT.split('/');
+        if (!ipPart) continue;
+        if (isValidIPv4(ipPart)) {
+          instIps.push(ipPart);
+          wgIps.push(ipPart);
+          const net = ipv4ToSubnetCidr(ipPart, maskPart ?? '24');
+          if (net) {
+            instCidrs.push(net);
+            wgNetCidrs.push(net);
+          }
+        } else if (isValidIPv6(ipPart)) {
+          instIps.push(ipPart);
+          wgIps.push(ipPart);
+          const net6 = ipv6ToSubnetCidr(ipPart, maskPart ?? '64');
+          if (net6) {
+            instCidrs.push(net6);
+            wgNetCidrs.push(net6);
+          }
+        }
+      }
+      if (instCidrs.length > 0 && !interfaceSubnets.has(instName)) {
+        interfaceSubnets.set(instName, Array.from(new Set(instCidrs)));
+      }
+      if (instIps[0] && !interfaceIps.has(instName)) {
+        interfaceIps.set(instName, instIps[0]);
+      }
+    }
+    if (wgNetCidrs.length > 0 && !interfaceSubnets.has('wireguard')) {
+      interfaceSubnets.set('wireguard', Array.from(new Set(wgNetCidrs)));
+    }
+    if (wgIps[0] && !interfaceIps.has('wireguard')) {
+      interfaceIps.set('wireguard', wgIps[0]);
+    }
+  }
+  const preOvpnRaw = asArray(root.openvpn?.['openvpn-server']).filter((s) => s && !isXmlFlagSet(s.disable));
+  if (preOvpnRaw.length > 0) {
+    const ovpnCidrs: string[] = [];
+    for (const s of preOvpnRaw) {
+      for (const field of [s.tunnel_network, s.tunnel_networkv6]) {
+        const raw = String(field || '').trim();
+        if (!raw) continue;
+        if (isValidCIDR(raw)) ovpnCidrs.push(raw);
+      }
+    }
+    if (ovpnCidrs.length > 0 && !interfaceSubnets.has('openvpn')) {
+      interfaceSubnets.set('openvpn', Array.from(new Set(ovpnCidrs)));
     }
   }
 
@@ -1054,78 +1136,135 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
       .sort((a, b) => Number.parseInt(String(a.instance ?? '0'), 10) - Number.parseInt(String(b.instance ?? '0'), 10));
 
     if (enabledServers.length > 0) {
-      const primary = enabledServers[0]!;
-      const rawTunnels = String(primary.tunneladdress || '10.10.0.1/24')
-        .split(/[\s,]+/)
-        .map((x) => x.trim())
-        .filter(Boolean);
-      const primaryAddr = rawTunnels.find((t) => isValidIPv4(t.split('/')[0] || '')) || rawTunnels[0] || '10.10.0.1/24';
-      const parsedPort = Number.parseInt(String(primary.port || '51820'), 10);
-      const listenPort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 51820;
-      const rawPriv = primary.privkey ? String(primary.privkey).trim() : '';
-      const privateKey = rawPriv.length >= 32 ? rawPriv : undefined;
+      const parseServerPeers = (srv: any): WireGuardPeer[] => {
+        const outPeers: WireGuardPeer[] = [];
+        const linkedPeerIds = String(srv.peers || '')
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean);
+        for (const peerUuid of linkedPeerIds) {
+          const c = clientByUuid.get(peerUuid);
+          if (!c) continue;
+          const pubKey = String(c.pubkey || '').trim();
+          const allowedIps = String(c.tunneladdress || '')
+            .split(/[\s,]+/)
+            .map((x) => x.trim())
+            .filter(Boolean);
+          if (pubKey.length < 32 || allowedIps.length === 0) continue;
+          const rawPsk = c.psk ? String(c.psk).trim() : '';
+          const srvAddr = c.serveraddress ? String(c.serveraddress).trim() : '';
+          const srvPortRaw = c.serverport ? String(c.serverport).trim() : '';
+          const srvPortNum = Number.parseInt(srvPortRaw, 10);
+          const hasValidPort = /^\d+$/.test(srvPortRaw) && srvPortNum >= 1 && srvPortNum <= 65535;
+          let endpoint: string | undefined;
+          if (srvAddr && hasValidPort) {
+            const cleanAddr = srvAddr.replace(/^\[|\]$/g, '');
+            endpoint = isValidIPv6(cleanAddr) ? `[${cleanAddr}]:${srvPortNum}` : `${srvAddr}:${srvPortNum}`;
+          } else if (srvAddr && !hasValidPort) {
+            warnings.push(
+              `WireGuard peer "${String(c.name || peerUuid).trim() || peerUuid}" specified endpoint "${srvAddr}" without a valid port; omitted endpoint.`,
+            );
+          }
+          const rawKeepaliveStr = c.keepalive !== undefined ? String(c.keepalive).trim() : '';
+          const rawKeepalive = rawKeepaliveStr !== '' ? Number.parseInt(rawKeepaliveStr, 10) : 0;
+          const persistentKeepalive = Number.isInteger(rawKeepalive)
+            ? Math.max(0, Math.min(3600, rawKeepalive))
+            : 0;
 
-      const peers: WireGuardPeer[] = [];
-      const linkedPeerIds = String(primary.peers || '')
-        .split(',')
-        .map((id) => id.trim())
-        .filter(Boolean);
-      for (const peerUuid of linkedPeerIds) {
-        const c = clientByUuid.get(peerUuid);
-        if (!c) continue;
-        const pubKey = String(c.pubkey || '').trim();
-        const allowedIps = String(c.tunneladdress || '')
+          outPeers.push({
+            name: String(c.name || peerUuid).trim() || peerUuid,
+            publicKey: pubKey,
+            ...(rawPsk.length >= 32 ? { presharedKey: rawPsk } : {}),
+            allowedIps,
+            ...(endpoint ? { endpoint } : {}),
+            persistentKeepalive,
+            enabled: true,
+          });
+        }
+        return outPeers;
+      };
+
+      const parseServerMeta = (srv: any) => {
+        const rawTunnels = String(srv.tunneladdress || '10.10.0.1/24')
           .split(/[\s,]+/)
           .map((x) => x.trim())
           .filter(Boolean);
-        if (pubKey.length < 32 || allowedIps.length === 0) continue;
-        const rawPsk = c.psk ? String(c.psk).trim() : '';
-        const srvAddr = c.serveraddress ? String(c.serveraddress).trim() : '';
-        const srvPortRaw = c.serverport ? String(c.serverport).trim() : '';
-        const srvPortNum = Number.parseInt(srvPortRaw, 10);
-        const hasValidPort = /^\d+$/.test(srvPortRaw) && srvPortNum >= 1 && srvPortNum <= 65535;
-        let endpoint: string | undefined;
-        if (srvAddr && hasValidPort) {
-          const cleanAddr = srvAddr.replace(/^\[|\]$/g, '');
-          endpoint = isValidIPv6(cleanAddr) ? `[${cleanAddr}]:${srvPortNum}` : `${srvAddr}:${srvPortNum}`;
-        } else if (srvAddr && !hasValidPort) {
+        const primaryAddr = rawTunnels.find((t) => isValidIPv4(t.split('/')[0] || '')) || rawTunnels[0] || '10.10.0.1/24';
+        const parsedPort = Number.parseInt(String(srv.port || '51820'), 10);
+        const listenPort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 51820;
+        const rawPriv = srv.privkey ? String(srv.privkey).trim() : '';
+        const privateKey = rawPriv.length >= 32 ? rawPriv : undefined;
+        const parsedMtu = srv.mtu ? Number.parseInt(String(srv.mtu).trim(), 10) : NaN;
+        const mtu = Number.isInteger(parsedMtu) && parsedMtu >= 576 && parsedMtu <= 9000 ? parsedMtu : undefined;
+        return { primaryAddr, listenPort, privateKey, mtu };
+      };
+
+      const primary = enabledServers[0]!;
+      const primaryMeta = parseServerMeta(primary);
+      const primaryPeers = parseServerPeers(primary);
+      const usedPeerRoutes = new Set<string>();
+      for (const p of primaryPeers) {
+        for (const cidr of p.allowedIps) usedPeerRoutes.add(cidr.trim());
+      }
+      const usedInstNames = new Set<string>(['wg0']);
+      const additionalInstances: WireGuardInstance[] = [];
+
+      for (const extraSrv of enabledServers.slice(1)) {
+        const extraMeta = parseServerMeta(extraSrv);
+        const extraPeers = parseServerPeers(extraSrv);
+        const instNum = Number.parseInt(String(extraSrv.instance ?? ''), 10);
+        let instName = Number.isInteger(instNum) && instNum >= 1 && instNum <= 99 ? `wg${instNum}` : '';
+        if (!instName || usedInstNames.has(instName)) {
+          for (let n = 1; n <= 99; n += 1) {
+            const candidate = `wg${n}`;
+            if (!usedInstNames.has(candidate)) {
+              instName = candidate;
+              break;
+            }
+          }
+        }
+        if (!instName) continue;
+        usedInstNames.add(instName);
+
+        const hasRouteOverlap = extraPeers.some((p) => p.allowedIps.some((cidr) => usedPeerRoutes.has(cidr.trim())));
+        const tableOff = isXmlEnableActive(extraSrv.disableroutes) || hasRouteOverlap;
+        for (const p of extraPeers) {
+          for (const cidr of p.allowedIps) usedPeerRoutes.add(cidr.trim());
+        }
+
+        additionalInstances.push({
+          name: instName,
+          ...(extraSrv.name ? { description: String(extraSrv.name).trim() } : {}),
+          enabled: true,
+          listenPort: extraMeta.listenPort,
+          ...(extraMeta.privateKey ? { privateKey: extraMeta.privateKey } : {}),
+          address: extraMeta.primaryAddr,
+          ...(extraMeta.mtu ? { mtu: extraMeta.mtu } : {}),
+          tableOff,
+          peers: extraPeers,
+        });
+
+        if (hasRouteOverlap) {
           warnings.push(
-            `WireGuard peer "${String(c.name || peerUuid).trim() || peerUuid}" specified endpoint "${srvAddr}" without a valid port; omitted endpoint.`,
+            `WireGuard secondary instance "${instName}" (${extraSrv.name || instName}, port=${extraMeta.listenPort}, tunnel=${extraMeta.primaryAddr}, peers=${extraPeers.length}) shares peer AllowedIPs with an earlier instance; enabled Table = off to avoid wg-quick route collisions.`,
+          );
+        } else {
+          warnings.push(
+            `Imported secondary WireGuard instance "${instName}" (${extraSrv.name || instName}, port=${extraMeta.listenPort}, tunnel=${extraMeta.primaryAddr}, peers=${extraPeers.length}).`,
           );
         }
-        const rawKeepalive = c.keepalive !== undefined && c.keepalive !== '' ? Number.parseInt(String(c.keepalive), 10) : 25;
-        const persistentKeepalive = Number.isInteger(rawKeepalive)
-          ? Math.max(0, Math.min(3600, rawKeepalive))
-          : 25;
-
-        peers.push({
-          name: String(c.name || peerUuid).trim() || peerUuid,
-          publicKey: pubKey,
-          ...(rawPsk.length >= 32 ? { presharedKey: rawPsk } : {}),
-          allowedIps,
-          ...(endpoint ? { endpoint } : {}),
-          persistentKeepalive,
-          enabled: true,
-        });
       }
 
       wireguard = {
         enabled: true,
-        listenPort,
-        ...(privateKey ? { privateKey } : {}),
-        address: primaryAddr,
-        peers,
+        listenPort: primaryMeta.listenPort,
+        ...(primaryMeta.privateKey ? { privateKey: primaryMeta.privateKey } : {}),
+        address: primaryMeta.primaryAddr,
+        ...(primaryMeta.mtu ? { mtu: primaryMeta.mtu } : {}),
+        tableOff: isXmlEnableActive(primary.disableroutes),
+        peers: primaryPeers,
+        additionalInstances,
       };
-
-      if (enabledServers.length > 1) {
-        const extras = enabledServers
-          .slice(1)
-          .map((s) => `${s.name || 'wg'} (port=${s.port}, tunnel=${s.tunneladdress}, peers=${String(s.peers || '').split(',').filter(Boolean).length})`)
-          .join('; ');
-        warnings.push(
-          `OPNsense defines ${enabledServers.length} enabled WireGuard instances; imported primary "${primary.name || 'wg0'}" (: ${listenPort}, ${primaryAddr}) with ${peers.length} peers. Additional instance(s) not modeled in single-wg0 schema: ${extras}.`,
-        );
-      }
     }
   }
 
@@ -1150,6 +1289,20 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
       const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 1194;
       const cipher = String(s.crypto || 'AES-256-GCM').trim();
       const authDigest = String(s.digest || 'SHA256').trim();
+      const caRef = String(s.caref || '').trim();
+      const certRef = String(s.certref || '').trim();
+      const caNode = caRef ? asArray(root.ca).find((c: any) => String(c?.refid || '').trim() === caRef) : undefined;
+      const certNode = certRef ? asArray(root.cert).find((c: any) => String(c?.refid || '').trim() === certRef) : undefined;
+      const decodeB64 = (v: unknown): string => {
+        const s0 = String(v || '').trim();
+        if (!s0) return '';
+        try { return Buffer.from(s0, 'base64').toString('utf8').trim(); } catch { return ''; }
+      };
+      const caCert = caNode?.crt ? decodeB64(caNode.crt) : '';
+      const serverCert = certNode?.crt ? decodeB64(certNode.crt) : '';
+      const serverKey = certNode?.prv ? decodeB64(certNode.prv) : '';
+      const tlsStaticKey = s.tls ? decodeB64(s.tls) : '';
+      const tlsMode = String(s.tlsmode || 'crypt').trim().toLowerCase();
       servers.push({
         name: rawName,
         enabled: true,
@@ -1162,6 +1315,11 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         ...(localNetwork ? { localNetwork } : {}),
         cipher,
         authDigest,
+        ...(caCert ? { caCert } : {}),
+        ...(serverCert ? { serverCert } : {}),
+        ...(serverKey ? { serverKey } : {}),
+        ...(tlsStaticKey && tlsMode === 'auth' ? { tlsAuthKey: tlsStaticKey } : {}),
+        ...(tlsStaticKey && tlsMode !== 'auth' ? { tlsCryptKey: tlsStaticKey } : {}),
         clientToClient: isXmlFlagSet(s.client2client),
         duplicateCn: isXmlFlagSet(s.duplicate_cn),
         cso: [],
@@ -1170,9 +1328,12 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     }
     if (servers.length > 0) {
       openvpn = { enabled: true, servers };
-      warnings.push(
-        `Imported ${servers.length} OpenVPN server definition(s); CA/server PKI certificates, tls-crypt static keys, and TOTP auth hooks must be migrated manually from OPNsense backup.`,
-      );
+      const missingPkiCount = servers.filter((sv) => !sv.caCert || !sv.serverCert || !sv.serverKey).length;
+      if (missingPkiCount > 0) {
+        warnings.push(
+          `Imported ${servers.length} OpenVPN server definition(s); ${missingPkiCount} server(s) are missing CA/server PKI certificates and must be migrated manually.`,
+        );
+      }
     }
   }
 
@@ -1188,7 +1349,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     const entries: DdnsEntry[] = [];
     for (const acc of ddnsAccounts) {
       const svc = String(acc.service || 'custom').trim().toLowerCase();
-      const knownProviders = new Set(['cloudflare', 'route53', 'duckdns', 'desec', 'linode']);
+      const knownProviders = new Set(['cloudflare', 'route53', 'duckdns', 'desec', 'linode', 'freemyip']);
       const isKnown = knownProviders.has(svc);
       const provider = (isKnown ? svc : 'custom') as DdnsEntry['provider'];
       const hostList = String(acc.hostnames || '')
@@ -1223,8 +1384,65 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     }
   }
 
-  // 11. ACME Client (OPNsense MVC AcmeClient)
+  // 11. ACME Client & Certificates (<ca> + <cert> + OPNsense MVC AcmeClient)
+  const xmlCasByRefId = new Map<string, { refid: string; descr: string; caref: string; certPem: string }>();
+  for (const ca of asArray(root.ca)) {
+    const refid = String(ca?.refid || '').trim();
+    if (!refid) continue;
+    const certPem = decodeXmlBase64Pem(ca.crt);
+    xmlCasByRefId.set(refid, {
+      refid,
+      descr: String(ca.descr || '').trim(),
+      caref: String(ca.caref || '').trim(),
+      certPem,
+    });
+  }
+  const resolveXmlCaChainPem = (startCaref: string): string => {
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    let cur = startCaref.trim();
+    while (cur && !seen.has(cur) && seen.size < 8) {
+      seen.add(cur);
+      const caEntry = xmlCasByRefId.get(cur);
+      if (!caEntry) break;
+      if (caEntry.certPem) parts.push(caEntry.certPem);
+      cur = caEntry.caref;
+    }
+    return parts.join('\n');
+  };
+  const xmlCertsByRefId = new Map<
+    string,
+    { refid: string; descr: string; certPem: string; keyPem: string; caPem: string }
+  >();
+  for (const c of asArray(root.cert)) {
+    const refid = String(c?.refid || '').trim();
+    if (!refid) continue;
+    const certPem = decodeXmlBase64Pem(c.crt);
+    if (!certPem) continue;
+    xmlCertsByRefId.set(refid, {
+      refid,
+      descr: String(c.descr || '').trim(),
+      certPem,
+      keyPem: decodeXmlBase64Pem(c.prv),
+      caPem: resolveXmlCaChainPem(String(c.caref || '')),
+    });
+  }
+
   let acme: AcmeConfig | undefined;
+  const importedCertificates: ImportedTlsCertificate[] = [];
+  const importedCertNames = new Set<string>();
+  const certRefIdToName = new Map<string, string>();
+  const registerImportedCert = (name: string, certPem: string, keyPem?: string, caPem?: string) => {
+    if (!name || !certPem || importedCertNames.has(name)) return;
+    importedCertNames.add(name);
+    importedCertificates.push({
+      name,
+      certPem,
+      ...(keyPem ? { keyPem } : {}),
+      ...(caPem ? { caPem } : {}),
+    });
+  };
+
   const acmeSection = root.OPNsense?.AcmeClient;
   const DOMAIN_RE = /^(?:\*\.)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -1232,6 +1450,14 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     acmeSection?.settings?.enabled === undefined
       ? undefined
       : isXmlEnableActive(acmeSection.settings.enabled);
+  const parsedChallengePort = acmeSection?.settings?.challengePort
+    ? Number.parseInt(String(acmeSection.settings.challengePort).trim(), 10)
+    : 43580;
+  const http01ListenPort =
+    Number.isInteger(parsedChallengePort) && parsedChallengePort >= 1 && parsedChallengePort <= 65535
+      ? parsedChallengePort
+      : 43580;
+
   if (acmeSection && (acmeSettingsEnabled === true || acmeSection.certificates?.certificate || acmeSection.accounts?.account)) {
     const validationsByUuid = new Map<string, any>();
     for (const v of asArray(acmeSection.validations?.validation)) {
@@ -1239,16 +1465,24 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     }
 
     const accounts: AcmeAccount[] = [];
+    const accountNameByUuid = new Map<string, string>();
     for (const a of asArray(acmeSection.accounts?.account)) {
       if (!a || !isXmlEnableActive(a.enabled)) continue;
       const email = String(a.email || '').trim();
       const name = String(a.name || '').trim();
       if (!name || !EMAIL_RE.test(email)) continue;
+      if (a['@_uuid']) accountNameByUuid.set(String(a['@_uuid']).trim(), name);
       const caType = String(a.ca || 'letsencrypt').toLowerCase();
-      const caDirectoryUrl =
-        caType === 'letsencrypt_test'
-          ? 'https://acme-staging-v02.api.letsencrypt.org/directory'
-          : 'https://acme-v02.api.letsencrypt.org/directory';
+      let caDirectoryUrl = 'https://acme-v02.api.letsencrypt.org/directory';
+      if (caType === 'letsencrypt_test') {
+        caDirectoryUrl = 'https://acme-staging-v02.api.letsencrypt.org/directory';
+      } else if (caType === 'zerossl') {
+        caDirectoryUrl = 'https://acme.zerossl.com/v2/DV90';
+      } else if (caType === 'buypass') {
+        caDirectoryUrl = 'https://api.buypass.com/acme/directory';
+      } else if (caType === 'custom' && a.custom_ca) {
+        caDirectoryUrl = String(a.custom_ca).trim();
+      }
       accounts.push({
         name,
         email,
@@ -1273,6 +1507,15 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
       const methodRaw = String(valMethod?.method || 'http01').toLowerCase();
       const challengeType: AcmeCertificate['challengeType'] = methodRaw.includes('dns') ? 'dns-01' : 'http-01';
       const renewInterval = c.renewInterval ? Number.parseInt(String(c.renewInterval), 10) : 30;
+      const mappedAccount = c.account ? accountNameByUuid.get(String(c.account).trim()) : undefined;
+      const certRefId = c.certRefId ? String(c.certRefId).trim() : '';
+      if (certRefId) {
+        certRefIdToName.set(certRefId, safeCertName);
+        const xmlCert = xmlCertsByRefId.get(certRefId);
+        if (xmlCert) {
+          registerImportedCert(safeCertName, xmlCert.certPem, xmlCert.keyPem, xmlCert.caPem);
+        }
+      }
       certificates.push({
         name: safeCertName,
         domain: domainName,
@@ -1281,6 +1524,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         ...(challengeType === 'dns-01' && valMethod?.dns_service
           ? { dnsProvider: String(valMethod.dns_service).replace(/^dns_/, '').replace(/[^a-zA-Z0-9_-]/g, '_') }
           : {}),
+        ...(mappedAccount ? { accountName: mappedAccount } : {}),
         autoRenew: c.autoRenewal === undefined ? true : isXmlEnableActive(c.autoRenewal),
         renewDaysBeforeExpiry: Number.isInteger(renewInterval) && renewInterval > 0 ? renewInterval : 30,
         deployServices: ['haproxy'],
@@ -1291,8 +1535,10 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     if (accounts.length > 0 || certificates.length > 0) {
       acme = {
         enabled: acmeSettingsEnabled ?? certificates.length > 0,
+        http01ListenPort,
         accounts,
         certificates,
+        importedCertificates,
         internalCAs: [],
       };
     }
@@ -1355,6 +1601,7 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
 
     const rawBackends = asArray(hapSection.backends?.backend);
     const beNameByUuid = new Map<string, string>();
+    const beRedirectFlagBySafeName = new Map<string, boolean>();
     const beBySafeName = new Map<string, HaProxyBackend>();
 
     for (const b of rawBackends) {
@@ -1367,6 +1614,11 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         .split(',')
         .map((id) => hapServersByUuid.get(id.trim()))
         .filter((s): s is HaProxyBackendServer => Boolean(s));
+      const beDescr = String(b.description || '').toLowerCase();
+      const isHttpsEnforcer =
+        (safeName.toLowerCase().includes('enforcer') || beDescr.includes('enforce https')) &&
+        servers.some((srv) => srv.port === 6080);
+      beRedirectFlagBySafeName.set(safeName, isHttpsEnforcer);
 
       const basicAuthUsers: Array<{ username: string; password: string }> = [];
       if (isXmlEnableActive(b.basicAuthEnabled)) {
@@ -1405,6 +1657,24 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     const frontends: HaProxyFrontend[] = [];
     const referencedBackends = new Set<string>();
     const primaryCertName = acme?.certificates?.[0]?.name;
+    const RESERVED_CERT_NAMES = new Set(['ca', 'hub', 'release-signing', 'release_signing']);
+
+    const resolveXmlCertRefName = (refId: string): string | undefined => {
+      const cleanRef = refId.trim();
+      if (!cleanRef) return undefined;
+      const mapped = certRefIdToName.get(cleanRef);
+      if (mapped) return mapped;
+      const xmlCert = xmlCertsByRefId.get(cleanRef);
+      if (!xmlCert) return undefined;
+      const cleanedDescr = xmlCert.descr.replace(/\s*\(ACME Client\)\s*$/i, '').trim() || cleanRef;
+      let candidate = cleanedDescr.replace(/[^a-zA-Z0-9_.-]/g, '_');
+      if (!candidate || RESERVED_CERT_NAMES.has(candidate.toLowerCase())) {
+        candidate = `cert_${cleanRef.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      }
+      certRefIdToName.set(cleanRef, candidate);
+      registerImportedCert(candidate, xmlCert.certPem, xmlCert.keyPem, xmlCert.caPem);
+      return candidate;
+    };
 
     for (const fe of asArray(hapSection.frontends?.frontend)) {
       if (!fe || !isXmlEnableActive(fe.enabled)) continue;
@@ -1421,6 +1691,11 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
       const isSsl = isXmlEnableActive(fe.ssl_enabled);
       const hostRules: HaProxyHostRule[] = [];
       const pathRules: HaProxyPathRule[] = [];
+      const aclGroups: Array<{
+        backend: string;
+        operator: 'and' | 'or';
+        acls: Array<{ expression: 'hdr' | 'hdr_sub' | 'path_beg' | 'path'; value: string; negate?: boolean }>;
+      }> = [];
       const skippedActions: string[] = [];
 
       for (const actId of String(fe.linkedActions || '').split(',').map((s) => s.trim()).filter(Boolean)) {
@@ -1433,28 +1708,51 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         const targetBe = beNameByUuid.get(String(act.use_backend || '').trim());
         if (!targetBe) continue;
         const aclIds = String(act.linkedAcls || '').split(',').map((s) => s.trim()).filter(Boolean);
-        if (aclIds.length !== 1) {
+        if (aclIds.length === 0) {
           skippedActions.push(String(act.name || actId));
           continue;
         }
-        const acl = hapAclsByUuid.get(aclIds[0]!);
-        if (!acl || isXmlFlagSet(acl.negate)) {
+        const parsedAcls: Array<{ expression: 'hdr' | 'hdr_sub' | 'path_beg' | 'path'; value: string; negate?: boolean }> = [];
+        let unsupported = false;
+        for (const aclId of aclIds) {
+          const acl = hapAclsByUuid.get(aclId);
+          if (!acl) {
+            unsupported = true;
+            break;
+          }
+          const expr = String(acl.expression || '');
+          const negate = isXmlFlagSet(acl.negate);
+          if (expr === 'hdr' && acl.hdr) {
+            parsedAcls.push({ expression: 'hdr', value: String(acl.hdr).trim(), ...(negate ? { negate: true } : {}) });
+          } else if (expr === 'hdr_sub' && acl.hdr_sub) {
+            parsedAcls.push({ expression: 'hdr_sub', value: String(acl.hdr_sub).trim(), ...(negate ? { negate: true } : {}) });
+          } else if (expr === 'path_beg' && acl.path_beg) {
+            parsedAcls.push({ expression: 'path_beg', value: String(acl.path_beg).trim(), ...(negate ? { negate: true } : {}) });
+          } else if (expr === 'path' && acl.path) {
+            parsedAcls.push({ expression: 'path', value: String(acl.path).trim(), ...(negate ? { negate: true } : {}) });
+          } else {
+            unsupported = true;
+            break;
+          }
+        }
+        if (unsupported || parsedAcls.length === 0) {
           skippedActions.push(String(act.name || actId));
           continue;
         }
-        const expr = String(acl.expression || '');
-        if (expr === 'hdr' && acl.hdr) {
-          hostRules.push({ hostname: String(acl.hdr).trim(), backend: targetBe });
-          referencedBackends.add(targetBe);
-        } else if (expr === 'path_beg' && acl.path_beg) {
-          pathRules.push({ matchType: 'beg', path: String(acl.path_beg).trim(), backend: targetBe });
-          referencedBackends.add(targetBe);
-        } else if (expr === 'path' && acl.path) {
-          pathRules.push({ matchType: 'exact', path: String(acl.path).trim(), backend: targetBe });
-          referencedBackends.add(targetBe);
+        if (parsedAcls.length === 1 && !parsedAcls[0]!.negate && parsedAcls[0]!.expression !== 'hdr_sub') {
+          const single = parsedAcls[0]!;
+          if (single.expression === 'hdr') {
+            hostRules.push({ hostname: single.value, backend: targetBe });
+          } else if (single.expression === 'path_beg') {
+            pathRules.push({ matchType: 'beg', path: single.value, backend: targetBe });
+          } else if (single.expression === 'path') {
+            pathRules.push({ matchType: 'exact', path: single.value, backend: targetBe });
+          }
         } else {
-          skippedActions.push(`${String(act.name || actId)} (${expr})`);
+          const op = String(act.operator || 'or').trim().toLowerCase() === 'and' ? 'and' : 'or';
+          aclGroups.push({ backend: targetBe, operator: op, acls: parsedAcls });
         }
+        referencedBackends.add(targetBe);
       }
 
       if (skippedActions.length > 0) {
@@ -1463,15 +1761,38 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         );
       }
 
+      let feCertNames: string[] = [];
+      if (isSsl) {
+        const orderedRefs: string[] = [];
+        const defaultRef = String(fe.ssl_default_certificate || '').trim();
+        if (defaultRef) orderedRefs.push(defaultRef);
+        for (const r of String(fe.ssl_certificates || '').split(',')) {
+          const t = r.trim();
+          if (t && !orderedRefs.includes(t)) orderedRefs.push(t);
+        }
+        for (const refId of orderedRefs) {
+          const resolved = resolveXmlCertRefName(refId);
+          if (resolved && !feCertNames.includes(resolved)) feCertNames.push(resolved);
+        }
+        if (feCertNames.length === 0 && primaryCertName) {
+          feCertNames = [primaryCertName];
+        }
+      }
+      const fePrimaryCert = feCertNames[0];
+      const shouldRedirectHttps = !isSsl && bindPort === 80 && Boolean(beRedirectFlagBySafeName.get(defaultBackend));
+
       frontends.push({
         name: feName,
         bindPort,
         ssl: isSsl,
         ...(isSsl && isXmlEnableActive(fe.ssl_hstsEnabled) ? { hsts: true } : {}),
+        ...(shouldRedirectHttps ? { redirectHttpToHttps: true } : {}),
         defaultBackend,
-        ...(isSsl && primaryCertName ? { certName: primaryCertName } : {}),
+        ...(fePrimaryCert ? { certName: fePrimaryCert } : {}),
+        ...(feCertNames.length > 0 ? { certNames: feCertNames } : {}),
         ...(hostRules.length > 0 ? { hostRules } : {}),
         ...(pathRules.length > 0 ? { pathRules } : {}),
+        ...(aclGroups.length > 0 ? { aclGroups } : {}),
         ...(isXmlEnableActive(fe.forwardFor) ? { sanitizeProxyHeaders: true } : {}),
       });
     }
@@ -1487,12 +1808,162 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
         frontends,
         backends,
       };
-      if (frontends.some((f) => f.ssl) && !primaryCertName) {
+      if (frontends.some((f) => f.ssl && !f.certName)) {
         warnings.push(
-          `HAProxy SSL frontend has no matching ACME certificate name mapped; deploy PEM certificates under /etc/axonwall/certs/<certName>.pem and set certName.`,
+          `HAProxy SSL frontend has no matching ACME/TLS certificate mapped; deploy PEM certificates under /etc/axonwall/certs/<certName>.pem and set certName.`,
         );
       }
     }
+  }
+
+  if (importedCertificates.length > 0 && !acme) {
+    acme = {
+      enabled: false,
+      http01ListenPort,
+      accounts: [],
+      certificates: [],
+      importedCertificates,
+      internalCAs: [],
+    };
+  }
+
+  // Tier 2 OPNsense sections: CrowdSec, ClamAV, NetFlow, Syslog/NodeExporter, SNMP
+  let crowdsec: DesiredState['crowdsec'];
+  const csGeneral = root.OPNsense?.crowdsec?.general;
+  if (csGeneral && (isXmlEnableActive(csGeneral.agent_enabled) || isXmlEnableActive(csGeneral.lapi_enabled) || isXmlEnableActive(csGeneral.firewall_bouncer_enabled))) {
+    const lapiPort = Number.parseInt(String(csGeneral.lapi_listen_port || '8080'), 10);
+    const port = Number.isInteger(lapiPort) && lapiPort >= 1 && lapiPort <= 65535 ? lapiPort : 8080;
+    crowdsec = {
+      enabled: isXmlEnableActive(csGeneral.agent_enabled) || isXmlEnableActive(csGeneral.firewall_bouncer_enabled),
+      lapiUrl: `http://127.0.0.1:${port}`,
+      remediationSetName: 'crowdsec-blacklists',
+      action: 'drop',
+      logBanned: true,
+    };
+  }
+
+  let hostDefense: DesiredState['hostDefense'];
+  const clamGeneral = root.OPNsense?.clamav?.general;
+  if (clamGeneral && isXmlEnableActive(clamGeneral.enabled)) {
+    hostDefense = HostMalwareDefenseConfigSchema.parse({
+      enabled: true,
+      clamavEnabled: true,
+    });
+  }
+
+  let observability: DesiredState['observability'];
+  const nfNode = root.OPNsense?.Netflow;
+  const nfTargets = String(nfNode?.capture?.targets || '').split(/[\s,]+/).filter(Boolean);
+  const nfFirstTarget = nfTargets[0] || '';
+  const [nfHost, nfPortRaw] = nfFirstTarget.split(':');
+  const nfPort = Number.parseInt(nfPortRaw || '2055', 10);
+  const nfEnabled = Boolean(nfNode && (isXmlEnableActive(nfNode.collect?.enable) || nfTargets.length > 0));
+  const nodeExp = root.OPNsense?.NodeExporter;
+  const nodeExpEnabled = Boolean(nodeExp && isXmlEnableActive(nodeExp.enabled));
+  const nodeExpPort = Number.parseInt(String(nodeExp?.listenport || '9100'), 10);
+  if (nfEnabled || nodeExpEnabled) {
+    observability = {
+      metrics: {
+        enabled: true,
+        port: 9090,
+        retentionDays: 30,
+        scrapeIntervalSeconds: 10,
+      },
+      flowExport: {
+        enabled: nfEnabled,
+        version: String(nfNode?.capture?.version || '').includes('9') ? 'netflow9' : 'ipfix',
+        ...(nfHost ? { collectorHost: nfHost } : {}),
+        collectorPort: Number.isInteger(nfPort) && nfPort >= 1 && nfPort <= 65535 ? nfPort : 2055,
+        interfaces: String(nfNode?.capture?.interfaces || '').split(',').map((s) => s.trim()).filter(Boolean),
+      },
+      alerting: { enabled: false, notifyOnFailover: true, notifyOnThreshold: true },
+      clickhouse: { enabled: false, url: 'http://127.0.0.1:8123', database: 'axonwall', username: 'admin' },
+      ebpfApm: {
+        enabled: false,
+        serviceMapEnabled: true,
+        l7ProtocolDissection: true,
+        tlsUprobesEnabled: false,
+        continuousProfilingEnabled: false,
+        profilingSampleHz: 99,
+        automatedRcaInspections: true,
+        xdpDualStackVlanEnabled: true,
+        xdpLpmCidrDropEnabled: true,
+        xdpSynFloodRateLimitPps: 0,
+        zfsArcZilTelemetryEnabled: true,
+      },
+      ...(nodeExpEnabled ? {
+        offload: ObservabilityOffloadSchema.parse({
+          metrics: {
+            exposeScrape: true,
+            scrapeBind: String(nodeExp?.listenaddress || '127.0.0.1').trim() || '127.0.0.1',
+            scrapePort: Number.isInteger(nodeExpPort) && nodeExpPort >= 1 && nodeExpPort <= 65535 ? nodeExpPort : 9100,
+          },
+        }),
+      } : {}),
+    };
+  }
+
+  let snmp: DesiredState['snmp'];
+  const snmpdNode = root.snmpd;
+  const netsnmpGen = root.OPNsense?.netsnmp?.general;
+  if ((snmpdNode && isXmlEnableActive(snmpdNode.enable)) || (netsnmpGen && isXmlEnableActive(netsnmpGen.enabled))) {
+    snmp = {
+      enabled: true,
+      listenPort: 161,
+      version: 'v2c',
+      community: snmpdNode?.rocommunity ? String(snmpdNode.rocommunity).trim() : 'public',
+      sysLocation: String(snmpdNode?.syslocation || 'Axonwall').trim() || 'Axonwall',
+      sysContact: String(snmpdNode?.syscontact || 'admin@axonwall.local').trim() || 'admin@axonwall.local',
+      v3Users: [],
+    };
+  }
+
+  // Phase B: Mail Gateway (Postfix/Rspamd), Caching Proxy (Squid), Netboot/PXE (TFTP), Reverse Proxy/WAF (Nginx)
+  let mailGateway: DesiredState['mailGateway'];
+  const postfixGen = root.OPNsense?.postfix?.general;
+  if (postfixGen && isXmlEnableActive(postfixGen.enabled)) {
+    mailGateway = {
+      enabled: true,
+      myhostname: String(postfixGen.myhostname || hostname || 'mail.axonwall.local').trim(),
+      mydomain: String(postfixGen.mydomain || domain || 'axonwall.local').trim(),
+      relayDomains: [],
+      mynetworks: String(postfixGen.mynetworks || '127.0.0.0/8').split(/[\s,]+/).filter(Boolean),
+      rspamdEnabled: isXmlEnableActive(root.OPNsense?.Rspamd?.general?.enabled),
+      smtpPort: 25,
+    };
+  }
+
+  let cachingProxy: DesiredState['cachingProxy'];
+  const squidGen = root.OPNsense?.proxy?.general;
+  if (squidGen && isXmlEnableActive(squidGen.enabled)) {
+    const squidPort = Number.parseInt(String(squidGen.forward?.port || '3128'), 10);
+    cachingProxy = {
+      enabled: true,
+      listenPort: Number.isInteger(squidPort) && squidPort >= 1 && squidPort <= 65535 ? squidPort : 3128,
+      transparent: isXmlEnableActive(squidGen.forward?.sslbump) || isXmlEnableActive(squidGen.forward?.transparentMode),
+      allowedSubnets: ['10.0.0.0/8', '192.168.0.0/16'],
+      cacheSizeMb: 1024,
+    };
+  }
+
+  let netbootPxe: DesiredState['netbootPxe'];
+  const tftpGen = root.OPNsense?.tftp?.general;
+  if (tftpGen && isXmlEnableActive(tftpGen.enabled)) {
+    netbootPxe = {
+      enabled: true,
+      tftpPort: 69,
+      rootDir: '/srv/tftp',
+      listenInterface: 'lan',
+    };
+  }
+
+  let reverseProxyWaf: DesiredState['reverseProxyWaf'];
+  const nginxGen = root.OPNsense?.Nginx?.general;
+  if (nginxGen && isXmlEnableActive(nginxGen.enabled)) {
+    reverseProxyWaf = {
+      enabled: true,
+      upstreams: [],
+    };
   }
 
   const state: DesiredState = {
@@ -1537,6 +2008,14 @@ export function importOpnsenseConfig(xmlContent: string): ImportReport {
     ...(openvpn ? { openvpn } : {}),
     ...(acme ? { acme } : {}),
     ...(haproxy ? { haproxy } : {}),
+    ...(crowdsec ? { crowdsec } : {}),
+    ...(hostDefense ? { hostDefense } : {}),
+    ...(observability ? { observability } : {}),
+    ...(snmp ? { snmp } : {}),
+    ...(mailGateway ? { mailGateway } : {}),
+    ...(cachingProxy ? { cachingProxy } : {}),
+    ...(netbootPxe ? { netbootPxe } : {}),
+    ...(reverseProxyWaf ? { reverseProxyWaf } : {}),
     routes: [],
   };
 

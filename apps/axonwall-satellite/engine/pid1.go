@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -26,6 +27,9 @@ type EdgeInterfaceSpec struct {
 	// interface (Audit C7). Offers/acks from any other server are
 	// rejected. Empty means "accept any server" (previous behaviour).
 	ExpectedDHCPServer string `json:"expectedDhcpServer,omitempty"`
+	// ForceDHCP forces a fresh DHCPv4 DORA handshake even when the
+	// interface already holds an active IPv4 lease and default route.
+	ForceDHCP bool `json:"forceDhcp,omitempty"`
 }
 
 // EdgeRouteSpec represents a static route pushed to the super-slim edge NGFW.
@@ -223,14 +227,43 @@ func parseInterfaceBootArg(role, arg string) (EdgeInterfaceSpec, bool) {
 	}, true
 }
 
+func readSystemMemTotalKiB() int {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "MemTotal:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if v, err := strconv.Atoi(fields[1]); err == nil {
+					return v
+				}
+			}
+			break
+		}
+	}
+	return 0
+}
+
 // ApplyHardenedSysctls writes kernel sysctl values directly to <procSysRoot>/<key>
 // so no external /sbin/sysctl binary is needed on the super-slim edge NGFW.
 func ApplyHardenedSysctls(procSysRoot string) int {
+	isLiveRoot := procSysRoot == "" || procSysRoot == "/proc/sys"
 	if procSysRoot == "" {
 		procSysRoot = "/proc/sys"
 	}
 	applied := 0
 	for relPath, val := range DefaultHardenedSysctls {
+		if relPath == "net/netfilter/nf_conntrack_max" && isLiveRoot {
+			if memKiB := readSystemMemTotalKiB(); memKiB > 0 {
+				if memKiB < 393216 {
+					val = "65536"
+				} else if memKiB < 786432 {
+					val = "131072"
+				}
+			}
+		}
 		fullPath := filepath.Join(procSysRoot, filepath.FromSlash(relPath))
 		if err := os.WriteFile(fullPath, []byte(val+"\n"), 0644); err == nil {
 			applied++

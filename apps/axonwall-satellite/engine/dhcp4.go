@@ -8,6 +8,7 @@ import (
 	"net"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 // DHCPv4 constants (RFC 2131 & RFC 2132)
@@ -258,6 +259,109 @@ func AcquireDHCPv4Lease(dev string, timeout time.Duration) (DHCPv4Lease, error) 
 	return AcquireDHCPv4LeaseWithServer(dev, timeout, nil)
 }
 
+func inetChecksum(parts ...[]byte) uint16 {
+	var sum uint32
+	var odd bool
+	var carryByte byte
+	for _, b := range parts {
+		i := 0
+		if odd && len(b) > 0 {
+			sum += uint32(carryByte)<<8 | uint32(b[0])
+			odd = false
+			i = 1
+		}
+		for ; i+1 < len(b); i += 2 {
+			sum += uint32(b[i])<<8 | uint32(b[i+1])
+		}
+		if i < len(b) {
+			odd = true
+			carryByte = b[i]
+		}
+	}
+	if odd {
+		sum += uint32(carryByte) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum >> 16) + (sum & 0xffff)
+	}
+	return ^uint16(sum)
+}
+
+func htonsU16(v uint16) uint16 {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], v)
+	return *(*uint16)(unsafe.Pointer(&b[0]))
+}
+
+func buildIPv4UDPPacket(srcIP, dstIP [4]byte, srcPort, dstPort uint16, payload []byte) []byte {
+	udpLen := 8 + len(payload)
+	totalLen := 20 + udpLen
+	pkt := make([]byte, totalLen)
+
+	pkt[0] = 0x45 // IPv4, IHL=5 (20 bytes)
+	pkt[1] = 0x00
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(totalLen))
+	binary.BigEndian.PutUint16(pkt[4:6], 0)
+	binary.BigEndian.PutUint16(pkt[6:8], 0x4000) // DF
+	pkt[8] = 64                                  // TTL
+	pkt[9] = 17                                  // UDP
+	copy(pkt[12:16], srcIP[:])
+	copy(pkt[16:20], dstIP[:])
+	binary.BigEndian.PutUint16(pkt[10:12], inetChecksum(pkt[0:20]))
+
+	binary.BigEndian.PutUint16(pkt[20:22], srcPort)
+	binary.BigEndian.PutUint16(pkt[22:24], dstPort)
+	binary.BigEndian.PutUint16(pkt[24:26], uint16(udpLen))
+	copy(pkt[28:], payload)
+
+	var pseudo [12]byte
+	copy(pseudo[0:4], srcIP[:])
+	copy(pseudo[4:8], dstIP[:])
+	pseudo[8] = 0
+	pseudo[9] = 17
+	binary.BigEndian.PutUint16(pseudo[10:12], uint16(udpLen))
+	csum := inetChecksum(pseudo[:], pkt[20:])
+	if csum == 0 {
+		csum = 0xffff
+	}
+	binary.BigEndian.PutUint16(pkt[26:28], csum)
+	return pkt
+}
+
+func parseDHCPv4FromIPv4Frame(frame []byte) ([]byte, *syscall.SockaddrInet4, bool) {
+	if len(frame) < 28 {
+		return nil, nil, false
+	}
+	if frame[0]>>4 != 4 {
+		return nil, nil, false
+	}
+	ihl := int(frame[0]&0x0f) * 4
+	if ihl < 20 || len(frame) < ihl+8 {
+		return nil, nil, false
+	}
+	if frame[9] != 17 {
+		return nil, nil, false
+	}
+	totalLen := int(binary.BigEndian.Uint16(frame[2:4]))
+	if totalLen > len(frame) || totalLen < ihl+8 {
+		return nil, nil, false
+	}
+	// Ignore fragmented UDP packets
+	if binary.BigEndian.Uint16(frame[6:8])&0x1fff != 0 {
+		return nil, nil, false
+	}
+	srcPort := binary.BigEndian.Uint16(frame[ihl : ihl+2])
+	dstPort := binary.BigEndian.Uint16(frame[ihl+2 : ihl+4])
+	udpLen := int(binary.BigEndian.Uint16(frame[ihl+4 : ihl+6]))
+	if srcPort != 67 || dstPort != 68 || udpLen < 8 || ihl+udpLen > totalLen {
+		return nil, nil, false
+	}
+	var from syscall.SockaddrInet4
+	from.Port = int(srcPort)
+	copy(from.Addr[:], frame[12:16])
+	return frame[ihl+8 : ihl+udpLen], &from, true
+}
+
 // AcquireDHCPv4LeaseWithServer is AcquireDHCPv4Lease with an optional pinned
 // DHCP server (Audit C7). When expectedServer is non-nil, offers and acks from
 // any other server are rejected.
@@ -275,27 +379,30 @@ func AcquireDHCPv4LeaseWithServer(dev string, timeout time.Duration, expectedSer
 	_, _ = rand.Read(xidBytes[:])
 	xid := binary.BigEndian.Uint32(xidBytes[:])
 
-	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, syscall.IPPROTO_UDP)
+	ethProto := htonsU16(syscall.ETH_P_IP)
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, int(ethProto))
 	if err != nil {
-		return lease, err
+		return lease, fmt.Errorf("DHCPv4 AF_PACKET socket on %s failed: %w", dev, err)
 	}
 	defer syscall.Close(fd)
-
-	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
-	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
-	_ = syscall.SetsockoptString(fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, dev)
 
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
 
-	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Port: 68}); err != nil {
-		return lease, fmt.Errorf("DHCPv4 bind :68 on %s failed: %w", dev, err)
+	bindAddr := &syscall.SockaddrLinklayer{
+		Protocol: ethProto,
+		Ifindex:  iface.Index,
+	}
+	if err := syscall.Bind(fd, bindAddr); err != nil {
+		return lease, fmt.Errorf("DHCPv4 AF_PACKET bind on %s failed: %w", dev, err)
 	}
 
-	bcastAddr := &syscall.SockaddrInet4{
-		Port: 67,
-		Addr: [4]byte{255, 255, 255, 255},
+	bcastLL := &syscall.SockaddrLinklayer{
+		Protocol: ethProto,
+		Ifindex:  iface.Index,
+		Halen:    6,
+		Addr:     [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
 	}
 
 	const maxAttempts = 3
@@ -305,11 +412,11 @@ func AcquireDHCPv4LeaseWithServer(dev string, timeout time.Duration, expectedSer
 	}
 
 	// 1-2. Send DHCPDISCOVER with exponential backoff and wait for DHCPOFFER
-	buf := make([]byte, 1500)
+	buf := make([]byte, 2048)
 	var offer DHCPv4Lease
-	discover := BuildDHCPv4Packet(dhcpMsgDiscover, xid, iface.HardwareAddr, nil, nil)
+	discover := buildIPv4UDPPacket([4]byte{0, 0, 0, 0}, [4]byte{255, 255, 255, 255}, 68, 67, BuildDHCPv4Packet(dhcpMsgDiscover, xid, iface.HardwareAddr, nil, nil))
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if err := syscall.Sendto(fd, discover, 0, bcastAddr); err != nil {
+		if err := syscall.Sendto(fd, discover, 0, bcastLL); err != nil {
 			return lease, fmt.Errorf("DHCPDISCOVER send failed: %w", err)
 		}
 		waitDur := perAttempt << attempt
@@ -319,22 +426,26 @@ func AcquireDHCPv4LeaseWithServer(dev string, timeout time.Duration, expectedSer
 		deadline := time.Now().Add(waitDur)
 		for time.Now().Before(deadline) {
 			rem := time.Until(deadline)
-			if rem <= 0 {
+			if rem < time.Microsecond {
 				break
 			}
 			remTv := syscall.NsecToTimeval(rem.Nanoseconds())
 			_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &remTv)
-			n, from, recvErr := syscall.Recvfrom(fd, buf, 0)
+			n, _, recvErr := syscall.Recvfrom(fd, buf, 0)
 			if recvErr != nil {
 				if recvErr == syscall.EINTR {
 					continue
 				}
 				break
 			}
-			if n >= 34 && !bytes.Equal(buf[28:34], iface.HardwareAddr[:6]) {
+			dhcpPayload, from, ok := parseDHCPv4FromIPv4Frame(buf[:n])
+			if !ok {
 				continue
 			}
-			mType, parsed, pErr := ParseDHCPv4Packet(bytes.Clone(buf[:n]), xid)
+			if len(dhcpPayload) >= 34 && !bytes.Equal(dhcpPayload[28:34], iface.HardwareAddr[:6]) {
+				continue
+			}
+			mType, parsed, pErr := ParseDHCPv4Packet(bytes.Clone(dhcpPayload), xid)
 			// Audit C7: validate the sender and the offer before trusting it.
 			if pErr == nil && mType == dhcpMsgOffer && parsed.IP != nil && !parsed.IP.IsUnspecified() {
 				if err := validateDHCPSender(from, expectedServer); err != nil {
@@ -359,9 +470,9 @@ func AcquireDHCPv4LeaseWithServer(dev string, timeout time.Duration, expectedSer
 	}
 
 	// 3-4. Send DHCPREQUEST with retry backoff and wait for DHCPACK
-	request := BuildDHCPv4Packet(dhcpMsgRequest, xid, iface.HardwareAddr, offer.IP, offer.ServerIP)
+	request := buildIPv4UDPPacket([4]byte{0, 0, 0, 0}, [4]byte{255, 255, 255, 255}, 68, 67, BuildDHCPv4Packet(dhcpMsgRequest, xid, iface.HardwareAddr, offer.IP, offer.ServerIP))
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if err := syscall.Sendto(fd, request, 0, bcastAddr); err != nil {
+		if err := syscall.Sendto(fd, request, 0, bcastLL); err != nil {
 			return lease, fmt.Errorf("DHCPREQUEST send failed: %w", err)
 		}
 		waitDur := perAttempt << attempt
@@ -371,22 +482,26 @@ func AcquireDHCPv4LeaseWithServer(dev string, timeout time.Duration, expectedSer
 		ackDeadline := time.Now().Add(waitDur)
 		for time.Now().Before(ackDeadline) {
 			rem := time.Until(ackDeadline)
-			if rem <= 0 {
+			if rem < time.Microsecond {
 				break
 			}
 			remTv := syscall.NsecToTimeval(rem.Nanoseconds())
 			_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &remTv)
-			n, from, recvErr := syscall.Recvfrom(fd, buf, 0)
+			n, _, recvErr := syscall.Recvfrom(fd, buf, 0)
 			if recvErr != nil {
 				if recvErr == syscall.EINTR {
 					continue
 				}
 				break
 			}
-			if n >= 34 && !bytes.Equal(buf[28:34], iface.HardwareAddr[:6]) {
+			dhcpPayload, from, ok := parseDHCPv4FromIPv4Frame(buf[:n])
+			if !ok {
 				continue
 			}
-			mType, parsed, pErr := ParseDHCPv4Packet(bytes.Clone(buf[:n]), xid)
+			if len(dhcpPayload) >= 34 && !bytes.Equal(dhcpPayload[28:34], iface.HardwareAddr[:6]) {
+				continue
+			}
+			mType, parsed, pErr := ParseDHCPv4Packet(bytes.Clone(dhcpPayload), xid)
 			if pErr == nil {
 				// Audit C7: validate sender, pinned server and lease before
 				// accepting the ACK.
@@ -410,4 +525,194 @@ func AcquireDHCPv4LeaseWithServer(dev string, timeout time.Duration, expectedSer
 	}
 
 	return lease, fmt.Errorf("timed out waiting for DHCPACK on %s", dev)
+}
+
+// BuildDHCPv4RenewPacket constructs a 300-byte RFC 2131 DHCPREQUEST packet for
+// RENEWING/REBINDING with ciaddr populated and without Options 50 or 54.
+func BuildDHCPv4RenewPacket(xid uint32, mac net.HardwareAddr, clientIP net.IP, broadcast bool) []byte {
+	pkt := make([]byte, 300)
+	pkt[0] = bootpRequest
+	pkt[1] = htypeEther
+	pkt[2] = 6
+	pkt[3] = 0
+	binary.BigEndian.PutUint32(pkt[4:8], xid)
+	if broadcast {
+		binary.BigEndian.PutUint16(pkt[10:12], 0x8000)
+	}
+	if ip4 := clientIP.To4(); ip4 != nil {
+		copy(pkt[12:16], ip4) // ciaddr
+	}
+	copy(pkt[28:34], mac)
+	binary.BigEndian.PutUint32(pkt[236:240], dhcpMagicCookie)
+
+	opt := 240
+	pkt[opt] = dhcpOptMsgType
+	pkt[opt+1] = 1
+	pkt[opt+2] = dhcpMsgRequest
+	opt += 3
+
+	pkt[opt] = dhcpOptParamReqList
+	pkt[opt+1] = 3
+	pkt[opt+2] = dhcpOptSubnetMask
+	pkt[opt+3] = dhcpOptRouter
+	pkt[opt+4] = dhcpOptDNS
+	opt += 5
+
+	pkt[opt] = dhcpOptEnd
+	return pkt
+}
+
+// RenewDHCPv4Lease attempts an RFC 2131 DHCPv4 lease renewal/rebind and falls back
+// to a full validated DORA acquisition on timeout or DHCPNAK.
+func RenewDHCPv4Lease(dev string, prev DHCPv4Lease, timeout time.Duration, expectedServer net.IP) (DHCPv4Lease, error) {
+	ip4 := prev.IP.To4()
+	if ip4 == nil || ip4.IsUnspecified() {
+		return AcquireDHCPv4LeaseWithServer(dev, timeout, expectedServer)
+	}
+	iface, err := net.InterfaceByName(dev)
+	if err != nil {
+		return DHCPv4Lease{}, fmt.Errorf("interface %s not found: %w", dev, err)
+	}
+	if len(iface.HardwareAddr) < 6 {
+		return DHCPv4Lease{}, fmt.Errorf("interface %s has no 6-byte Ethernet MAC", dev)
+	}
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+
+	var xidBytes [4]byte
+	_, _ = rand.Read(xidBytes[:])
+	xid := binary.BigEndian.Uint32(xidBytes[:])
+
+	ethProto := htonsU16(syscall.ETH_P_IP)
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, int(ethProto))
+	if err != nil {
+		return AcquireDHCPv4LeaseWithServer(dev, timeout, expectedServer)
+	}
+	defer syscall.Close(fd)
+
+	bindAddr := &syscall.SockaddrLinklayer{
+		Protocol: ethProto,
+		Ifindex:  iface.Index,
+	}
+	if err := syscall.Bind(fd, bindAddr); err != nil {
+		return AcquireDHCPv4LeaseWithServer(dev, timeout, expectedServer)
+	}
+	bcastLL := &syscall.SockaddrLinklayer{
+		Protocol: ethProto,
+		Ifindex:  iface.Index,
+		Halen:    6,
+		Addr:     [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+	}
+
+	var srcArr [4]byte
+	copy(srcArr[:], ip4)
+	renewPkt := buildIPv4UDPPacket(srcArr, [4]byte{255, 255, 255, 255}, 68, 67, BuildDHCPv4RenewPacket(xid, iface.HardwareAddr, ip4, true))
+
+	buf := make([]byte, 2048)
+	const maxAttempts = 2
+	perAttempt := timeout / maxAttempts
+	if perAttempt < 500*time.Millisecond {
+		perAttempt = 500 * time.Millisecond
+	}
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := syscall.Sendto(fd, renewPkt, 0, bcastLL); err != nil {
+			break
+		}
+		deadline := time.Now().Add(perAttempt)
+		for time.Now().Before(deadline) {
+			rem := time.Until(deadline)
+			if rem < time.Microsecond {
+				break
+			}
+			remTv := syscall.NsecToTimeval(rem.Nanoseconds())
+			_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &remTv)
+			n, _, recvErr := syscall.Recvfrom(fd, buf, 0)
+			if recvErr != nil {
+				if recvErr == syscall.EINTR {
+					continue
+				}
+				break
+			}
+			dhcpPayload, from, ok := parseDHCPv4FromIPv4Frame(buf[:n])
+			if !ok {
+				continue
+			}
+			if len(dhcpPayload) >= 34 && !bytes.Equal(dhcpPayload[28:34], iface.HardwareAddr[:6]) {
+				continue
+			}
+			mType, parsed, pErr := ParseDHCPv4Packet(bytes.Clone(dhcpPayload), xid)
+			if pErr != nil {
+				continue
+			}
+			if err := validateDHCPSender(from, expectedServer); err != nil {
+				continue
+			}
+			if expectedServer != nil && parsed.ServerIP != nil && !parsed.ServerIP.Equal(expectedServer) {
+				continue
+			}
+			if mType == dhcpMsgAck && parsed.IP != nil && !parsed.IP.IsUnspecified() {
+				if err := ValidateDHCPv4Lease(parsed); err != nil {
+					continue
+				}
+				return parsed, nil
+			}
+			if mType == dhcpMsgNak {
+				return AcquireDHCPv4LeaseWithServer(dev, timeout, expectedServer)
+			}
+		}
+	}
+
+	return AcquireDHCPv4LeaseWithServer(dev, timeout, expectedServer)
+}
+
+// SendGratuitousARP broadcasts pure-Go ARP Request and Reply packets on dev so peers
+// and L2 bridges immediately update their ARP cache for ip.
+func SendGratuitousARP(dev string, ip net.IP) error {
+	ip4 := ip.To4()
+	if ip4 == nil || ip4.IsUnspecified() {
+		return nil
+	}
+	iface, err := net.InterfaceByName(dev)
+	if err != nil {
+		return err
+	}
+	if len(iface.HardwareAddr) < 6 {
+		return fmt.Errorf("interface %s has no 6-byte Ethernet MAC", dev)
+	}
+
+	ethProto := htonsU16(syscall.ETH_P_ARP)
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, int(ethProto))
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+
+	bcastLL := &syscall.SockaddrLinklayer{
+		Protocol: ethProto,
+		Ifindex:  iface.Index,
+		Halen:    6,
+		Addr:     [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+	}
+
+	buildARP := func(op uint16, tha []byte) []byte {
+		pkt := make([]byte, 28)
+		binary.BigEndian.PutUint16(pkt[0:2], 1)      // Ethernet
+		binary.BigEndian.PutUint16(pkt[2:4], 0x0800) // IPv4
+		pkt[4] = 6                                   // hlen
+		pkt[5] = 4                                   // plen
+		binary.BigEndian.PutUint16(pkt[6:8], op)
+		copy(pkt[8:14], iface.HardwareAddr[:6]) // sha
+		copy(pkt[14:18], ip4)                   // spa
+		if len(tha) >= 6 {
+			copy(pkt[18:24], tha[:6])
+		}
+		copy(pkt[24:28], ip4) // tpa
+		return pkt
+	}
+
+	_ = syscall.Sendto(fd, buildARP(1, nil), 0, bcastLL)
+	_ = syscall.Sendto(fd, buildARP(2, iface.HardwareAddr[:6]), 0, bcastLL)
+	return nil
 }

@@ -1,7 +1,4 @@
-import type { WireGuardConfigSchema, RosenpassConfig } from '../../schemas/index.js';
-import { z } from 'zod';
-
-type WireGuardConfig = z.infer<typeof WireGuardConfigSchema>;
+import type { WireGuardConfig, WireGuardInstance, RosenpassConfig } from '../../schemas/index.js';
 
 export interface WireGuardCompileResult {
   wgConfig: string;
@@ -9,7 +6,28 @@ export interface WireGuardCompileResult {
 
 const SAFE_WG_PUBKEY_RE = /^[A-Za-z0-9+/=]{32,64}$/;
 
-export function compileWireGuard(wg: WireGuardConfig, rosenpass?: RosenpassConfig): WireGuardCompileResult {
+export function compileWireGuardInstance(inst: WireGuardInstance, rosenpass?: RosenpassConfig): WireGuardCompileResult {
+  return compileWireGuard(
+    {
+      enabled: inst.enabled,
+      listenPort: inst.listenPort,
+      privateKey: inst.privateKey,
+      address: inst.address,
+      mtu: inst.mtu,
+      tableOff: inst.tableOff,
+      peers: inst.peers,
+      additionalInstances: [],
+    },
+    rosenpass,
+    inst.name || 'wg0',
+  );
+}
+
+export function compileWireGuard(
+  wg: WireGuardConfig,
+  rosenpass?: RosenpassConfig,
+  deviceName = 'wg0',
+): WireGuardCompileResult {
   const lines: string[] = [];
 
   lines.push('# Axonwall WireGuard Server Configuration');
@@ -18,28 +36,33 @@ export function compileWireGuard(wg: WireGuardConfig, rosenpass?: RosenpassConfi
   lines.push('[Interface]');
   lines.push(`Address = ${wg.address.replace(/[\r\n\s]+/g, '')}`);
   lines.push(`ListenPort = ${wg.listenPort}`);
+  if (typeof wg.mtu === 'number' && Number.isInteger(wg.mtu) && wg.mtu >= 576 && wg.mtu <= 9000) {
+    lines.push(`MTU = ${wg.mtu}`);
+  }
+  if (wg.tableOff) {
+    lines.push('Table = off');
+  }
   if (wg.privateKey) {
     lines.push(`PrivateKey = ${wg.privateKey.replace(/[\r\n\s]+/g, '')}`);
   }
 
   if (rosenpass?.enabled && rosenpass.failClosedBootGuard !== false) {
+    const enabledWgPeerKeys = new Set<string>();
+    for (const wgPeer of wg.peers) {
+      if (!wgPeer.enabled) continue;
+      const cleanKey = wgPeer.publicKey.replace(/[\r\n\s]+/g, '');
+      if (SAFE_WG_PUBKEY_RE.test(cleanKey)) {
+        enabledWgPeerKeys.add(cleanKey);
+      }
+    }
     const pqPubKeys = new Set<string>();
     for (const rpPeer of rosenpass.peers ?? []) {
       if (!rpPeer.enabled) continue;
+      const peerDev = (rpPeer.wgDevice || rosenpass.wgDevice || 'wg0').replace(/[\r\n\s]+/g, '');
+      if (peerDev !== deviceName) continue;
       const cleanKey = rpPeer.wgPeerPublicKey.replace(/[\r\n\s]+/g, '');
-      if (SAFE_WG_PUBKEY_RE.test(cleanKey)) {
+      if (SAFE_WG_PUBKEY_RE.test(cleanKey) && enabledWgPeerKeys.has(cleanKey)) {
         pqPubKeys.add(cleanKey);
-      }
-    }
-    // If Rosenpass is enabled with failClosedBootGuard and no explicit peer list is populated yet,
-    // protect all enabled WireGuard peers on the interface.
-    if (pqPubKeys.size === 0) {
-      for (const wgPeer of wg.peers) {
-        if (!wgPeer.enabled) continue;
-        const cleanKey = wgPeer.publicKey.replace(/[\r\n\s]+/g, '');
-        if (SAFE_WG_PUBKEY_RE.test(cleanKey)) {
-          pqPubKeys.add(cleanKey);
-        }
       }
     }
     if (pqPubKeys.size > 0) {

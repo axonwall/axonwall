@@ -3,9 +3,12 @@ package engine
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -80,5 +83,77 @@ func TestDDNSClientHardening(t *testing.T) {
 	}
 	if !strings.Contains(stRedir.Entries[0].LastStatusMsg, "HTTP 302") {
 		t.Fatalf("expected unfollowed 302 failure status, got %q", stRedir.Entries[0].LastStatusMsg)
+	}
+}
+
+func TestDDNSCloudflareZoneNameResolutionAndDelegatedWan(t *testing.T) {
+	origEtcDir := AxonwallEtcDir
+	origWanFn := ddnsHostedEdgeWanIPFunc
+	t.Cleanup(func() {
+		AxonwallEtcDir = origEtcDir
+		ddnsHostedEdgeWanIPFunc = origWanFn
+	})
+
+	tmpEtc := t.TempDir()
+	AxonwallEtcDir = tmpEtc
+	if err := os.WriteFile(filepath.Join(tmpEtc, "interfaces.yaml"), []byte(`interfaces:
+  - name: wan
+    device: enp2s0
+    role: wan-delegated
+    type: dhcp
+    enabled: true
+`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ddnsHostedEdgeWanIPFunc = func(want6 bool) (string, error) {
+		if want6 {
+			return "", fmt.Errorf("no ipv6")
+		}
+		return "136.62.10.147", nil
+	}
+
+	var gotZoneLookup, gotRecordLookup, gotUpdatePath, gotContent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/zones":
+			gotZoneLookup = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"success": true, "result": [{"id": "cf-zone-999"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/zones/cf-zone-999/dns_records":
+			gotRecordLookup = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"success": true, "result": [{"id": "rec-42"}]}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/zones/cf-zone-999/dns_records/rec-42":
+			gotUpdatePath = r.URL.Path
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotContent, _ = body["content"].(string)
+			_, _ = w.Write([]byte(`{"success": true, "result": {}}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewDdnsManager()
+	mgr.SetAllowLoopbackForTest(true)
+	mgr.cloudflareBase = srv.URL
+	if err := mgr.ApplyConfigJSON([]byte(`{"enabled": true, "entries": [
+		{"provider": "cloudflare", "hostname": "dyn1105.oltorf.net", "zone": "oltorf.net", "interface": "wan", "ipVersion": "dual", "apiToken": "cf-tok", "enabled": true}
+	]}`)); err != nil {
+		t.Fatalf("ApplyConfigJSON failed: %v", err)
+	}
+	st := mgr.TriggerSyncNow()
+	if !strings.Contains(gotZoneLookup, "name=oltorf.net") {
+		t.Fatalf("expected zone lookup for oltorf.net, got %q", gotZoneLookup)
+	}
+	if !strings.Contains(gotRecordLookup, "name=dyn1105.oltorf.net") {
+		t.Fatalf("expected record lookup for dyn1105.oltorf.net, got %q", gotRecordLookup)
+	}
+	if gotUpdatePath != "/zones/cf-zone-999/dns_records/rec-42" || gotContent != "136.62.10.147" {
+		t.Fatalf("unexpected update call path=%q content=%q", gotUpdatePath, gotContent)
+	}
+	if len(st.Entries) != 1 || !strings.Contains(st.Entries[0].LastStatusMsg, "Cloudflare updated") {
+		t.Fatalf("expected Cloudflare updated message, got %+v", st.Entries)
 	}
 }

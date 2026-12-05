@@ -169,6 +169,7 @@ describe('Phase 3: Unbound DNS Blocklist (RPZ AdBlock)', () => {
       },
     });
 
+    expect(res.unboundConfig).toContain('interface-automatic: yes');
     expect(res.unboundConfig).toContain('auto-trust-anchor-file: "/var/lib/unbound/root.key"');
     expect(res.unboundConfig).toContain('local-zone: "safe-api.example.com." transparent');
     expect(res.unboundConfig).toContain('local-zone: "adtracker.evil.com." always_null');

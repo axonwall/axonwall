@@ -518,6 +518,24 @@ func TestDHCPv4PacketRoundtrip(t *testing.T) {
 	if err := ValidateDHCPv4Lease(lease); err != nil {
 		t.Fatalf("ValidateDHCPv4Lease(/24) failed: %v", err)
 	}
+
+	// Verify AF_PACKET IPv4/UDP framing stamps 0.0.0.0:68 -> 255.255.255.255:67 and parses reply frame
+	rawDiscover := buildIPv4UDPPacket([4]byte{0, 0, 0, 0}, [4]byte{255, 255, 255, 255}, 68, 67, discover)
+	if len(rawDiscover) != 328 || rawDiscover[12] != 0 || rawDiscover[13] != 0 || rawDiscover[14] != 0 || rawDiscover[15] != 0 {
+		t.Fatalf("expected 328-byte IPv4/UDP packet with src 0.0.0.0, got len=%d src=%v", len(rawDiscover), rawDiscover[12:16])
+	}
+	if inetChecksum(rawDiscover[:20]) != 0 {
+		t.Fatalf("expected valid IPv4 header checksum")
+	}
+	rawOffer := buildIPv4UDPPacket([4]byte{136, 62, 0, 2}, [4]byte{255, 255, 255, 255}, 67, 68, reply)
+	parsedPayload, from, ok := parseDHCPv4FromIPv4Frame(rawOffer)
+	if !ok || from == nil || from.Addr != [4]byte{136, 62, 0, 2} {
+		t.Fatalf("expected parsed IPv4/UDP DHCP offer from 136.62.0.2, got ok=%v from=%+v", ok, from)
+	}
+	m2, _, err2 := ParseDHCPv4Packet(parsedPayload, xid)
+	if err2 != nil || m2 != dhcpMsgOffer {
+		t.Fatalf("ParseDHCPv4Packet from raw frame failed: msg=%d err=%v", m2, err2)
+	}
 }
 
 func TestDHCPv4Slash32LeaseAndOnLinkHostRoute(t *testing.T) {
@@ -582,6 +600,39 @@ func TestDHCPv4Slash32LeaseAndOnLinkHostRoute(t *testing.T) {
 	}
 	if _, hasOIF := routeMessageOIF(t, msg); !hasOIF {
 		t.Fatal("expected /32 on-link host route message to carry RTA_OIF")
+	}
+}
+
+func TestDHCPv4RenewPacketAndCancel(t *testing.T) {
+	mac, _ := net.ParseMAC("60:be:b4:08:9c:34")
+	clientIP := net.IPv4(136, 62, 10, 147)
+	xid := uint32(0xabcdef12)
+	pkt := BuildDHCPv4RenewPacket(xid, mac, clientIP, false)
+	if len(pkt) != 300 {
+		t.Fatalf("expected 300-byte renew packet, got %d", len(pkt))
+	}
+	if !net.IP(pkt[12:16]).Equal(clientIP) {
+		t.Fatalf("expected ciaddr=%s, got %s", clientIP, net.IP(pkt[12:16]))
+	}
+	if binary.BigEndian.Uint16(pkt[10:12]) != 0 {
+		t.Fatalf("expected unicast flags=0 when broadcast=false, got 0x%x", binary.BigEndian.Uint16(pkt[10:12]))
+	}
+	pos := 240
+	for pos < len(pkt) {
+		code := pkt[pos]
+		if code == dhcpOptEnd {
+			break
+		}
+		if code == dhcpOptRequestedIP || code == dhcpOptServerID {
+			t.Fatalf("unexpected DHCP option %d in RFC 2131 renew packet", code)
+		}
+		pos += 2 + int(pkt[pos+1])
+	}
+
+	eng := NewEdgeNetworkEngine()
+	eng.cancelDHCPv4Renewal("eth0")
+	if eng.hasDHCPv4Renewal("eth0") {
+		t.Fatal("expected hasDHCPv4Renewal to be false")
 	}
 }
 

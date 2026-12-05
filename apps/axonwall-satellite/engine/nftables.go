@@ -69,14 +69,14 @@ func NewNftablesEngine() *NftablesEngine {
 // /usr/sbin/nft binary in the Super-Slim Edge NGFW UKI), and falls back to `nft -f`
 // only if an external `nft` binary is installed and native Netlink is unavailable.
 func applyScriptInternal(scriptContent string) error {
+	var nlErr error
 	batch, compileErr := CompileNftScriptToNetlinkBatch(scriptContent)
 	if compileErr == nil {
-		if nlErr := ApplyNftBatchNetlink(batch); nlErr == nil {
+		if nlErr = ApplyNftBatchNetlink(batch); nlErr == nil {
 			slog.Info("Applied nftables ruleset via native NETLINK_NETFILTER", "table", batch.TableName, "chains", len(batch.Chains), "rules", len(batch.Rules))
 			return nil
-		} else {
-			slog.Debug("Native NETLINK_NETFILTER apply note, checking nft binary fallback", "note", nlErr)
 		}
+		slog.Warn("Native NETLINK_NETFILTER apply failed, checking nft binary fallback", "error", nlErr)
 	}
 
 	nftBin, lookErr := exec.LookPath("nft")
@@ -84,7 +84,7 @@ func applyScriptInternal(scriptContent string) error {
 		if compileErr != nil {
 			return fmt.Errorf("native nftables compiler failed (%w) and no nft binary found", compileErr)
 		}
-		return fmt.Errorf("native NETLINK_NETFILTER apply failed and no nft binary present in initramfs")
+		return fmt.Errorf("native NETLINK_NETFILTER apply failed (%w) and no nft binary present in initramfs", nlErr)
 	}
 
 	tmp, err := os.CreateTemp("", "axonwall-sat-apply-*.nft")
@@ -152,6 +152,37 @@ func (e *NftablesEngine) Confirm() {
 	if e.currentScript != "" {
 		e.lastKnownGood = e.currentScript
 	}
+}
+
+// Status reports whether an active ruleset and a confirmed last-known-good
+// ruleset are currently tracked by NftablesEngine.
+func (e *NftablesEngine) Status() (hasActive bool, hasConfirmed bool, activeBytes int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	hasActive = strings.TrimSpace(e.currentScript) != ""
+	hasConfirmed = strings.TrimSpace(e.lastKnownGood) != "" && e.currentScript == e.lastKnownGood
+	activeBytes = len(e.currentScript)
+	return
+}
+
+// ReapplyBestKnown re-loads the current or last-known-good nftables script into
+// the kernel during subordinate self-repair when no fresh script was supplied.
+func (e *NftablesEngine) ReapplyBestKnown() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	candidate := e.currentScript
+	if strings.TrimSpace(candidate) == "" {
+		candidate = e.lastKnownGood
+	}
+	if strings.TrimSpace(candidate) == "" {
+		return errors.New("no nftables script available to reapply")
+	}
+	if err := applyScriptInternal(candidate); err != nil {
+		return err
+	}
+	e.currentScript = candidate
+	e.restoreFleetBlocksLocked()
+	return nil
 }
 
 // Rollback restores the last known good configuration.

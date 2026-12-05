@@ -5,6 +5,7 @@ import {
   WireGuardConfigSchema,
   compileRosenpass,
   compileWireGuard,
+  compileWireGuardInstance,
   compileNftables,
   BUILTIN_PLUGINS,
   isPluginEnabled,
@@ -111,6 +112,58 @@ describe('Rosenpass Post-Quantum Hybrid Dual-KEM Plugin', () => {
     });
     const compiledWithoutGuard = compileWireGuard(wg, rpDisabledGuard);
     expect(compiledWithoutGuard.wgConfig).not.toContain('PostUp =');
+  });
+
+  it('never injects random PSK PostUp when rosenpass.peers is empty or for extra WG instances on another device', () => {
+    const wg = WireGuardConfigSchema.parse({
+      enabled: true,
+      address: '10.11.4.1/24',
+      listenPort: 51280,
+      privateKey: 'AlphaNodeCurve25519SecretKeyBase64Here00000=',
+      peers: [
+        {
+          name: 'wg-oltorf',
+          publicKey: 'RNIYCbKJmMlKKV/7EKlRr6kSxXORGx0h229Lw6+RTGM=',
+          allowedIps: ['10.11.4.200/32'],
+          persistentKeepalive: 25,
+          enabled: true,
+        },
+      ],
+    });
+
+    const rpEmptyPeers = RosenpassConfigSchema.parse({
+      enabled: true,
+      failClosedBootGuard: true,
+      peers: [],
+    });
+    const compiledWg0 = compileWireGuard(wg, rpEmptyPeers, 'wg0');
+    expect(compiledWg0.wgConfig).not.toContain('PostUp =');
+
+    const compiledWg5 = compileWireGuardInstance(
+      {
+        name: 'wg5',
+        enabled: true,
+        address: '10.11.3.1/24',
+        listenPort: 51288,
+        privateKey: 'AlphaNodeCurve25519SecretKeyBase64Here00000=',
+        tableOff: true,
+        peers: wg.peers,
+      },
+      RosenpassConfigSchema.parse({
+        enabled: true,
+        failClosedBootGuard: true,
+        wgDevice: 'wg0',
+        peers: [
+          {
+            name: 'wg-oltorf',
+            wgPeerPublicKey: 'RNIYCbKJmMlKKV/7EKlRr6kSxXORGx0h229Lw6+RTGM=',
+            pqPublicKeyPath: '/etc/rosenpass/peers/wg-oltorf-pq.pk',
+            enabled: true,
+          },
+        ],
+      }),
+    );
+    expect(compiledWg5.wgConfig).not.toContain('PostUp =');
   });
 
   it('opens UDP listenPort in nftables input chain and emits /etc/rosenpass/config.toml when enabled', () => {

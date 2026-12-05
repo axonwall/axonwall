@@ -6,8 +6,9 @@ import {
   compileLitestreamConfig,
   compileSqliteSyncConfig,
   filterHaSyncState,
+  withHostedEdgeVrrpTracking,
 } from './index.js';
-import type { HighAvailabilityConfig, DesiredState } from '../../schemas/index.js';
+import type { HighAvailabilityConfig, HostedEdgeConfig, DesiredState } from '../../schemas/index.js';
 
 describe('High Availability & Distributed SQLite Sync Compilers', () => {
   const baseHaConfig: HighAvailabilityConfig = {
@@ -167,5 +168,80 @@ describe('High Availability & Distributed SQLite Sync Compilers', () => {
 
     const syncCfg = compileSqliteSyncConfig(braceHa, '10.0.99.1');
     expect(syncCfg.authToken).toBe('');
+  });
+
+  it('compiles trackHostedEdgeIp health-check script to hold FAULT while Hosted Edge is up and claim VIP on failure', () => {
+    const edgeFailoverHa: HighAvailabilityConfig = {
+      ...baseHaConfig,
+      enabled: true,
+      role: 'backup',
+      vrrpInstances: [
+        {
+          name: 'VI_LAN_EDGE_FAILOVER',
+          interface: 'br-lan',
+          vrid: 51,
+          priority: 100,
+          nopreempt: false,
+          virtualIps: ['10.11.5.1/24'],
+          trackHostedEdgeIp: '10.11.5.3',
+        },
+      ],
+    };
+    const ka = compileKeepalived(edgeFailoverHa, 'ichabod');
+    expect(ka).toContain('vrrp_script chk_edge_down_VI_LAN_EDGE_FAILOVER');
+    expect(ka).toContain("! /bin/ping -c 1 -W 1 10.11.5.3 >/dev/null 2>&1");
+    expect(ka).toContain('chk_edge_down_VI_LAN_EDGE_FAILOVER');
+    expect(ka).toContain('10.11.5.1/24');
+  });
+
+  it('auto-populates trackHostedEdgeIp from hostedEdge.lan.edgeMgmtAddress when omitted', () => {
+    const haWithoutTrack: HighAvailabilityConfig = {
+      ...baseHaConfig,
+      enabled: true,
+      role: 'backup',
+      vrrpInstances: [
+        {
+          name: 'VI_LAN_EDGE_FAILOVER',
+          interface: 'br-lan',
+          vrid: 51,
+          priority: 100,
+          nopreempt: false,
+          virtualIps: ['10.11.5.1/24'],
+        },
+      ],
+    };
+    const hostedEdge: HostedEdgeConfig = {
+      enabled: true,
+      placement: 'hosted',
+      ukiSlot: 'A',
+      skuProfile: 'sku-vm-virtio',
+      vcpus: 1,
+      memoryMiB: 256,
+      wan: {
+        hostDevice: 'enp2s0',
+        bridgeName: 'br-wan',
+        attachMode: 'bridge',
+        ipv4Mode: 'dhcp',
+        ipv6Mode: 'auto',
+        ipv6RequestPrefix: 56,
+      },
+      lan: {
+        bridgeName: 'br-lan',
+        hostDevices: ['enp3s0'],
+        edgeAddress: '10.11.5.1/24',
+        edgeMgmtAddress: '10.11.5.3/24',
+        hostAddress: '10.11.5.2/24',
+        ipv6Mode: 'delegated',
+      },
+      ha: { enabled: false, role: 'active', syncVlanId: 4001, wanTransitVlanId: 4000 },
+      portForwards: [],
+      ipv6Allow: [],
+      routes: [],
+    };
+    const tracked = withHostedEdgeVrrpTracking(haWithoutTrack, hostedEdge);
+    expect(tracked.vrrpInstances[0]?.trackHostedEdgeIp).toBe('10.11.5.3');
+    const ka = compileKeepalived(haWithoutTrack, 'ichabod', hostedEdge);
+    expect(ka).toContain('vrrp_script chk_edge_down_VI_LAN_EDGE_FAILOVER');
+    expect(ka).toContain('10.11.5.3');
   });
 });

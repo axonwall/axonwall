@@ -1,4 +1,4 @@
-import type { AcmeConfig, AcmeCertificate } from '../../schemas/index.js';
+import type { AcmeConfig, AcmeAccount, DesiredState } from '../../schemas/index.js';
 
 export interface CompiledAcme {
   renewScript: string;
@@ -6,7 +6,137 @@ export interface CompiledAcme {
   deployHooks: { path: string; content: string }[];
 }
 
+export interface AcmeManagedAccount {
+  name: string;
+  email?: string;
+  directoryUrl: string;
+  eabKid?: string;
+  eabHmacKey?: string;
+  enabled: boolean;
+}
+
+export interface AcmeManagedCertificate {
+  name: string;
+  safeName: string;
+  domain: string;
+  altNames: string[];
+  challengeType: 'http-01' | 'dns-01';
+  dnsProvider?: string;
+  accountName?: string;
+  autoRenew: boolean;
+  renewDaysBeforeExpiry: number;
+  deployServices: string[];
+}
+
+export interface AcmeManagedImportedCert {
+  name: string;
+  safeName: string;
+  certPem: string;
+  keyPem?: string;
+  caPem?: string;
+  expiresAt?: string;
+}
+
+export interface AcmeManagedConfig {
+  enabled: boolean;
+  acmeEnabled: boolean;
+  http01ListenPort: number;
+  accounts: AcmeManagedAccount[];
+  certificates: AcmeManagedCertificate[];
+  importedCertificates: AcmeManagedImportedCert[];
+  requiredCertNames: Array<{ name: string; safeName: string }>;
+}
+
 const DOMAIN_REGEX = /^(?:\*\.)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+
+function acmeDirectoryUrl(acc?: AcmeAccount): string {
+  return acc?.caDirectoryUrl?.trim() || 'https://acme-v02.api.letsencrypt.org/directory';
+}
+
+function safeAcmeName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+/**
+ * Compiles AcmeConfig and active HAProxy SSL cert references into the daemon-managed
+ * /etc/axonwall/managed/acme_config.json payload consumed by axonwalld's native ACME manager.
+ */
+export function compileAcmeManagedConfig(
+  state: Pick<DesiredState, 'acme' | 'haproxy'>,
+  extraSslCertNames: string[] = [],
+): AcmeManagedConfig {
+  const acme = state.acme;
+  const accounts = (acme?.accounts ?? []).map((acc) => ({
+    name: acc.name,
+    ...(acc.email?.trim() ? { email: acc.email.trim() } : {}),
+    directoryUrl: acmeDirectoryUrl(acc),
+    ...(acc.eabKid?.trim() ? { eabKid: acc.eabKid.trim() } : {}),
+    ...(acc.eabHmacKey?.trim() ? { eabHmacKey: acc.eabHmacKey.trim() } : {}),
+    enabled: acc.enabled !== false,
+  }));
+
+  const certificates: AcmeManagedCertificate[] = (acme?.certificates ?? []).map((cert) => ({
+    name: cert.name,
+    safeName: safeAcmeName(cert.name),
+    domain: cert.domain,
+    altNames: cert.altNames ?? [],
+    challengeType: cert.challengeType ?? 'http-01',
+    ...(cert.dnsProvider ? { dnsProvider: cert.dnsProvider } : {}),
+    ...(cert.accountName ? { accountName: cert.accountName } : {}),
+    autoRenew: cert.autoRenew !== false,
+    renewDaysBeforeExpiry: cert.renewDaysBeforeExpiry ?? 30,
+    deployServices: cert.deployServices ?? ['webgui'],
+  }));
+
+  const importedCertificates: AcmeManagedImportedCert[] = (acme?.importedCertificates ?? []).map((ic) => ({
+    name: ic.name,
+    safeName: safeAcmeName(ic.name),
+    certPem: ic.certPem,
+    ...(ic.keyPem ? { keyPem: ic.keyPem } : {}),
+    ...(ic.caPem ? { caPem: ic.caPem } : {}),
+    ...(ic.expiresAt ? { expiresAt: ic.expiresAt } : {}),
+  }));
+
+  const requiredMap = new Map<string, { name: string; safeName: string }>();
+  const addReq = (raw?: string) => {
+    if (!raw || !raw.trim()) return;
+    const name = raw.trim();
+    const safeName = safeAcmeName(name);
+    if (!safeName || requiredMap.has(safeName)) return;
+    requiredMap.set(safeName, { name, safeName });
+  };
+
+  for (const cert of certificates) {
+    if ((cert.deployServices ?? []).includes('haproxy')) {
+      addReq(cert.name);
+    }
+  }
+  if (state.haproxy?.enabled) {
+    for (const fe of state.haproxy.frontends ?? []) {
+      if (!fe.ssl) continue;
+      addReq(fe.certName);
+      for (const cn of fe.certNames ?? []) {
+        addReq(cn);
+      }
+    }
+  }
+  for (const extra of extraSslCertNames) {
+    addReq(extra);
+  }
+
+  const acmeEnabled = Boolean(acme?.enabled);
+  const enabled = acmeEnabled || importedCertificates.length > 0 || requiredMap.size > 0;
+
+  return {
+    enabled,
+    acmeEnabled,
+    http01ListenPort: acme?.http01ListenPort ?? 43580,
+    accounts,
+    certificates,
+    importedCertificates,
+    requiredCertNames: Array.from(requiredMap.values()),
+  };
+}
 
 /**
  * Compiles AcmeConfig into automated certificate issuance and post-renewal deployment scripts.
@@ -38,16 +168,24 @@ export function compileAcme(config?: AcmeConfig): CompiledAcme {
     haproxy: 'systemctl reload haproxy || true',
   };
 
-  const activeAccount = (config.accounts || []).find((acc) => acc.enabled !== false && acc.email && acc.email.trim());
-  const rawEmail = activeAccount?.email?.trim() || '';
-  const safeEmail = /^[a-zA-Z0-9.!#$%&*+/=?^_`{|}~@-]+$/.test(rawEmail) ? rawEmail : '';
-  const emailFlag = safeEmail ? `--email '${safeEmail}'` : '--register-unsafely-without-email';
+  const accounts = config.accounts || [];
+  const defaultAccount = accounts.find((acc) => acc.enabled !== false && acc.email && acc.email.trim())
+    || accounts.find((acc) => acc.enabled !== false);
 
   const deployHooks: { path: string; content: string }[] = [];
 
   for (const cert of config.certificates) {
-    const safeName = cert.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeName = safeAcmeName(cert.name);
     const safeDns = (cert.dnsProvider || 'cloudflare').replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    const certAccount = (cert.accountName
+      ? accounts.find((acc) => acc.enabled !== false && acc.name === cert.accountName)
+      : undefined) || defaultAccount;
+    const rawEmail = certAccount?.email?.trim() || '';
+    const safeEmail = /^[a-zA-Z0-9.!#$%&*+/=?^_`{|}~@-]+$/.test(rawEmail) ? rawEmail : '';
+    const emailFlag = safeEmail ? `--email '${safeEmail}'` : '--register-unsafely-without-email';
+    const dirUrl = acmeDirectoryUrl(certAccount);
+    const serverFlag = dirUrl ? `--server '${dirUrl}'` : '';
 
     if (!DOMAIN_REGEX.test(cert.domain)) {
       throw new Error(`Invalid domain name in certificate config: ${cert.domain}`);
@@ -69,7 +207,7 @@ export function compileAcme(config?: AcmeConfig): CompiledAcme {
         `# HTTP-01 Webroot challenge`,
         `certbot certonly --webroot -w /var/www/acme-challenge \\`,
         `  ${allDomains} \\`,
-        `  --non-interactive --agree-tos ${emailFlag} \\`,
+        `  --non-interactive --agree-tos ${serverFlag} ${emailFlag} \\`,
         `  --deploy-hook "/var/lib/axonwall/certs/deploy-${safeName}.sh" || true`
       );
     } else {
@@ -77,7 +215,7 @@ export function compileAcme(config?: AcmeConfig): CompiledAcme {
         `# DNS-01 API challenge via ${safeDns}`,
         `certbot certonly --dns-${safeDns} \\`,
         `  ${allDomains} \\`,
-        `  --non-interactive --agree-tos ${emailFlag} \\`,
+        `  --non-interactive --agree-tos ${serverFlag} ${emailFlag} \\`,
         `  --deploy-hook "/var/lib/axonwall/certs/deploy-${safeName}.sh" || true`
       );
     }

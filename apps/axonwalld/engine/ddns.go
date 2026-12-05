@@ -9,9 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 type DdnsEntry struct {
@@ -60,6 +64,7 @@ var allowedDdnsProviders = map[string]bool{
 	"duckdns":    true,
 	"desec":      true,
 	"linode":     true,
+	"freemyip":   true,
 	"custom":     true,
 }
 
@@ -72,6 +77,7 @@ var ddnsImplementedProviders = map[string]bool{
 	"duckdns":    true,
 	"desec":      true,
 	"linode":     true,
+	"freemyip":   true,
 	"custom":     true,
 }
 
@@ -349,6 +355,8 @@ func (m *DdnsManager) syncEntry(e DdnsEntry) (string, bool) {
 		return m.syncDesec(e)
 	case "linode":
 		return m.syncLinode(e)
+	case "freemyip":
+		return m.syncFreemyip(e)
 	default:
 		return fmt.Sprintf("Not implemented: provider %q has no DDNS client in this daemon; record not updated", provider), false
 	}
@@ -404,6 +412,34 @@ func (m *DdnsManager) syncCustom(e DdnsEntry) (string, bool) {
 	return fmt.Sprintf("Webhook HTTP %d", resp.StatusCode), true
 }
 
+func (m *DdnsManager) syncFreemyip(e DdnsEntry) (string, bool) {
+	if strings.TrimSpace(e.ApiToken) == "" {
+		return "FreeMyIP token not configured; record not updated", false
+	}
+	ip, err := ddnsInterfaceIP(e.Interface, e.IpVersion)
+	if err != nil {
+		return fmt.Sprintf("FreeMyIP error: %v; record not updated", err), false
+	}
+	u := fmt.Sprintf("https://freemyip.com/update?token=%s&domain=%s&myip=%s",
+		url.QueryEscape(strings.TrimSpace(e.ApiToken)),
+		url.QueryEscape(strings.TrimSpace(e.Hostname)),
+		url.QueryEscape(ip))
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return fmt.Sprintf("FreeMyIP request error: %v", err), false
+	}
+	resp, err := m.httpDo(req)
+	if err != nil {
+		return fmt.Sprintf("FreeMyIP error: %v", err), false
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !strings.Contains(string(bodyBytes), "OK") {
+		return fmt.Sprintf("FreeMyIP HTTP %d (%s); update not confirmed", resp.StatusCode, strings.TrimSpace(string(bodyBytes))), false
+	}
+	return fmt.Sprintf("FreeMyIP HTTP %d OK (%s)", resp.StatusCode, ip), true
+}
+
 func (m *DdnsManager) syncDuckDNS(e DdnsEntry) (string, bool) {
 	if strings.TrimSpace(e.ApiToken) == "" {
 		return "DuckDNS API token not configured; record not updated", false
@@ -438,30 +474,55 @@ func (m *DdnsManager) syncDuckDNS(e DdnsEntry) (string, bool) {
 	return fmt.Sprintf("DuckDNS OK (%s -> %s)", e.Hostname, ip), true
 }
 
-func (m *DdnsManager) syncCloudflare(e DdnsEntry) (string, bool) {
-	if strings.TrimSpace(e.ApiToken) == "" {
-		return "Cloudflare API token not configured; record not updated", false
+func (m *DdnsManager) resolveCloudflareZoneID(base, zoneOrDomain, apiToken string) (string, error) {
+	trimmed := strings.TrimSpace(zoneOrDomain)
+	if trimmed == "" {
+		return "", fmt.Errorf("Cloudflare zone ID not configured (zone field); record not updated")
 	}
-	if strings.TrimSpace(e.Zone) == "" {
-		return "Cloudflare zone ID not configured (zone field); record not updated", false
+	// Opaque zone IDs contain no '.'; domain names like "oltorf.net" do.
+	if !strings.Contains(trimmed, ".") {
+		return trimmed, nil
 	}
-	ip, err := ddnsInterfaceIP(e.Interface, e.IpVersion)
+	lookupURL := fmt.Sprintf("%s/zones?name=%s&per_page=1", base, url.QueryEscape(trimmed))
+	req, err := http.NewRequest(http.MethodGet, lookupURL, nil)
 	if err != nil {
-		return fmt.Sprintf("Cloudflare error: %v; record not updated", err), false
+		return "", fmt.Errorf("Cloudflare error: %v", err)
 	}
-	recType := "A"
-	if ddnsWantsIPv6(e.IpVersion) {
-		recType = "AAAA"
+	req.Header.Set("Authorization", "Bearer "+apiToken)
+	resp, err := m.httpDo(req)
+	if err != nil {
+		return "", fmt.Errorf("Cloudflare error: %v", err)
 	}
-	base := m.cloudflareBase
-	if base == "" {
-		base = "https://api.cloudflare.com/client/v4"
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("Cloudflare error: zone lookup HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	base = strings.TrimSuffix(base, "/")
-	zoneID := url.PathEscape(strings.TrimSpace(e.Zone))
+	var zonesResp struct {
+		Success bool `json:"success"`
+		Errors  []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+		Result []struct {
+			ID string `json:"id"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &zonesResp); err != nil {
+		return "", fmt.Errorf("Cloudflare error: unreadable zone lookup response: %v", err)
+	}
+	if !zonesResp.Success {
+		return "", fmt.Errorf("Cloudflare error: %s", cloudflareErrText(zonesResp.Errors))
+	}
+	if len(zonesResp.Result) == 0 || strings.TrimSpace(zonesResp.Result[0].ID) == "" {
+		return "", fmt.Errorf("Cloudflare error: zone %q not found", trimmed)
+	}
+	return strings.TrimSpace(zonesResp.Result[0].ID), nil
+}
 
+func (m *DdnsManager) syncCloudflareRecord(e DdnsEntry, base, zoneID, recType, ip string) (string, bool) {
+	escapedZone := url.PathEscape(zoneID)
 	listURL := fmt.Sprintf("%s/zones/%s/dns_records?name=%s&type=%s&per_page=1",
-		base, zoneID, url.QueryEscape(e.Hostname), recType)
+		base, escapedZone, url.QueryEscape(e.Hostname), recType)
 	req, err := http.NewRequest(http.MethodGet, listURL, nil)
 	if err != nil {
 		return fmt.Sprintf("Cloudflare error: %v", err), false
@@ -502,10 +563,10 @@ func (m *DdnsManager) syncCloudflare(e DdnsEntry) (string, bool) {
 	var method, updateURL string
 	if len(list.Result) > 0 {
 		method = http.MethodPut
-		updateURL = fmt.Sprintf("%s/zones/%s/dns_records/%s", base, zoneID, url.PathEscape(list.Result[0].ID))
+		updateURL = fmt.Sprintf("%s/zones/%s/dns_records/%s", base, escapedZone, url.PathEscape(list.Result[0].ID))
 	} else {
 		method = http.MethodPost
-		updateURL = fmt.Sprintf("%s/zones/%s/dns_records", base, zoneID)
+		updateURL = fmt.Sprintf("%s/zones/%s/dns_records", base, escapedZone)
 	}
 	req, err = http.NewRequest(method, updateURL, bytes.NewReader(payload))
 	if err != nil {
@@ -535,6 +596,53 @@ func (m *DdnsManager) syncCloudflare(e DdnsEntry) (string, bool) {
 		return fmt.Sprintf("Cloudflare error: %s", cloudflareErrText(upd.Errors)), false
 	}
 	return fmt.Sprintf("Cloudflare updated %s -> %s", e.Hostname, ip), true
+}
+
+func (m *DdnsManager) syncCloudflare(e DdnsEntry) (string, bool) {
+	if strings.TrimSpace(e.ApiToken) == "" {
+		return "Cloudflare API token not configured; record not updated", false
+	}
+	if strings.TrimSpace(e.Zone) == "" {
+		return "Cloudflare zone ID not configured (zone field); record not updated", false
+	}
+	base := m.cloudflareBase
+	if base == "" {
+		base = "https://api.cloudflare.com/client/v4"
+	}
+	base = strings.TrimSuffix(base, "/")
+	zoneID, err := m.resolveCloudflareZoneID(base, e.Zone, e.ApiToken)
+	if err != nil {
+		return err.Error(), false
+	}
+
+	if strings.EqualFold(strings.TrimSpace(e.IpVersion), "dual") {
+		ip4, err4 := ddnsInterfaceIP(e.Interface, "4")
+		if err4 != nil {
+			return fmt.Sprintf("Cloudflare error: %v; record not updated", err4), false
+		}
+		msg, ok := m.syncCloudflareRecord(e, base, zoneID, "A", ip4)
+		if !ok {
+			return msg, false
+		}
+		if ip6, err6 := ddnsInterfaceIP(e.Interface, "6"); err6 == nil && ip6 != "" {
+			if msg6, ok6 := m.syncCloudflareRecord(e, base, zoneID, "AAAA", ip6); ok6 {
+				return fmt.Sprintf("%s (+AAAA %s)", msg, ip6), true
+			} else {
+				_ = msg6
+			}
+		}
+		return msg, true
+	}
+
+	ip, err := ddnsInterfaceIP(e.Interface, e.IpVersion)
+	if err != nil {
+		return fmt.Sprintf("Cloudflare error: %v; record not updated", err), false
+	}
+	recType := "A"
+	if ddnsWantsIPv6(e.IpVersion) {
+		recType = "AAAA"
+	}
+	return m.syncCloudflareRecord(e, base, zoneID, recType, ip)
 }
 
 func cloudflareErrText(errs []struct {
@@ -700,6 +808,125 @@ func ddnsWantsIPv6(ipVersion string) bool {
 	return v == "6" || v == "v6" || v == "ipv6"
 }
 
+var ddnsHostedEdgeWanIPFunc = resolveHostedEdgeSubordinateWanIP
+
+func extractEdgeDiagGlobalIP(diag map[string]any, want6 bool) (string, bool) {
+	rawIfaces, _ := diag["interfaces"].([]any)
+	pickSlice := func(rawList any) (string, bool) {
+		items, ok := rawList.([]any)
+		if !ok {
+			return "", false
+		}
+		for _, item := range items {
+			s, _ := item.(string)
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			host := strings.SplitN(s, "/", 2)[0]
+			ip := net.ParseIP(host)
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			if want6 {
+				if ip.To4() != nil || ip.To16() == nil {
+					continue
+				}
+				return ip.String(), true
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				return ip4.String(), true
+			}
+		}
+		return "", false
+	}
+	key := "ipv4"
+	if want6 {
+		key = "ipv6"
+	}
+	// Prefer WAN device eth0 on Hosted Edge UKI
+	for _, entry := range rawIfaces {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		dev, _ := m["device"].(string)
+		if dev != "eth0" {
+			continue
+		}
+		if ip, ok := pickSlice(m[key]); ok {
+			return ip, true
+		}
+	}
+	for _, entry := range rawIfaces {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if ip, ok := pickSlice(m[key]); ok {
+			return ip, true
+		}
+	}
+	return "", false
+}
+
+func resolveHostedEdgeSubordinateWanIP(want6 bool) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	res, err := DiagnoseSubordinateEdgeViaController(ctx)
+	if err != nil {
+		return "", err
+	}
+	if res.Diagnostics == nil {
+		return "", fmt.Errorf("subordinate diagnostics empty")
+	}
+	if ip, ok := extractEdgeDiagGlobalIP(res.Diagnostics, want6); ok {
+		return ip, nil
+	}
+	family := "IPv4"
+	if want6 {
+		family = "IPv6"
+	}
+	return "", fmt.Errorf("no global %s address on Hosted Edge WAN", family)
+}
+
+func resolveLogicalDdnsInterface(name string) (device string, role string, found bool) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", "", false
+	}
+	candidates := []string{filepath.Join(AxonwallEtcDir, "interfaces.yaml")}
+	if AxonwallEtcDir == "/etc/axonwall" {
+		candidates = append(candidates, "/var/lib/axonwall/etc-axonwall/interfaces.yaml")
+	}
+	for _, p := range candidates {
+		raw, err := os.ReadFile(p)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var parsed struct {
+			Interfaces []struct {
+				Name    string `yaml:"name"`
+				Device  string `yaml:"device"`
+				Role    string `yaml:"role"`
+				Enabled *bool  `yaml:"enabled"`
+			} `yaml:"interfaces"`
+		}
+		if yaml.Unmarshal(raw, &parsed) != nil {
+			continue
+		}
+		for _, item := range parsed.Interfaces {
+			if item.Enabled != nil && !*item.Enabled {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(item.Name), trimmed) {
+				return strings.TrimSpace(item.Device), strings.ToLower(strings.TrimSpace(item.Role)), true
+			}
+		}
+	}
+	return "", "", false
+}
+
 // ddnsInterfaceIP returns the interface's current address of the
 // requested family (IPv4 unless the entry asks for v6). With no
 // interface named, it takes the first global unicast address of that
@@ -732,17 +959,42 @@ func ddnsInterfaceIP(iface, ipVersion string) (string, error) {
 		}
 		return "", false
 	}
-	if strings.TrimSpace(iface) != "" {
-		ifObj, err := net.InterfaceByName(strings.TrimSpace(iface))
+	if trimmed := strings.TrimSpace(iface); trimmed != "" {
+		ifObj, err := net.InterfaceByName(trimmed)
+		if err == nil {
+			addrs, aErr := ifObj.Addrs()
+			if aErr != nil {
+				return "", fmt.Errorf("no %s address: cannot list addresses of interface %q: %w", family, iface, aErr)
+			}
+			if ip, ok := pick(addrs); ok {
+				return ip, nil
+			}
+			if trimmed == "lo" {
+				return "", fmt.Errorf("no %s address on interface %q", family, iface)
+			}
+		}
+		if trimmed != "lo" {
+			if dev, role, found := resolveLogicalDdnsInterface(trimmed); found {
+				if role == "wan-delegated" {
+					if edgeIP, eErr := ddnsHostedEdgeWanIPFunc(want6); eErr == nil && edgeIP != "" {
+						return edgeIP, nil
+					} else if eErr != nil {
+						return "", fmt.Errorf("no %s address on delegated WAN %q: %w", family, iface, eErr)
+					}
+				}
+				if dev != "" && dev != trimmed {
+					if mappedObj, mErr := net.InterfaceByName(dev); mErr == nil {
+						if addrs, aErr := mappedObj.Addrs(); aErr == nil {
+							if ip, ok := pick(addrs); ok {
+								return ip, nil
+							}
+						}
+					}
+				}
+			}
+		}
 		if err != nil {
 			return "", fmt.Errorf("no %s address: interface %q not found", family, iface)
-		}
-		addrs, err := ifObj.Addrs()
-		if err != nil {
-			return "", fmt.Errorf("no %s address: cannot list addresses of interface %q: %w", family, iface, err)
-		}
-		if ip, ok := pick(addrs); ok {
-			return ip, nil
 		}
 		return "", fmt.Errorf("no %s address on interface %q", family, iface)
 	}

@@ -112,6 +112,8 @@ func DefaultLsmGuardPolicyConfig() LsmGuardPolicyConfig {
 			"/usr/local/bin/bpftool",
 			"/usr/sbin/axonwalld",
 			"/usr/local/bin/axonwalld",
+			"/usr/lib/systemd/systemd",
+			"/lib/systemd/systemd",
 		},
 		TrustedAfAlgPaths: []string{
 			"/sbin/cryptsetup",

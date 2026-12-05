@@ -534,7 +534,7 @@ describe('OPNsense MVC & Real-World Top-of-Rack Importer', () => {
     expect(report.warnings.some((w) => w.includes('OltorfWG5'))).toBe(true);
     expect(report.state.openvpn?.servers[0]?.port).toBe(1194);
     expect(report.state.ddns?.entries.find((e) => e.provider === 'cloudflare')?.enabled).toBe(true);
-    expect(report.state.ddns?.entries.find((e) => e.hostname === 'oltorf1105.freemyip.com')?.enabled).toBe(false);
+    expect(report.state.ddns?.entries.find((e) => e.hostname === 'oltorf1105.freemyip.com')?.enabled).toBe(true);
     expect(report.state.acme?.certificates[0]?.domain).toBe('1105.oltorf.net');
 
     expect(report.state.haproxy?.enabled).toBe(true);
@@ -707,5 +707,297 @@ describe('OPNsense MVC & Real-World Top-of-Rack Importer', () => {
     expect(report.state.ddns?.enabled).toBe(false);
     expect(report.state.ddns?.entries[0]!.ipVersion).toBe('ipv4');
     expect(report.state.acme?.enabled).toBe(false);
+  });
+
+  it('imports multi-instance WireGuard with overlap Table=off, pre-registers network:wireguard, extracts CA+cert chains, and compiles HAProxy multi-cert + HTTP-01 + HTTPS redirect', () => {
+    const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
+    const leaf1 = b64('-----BEGIN CERTIFICATE-----\nLEAF-OLTORF\n-----END CERTIFICATE-----');
+    const key1 = b64('-----BEGIN PRIVATE KEY-----\nKEY-OLTORF\n-----END PRIVATE KEY-----');
+    const leaf2 = b64('-----BEGIN CERTIFICATE-----\nLEAF-THALHALLA\n-----END CERTIFICATE-----');
+    const key2 = b64('-----BEGIN PRIVATE KEY-----\nKEY-THALHALLA\n-----END PRIVATE KEY-----');
+    const leafExtra = b64('-----BEGIN CERTIFICATE-----\nLEAF-FW-BOKBOT\n-----END CERTIFICATE-----');
+    const keyExtra = b64('-----BEGIN PRIVATE KEY-----\nKEY-FW-BOKBOT\n-----END PRIVATE KEY-----');
+    const caInter = b64('-----BEGIN CERTIFICATE-----\nCA-YR1\n-----END CERTIFICATE-----');
+    const caRoot = b64('-----BEGIN CERTIFICATE-----\nCA-ROOT-YR\n-----END CERTIFICATE-----');
+
+    const fullXml = `<?xml version="1.0"?>
+<opnsense version="26.7">
+  <interfaces>
+    <wan><if>vtnet0</if><enable>1</enable><ipaddr>dhcp</ipaddr></wan>
+    <lan><if>vtnet1</if><enable>1</enable><ipaddr>10.11.5.1</ipaddr><subnet>24</subnet></lan>
+  </interfaces>
+  <ca>
+    <refid>ca_root</refid>
+    <descr>Root YR</descr>
+    <crt>${caRoot}</crt>
+  </ca>
+  <ca>
+    <refid>ca_inter</refid>
+    <descr>YR1</descr>
+    <caref>ca_root</caref>
+    <crt>${caInter}</crt>
+  </ca>
+  <cert>
+    <refid>c_oltorf</refid>
+    <descr>1105.oltorf.net (ACME Client)</descr>
+    <caref>ca_inter</caref>
+    <crt>${leaf1}</crt>
+    <prv>${key1}</prv>
+  </cert>
+  <cert>
+    <refid>c_thalhalla</refid>
+    <descr>1105.thalhalla.net (ACME Client)</descr>
+    <caref>ca_inter</caref>
+    <crt>${leaf2}</crt>
+    <prv>${key2}</prv>
+  </cert>
+  <cert>
+    <refid>c_fwbok</refid>
+    <descr>fw.bokbot.com</descr>
+    <crt>${leafExtra}</crt>
+    <prv>${keyExtra}</prv>
+  </cert>
+  <filter>
+    <rule>
+      <type>pass</type>
+      <interface>wireguard</interface>
+      <ipprotocol>inet</ipprotocol>
+      <direction>in</direction>
+      <source><network>wireguard</network></source>
+      <destination><any>1</any></destination>
+      <descr>Allow WireGuard clients</descr>
+    </rule>
+  </filter>
+  <OPNsense>
+    <wireguard>
+      <general><enabled>1</enabled></general>
+      <server>
+        <servers>
+          <server uuid="s0">
+            <enabled>1</enabled>
+            <name>OltorfWireguard</name>
+            <instance>0</instance>
+            <privkey>YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=</privkey>
+            <port>51280</port>
+            <mtu>1420</mtu>
+            <tunneladdress>10.11.4.1/24</tunneladdress>
+            <peers>p1</peers>
+          </server>
+          <server uuid="s5">
+            <enabled>1</enabled>
+            <name>OltorfWireguard88</name>
+            <instance>5</instance>
+            <privkey>YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=</privkey>
+            <port>51288</port>
+            <tunneladdress>10.11.3.1/24</tunneladdress>
+            <peers>p1,p2</peers>
+          </server>
+        </servers>
+      </server>
+      <client>
+        <clients>
+          <client uuid="p1">
+            <enabled>1</enabled>
+            <name>thoth_artemis</name>
+            <pubkey>YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=</pubkey>
+            <psk>Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2M=</psk>
+            <tunneladdress>10.11.4.10/32</tunneladdress>
+            <keepalive></keepalive>
+          </client>
+          <client uuid="p2">
+            <enabled>1</enabled>
+            <name>mobile_explicit_ka</name>
+            <pubkey>ZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQ=</pubkey>
+            <tunneladdress>10.11.4.11/32</tunneladdress>
+            <keepalive>30</keepalive>
+          </client>
+        </clients>
+      </client>
+    </wireguard>
+    <AcmeClient>
+      <settings>
+        <enabled>1</enabled>
+        <challengePort>43580</challengePort>
+      </settings>
+      <accounts>
+        <account uuid="acc_prod">
+          <enabled>1</enabled>
+          <name>Coopadmin</name>
+          <email>coopadmin@webhosting.coop</email>
+          <ca>letsencrypt</ca>
+        </account>
+        <account uuid="acc_stage">
+          <enabled>1</enabled>
+          <name>CoopadminTest</name>
+          <email>coopadmin@webhosting.coop</email>
+          <ca>letsencrypt_test</ca>
+        </account>
+      </accounts>
+      <validations>
+        <validation uuid="val_http">
+          <enabled>1</enabled>
+          <method>http01</method>
+        </validation>
+      </validations>
+      <certificates>
+        <certificate uuid="ac1">
+          <enabled>1</enabled>
+          <name>1105.oltorf.net</name>
+          <altNames>git.oltorf.net</altNames>
+          <account>acc_prod</account>
+          <validationMethod>val_http</validationMethod>
+          <certRefId>c_oltorf</certRefId>
+          <statusCode>200</statusCode>
+        </certificate>
+        <certificate uuid="ac2">
+          <enabled>1</enabled>
+          <name>test.thalhalla.net</name>
+          <account>acc_stage</account>
+          <validationMethod>val_http</validationMethod>
+          <certRefId>c_thalhalla</certRefId>
+          <statusCode>200</statusCode>
+        </certificate>
+      </certificates>
+    </AcmeClient>
+    <HAProxy>
+      <general><enabled>1</enabled></general>
+      <servers>
+        <server uuid="srv_enforcer"><enabled>1</enabled><name>enforcer</name><address>10.11.5.1</address><port>6080</port></server>
+        <server uuid="srv_web"><enabled>1</enabled><name>web_srv</name><address>10.11.5.206</address><port>80</port></server>
+        <server uuid="srv_acme"><enabled>1</enabled><name>acme_challenge_host</name><address>127.0.0.1</address><port>43580</port></server>
+      </servers>
+      <backends>
+        <backend uuid="be_enforcer"><enabled>1</enabled><name>enforcer</name><description>enforce https</description><mode>http</mode><linkedServers>srv_enforcer</linkedServers></backend>
+        <backend uuid="be_web"><enabled>1</enabled><name>web</name><mode>http</mode><linkedServers>srv_web</linkedServers></backend>
+        <backend uuid="be_acme"><enabled>1</enabled><name>acme_challenge_backend</name><mode>http</mode><linkedServers>srv_acme</linkedServers></backend>
+      </backends>
+      <acls>
+        <acl uuid="acl_acme"><name>acl_acme</name><expression>path_beg</expression><path_beg>/.well-known/acme-challenge/</path_beg><negate>0</negate></acl>
+      </acls>
+      <actions>
+        <action uuid="act_acme"><enabled>1</enabled><name>acme_route</name><type>use_backend</type><linkedAcls>acl_acme</linkedAcls><use_backend>be_acme</use_backend></action>
+      </actions>
+      <frontends>
+        <frontend uuid="fe80">
+          <enabled>1</enabled>
+          <name>OltorfWeb</name>
+          <bind>0.0.0.0:80</bind>
+          <ssl_enabled>0</ssl_enabled>
+          <defaultBackend>be_enforcer</defaultBackend>
+          <linkedActions>act_acme</linkedActions>
+        </frontend>
+        <frontend uuid="fe443">
+          <enabled>1</enabled>
+          <name>OltorfWebS</name>
+          <bind>0.0.0.0:443</bind>
+          <ssl_enabled>1</ssl_enabled>
+          <ssl_hstsEnabled>1</ssl_hstsEnabled>
+          <ssl_default_certificate>c_oltorf</ssl_default_certificate>
+          <ssl_certificates>c_oltorf,c_thalhalla,c_fwbok</ssl_certificates>
+          <defaultBackend>be_web</defaultBackend>
+        </frontend>
+      </frontends>
+    </HAProxy>
+  </OPNsense>
+</opnsense>`;
+
+    const report = importOpnsenseConfig(fullXml);
+    expect(DesiredStateSchema.safeParse(report.state).success).toBe(true);
+
+    // 1. Pre-registered wireguard rule resolves cleanly with 0 reviewItems and enabled=true
+    expect(report.reviewItems).toHaveLength(0);
+    const wgRule = report.state.rules.find((r) => r.interface === 'wireguard');
+    expect(wgRule?.enabled).toBe(true);
+    expect(wgRule?.source).toBe('$wireguard_net');
+
+    // 2. WireGuard wg0 + wg5 with overlap Table=off and empty keepalive=0
+    expect(report.state.wireguard?.mtu).toBe(1420);
+    expect(report.state.wireguard?.peers[0]?.persistentKeepalive).toBe(0);
+    expect(report.state.wireguard?.additionalInstances).toHaveLength(1);
+    const wg5 = report.state.wireguard?.additionalInstances?.[0]!;
+    expect(wg5.name).toBe('wg5');
+    expect(wg5.listenPort).toBe(51288);
+    expect(wg5.address).toBe('10.11.3.1/24');
+    expect(wg5.tableOff).toBe(true);
+    expect(wg5.peers[1]?.persistentKeepalive).toBe(30);
+
+    // 3. ACME accounts, accountName binding, and extracted CA+cert chains (including HAProxy-only cert fw.bokbot.com)
+    expect(report.state.acme?.http01ListenPort).toBe(43580);
+    expect(report.state.acme?.certificates.find((c) => c.domain === '1105.oltorf.net')?.accountName).toBe('Coopadmin');
+    expect(report.state.acme?.certificates.find((c) => c.domain === 'test.thalhalla.net')?.accountName).toBe('CoopadminTest');
+    const impOltorf = report.state.acme?.importedCertificates?.find((c) => c.name === '1105.oltorf.net');
+    expect(impOltorf?.certPem).toContain('LEAF-OLTORF');
+    expect(impOltorf?.caPem).toContain('CA-YR1');
+    expect(impOltorf?.caPem).toContain('CA-ROOT-YR');
+    expect(impOltorf?.keyPem).toContain('KEY-OLTORF');
+    expect(report.state.acme?.importedCertificates?.some((c) => c.name === 'fw.bokbot.com')).toBe(true);
+
+    // 4. HAProxy multi-cert + :80 HTTPS redirect
+    const fe80 = report.state.haproxy?.frontends.find((f) => f.bindPort === 80);
+    const fe443 = report.state.haproxy?.frontends.find((f) => f.bindPort === 443);
+    expect(fe80?.redirectHttpToHttps).toBe(true);
+    expect(fe443?.certNames).toEqual(['1105.oltorf.net', 'test.thalhalla.net', 'fw.bokbot.com']);
+
+    // 5. Full nftables + artifacts compilation
+    const compiled = compileNftables(report.state);
+    expect(compiled.reloadServices).toContain('wg-quick@wg0');
+    expect(compiled.reloadServices).toContain('wg-quick@wg5');
+    const wg0Conf = compiled.files.find((f) => f.path === '/etc/wireguard/wg0.conf')?.content || '';
+    const wg5Conf = compiled.files.find((f) => f.path === '/etc/wireguard/wg5.conf')?.content || '';
+    expect(wg0Conf).toContain('MTU = 1420');
+    expect(wg0Conf).not.toContain('PersistentKeepalive');
+    expect(wg5Conf).toContain('ListenPort = 51288');
+    expect(wg5Conf).toContain('Table = off');
+    expect(wg5Conf).toContain('PersistentKeepalive = 30');
+    expect(compiled.nftScript).toContain('udp dport 51288 accept');
+    expect(compiled.nftScript).toContain('iifname "wg5" jump input_wireguard');
+    expect(compiled.nftScript).toContain('iifname "wg5" jump forward_wireguard');
+
+    const hapCfg = compiled.files.find((f) => f.path === '/etc/haproxy/haproxy.cfg')?.content || '';
+    expect(hapCfg).toContain(
+      'bind *:443 ssl crt /etc/axonwall/certs/1105_oltorf_net.pem crt /etc/axonwall/certs/test_thalhalla_net.pem crt /etc/axonwall/certs/fw_bokbot_com.pem',
+    );
+    expect(hapCfg).toContain('http-request set-var(txn.redirect_bypass) int(1) if { path_beg /.well-known/acme-challenge/ }');
+    expect(hapCfg).toContain('http-request redirect scheme https code 301 if !{ ssl_fc } !{ var(txn.redirect_bypass) -m int eq 1 }');
+
+    const acmeJsonFile = compiled.files.find((f) => f.path === '/etc/axonwall/managed/acme_config.json');
+    expect(acmeJsonFile).toBeDefined();
+    const acmePayload = JSON.parse(acmeJsonFile!.content);
+    expect(acmePayload.requiredCertNames.map((c: any) => c.safeName)).toEqual([
+      '1105_oltorf_net',
+      'test_thalhalla_net',
+      'fw_bokbot_com',
+    ]);
+  });
+
+  it('imports Tier 2 OPNsense sections (CrowdSec, ClamAV, NetFlow, NodeExporter, SNMP) and Phase B plugins', () => {
+    const xml = `<opnsense>
+      <system><hostname>fw-tier2</hostname><domain>example.net</domain></system>
+      <interfaces><lan><if>em0</if><ipaddr>10.0.0.1</ipaddr><subnet>24</subnet></lan></interfaces>
+      <snmpd><enable>1</enable><rocommunity>public</rocommunity><syslocation>Rack1</syslocation><syscontact>noc@example.net</syscontact></snmpd>
+      <OPNsense>
+        <crowdsec><general><agent_enabled>1</agent_enabled><firewall_bouncer_enabled>1</firewall_bouncer_enabled><lapi_listen_port>8080</lapi_listen_port></general></crowdsec>
+        <clamav><general><enabled>1</enabled></general></clamav>
+        <Netflow><capture><interfaces>em0</interfaces><version>v9</version><targets>10.0.0.50:2055</targets></capture><collect><enable>1</enable></collect></Netflow>
+        <NodeExporter><enabled>1</enabled><listenaddress>10.0.0.1</listenaddress><listenport>9100</listenport></NodeExporter>
+        <postfix><general><enabled>1</enabled><myhostname>mx.example.net</myhostname><mydomain>example.net</mydomain></general></postfix>
+        <Rspamd><general><enabled>1</enabled></general></Rspamd>
+        <proxy><general><enabled>1</enabled><forward><port>3128</port></forward></general></proxy>
+        <tftp><general><enabled>1</enabled></general></tftp>
+        <Nginx><general><enabled>1</enabled></general></Nginx>
+      </OPNsense>
+    </opnsense>`;
+    const report = importOpnsenseConfig(xml);
+    expect(report.state.crowdsec?.enabled).toBe(true);
+    expect(report.state.hostDefense?.clamavEnabled).toBe(true);
+    expect(report.state.observability?.flowExport.enabled).toBe(true);
+    expect(report.state.observability?.flowExport.collectorHost).toBe('10.0.0.50');
+    expect(report.state.observability?.offload?.metrics.exposeScrape).toBe(true);
+    expect(report.state.snmp?.enabled).toBe(true);
+    expect(report.state.mailGateway?.enabled).toBe(true);
+    expect(report.state.mailGateway?.rspamdEnabled).toBe(true);
+    expect(report.state.cachingProxy?.enabled).toBe(true);
+    expect(report.state.netbootPxe?.enabled).toBe(true);
+    expect(report.state.reverseProxyWaf?.enabled).toBe(true);
   });
 });

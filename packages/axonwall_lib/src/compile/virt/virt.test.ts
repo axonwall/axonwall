@@ -597,5 +597,25 @@ describe('Virt / Hypervisor Compilers', () => {
     });
     const compiledNoOvpn = compileHostedEdge(disabledOvpnState, { ztpToken: 'ztp_edge_test_123' });
     expect(compiledNoOvpn.userData).not.toContain('192.168.88.0/24');
+
+    // Dual-IP Hosted Edge: edgeMgmtAddress (10.11.5.3/24) + floating edgeAddress (10.11.5.1/24) on eth1
+    const dualIpState = DesiredStateSchema.parse({
+      ...state,
+      hostedEdge: {
+        ...state.hostedEdge,
+        hostname: 'zeus',
+        lan: {
+          ...state.hostedEdge!.lan,
+          edgeMgmtAddress: '10.11.5.3/24',
+          edgeAddress: '10.11.5.1/24',
+          hostAddress: '10.11.5.2/24',
+        },
+      },
+    });
+    const compiledDualIp = compileHostedEdge(dualIpState, { ztpToken: 'ztp_edge_test_123' });
+    expect(compiledDualIp.userData).toContain('hostname: zeus');
+    expect(compiledDualIp.userData).toContain('id: zeus');
+    expect(compiledDualIp.userData).toContain('name: lan\n      device: eth1\n      address: 10.11.5.3/24');
+    expect(compiledDualIp.userData).toContain('name: lan-vip4\n      device: eth1\n      address: 10.11.5.1/24');
   });
 });

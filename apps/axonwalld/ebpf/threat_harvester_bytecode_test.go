@@ -153,3 +153,55 @@ func TestThreatHarvesterBytecodeVariableLoadMasks(t *testing.T) {
 		}
 	}
 }
+
+func TestNoVariableOffsetStackAccess(t *testing.T) {
+	elfFiles := []string{
+		"threatharvester_x86_bpfel.o",
+		"threatharvester_arm64_bpfel.o",
+		"flowtracker_bpfel.o",
+		"lsmguard_bpfel.o",
+	}
+	for _, elfFile := range elfFiles {
+		spec, err := ebpf.LoadCollectionSpec(elfFile)
+		if err != nil {
+			t.Fatalf("ebpf.LoadCollectionSpec(%s) failed: %v", elfFile, err)
+		}
+		for progName, progSpec := range spec.Programs {
+			stackRegs := make(map[asm.Register]bool)
+			for i, ins := range progSpec.Instructions {
+				cls := ins.OpCode.Class()
+				if cls.IsJump() {
+					if ins.OpCode.JumpOp() == asm.Call {
+						for r := asm.R0; r <= asm.R5; r++ {
+							delete(stackRegs, r)
+						}
+					}
+					continue
+				}
+				switch cls {
+				case asm.ALU64Class:
+					op := ins.OpCode.ALUOp()
+					srcType := ins.OpCode.Source()
+					if op == asm.Mov {
+						if srcType == asm.RegSource && (ins.Src == asm.RFP || stackRegs[ins.Src]) {
+							stackRegs[ins.Dst] = true
+						} else {
+							delete(stackRegs, ins.Dst)
+						}
+					} else if op == asm.Add || op == asm.Sub {
+						if srcType == asm.RegSource && stackRegs[ins.Dst] {
+							t.Errorf("%s %s insn %d: variable-offset register arithmetic on stack pointer %v (%s)",
+								elfFile, progName, i, ins.Dst, ins.OpCode)
+						}
+					} else {
+						delete(stackRegs, ins.Dst)
+					}
+				case asm.ALUClass:
+					delete(stackRegs, ins.Dst)
+				case asm.LdClass, asm.LdXClass:
+					delete(stackRegs, ins.Dst)
+				}
+			}
+		}
+	}
+}

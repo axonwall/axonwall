@@ -144,8 +144,8 @@ const (
 	nftaMetaKey    = 2
 	nftMetaIIfName = 6
 	nftMetaOIfName = 7
-	nftMetaNFProto = 16
-	nftMetaL4Proto = 17
+	nftMetaNFProto = 15
+	nftMetaL4Proto = 16
 
 	// nft_payload_attributes & bases
 	nftaPayloadDreg           = 1
@@ -1110,6 +1110,20 @@ func compileRuleTokens(chainName, line string, spec NftRuleSpec, tokens []string
 				return spec, fmt.Errorf("incomplete ip match")
 			}
 			target := tokens[valIdx]
+			if field == "ttl" {
+				ttlVal, err := strconv.Atoi(target)
+				if err != nil || ttlVal < 0 || ttlVal > 255 {
+					return spec, fmt.Errorf("invalid IPv4 ttl %q (must be 0..255)", target)
+				}
+				exprs = append(exprs,
+					buildExprMetaLoad(nftMetaNFProto, nftReg1),
+					buildExprCmpEq(nftReg1, []byte{nfprotoIPv4}),
+					buildExprPayloadLoad(nftPayloadNetworkHeader, 8, 1, nftReg1),
+					buildExprCmpOp(nftReg1, op, []byte{byte(ttlVal)}),
+				)
+				i = valIdx + 1
+				continue
+			}
 			var offset uint32
 			switch field {
 			case "saddr":
@@ -1117,7 +1131,7 @@ func compileRuleTokens(chainName, line string, spec NftRuleSpec, tokens []string
 			case "daddr":
 				offset = 16 // IPv4 daddr offset
 			default:
-				return spec, fmt.Errorf("unsupported ip field %q (want saddr or daddr)", field)
+				return spec, fmt.Errorf("unsupported ip field %q (want saddr, daddr, or ttl)", field)
 			}
 			exprs = append(exprs,
 				buildExprMetaLoad(nftMetaNFProto, nftReg1),
@@ -1161,6 +1175,20 @@ func compileRuleTokens(chainName, line string, spec NftRuleSpec, tokens []string
 				return spec, fmt.Errorf("incomplete ip6 match")
 			}
 			target := tokens[valIdx]
+			if field == "hoplimit" {
+				hlVal, err := strconv.Atoi(target)
+				if err != nil || hlVal < 0 || hlVal > 255 {
+					return spec, fmt.Errorf("invalid IPv6 hoplimit %q (must be 0..255)", target)
+				}
+				exprs = append(exprs,
+					buildExprMetaLoad(nftMetaNFProto, nftReg1),
+					buildExprCmpEq(nftReg1, []byte{nfprotoIPv6}),
+					buildExprPayloadLoad(nftPayloadNetworkHeader, 7, 1, nftReg1),
+					buildExprCmpOp(nftReg1, op, []byte{byte(hlVal)}),
+				)
+				i = valIdx + 1
+				continue
+			}
 			var offset uint32
 			switch field {
 			case "saddr":
@@ -1168,7 +1196,7 @@ func compileRuleTokens(chainName, line string, spec NftRuleSpec, tokens []string
 			case "daddr":
 				offset = 24 // IPv6 daddr offset
 			default:
-				return spec, fmt.Errorf("unsupported ip6 field %q (want saddr or daddr)", field)
+				return spec, fmt.Errorf("unsupported ip6 field %q (want saddr, daddr, or hoplimit)", field)
 			}
 			exprs = append(exprs,
 				buildExprMetaLoad(nftMetaNFProto, nftReg1),
@@ -1898,14 +1926,21 @@ func buildExprImmediateData(dreg uint32, val []byte) []byte {
 }
 
 func buildExprDnatIPv4(addrReg, protoReg uint32, hasPort bool) []byte {
+	var flags uint32 = 1 // NF_NAT_RANGE_MAP_IPS
 	attrs := [][]byte{
 		nlAttrU32BE(1, 1),           // NFTA_NAT_TYPE = NFT_NAT_DNAT (1)
 		nlAttrU32BE(2, nfprotoIPv4), // NFTA_NAT_FAMILY = NFPROTO_IPV4 (2)
 		nlAttrU32BE(3, addrReg),     // NFTA_NAT_REG_ADDR_MIN
+		nlAttrU32BE(4, addrReg),     // NFTA_NAT_REG_ADDR_MAX
 	}
 	if hasPort {
-		attrs = append(attrs, nlAttrU32BE(5, protoReg)) // NFTA_NAT_REG_PROTO_MIN
+		flags |= 2 // NF_NAT_RANGE_PROTO_SPECIFIED
+		attrs = append(attrs,
+			nlAttrU32BE(5, protoReg), // NFTA_NAT_REG_PROTO_MIN
+			nlAttrU32BE(6, protoReg), // NFTA_NAT_REG_PROTO_MAX
+		)
 	}
+	attrs = append(attrs, nlAttrU32BE(7, flags)) // NFTA_NAT_FLAGS
 	return wrapExpr("nat", attrs...)
 }
 
@@ -2202,16 +2237,18 @@ func serializeNftBatch(b *NftCompiledBatch) [][]byte {
 // that idempotently ensures TableName exists, deletes it within the generation,
 // and recreates the full replacement ruleset atomically before BATCH_END. If the
 // kernel rejects any message, the previous table stays intact.
-func buildAtomicReplaceNetlinkWire(batch *NftCompiledBatch) []byte {
+func buildAtomicReplaceNetlinkWireWithDescs(batch *NftCompiledBatch) ([]byte, map[uint32]string) {
 	tableName := batch.TableName
 	if tableName == "" {
 		tableName = "axonwall"
 	}
 	var wire bytes.Buffer
+	descs := make(map[uint32]string)
 	seq := uint32(1)
+	descs[seq] = "BATCH_BEGIN"
 	wire.Write(buildNfgenMsg(nfnlMsgBatchBegin, syscall.NLM_F_REQUEST, seq, nfprotoUnspec, nfnlSubsysNftables))
 	seq++
-	// Ensure table exists in this batch so DELTABLE succeeds even on first boot apply.
+	descs[seq] = "PRE_NEWTABLE " + tableName
 	wire.Write(buildNfgenMsg(
 		nftMsgType(nftMsgNewTable),
 		syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE,
@@ -2222,6 +2259,7 @@ func buildAtomicReplaceNetlinkWire(batch *NftCompiledBatch) []byte {
 		nlAttrU32BE(nftaTableFlags, 0),
 	))
 	seq++
+	descs[seq] = "PRE_DELTABLE " + tableName
 	wire.Write(buildNfgenMsg(
 		nftMsgType(nftMsgDelTable),
 		syscall.NLM_F_REQUEST,
@@ -2232,6 +2270,31 @@ func buildAtomicReplaceNetlinkWire(batch *NftCompiledBatch) []byte {
 	))
 	seq++
 
+	var rawDescs []string
+	rawDescs = append(rawDescs, "NEWTABLE "+tableName)
+	for _, s := range batch.Sets {
+		rawDescs = append(rawDescs, "NEWSET "+s.Name)
+		if len(s.Elements) > 0 {
+			elemMsgs, _ := buildSetElemMsgs(batch.TableName, s.Name, s.Elements, 1)
+			for range elemMsgs {
+				rawDescs = append(rawDescs, "NEWSETELEM "+s.Name)
+			}
+		}
+	}
+	for _, ft := range batch.Flowtables {
+		rawDescs = append(rawDescs, "NEWFLOWTABLE "+ft.Name)
+	}
+	for _, ch := range batch.Chains {
+		rawDescs = append(rawDescs, "NEWCHAIN "+ch.Name)
+	}
+	for _, r := range batch.Rules {
+		hasFlowOffload := strings.Contains(r.RawLine, "flow add @") || strings.Contains(r.RawLine, "flow offload @")
+		if hasFlowOffload && len(batch.Flowtables) == 0 {
+			continue
+		}
+		rawDescs = append(rawDescs, "NEWRULE "+r.Chain+": "+r.RawLine)
+	}
+
 	startIdx := 0
 	endIdx := len(batch.RawMsgs)
 	if endIdx >= 2 {
@@ -2239,16 +2302,81 @@ func buildAtomicReplaceNetlinkWire(batch *NftCompiledBatch) []byte {
 		startIdx = 1
 		endIdx--
 	}
-	for _, m := range batch.RawMsgs[startIdx:endIdx] {
+	for idx, m := range batch.RawMsgs[startIdx:endIdx] {
 		msgCopy := bytes.Clone(m)
 		if len(msgCopy) >= 12 {
 			binary.NativeEndian.PutUint32(msgCopy[8:12], seq)
 		}
+		if idx < len(rawDescs) {
+			descs[seq] = rawDescs[idx]
+		}
 		seq++
 		wire.Write(msgCopy)
 	}
+	descs[seq] = "BATCH_END"
 	wire.Write(buildNfgenMsg(nfnlMsgBatchEnd, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, seq, nfprotoUnspec, nfnlSubsysNftables))
-	return wire.Bytes()
+	return wire.Bytes(), descs
+}
+
+func buildAtomicReplaceNetlinkWire(batch *NftCompiledBatch) []byte {
+	wire, _ := buildAtomicReplaceNetlinkWireWithDescs(batch)
+	return wire
+}
+
+func isLogExpr(expr []byte) bool {
+	// wrapExpr("log", ...) begins with header + nftaExprName ("log\x00")
+	return len(expr) >= 12 && bytes.Contains(expr[:16], []byte("log\x00"))
+}
+
+func hasTerminalOrActionVerdict(line string) bool {
+	for _, kw := range []string{" accept", " drop", " reject", " return", " jump ", " goto ", " masquerade", " dnat ", " flow "} {
+		if strings.Contains(" "+line, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripLogRulesFromBatch(batch *NftCompiledBatch) (*NftCompiledBatch, bool) {
+	if batch == nil {
+		return nil, false
+	}
+	changed := false
+	filtered := make([]NftRuleSpec, 0, len(batch.Rules))
+	for _, r := range batch.Rules {
+		var keptExprs [][]byte
+		removed := false
+		for _, e := range r.Expressions {
+			if isLogExpr(e) {
+				removed = true
+				continue
+			}
+			keptExprs = append(keptExprs, e)
+		}
+		if removed {
+			changed = true
+			if !hasTerminalOrActionVerdict(r.RawLine) || len(keptExprs) == 0 {
+				continue
+			}
+			rCopy := r
+			rCopy.Expressions = keptExprs
+			filtered = append(filtered, rCopy)
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	if !changed {
+		return batch, false
+	}
+	out := &NftCompiledBatch{
+		TableName:  batch.TableName,
+		Sets:       batch.Sets,
+		Flowtables: batch.Flowtables,
+		Chains:     batch.Chains,
+		Rules:      filtered,
+	}
+	out.RawMsgs = serializeNftBatch(out)
+	return out, true
 }
 
 // ApplyNftBatchNetlink sends the compiled nf_tables batch directly to the Linux kernel
@@ -2258,9 +2386,21 @@ func ApplyNftBatchNetlink(batch *NftCompiledBatch) error {
 		return fmt.Errorf("empty nftables netlink batch")
 	}
 
-	if err := sendNetfilterNetlinkBatch(buildAtomicReplaceNetlinkWire(batch)); err != nil {
+	wire, descs := buildAtomicReplaceNetlinkWireWithDescs(batch)
+	if err := sendNetfilterNetlinkBatchWithDescs(wire, descs); err != nil {
+		if errors.Is(err, syscall.ENOENT) && strings.Contains(err.Error(), "log ") {
+			if stripped, changed := stripLogRulesFromBatch(batch); changed {
+				slog.Warn("Retrying nftables netlink batch without log expressions (kernel nf_log unavailable)", "previousError", err)
+				wire2, descs2 := buildAtomicReplaceNetlinkWireWithDescs(stripped)
+				if err2 := sendNetfilterNetlinkBatchWithDescs(wire2, descs2); err2 != nil {
+					return err2
+				}
+				goto applied
+			}
+		}
 		return err
 	}
+applied:
 	// The new ruleset is in place; re-enable forwarding. A failure
 	// here is an error, not a success: the ruleset is applied but
 	// the box is not forwarding, and the caller must not report
@@ -2390,6 +2530,10 @@ func DeleteIntervalSetElementNetlink(tableName, setName string, startBytes, endB
 }
 
 func sendNetfilterNetlinkBatch(payload []byte) error {
+	return sendNetfilterNetlinkBatchWithDescs(payload, nil)
+}
+
+func sendNetfilterNetlinkBatchWithDescs(payload []byte, descs map[uint32]string) error {
 	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, syscall.NETLINK_NETFILTER)
 	if err != nil {
 		return fmt.Errorf("NETLINK_NETFILTER socket failed: %w", err)
@@ -2444,7 +2588,16 @@ func sendNetfilterNetlinkBatch(payload []byte) error {
 			if m.Header.Type == syscall.NLMSG_ERROR && len(m.Data) >= 4 {
 				errno := int32(binary.NativeEndian.Uint32(m.Data[0:4]))
 				if errno < 0 {
-					return syscall.Errno(-errno)
+					var origType uint16
+					var origSeq uint32
+					if len(m.Data) >= 4+syscall.NLMSG_HDRLEN {
+						origType = binary.NativeEndian.Uint16(m.Data[8:10])
+						origSeq = binary.NativeEndian.Uint32(m.Data[12:16])
+					}
+					if desc := descs[origSeq]; desc != "" {
+						return fmt.Errorf("%w (seq=%d type=0x%x item=%q)", syscall.Errno(-errno), origSeq, origType, desc)
+					}
+					return fmt.Errorf("%w (seq=%d type=0x%x)", syscall.Errno(-errno), origSeq, origType)
 				}
 				return nil
 			}

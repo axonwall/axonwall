@@ -1,10 +1,48 @@
-import type { HighAvailabilityConfig, DesiredState, HaSyncSections } from '../../schemas/index.js';
+import type { HighAvailabilityConfig, HostedEdgeConfig, DesiredState, HaSyncSections } from '../../schemas/index.js';
 import { resolveKeaHaHookPathPure as resolveKeaHaHookPath, type OsFamily } from '../../os/pure.js';
+
+/**
+ * Ensures VRRP instances carrying Hosted Edge's LAN VIP automatically track
+ * Hosted Edge's management IP (edgeMgmtAddress) when trackHostedEdgeIp is omitted.
+ */
+export function withHostedEdgeVrrpTracking(
+  ha: HighAvailabilityConfig,
+  hostedEdge?: HostedEdgeConfig,
+): HighAvailabilityConfig {
+  if (!hostedEdge?.enabled || !ha?.enabled || !Array.isArray(ha.vrrpInstances)) {
+    return ha;
+  }
+  const edgeLanIp = (hostedEdge.lan?.edgeAddress || '').split('/')[0]?.trim();
+  const edgeMgmtIp = (hostedEdge.lan?.edgeMgmtAddress || '').split('/')[0]?.trim();
+  if (!edgeLanIp || !edgeMgmtIp || edgeLanIp === edgeMgmtIp) {
+    return ha;
+  }
+  let changed = false;
+  const nextInstances = ha.vrrpInstances.map((vi) => {
+    if (vi.trackHostedEdgeIp && vi.trackHostedEdgeIp.trim() !== '') {
+      return vi;
+    }
+    const matchesEdgeLan = (vi.virtualIps ?? []).some(
+      (vip) => vip.split(/\s+/)[0]?.split('/')[0]?.trim() === edgeLanIp,
+    );
+    if (!matchesEdgeLan) {
+      return vi;
+    }
+    changed = true;
+    return { ...vi, trackHostedEdgeIp: edgeMgmtIp };
+  });
+  return changed ? { ...ha, vrrpInstances: nextInstances } : ha;
+}
 
 /**
  * Compiles keepalived VRRP configuration (/etc/keepalived/keepalived.conf).
  */
-export function compileKeepalived(ha: HighAvailabilityConfig, hostname: string = 'axonwall'): string {
+export function compileKeepalived(
+  ha: HighAvailabilityConfig,
+  hostname: string = 'axonwall',
+  hostedEdge?: HostedEdgeConfig,
+): string {
+  const effectiveHa = withHostedEdgeVrrpTracking(ha, hostedEdge);
   const lines: string[] = [];
   const safeHostname = hostname.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, '') || 'axonwall';
 
@@ -26,18 +64,29 @@ export function compileKeepalived(ha: HighAvailabilityConfig, hostname: string =
   lines.push('}');
   lines.push('');
 
-  for (const vrrp of ha.vrrpInstances) {
+  for (const vrrp of effectiveHa.vrrpInstances) {
     const safeName = vrrp.name.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, '');
     const safeInterface = vrrp.interface.split(/[\r\n]/)[0].trim().replace(/[^a-zA-Z0-9_.-]/g, '');
     if (!safeName || !safeInterface) continue;
 
-    const effectiveRole = ha.role || ha.nodeRole || 'master';
-    const isMaster = effectiveRole === 'master' && !ha.maintenanceMode;
+    const safeTrackIp = (vrrp.trackHostedEdgeIp || '').split(/[\r\n]/)[0].trim().replace(/[^a-fA-F0-9:.]/g, '');
+    if (safeTrackIp) {
+      lines.push(`vrrp_script chk_edge_down_${safeName} {`);
+      lines.push(`    script "/bin/sh -c '! /bin/ping -c 1 -W 1 ${safeTrackIp} >/dev/null 2>&1'"`);
+      lines.push('    interval 2');
+      lines.push('    fall 1');
+      lines.push('    rise 2');
+      lines.push('}');
+      lines.push('');
+    }
+
+    const effectiveRole = effectiveHa.role || effectiveHa.nodeRole || 'master';
+    const isMaster = effectiveRole === 'master' && !effectiveHa.maintenanceMode;
     const useNoPreempt = vrrp.nopreempt !== false;
     // Keepalived forbids `nopreempt` on a `state MASTER` instance; force BACKUP initial state when nopreempt is enabled
     const vrrpState = useNoPreempt ? 'BACKUP' : isMaster ? 'MASTER' : 'BACKUP';
     // In maintenance mode, drop priority to lowest to force peer takeover
-    const effectivePriority = ha.maintenanceMode ? 1 : Math.max(1, Math.min(255, Number(vrrp.priority) || 100));
+    const effectivePriority = effectiveHa.maintenanceMode ? 1 : Math.max(1, Math.min(255, Number(vrrp.priority) || 100));
     const safeVrid = Math.max(1, Math.min(255, Number(vrrp.vrid) || 1));
 
     lines.push(`vrrp_instance ${safeName} {`);
@@ -71,6 +120,9 @@ export function compileKeepalived(ha: HighAvailabilityConfig, hostname: string =
 
     lines.push('    track_script {');
     lines.push('        chk_axonwalld');
+    if (safeTrackIp) {
+      lines.push(`        chk_edge_down_${safeName}`);
+    }
     lines.push('    }');
 
     lines.push('    notify_master "/usr/local/bin/axonwall-ha-notify MASTER"');

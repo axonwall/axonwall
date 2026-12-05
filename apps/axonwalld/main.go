@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -91,6 +92,7 @@ type AgentServer struct {
 	directoryManager       *engine.DirectoryManager
 	pluginManager           *engine.PluginManager
 	ddnsManager             *engine.DdnsManager
+	acmeManager             *engine.AcmeManager
 	headscaleWanGateManager *engine.HeadscaleWanGateManager
 }
 
@@ -290,12 +292,22 @@ func ensureSharedConfigPerm(path string, mode os.FileMode) {
 		return
 	}
 	_ = os.Chmod(path, mode)
-	if gid := resolveAxonwallApiGid(); gid >= 0 {
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			_ = os.Lchown(path, int(st.Uid), gid)
-		} else {
-			_ = os.Lchown(path, -1, gid)
+	gid := resolveAxonwallApiGid()
+	uid := -1
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		uid = int(st.Uid)
+	}
+	// axonwall-controller rejects state.json unless owned by the controller UID;
+	// avoid leaving root-owned state.json after CLI/daemon bundle mirroring.
+	if uid == 0 && filepath.Base(path) == "state.json" {
+		if cu, err := user.Lookup("axonwall-controller"); err == nil {
+			if cuid, convErr := strconv.Atoi(cu.Uid); convErr == nil {
+				uid = cuid
+			}
 		}
+	}
+	if gid >= 0 || uid >= 0 {
+		_ = os.Lchown(path, uid, gid)
 	}
 }
 
@@ -554,6 +566,10 @@ func NewAgentServer(bundleDir string, iapManager *engine.IAPManager, haEngine *H
 		etckeeperManager: etckeeperManager,
 		directoryManager: directoryManager,
 		ddnsManager:      engine.NewDdnsManager(),
+		acmeManager: engine.NewAcmeManager(func(svc string) error {
+			_, err := reloadOrRestartService(svc)
+			return err
+		}),
 	}
 
 	if pendingExists {
@@ -745,6 +761,10 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 		"/etc/nut/",
 		"/etc/ups/",
 		"/etc/openvpn/",
+		"/var/lib/axonwall/openvpn/",
+		"/etc/postfix/",
+		"/etc/squid/",
+		"/etc/nginx/conf.d/",
 		"/etc/avahi/",
 		"/etc/miniupnpd/",
 		"/etc/rtslib-fb-target/",
@@ -754,8 +774,9 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 	}
 	allowedPrefixes = append(allowedPrefixes, testBundleAllowedPrefixes...)
 	allowedExactFiles := map[string]bool{
-		"/etc/radvd.conf":    true,
-		"/etc/default/minio": true,
+		"/etc/radvd.conf":        true,
+		"/etc/default/minio":     true,
+		"/etc/default/tftpd-hpa": true,
 	}
 	out := make([]validatedBundleFile, 0, len(files))
 	for _, f := range files {
@@ -1245,6 +1266,7 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 	bundlePM := s.pluginManager
 	s.mu.Unlock()
 	hostModeStopNgfw := false
+	appliedVirt := false
 
 	for _, vf := range validatedFiles {
 		f := vf.file
@@ -1465,6 +1487,7 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		}
 
 		if filepath.Base(cleanPath) == "virt_config.json" && s.virtManager != nil {
+			appliedVirt = true
 			content := []byte(f.Content)
 			vm := s.virtManager
 			pendingApplies = append(pendingApplies, pendingSubsystemApply{
@@ -1482,6 +1505,17 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 				name: "Dynamic DNS config",
 				apply: func(ctx context.Context) error {
 					return applyWithCtx(ctx, func() error { return dm.ApplyConfigJSON(content) })
+				},
+			})
+		}
+
+		if filepath.Base(cleanPath) == "acme_config.json" && s.acmeManager != nil {
+			content := []byte(f.Content)
+			am := s.acmeManager
+			pendingApplies = append(pendingApplies, pendingSubsystemApply{
+				name: "ACME & TLS certificate config",
+				apply: func(ctx context.Context) error {
+					return applyWithCtx(ctx, func() error { return am.ApplyConfigJSON(content) })
 				},
 			})
 		}
@@ -1541,12 +1575,29 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 		}
 	}
 
+	if appliedVirt && s.virtManager != nil {
+		go s.virtManager.AutostartAll()
+	}
+
 	if s.etckeeperManager != nil && len(req.Files) > 0 && currentRuntimeMode != engine.ModeCollector {
 		commitMsg := fmt.Sprintf("Axonwall configuration bundle applied (%s)", req.BundleHash)
 		s.etckeeperManager.ScheduleCommit(commitMsg, "axonwall")
 	}
 
 	if currentRuntimeMode != engine.ModeCollector {
+		if exec.Command("nft", "list", "flowtable", "inet", "axonwall", "ft_fastpath").Run() == nil {
+			if rawTmp, rErr := os.ReadFile(tmpFilePath); rErr == nil {
+				updatedTmp := strings.Replace(
+					string(rawTmp),
+					"flush table inet axonwall\n",
+					"flush table inet axonwall\ndelete flowtable inet axonwall ft_fastpath\n",
+					1,
+				)
+				if updatedTmp != string(rawTmp) {
+					_ = os.WriteFile(tmpFilePath, []byte(updatedTmp), 0600)
+				}
+			}
+		}
 		applyCtx, applyCancel := context.WithTimeout(context.Background(), nftApplyTimeout)
 		defer applyCancel()
 		applyCmd := exec.CommandContext(applyCtx, "nft", "-f", tmpFilePath)
@@ -1618,6 +1669,18 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 	s.rollbackTimer = time.AfterFunc(time.Duration(timeoutSec)*time.Second, func() {
 		s.triggerAutoRollback(req.JobId, rollbackGen)
 	})
+	if shouldGateConfirmWithForwardingProbe() {
+		go func() {
+			sCtx, sCancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer sCancel()
+			if syncErr := engine.SyncSubordinateEdgeViaController(sCtx); syncErr != nil {
+				log.Printf("[SubordinateSync] Note: live mTLS sync to Hosted Edge UKI returned: %v", syncErr)
+			} else {
+				log.Printf("[SubordinateSync] Pushed updated DesiredState over mTLS to Hosted Edge UKI")
+			}
+		}()
+	}
+	schedulePostApplyForwardingProbe(s, req.JobId, rollbackGen, appliedVirt)
 
 	if err := writePendingConfirmState(s.bundleDir, pendingConfirmState{
 		JobID:        req.JobId,
@@ -1646,6 +1709,98 @@ func (s *AgentServer) ApplyBundle(ctx context.Context, req *pb.ApplyBundleReques
 // (A-M1 — the old code returned before clearing on rollback failure,
 // so a later Confirm for the previous job's ID promoted the failed
 // candidate script to last-known-good).
+var (
+	postApplyProbeMu     sync.Mutex
+	postApplyProbeCancel context.CancelFunc
+	runBridgeForwardingProbeFn = engine.RunBridgeClientForwardingProbe
+	repairSubordinateEdgeFn    = func(ctx context.Context, vm *engine.VirtManager) error {
+		log.Printf("[SubordinateHeal] Attempting encrypted mTLS self-repair of Hosted Edge UKI subordinate...")
+		res, err := engine.RepairSubordinateEdgeViaController(ctx, true)
+		if err == nil && res.Success {
+			log.Printf("[SubordinateHeal] Encrypted mTLS REPAIR_EDGE succeeded on %s", res.SatelliteID)
+			return nil
+		}
+		log.Printf("[SubordinateHeal] mTLS REPAIR_EDGE did not recover subordinate (%v); escalating to Hosted Edge VM 100 cold restart", err)
+		if vm != nil {
+			if rErr := vm.RestartHostedEdgeVM(); rErr != nil {
+				return fmt.Errorf("mTLS repair failed (%v) and VM 100 restart failed: %w", err, rErr)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(7 * time.Second):
+			}
+			_ = engine.SyncSubordinateEdgeViaController(ctx)
+			return nil
+		}
+		return err
+	}
+	shouldGateConfirmWithForwardingProbe = func() bool {
+		if _, err := os.Stat("/sys/class/net/br-lan"); err != nil {
+			return false
+		}
+		_, err := os.Stat(hostedEdgeUserDataPath)
+		return err == nil
+	}
+)
+
+func schedulePostApplyForwardingProbe(s *AgentServer, jobID string, gen uint64, waitForVirt bool) {
+	if _, err := os.Stat("/sys/class/net/br-lan"); err != nil {
+		return
+	}
+	postApplyProbeMu.Lock()
+	if postApplyProbeCancel != nil {
+		postApplyProbeCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	postApplyProbeCancel = cancel
+	postApplyProbeMu.Unlock()
+
+	go func() {
+		delay := 2 * time.Second
+		if waitForVirt {
+			delay = 15 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		pCtx, pCancel := context.WithTimeout(ctx, 18*time.Second)
+		defer pCancel()
+		rep, err := runBridgeForwardingProbeFn(pCtx, engine.ForwardingProbeOptions{Bridge: "br-lan"})
+		if (err != nil || !rep.Passed) && s != nil && shouldGateConfirmWithForwardingProbe() {
+			log.Printf("[ForwardingProbe] Initial check failed on bridge=%s gw=%s err=%v; triggering subordinate UKI self-heal before rollback", rep.Bridge, rep.Gateway, err)
+			healCtx, healCancel := context.WithTimeout(ctx, 25*time.Second)
+			healErr := repairSubordinateEdgeFn(healCtx, s.virtManager)
+			healCancel()
+			if healErr == nil {
+				retryCtx, retryCancel := context.WithTimeout(ctx, 15*time.Second)
+				rep, err = runBridgeForwardingProbeFn(retryCtx, engine.ForwardingProbeOptions{Bridge: "br-lan"})
+				retryCancel()
+			}
+		}
+		if err != nil || !rep.Passed {
+			if shouldGateConfirmWithForwardingProbe() {
+				dCtx, dCancel := context.WithTimeout(ctx, 5*time.Second)
+				subDiag, _ := engine.DiagnoseSubordinateEdgeViaController(dCtx)
+				dCancel()
+				if engine.IsUpstreamISPOutageOnly(rep, subDiag) {
+					log.Printf("[ForwardingProbe] LAN->UKI gateway (%s) is healthy; external WAN checks failed only because upstream ISP link is offline — skipping host rollback for job %s", rep.Gateway, jobID)
+					return
+				}
+			}
+			log.Printf("[ForwardingProbe] FAIL bridge=%s gw=%s err=%v checks=%+v", rep.Bridge, rep.Gateway, err, rep.Checks)
+			if s != nil && jobID != "" && shouldGateConfirmWithForwardingProbe() {
+				log.Printf("[ForwardingProbe] Initiating automatic rollback for unconfirmed job %s after LAN forwarding failure", jobID)
+				s.triggerAutoRollback(jobID, gen)
+			}
+			return
+		}
+		log.Printf("[ForwardingProbe] PASS bridge=%s probeIp=%s gw=%s durationMs=%d", rep.Bridge, rep.ProbeIP, rep.Gateway, rep.DurationMs)
+	}()
+}
+
 func (s *AgentServer) clearPendingLocked() {
 	if s.rollbackTimer != nil {
 		s.rollbackTimer.Stop()
@@ -2042,6 +2197,9 @@ func (s *AgentServer) reapplyRestoredSubsystemsImpl(includeNetdev bool) error {
 	if s.ddnsManager != nil {
 		applyOrDisable("ddns_config.json", func(b []byte) error { return s.ddnsManager.ApplyConfigJSON(b) }, disabledJSON)
 	}
+	if s.acmeManager != nil {
+		applyOrDisable("acme_config.json", func(b []byte) error { return s.acmeManager.ApplyConfigJSON(b) }, disabledJSON)
+	}
 	if s.headscaleWanGateManager != nil {
 		applyOrDisable("headscale_wan_config.json", func(b []byte) error {
 			if err := s.headscaleWanGateManager.ApplyConfig(b); err != nil {
@@ -2167,7 +2325,12 @@ func (s *AgentServer) triggerAutoRollback(jobId string, gen uint64) {
 
 func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.ConfirmResponse, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			s.mu.Unlock()
+		}
+	}()
 
 	log.Printf("[Agent] Received Confirm request for job %s", req.JobId)
 
@@ -2195,6 +2358,71 @@ func (s *AgentServer) Confirm(ctx context.Context, req *pb.ConfirmRequest) (*pb.
 			Success: false,
 			Message: fmt.Sprintf("Job ID mismatch for pending confirmation: expected %s, got %s", s.pendingJobID, req.JobId),
 		}, nil
+	}
+
+	if s.lastGoodScript != "" && shouldGateConfirmWithForwardingProbe() {
+		gen := s.rollbackGen
+		locked = false
+		s.mu.Unlock()
+
+		pCtx, pCancel := context.WithTimeout(ctx, 12*time.Second)
+		rep, pErr := runBridgeForwardingProbeFn(pCtx, engine.ForwardingProbeOptions{Bridge: "br-lan"})
+		pCancel()
+		if pErr != nil || !rep.Passed {
+			log.Printf("[ForwardingProbe] Confirm gate initial check failed (%v); attempting subordinate UKI self-heal", pErr)
+			healCtx, healCancel := context.WithTimeout(ctx, 25*time.Second)
+			healErr := repairSubordinateEdgeFn(healCtx, s.virtManager)
+			healCancel()
+			if healErr == nil {
+				retryCtx, retryCancel := context.WithTimeout(ctx, 12*time.Second)
+				rep, pErr = runBridgeForwardingProbeFn(retryCtx, engine.ForwardingProbeOptions{Bridge: "br-lan"})
+				retryCancel()
+			}
+		}
+
+		s.mu.Lock()
+		locked = true
+		if s.applyInProgress {
+			return &pb.ConfirmResponse{
+				Success: false,
+				Message: "Configuration apply in progress; retry the confirm after it completes.",
+			}, nil
+		}
+		if s.rollbackInProgress {
+			return &pb.ConfirmResponse{
+				Success: false,
+				Message: "Configuration rollback in progress; retry after it completes.",
+			}, nil
+		}
+		if !s.pendingConfirm || req.JobId != s.pendingJobID {
+			return &pb.ConfirmResponse{
+				Success: false,
+				Message: "No pending configuration to confirm (already confirmed or rolled back).",
+			}, nil
+		}
+		if pErr != nil || !rep.Passed {
+			dCtx, dCancel := context.WithTimeout(ctx, 5*time.Second)
+			subDiag, _ := engine.DiagnoseSubordinateEdgeViaController(dCtx)
+			dCancel()
+			if engine.IsUpstreamISPOutageOnly(rep, subDiag) {
+				log.Printf("[ForwardingProbe] Confirm allowed for job %s: LAN->UKI gateway (%s) is healthy and failure is upstream ISP WAN offline only", req.JobId, rep.Gateway)
+				pErr = nil
+				rep.Passed = true
+			}
+		}
+		if pErr != nil || !rep.Passed {
+			log.Printf("[ForwardingProbe] Rejecting Confirm for job %s on bridge=%s gw=%s err=%v checks=%+v", req.JobId, rep.Bridge, rep.Gateway, pErr, rep.Checks)
+			go s.triggerAutoRollback(req.JobId, gen)
+			detail := "connectivity checks failed"
+			if pErr != nil {
+				detail = pErr.Error()
+			}
+			return &pb.ConfirmResponse{
+				Success: false,
+				Message: fmt.Sprintf("Forwarding probe failed on br-lan (%s); initiating automatic rollback to last-known-good.", detail),
+			}, nil
+		}
+		log.Printf("[ForwardingProbe] Confirmed LAN forwarding gate for job %s (bridge=%s probeIp=%s gw=%s durationMs=%d)", req.JobId, rep.Bridge, rep.ProbeIP, rep.Gateway, rep.DurationMs)
 	}
 
 	if s.rollbackTimer != nil {
@@ -2509,6 +2737,19 @@ func specsHaveWan(specs []bootIfaceSpec) bool {
 		}
 	}
 	return false
+}
+
+func specsHaveHostWan(specs []bootIfaceSpec) bool {
+	for _, s := range specs {
+		if s.Role == "wan" {
+			return true
+		}
+	}
+	return false
+}
+
+func allowStaticBootDefaultRoute(spec bootIfaceSpec, hasWan, hasHostWan bool) bool {
+	return spec.Role == "wan" || !hasWan || (spec.Mode == "static" && spec.Gateway != "" && !hasHostWan)
 }
 
 func loadAllBootInterfaces(config map[string]string) []bootIfaceSpec {
@@ -2864,7 +3105,10 @@ type staticWanGateway struct {
 // A variable so tests can simulate failing/succeeding gateways
 // without touching kernel routes.
 var ipRouteReplaceDefault = func(gateway, dev string) error {
-	return exec.Command("ip", "route", "replace", "default", "via", gateway, "dev", dev).Run()
+	if err := exec.Command("ip", "route", "replace", "default", "via", gateway, "dev", dev).Run(); err != nil {
+		return exec.Command("ip", "route", "replace", "default", "via", gateway, "dev", dev, "onlink").Run()
+	}
+	return nil
 }
 
 // installStaticDefaultRoute tries each static WAN gateway in order
@@ -2981,6 +3225,133 @@ func discoverActiveNetIfaces() []string {
 	return out
 }
 
+func cidrMaskToDotted(cidr string) string {
+	_, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil || ipNet == nil || len(ipNet.Mask) != 4 {
+		return "255.255.255.0"
+	}
+	return fmt.Sprintf("%d.%d.%d.%d", ipNet.Mask[0], ipNet.Mask[1], ipNet.Mask[2], ipNet.Mask[3])
+}
+
+func reconcileDebianEtcNetworkInterfaces(specs []bootIfaceSpec) {
+	if currentRuntimeMode != engine.ModeAppliance || axonwallEtcDir() != "/etc/axonwall" {
+		return
+	}
+	if _, err := os.Stat("/etc/network/interfaces"); err != nil {
+		return
+	}
+	bridgedDevs := make(map[string]bool)
+	if netdevRaw, err := readManagedOrRootConfig("/etc/axonwall", "netdev_config.json"); err == nil && len(netdevRaw) > 0 {
+		var cfg struct {
+			Bridges []struct {
+				Name    string `json:"name"`
+				Members []struct {
+					Interface string `json:"interface"`
+				} `json:"members"`
+			} `json:"bridges"`
+		}
+		if json.Unmarshal(netdevRaw, &cfg) == nil {
+			for _, br := range cfg.Bridges {
+				if br.Name != "" {
+					bridgedDevs[strings.TrimSpace(br.Name)] = true
+				}
+				for _, m := range br.Members {
+					if m.Interface != "" {
+						bridgedDevs[strings.TrimSpace(m.Interface)] = true
+					}
+				}
+			}
+		}
+	}
+	for _, s := range specs {
+		if s.Role == "wan-delegated" && s.Device != "" {
+			bridgedDevs[s.Device] = true
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("# /etc/network/interfaces -- Generated by Axonwall\n")
+	b.WriteString("# This file is managed by Axonwall. Manual changes will be overwritten.\n\n")
+	b.WriteString("auto lo\niface lo inet loopback\n\n")
+	seen := make(map[string]bool)
+	for _, spec := range specs {
+		if spec.Device == "" || spec.Role == "wan-delegated" || bridgedDevs[spec.Device] || strings.HasPrefix(spec.Device, "br-") {
+			continue
+		}
+		if seen[spec.Device] {
+			continue
+		}
+		seen[spec.Device] = true
+		b.WriteString(fmt.Sprintf("# %s Interface\n", strings.ToUpper(spec.Name)))
+		b.WriteString(fmt.Sprintf("auto %s\n", spec.Device))
+		if spec.Mode == "static" && spec.IPv4 != "" {
+			ip := strings.SplitN(spec.IPv4, "/", 2)[0]
+			mask := cidrMaskToDotted(spec.IPv4)
+			b.WriteString(fmt.Sprintf("iface %s inet static\n", spec.Device))
+			b.WriteString(fmt.Sprintf("    address %s\n", ip))
+			b.WriteString(fmt.Sprintf("    netmask %s\n", mask))
+			if spec.Role == "wan" && spec.Gateway != "" {
+				b.WriteString(fmt.Sprintf("    gateway %s\n", spec.Gateway))
+			}
+		} else {
+			b.WriteString(fmt.Sprintf("iface %s inet dhcp\n", spec.Device))
+		}
+		b.WriteString("\n")
+	}
+	target := b.String()
+	if existing, err := os.ReadFile("/etc/network/interfaces"); err == nil && string(existing) == target {
+		return
+	}
+	_ = os.WriteFile("/etc/network/interfaces", []byte(target), 0644)
+}
+
+func startBootWireGuardServices() {
+	etcDir := axonwallEtcDir()
+	disabledInstances := make(map[string]bool)
+	for _, p := range []string{filepath.Join(etcDir, "vpn.yaml"), "/var/lib/axonwall/etc-axonwall/vpn.yaml"} {
+		raw, err := os.ReadFile(p)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var parsed struct {
+			WireGuard struct {
+				Enabled             *bool `yaml:"enabled"`
+				AdditionalInstances []struct {
+					Name    string `yaml:"name"`
+					Enabled *bool  `yaml:"enabled"`
+				} `yaml:"additionalInstances"`
+			} `yaml:"wireguard"`
+		}
+		if yaml.Unmarshal(raw, &parsed) == nil {
+			if parsed.WireGuard.Enabled != nil && !*parsed.WireGuard.Enabled {
+				return
+			}
+			for _, inst := range parsed.WireGuard.AdditionalInstances {
+				if inst.Enabled != nil && !*inst.Enabled && inst.Name != "" {
+					disabledInstances[strings.TrimSpace(inst.Name)] = true
+				}
+			}
+			break
+		}
+	}
+	entries, err := os.ReadDir(wireguardConfDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".conf") {
+			continue
+		}
+		inst := strings.TrimSuffix(e.Name(), ".conf")
+		if !isSafeInstanceToken(inst) || disabledInstances[inst] {
+			continue
+		}
+		if _, err := reloadOrRestartService("wg-quick@" + inst); err != nil {
+			log.Printf("[Agent] Boot-apply: wg-quick@%s start warning: %v", inst, err)
+		}
+	}
+}
+
 func applyBootInterfaces() error {
 	if currentRuntimeMode == engine.ModeDev {
 		return nil
@@ -3056,6 +3427,7 @@ func applyBootInterfaces() error {
 	var firstIfaceErr error
 
 	hasWan := specsHaveWan(specs)
+	hasHostWan := specsHaveHostWan(specs)
 
 	for _, spec := range specs {
 		if isExternallyManagedHostIface(spec.Device) {
@@ -3064,6 +3436,7 @@ func applyBootInterfaces() error {
 		}
 		if spec.Role == "wan-delegated" {
 			log.Printf("[Agent] Boot-apply: delegating WAN device %s (%s) to br-wan (host L3 disabled)", spec.Device, spec.Name)
+			stopDhcpClient(spec.Device)
 			if err := engine.HardenDelegatedWAN(spec.Device, "br-wan"); err != nil {
 				log.Printf("[Agent] Boot-apply: warning hardening delegated WAN %s: %v", spec.Device, err)
 			}
@@ -3078,7 +3451,7 @@ func applyBootInterfaces() error {
 			continue
 		}
 
-		allowDefaultRoute := spec.Role == "wan" || !hasWan
+		allowDefaultRoute := allowStaticBootDefaultRoute(spec, hasWan, hasHostWan)
 		networkdManaged := configureArchSystemdNetworkd(spec, allowDefaultRoute)
 
 		_ = exec.Command("ip", "link", "set", spec.Device, "up").Run()
@@ -3171,6 +3544,8 @@ func applyBootInterfaces() error {
 			}
 		}
 	}
+
+	reconcileDebianEtcNetworkInterfaces(specs)
 
 	// Static routes configuration
 	if err := ReconcileStaticRoutes(); err != nil {
@@ -3854,6 +4229,7 @@ func main() {
 					ensureUnboundDropInInclude()
 					_, _ = reloadOrRestartService("unbound")
 				}
+				startBootWireGuardServices()
 			}
 		}
 	}
@@ -3908,7 +4284,17 @@ func main() {
 	taskManager := engine.NewTaskManager()
 	virtManager := engine.NewVirtManager(taskManager, nasManager)
 	if runtimeMode != engine.ModeCollector {
-		go virtManager.AutostartAll()
+		go func() {
+			virtManager.AutostartAll()
+			if *bootApply && runtimeMode == engine.ModeAppliance {
+				if err := applyBootInterfaces(); err != nil {
+					log.Printf("[Agent] Post-autostart boot interface reconcile warning: %v", err)
+				}
+				if err := ReconcileStaticRoutes(); err != nil {
+					log.Printf("[Agent] Post-autostart static route reconcile warning: %v", err)
+				}
+			}
+		}()
 	}
 	vfioManager := engine.NewVFIOManager()
 	consoleProxy := engine.NewConsoleProxy()
@@ -3993,6 +4379,13 @@ func main() {
 		if data, err := readManagedOrRootConfig(etcDir, "ddns_config.json"); err == nil {
 			if err := agentServer.ddnsManager.ApplyConfigJSON(data); err != nil {
 				log.Printf("[Agent] Startup DDNS config load warning: %v", err)
+			}
+		}
+		if agentServer.acmeManager != nil {
+			if data, err := readManagedOrRootConfig(etcDir, "acme_config.json"); err == nil {
+				if err := agentServer.acmeManager.ApplyConfigJSON(data); err != nil {
+					log.Printf("[Agent] Startup ACME config load warning: %v", err)
+				}
 			}
 		}
 		if data, err := readManagedOrRootConfig(etcDir, "vigilante_config.json"); err == nil {
@@ -5080,13 +5473,30 @@ func main() {
 		}
 		mux.HandleFunc("/v1/nas/cloudsync", handleCloudSync)
 		mux.HandleFunc("/v1/nas/cloud-sync", handleCloudSync)
-		mux.HandleFunc("/v1/ddns/status", func(w http.ResponseWriter, r *http.Request) {
+		handleDdnsStatus := func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			if r.Method == http.MethodPost {
 				_ = json.NewEncoder(w).Encode(agentServer.ddnsManager.TriggerSyncNow())
 				return
 			}
 			_ = json.NewEncoder(w).Encode(agentServer.ddnsManager.GetStatus())
+		}
+		mux.HandleFunc("/v1/ddns/status", handleDdnsStatus)
+		mux.HandleFunc("/v1/ddns/sync", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(agentServer.ddnsManager.TriggerSyncNow())
+		})
+		mux.HandleFunc("/v1/acme/status", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if agentServer.acmeManager == nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{"enabled": false, "certificates": []any{}})
+				return
+			}
+			if r.Method == http.MethodPost {
+				_ = json.NewEncoder(w).Encode(agentServer.acmeManager.TriggerRenewNow())
+				return
+			}
+			_ = json.NewEncoder(w).Encode(agentServer.acmeManager.Status())
 		})
 		mux.HandleFunc("/v1/k3s/status", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -8008,6 +8418,73 @@ func main() {
 			_ = json.NewEncoder(w).Encode(k3sManager.GetEbpfTelemetry())
 		})
 
+		mux.HandleFunc("/v1/diagnostics/forwarding-probe", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				rep := engine.GetLastForwardingProbeReport()
+				if rep == nil {
+					_ = json.NewEncoder(w).Encode(map[string]any{"passed": false, "status": "not_run_yet"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(rep)
+				return
+			}
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			pCtx, pCancel := context.WithTimeout(r.Context(), 15*time.Second)
+			defer pCancel()
+			rep, pErr := engine.RunBridgeClientForwardingProbe(pCtx, engine.ForwardingProbeOptions{Bridge: "br-lan"})
+			if pErr != nil && !rep.Passed {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+			_ = json.NewEncoder(w).Encode(rep)
+		})
+
+		mux.HandleFunc("/v1/edge/subordinate/diagnose", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			dCtx, dCancel := context.WithTimeout(r.Context(), 12*time.Second)
+			defer dCancel()
+			res, err := engine.DiagnoseSubordinateEdgeViaController(dCtx)
+			if err != nil && !res.Success {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
+		mux.HandleFunc("/v1/edge/subordinate/repair", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			rCtx, rCancel := context.WithTimeout(r.Context(), 35*time.Second)
+			defer rCancel()
+			res, err := engine.RepairSubordinateEdgeViaController(rCtx, true)
+			if (err != nil || !res.Success) && virtManager != nil {
+				if vmErr := virtManager.RestartHostedEdgeVM(); vmErr == nil {
+					time.Sleep(6 * time.Second)
+					_ = engine.SyncSubordinateEdgeViaController(rCtx)
+					res, err = engine.DiagnoseSubordinateEdgeViaController(rCtx)
+				}
+			}
+			probeRep, probeErr := engine.RunBridgeClientForwardingProbe(rCtx, engine.ForwardingProbeOptions{Bridge: "br-lan"})
+			out := map[string]any{
+				"subordinate":     res,
+				"forwardingProbe": probeRep,
+				"success":         probeErr == nil && probeRep.Passed,
+			}
+			if probeErr != nil || !probeRep.Passed {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		})
+
 		apiServer = &http.Server{
 			Handler:           agentTokenHTTPMiddleware(agentToken, httpMaxBodyMiddleware(mux)),
 			ReadHeaderTimeout: 10 * time.Second,
@@ -8021,11 +8498,16 @@ func main() {
 	}
 
 	// Graceful shutdown
+	daemonCtx, daemonCancel := context.WithCancel(context.Background())
+	if runtimeMode != engine.ModeDev && runtimeMode != engine.ModeCollector {
+		go startKeaInterfaceSocketWatcher(daemonCtx)
+	}
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigChan
 		log.Println("[Agent] Shutting down agent daemon...")
+		daemonCancel()
 		if apiServer != nil {
 			_ = apiServer.Close()
 			_ = os.Remove(apiSocketPath)
@@ -8035,6 +8517,9 @@ func main() {
 		haEngine.Stop()
 		sdwanProber.stop()
 		headscaleWanGateManager.Stop()
+		if agentServer.acmeManager != nil {
+			agentServer.acmeManager.Stop()
+		}
 		observabilityManager.Stop()
 		netflowManager.Stop()
 		lsmGuardManager.Stop()

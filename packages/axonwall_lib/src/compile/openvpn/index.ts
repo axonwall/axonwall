@@ -4,6 +4,7 @@ export interface CompiledOpenVpnServer {
   name: string;
   serverConf: string;
   ccdFiles: Record<string, string>; // filename -> content
+  pkiFiles: Record<string, string>; // filename -> PEM/key content under /var/lib/axonwall/openvpn/<name>/
 }
 
 export interface CompiledOpenVpn {
@@ -56,7 +57,8 @@ function compileSingleServer(server: OpenVpnServer): CompiledOpenVpnServer {
     `dev-type ${safeDevType}`,
     'topology subnet',
     `server ${networkIp} ${netmask}`,
-    `data-ciphers ${safeCipher}:CHACHA20-POLY1305`,
+    `data-ciphers ${safeCipher.toUpperCase().includes('CBC') ? `${safeCipher}:AES-256-GCM:CHACHA20-POLY1305` : `${safeCipher}:CHACHA20-POLY1305`}`,
+    ...(safeCipher.toUpperCase().includes('CBC') ? [`data-ciphers-fallback ${safeCipher}`] : []),
     `auth ${safeAuth}`,
     'keepalive 10 120',
     'persist-key',
@@ -100,6 +102,14 @@ function compileSingleServer(server: OpenVpnServer): CompiledOpenVpnServer {
   }
   if (server.dhParams) {
     lines.push(`dh /var/lib/axonwall/openvpn/${safeName}/dh.pem`);
+  } else {
+    lines.push('dh none');
+  }
+  if (server.tlsCryptKey) {
+    lines.push(`tls-crypt /var/lib/axonwall/openvpn/${safeName}/tls-crypt.key`);
+  } else if (server.tlsAuthKey) {
+    const dirSuffix = server.tlsAuthDirection === '0' || server.tlsAuthDirection === '1' ? ` ${server.tlsAuthDirection}` : '';
+    lines.push(`tls-auth /var/lib/axonwall/openvpn/${safeName}/tls-auth.key${dirSuffix}`);
   }
 
   lines.push('verb 3');
@@ -134,10 +144,19 @@ function compileSingleServer(server: OpenVpnServer): CompiledOpenVpnServer {
     }
   }
 
+  const pkiFiles: Record<string, string> = {};
+  if (server.caCert?.trim()) pkiFiles['ca.crt'] = server.caCert.trim() + '\n';
+  if (server.serverCert?.trim()) pkiFiles['server.crt'] = server.serverCert.trim() + '\n';
+  if (server.serverKey?.trim()) pkiFiles['server.key'] = server.serverKey.trim() + '\n';
+  if (server.dhParams?.trim()) pkiFiles['dh.pem'] = server.dhParams.trim() + '\n';
+  if (server.tlsCryptKey?.trim()) pkiFiles['tls-crypt.key'] = server.tlsCryptKey.trim() + '\n';
+  if (server.tlsAuthKey?.trim()) pkiFiles['tls-auth.key'] = server.tlsAuthKey.trim() + '\n';
+
   return {
     name: safeName,
     serverConf: lines.join('\n') + '\n',
     ccdFiles,
+    pkiFiles,
   };
 }
 

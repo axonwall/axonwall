@@ -50,6 +50,8 @@ var managedServices = map[string]bool{
 	"k3s": true, "k3s-agent": true, "libvirtd": true, "nut-server": true, "nut-monitor": true, "nut-client": true, "snmpd": true,
 	"tailscaled": true, "ntopng": true, "eluvix": true,
 	"clamav-freshclam": true, "clamav-daemon": true, "vector": true,
+	"postfix": true, "rspamd": true, "redis-server": true, "redis": true,
+	"squid": true, "tftpd-hpa": true, "tftp-hpa": true, "nginx": true,
 	"NetworkManager": true, "systemd-networkd": true, "systemd-resolved": true,
 }
 
@@ -270,6 +272,9 @@ func isRealSystemctlBinary() bool {
 }
 
 func shouldAutoManageServiceBootEnablement(unit string) bool {
+	if strings.HasPrefix(unit, "wg-quick@") || strings.HasPrefix(unit, "openvpn-server@") {
+		return true
+	}
 	switch unit {
 	case "kea-dhcp4-server", "kea-dhcp4", "kea-dhcp6-server", "kea-dhcp6", "unbound":
 		return true
@@ -421,6 +426,24 @@ func trySyncLiveWireGuard(ctx context.Context, iface string) ([]byte, bool, erro
 	return syncOut, true, nil
 }
 
+func nutIsConfigured() bool {
+	data, err := os.ReadFile("/etc/nut/nut.conf")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "MODE=") {
+			mode := strings.Trim(strings.TrimPrefix(trimmed, "MODE="), `"' `)
+			return mode != "" && !strings.EqualFold(mode, "none")
+		}
+	}
+	return false
+}
+
 func reloadOrRestartService(svc string) ([]byte, error) {
 	if !validServiceName(svc) {
 		return nil, fmt.Errorf("service %q is not in the managed-services allowlist", svc)
@@ -439,8 +462,17 @@ func reloadOrRestartService(svc string) ([]byte, error) {
 		}
 		return stopSystemService(svc)
 	}
+	if (unit == "nut-client" || unit == "nut-monitor" || unit == "nut-server") && !nutIsConfigured() {
+		if isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
+			_ = exec.Command("systemctl", "--no-ask-password", "disable", resolvedSvc).Run()
+		}
+		return stopSystemService(svc)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
 	defer cancel()
+	if hasSystemdOrFakeSystemctl() && shouldAutoManageServiceBootEnablement(unit) && isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
+		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", resolvedSvc).Run()
+	}
 	if strings.HasPrefix(unit, "wg-quick@") {
 		iface := strings.TrimPrefix(unit, "wg-quick@")
 		if out, handled, err := trySyncLiveWireGuard(ctx, iface); handled {
@@ -448,9 +480,6 @@ func reloadOrRestartService(svc string) ([]byte, error) {
 		}
 	}
 	if hasSystemdOrFakeSystemctl() {
-		if shouldAutoManageServiceBootEnablement(unit) && isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
-			_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", resolvedSvc).Run()
-		}
 		return exec.CommandContext(ctx, "systemctl", "--no-ask-password", "reload-or-restart", resolvedSvc).CombinedOutput()
 	}
 	rcUnit := resolveOpenRCServiceName(resolvedSvc)
@@ -464,9 +493,13 @@ func stopSystemService(svc string) ([]byte, error) {
 	if !validServiceName(svc) {
 		return nil, fmt.Errorf("service %q is not in the managed-services allowlist", svc)
 	}
+	unit := strings.TrimSuffix(svc, ".service")
 	resolvedSvc := resolveDistroServiceUnit(svc)
 	ctx, cancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
 	defer cancel()
+	if (strings.HasPrefix(unit, "wg-quick@") || strings.HasPrefix(unit, "openvpn-server@")) && isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
+		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "disable", resolvedSvc).Run()
+	}
 	if hasSystemdOrFakeSystemctl() {
 		return exec.CommandContext(ctx, "systemctl", "--no-ask-password", "stop", resolvedSvc).CombinedOutput()
 	}
@@ -745,13 +778,18 @@ func stopDhcpClientLocked(ctrl *dhcpDevController, dev string) {
 	dhcpLaunchMu.Unlock()
 
 	if dhcpcdPath, err := exec.LookPath("dhcpcd"); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cmd := exec.CommandContext(ctx, dhcpcdPath, "-x", dev)
-		cmd.WaitDelay = 500 * time.Millisecond
-		_ = cmd.Run()
-		cancel()
+		for _, args := range [][]string{{"-4", "-x", dev}, {"-x", dev}} {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cmd := exec.CommandContext(ctx, dhcpcdPath, args...)
+			cmd.WaitDelay = 500 * time.Millisecond
+			_ = cmd.Run()
+			cancel()
+		}
 	}
 	for _, pidFile := range []string{
+		"/run/dhcpcd/" + dev + "-4.pid",
+		"/run/dhcpcd/" + dev + "-6.pid",
+		"/run/dhcpcd/" + dev + ".pid",
 		"/var/run/dhclient." + dev + ".pid",
 		"/run/dhclient." + dev + ".pid",
 		"/var/run/udhcpc." + dev + ".pid",
@@ -849,5 +887,191 @@ func releaseDhcpLease(dev string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = exec.CommandContext(ctx, dhclientPath, "-r", dev).Run()
 		cancel()
+	}
+}
+
+// keaMissingRunningInterfaceSockets inspects Kea DHCPv4's configured interface
+// list against /proc/net/udp (:67 == :0043) and live netlink interface flags/
+// carrier state. It returns any configured interface that is UP, RUNNING,
+// carrying link ("carrier" != "0"), and assigned a global IPv4 address yet has
+// no bound UDP :67 socket (e.g. a port that finished auto-negotiating or was
+// hot-plugged after kea-dhcp4 started).
+func keaMissingRunningInterfaceSockets(
+	keaConfPath, procNetUDPPath, sysfsNetRoot string,
+	lookupIface func(string) (*net.Interface, []net.Addr, error),
+) []string {
+	rawConf, err := os.ReadFile(keaConfPath)
+	if err != nil {
+		return nil
+	}
+	var parsed struct {
+		Dhcp4 struct {
+			InterfacesConfig struct {
+				Interfaces []string `json:"interfaces"`
+			} `json:"interfaces-config"`
+		} `json:"Dhcp4"`
+	}
+	if err := json.Unmarshal(rawConf, &parsed); err != nil {
+		return nil
+	}
+	ifaces := parsed.Dhcp4.InterfacesConfig.Interfaces
+	if len(ifaces) == 0 {
+		return nil
+	}
+
+	rawUDP, err := os.ReadFile(procNetUDPPath)
+	if err != nil {
+		return nil
+	}
+	boundUDP67 := make(map[string]bool)
+	for _, line := range strings.Split(string(rawUDP), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		localAddr := strings.ToUpper(strings.TrimSpace(fields[1]))
+		if strings.HasSuffix(localAddr, ":0043") {
+			boundUDP67[localAddr] = true
+		}
+	}
+	if boundUDP67["00000000:0043"] {
+		return nil
+	}
+
+	if lookupIface == nil {
+		lookupIface = func(name string) (*net.Interface, []net.Addr, error) {
+			ifi, lErr := net.InterfaceByName(name)
+			if lErr != nil || ifi == nil {
+				return nil, nil, lErr
+			}
+			addrs, aErr := ifi.Addrs()
+			return ifi, addrs, aErr
+		}
+	}
+
+	var missing []string
+	seen := make(map[string]bool, len(ifaces))
+	for _, rawDev := range ifaces {
+		dev := strings.TrimSpace(rawDev)
+		if dev == "" || seen[dev] {
+			continue
+		}
+		seen[dev] = true
+
+		ifi, addrs, lErr := lookupIface(dev)
+		if lErr != nil || ifi == nil {
+			continue
+		}
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagRunning == 0 {
+			continue
+		}
+		if sysfsNetRoot != "" {
+			if rawCarrier, cErr := os.ReadFile(filepath.Join(sysfsNetRoot, dev, "carrier")); cErr == nil {
+				if strings.TrimSpace(string(rawCarrier)) == "0" {
+					continue
+				}
+			}
+		}
+
+		var hexKeys []string
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok || ipNet == nil {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsMulticast() {
+				continue
+			}
+			hexKeys = append(hexKeys, fmt.Sprintf("%02X%02X%02X%02X:0043", ip4[3], ip4[2], ip4[1], ip4[0]))
+		}
+		if len(hexKeys) == 0 {
+			continue
+		}
+
+		bound := false
+		for _, k := range hexKeys {
+			if boundUDP67[k] {
+				bound = true
+				break
+			}
+		}
+		if !bound {
+			missing = append(missing, dev)
+		}
+	}
+	return missing
+}
+
+func startKeaInterfaceSocketWatcher(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	consecMissing := 0
+	var lastRestart time.Time
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		if currentRuntimeMode == engine.ModeDev || currentRuntimeMode == engine.ModeCollector {
+			consecMissing = 0
+			continue
+		}
+		if fwData, err := readManagedOrRootConfig(axonwallEtcDir(), "firewall_config.json"); err == nil {
+			var fwCfg struct {
+				Enabled bool `json:"enabled"`
+			}
+			if json.Unmarshal(fwData, &fwCfg) == nil && !fwCfg.Enabled {
+				consecMissing = 0
+				continue
+			}
+		} else {
+			consecMissing = 0
+			continue
+		}
+
+		missing := keaMissingRunningInterfaceSockets(
+			"/etc/kea/kea-dhcp4.conf",
+			"/proc/net/udp",
+			engine.SysfsNetRoot,
+			nil,
+		)
+		if len(missing) == 0 {
+			consecMissing = 0
+			continue
+		}
+
+		consecMissing++
+		if consecMissing < 2 {
+			continue
+		}
+		if !lastRestart.IsZero() && time.Since(lastRestart) < 30*time.Second {
+			continue
+		}
+		if !isRealSystemctlBinary() {
+			continue
+		}
+		resolvedUnit := resolveDistroServiceUnit("kea-dhcp4-server")
+		if !systemdUnitFileExists(resolvedUnit) {
+			continue
+		}
+		isActive := exec.Command("systemctl", "--no-ask-password", "is-active", "--quiet", resolvedUnit).Run() == nil
+		isEnabled := exec.Command("systemctl", "--no-ask-password", "is-enabled", "--quiet", resolvedUnit).Run() == nil
+		if !isActive && !isEnabled {
+			continue
+		}
+
+		lastRestart = time.Now()
+		consecMissing = 0
+		log.Printf("[Agent] Kea DHCPv4 missing bound :67 socket on running interface(s) %v; restarting %s", missing, resolvedUnit)
+		rCtx, rCancel := context.WithTimeout(ctx, serviceCommandTimeout)
+		if out, err := exec.CommandContext(rCtx, "systemctl", "--no-ask-password", "restart", resolvedUnit).CombinedOutput(); err != nil {
+			log.Printf("[Agent] Kea DHCPv4 socket healer restart of %s failed: %s (%v)", resolvedUnit, strings.TrimSpace(string(out)), err)
+		}
+		rCancel()
 	}
 }

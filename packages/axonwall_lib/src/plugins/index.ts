@@ -1252,7 +1252,7 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     systemdUnits: ['frr.service'],
     privileges: ['network.routing'],
     packages: {
-      debian: ['frr'],
+      debian: ['frr', 'frr-pythontools'],
       alpine: ['frr'],
       arch: ['frr'],
     },
@@ -1353,6 +1353,11 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
       'Session-verified Zero-Trust reverse proxy exposing internal web applications behind Axonwall RBAC roles and SSO policies.',
     author: 'Axonwall Core',
     systemdUnits: [],
+    packages: {
+      debian: ['caddy'],
+      alpine: ['caddy'],
+      arch: ['caddy'],
+    },
     privileges: ['system.users', 'firewall.rules'],
     menuEntry: {
       title: 'Identity-Aware Proxy',
@@ -1567,6 +1572,98 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
       title: 'Live Packet Capture',
       path: '/diagnostics/packet-capture',
       icon: 'Binary',
+    },
+  },
+  {
+    id: 'mail-gateway',
+    name: 'Postfix + Rspamd Mail Gateway',
+    version: '1.0.0',
+    category: 'extension',
+    defaultEnabled: false,
+    description:
+      'Enterprise SMTP relay and anti-spam filtering gateway powered by Postfix, Rspamd, and Redis.',
+    author: 'Axonwall Core',
+    systemdUnits: ['postfix', 'rspamd', 'redis-server'],
+    privileges: ['services.mail', 'firewall.rules'],
+    packages: {
+      debian: ['postfix', 'rspamd', 'redis-server'],
+      alpine: ['postfix', 'rspamd', 'redis'],
+      arch: ['postfix', 'rspamd', 'redis'],
+    },
+    cliBinaries: ['postconf', 'rspamadm'],
+    menuEntry: {
+      title: 'Mail Gateway',
+      path: '/services/mail-gateway',
+      icon: 'Mail',
+    },
+  },
+  {
+    id: 'caching-proxy',
+    name: 'Squid Caching & Filtering Proxy',
+    version: '1.0.0',
+    category: 'extension',
+    defaultEnabled: false,
+    description:
+      'Forward and transparent HTTP/HTTPS caching proxy with ACL filtering powered by Squid.',
+    author: 'Axonwall Core',
+    systemdUnits: ['squid'],
+    privileges: ['services.proxy', 'firewall.rules'],
+    packages: {
+      debian: ['squid'],
+      alpine: ['squid'],
+      arch: ['squid'],
+    },
+    cliBinaries: ['squid'],
+    menuEntry: {
+      title: 'Caching Proxy',
+      path: '/services/caching-proxy',
+      icon: 'Globe',
+    },
+  },
+  {
+    id: 'netboot-pxe',
+    name: 'PXE / TFTP Netboot Server',
+    version: '1.0.0',
+    category: 'extension',
+    defaultEnabled: false,
+    description:
+      'TFTP and HTTP network boot server for PXE/iPXE OS provisioning on LAN segments.',
+    author: 'Axonwall Core',
+    systemdUnits: ['tftpd-hpa'],
+    privileges: ['services.netboot', 'firewall.rules'],
+    packages: {
+      debian: ['tftpd-hpa'],
+      alpine: ['tftp-hpa'],
+      arch: ['tftp-hpa'],
+    },
+    cliBinaries: ['in.tftpd'],
+    menuEntry: {
+      title: 'Netboot / PXE',
+      path: '/services/netboot-pxe',
+      icon: 'HardDriveDownload',
+    },
+  },
+  {
+    id: 'reverse-proxy-waf',
+    name: 'Nginx Reverse Proxy & WAF',
+    version: '1.0.0',
+    category: 'extension',
+    defaultEnabled: false,
+    description:
+      'High-performance Nginx reverse proxy with ModSecurity/NAXSI-style WAF and TLS termination.',
+    author: 'Axonwall Core',
+    systemdUnits: ['nginx'],
+    privileges: ['services.waf', 'firewall.rules'],
+    packages: {
+      debian: ['nginx'],
+      alpine: ['nginx'],
+      arch: ['nginx'],
+    },
+    cliBinaries: ['nginx'],
+    menuEntry: {
+      title: 'Reverse Proxy & WAF',
+      path: '/services/reverse-proxy-waf',
+      icon: 'ShieldCheck',
     },
   },
 ];
@@ -1822,6 +1919,15 @@ export function isPluginEnabled(pluginId: string, state?: Partial<DesiredState> 
  * Enables a plugin in DesiredState and automatically enables any required plugin dependencies
  * (such as enabling `core-k3s` when `vigilant-octo-waffle` is enabled).
  */
+export function isHaConfigured(ha?: Partial<NonNullable<DesiredState['ha']>> | null): boolean {
+  if (!ha) return false;
+  if (Array.isArray(ha.vrrpInstances) && ha.vrrpInstances.length > 0) return true;
+  if (typeof ha.syncInterface === 'string' && ha.syncInterface.trim() !== '') return true;
+  if (typeof ha.peerAddress === 'string' && ha.peerAddress.trim() !== '') return true;
+  if (typeof ha.peerIp === 'string' && ha.peerIp.trim() !== '') return true;
+  return false;
+}
+
 export function enablePluginWithDependencies(
   pluginId: string,
   inputState: DesiredState
@@ -1991,9 +2097,11 @@ export function enablePluginWithDependencies(
     } else if (id === 'enterprise-sso') {
       next.sso = next.sso ? { ...next.sso, enabled: true } : SsoConfigSchema.parse({ enabled: true });
     } else if (id === 'high-availability') {
-      next.ha = next.ha
-        ? { ...next.ha, enabled: true }
-        : HighAvailabilityConfigSchema.parse({ enabled: true });
+      if (isHaConfigured(next.ha)) {
+        next.ha = { ...next.ha!, enabled: true };
+      } else if (next.ha) {
+        next.ha = { ...next.ha, enabled: false };
+      }
     } else if (id === 'fleet-controller') {
       next.fleet = next.fleet
         ? { ...next.fleet, enabled: true }
@@ -2222,7 +2330,7 @@ export function getStarterPackPluginIdsWithDeps(packId: string): string[] {
 export function enableStarterPack(
   packId: string,
   inputState: DesiredState,
-): { state: DesiredState; enabledPlugins: string[]; autoEnabledDependencies: string[] } {
+): { state: DesiredState; enabledPlugins: string[]; autoEnabledDependencies: string[]; haDeferredReason?: string } {
   const pack = findStarterPackById(packId);
   if (!pack) {
     throw new Error(`Unknown starter pack '${packId}'`);
@@ -2236,10 +2344,15 @@ export function enableStarterPack(
       autoDeps.add(dep);
     }
   }
+  const haDeferredReason =
+    pack.pluginIds.includes('high-availability') && !isHaConfigured(current.ha)
+      ? 'High Availability (keepalived) was left off because no VRRP instance, sync interface, or peer IP is configured yet — configure it under High Availability when ready.'
+      : undefined;
   return {
     state: current,
     enabledPlugins: [...pack.pluginIds],
     autoEnabledDependencies: Array.from(autoDeps),
+    ...(haDeferredReason ? { haDeferredReason } : {}),
   };
 }
 

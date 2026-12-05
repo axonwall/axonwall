@@ -1145,9 +1145,17 @@ func (m *NasManager) ApplyConfig(rawJSON []byte) error {
 		}
 		targetctl, lookErr := exec.LookPath("targetctl")
 		if lookErr != nil {
-			return fmt.Errorf("cannot restore LIO iSCSI target configuration: targetctl is not installed on this system")
-		}
-		if out, err := exec.Command(targetctl, "restore", saveconfigPath).CombinedOutput(); err != nil {
+			var parsedLio struct {
+				StorageObjects []json.RawMessage `json:"storage_objects"`
+				Targets        []json.RawMessage `json:"targets"`
+			}
+			if json.Unmarshal([]byte(bundle.LioSaveconfigJson), &parsedLio) == nil &&
+				len(parsedLio.StorageObjects) == 0 && len(parsedLio.Targets) == 0 {
+				slog.Info("No LIO iSCSI targets/LUNs configured and targetctl is absent; skipping targetctl restore")
+			} else {
+				return fmt.Errorf("cannot restore LIO iSCSI target configuration: targetctl is not installed on this system")
+			}
+		} else if out, err := exec.Command(targetctl, "restore", saveconfigPath).CombinedOutput(); err != nil {
 			return fmt.Errorf("targetctl restore failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
 	}

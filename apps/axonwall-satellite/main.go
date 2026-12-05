@@ -51,12 +51,13 @@ type EnvelopeMessage struct {
 // hub supplies one; hub commands today carry no id, so the ack is
 // correlated by command type until the hub starts sending ids.
 type CommandAckPayload struct {
-	Command     string `json:"command"`
-	CommandID   string `json:"commandId,omitempty"`
-	SatelliteID string `json:"satelliteId"`
-	Success     bool   `json:"success"`
-	Error       string `json:"error,omitempty"`
-	Timestamp   int64  `json:"timestamp"`
+	Command     string          `json:"command"`
+	CommandID   string          `json:"commandId,omitempty"`
+	SatelliteID string          `json:"satelliteId"`
+	Success     bool            `json:"success"`
+	Error       string          `json:"error,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
+	Timestamp   int64           `json:"timestamp"`
 }
 
 type NftablesSyncPayload struct {
@@ -149,6 +150,10 @@ func headscaleEnrolledStatus() *bool {
 		return headscaleStatusCache
 	}
 	headscaleStatusCheckedAt = time.Now()
+	if _, lookErr := exec.LookPath("tailscale"); lookErr != nil {
+		headscaleStatusCache = nil
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "tailscale", "status", "--json").Output()
@@ -406,7 +411,7 @@ func main() {
 		// the telemetry fallback (A-M9).
 		var lastApplyErrMu sync.Mutex
 		var lastApplyError string
-		sendAck := func(command, commandID string, err error) {
+		sendAckWithData := func(command, commandID string, err error, data any) {
 			lastApplyErrMu.Lock()
 			if err != nil {
 				lastApplyError = err.Error()
@@ -424,6 +429,11 @@ func main() {
 			if err != nil {
 				ack.Error = err.Error()
 			}
+			if data != nil {
+				if rawData, dErr := json.Marshal(data); dErr == nil {
+					ack.Data = rawData
+				}
+			}
 			payloadBytes, mErr := json.Marshal(ack)
 			if mErr != nil {
 				return
@@ -434,6 +444,9 @@ func main() {
 					slog.Warn("Failed to send command ack", "command", command, "error", wErr)
 				}
 			}
+		}
+		sendAck := func(command, commandID string, err error) {
+			sendAckWithData(command, commandID, err, nil)
 		}
 
 		// Watchdog routine: triggers rollback if connectivity to Core is lost
@@ -749,6 +762,41 @@ func main() {
 							}
 						}(kp, env.CommandID)
 					}
+
+				case "DIAGNOSE_EDGE":
+					var dp struct {
+						WanDevice string `json:"wanDevice,omitempty"`
+						LanDevice string `json:"lanDevice,omitempty"`
+					}
+					if len(env.Payload) > 0 {
+						_ = json.Unmarshal(env.Payload, &dp)
+					}
+					diag := engine.CollectEdgeDiagnostics(nftEngine, haEngine, dp.WanDevice, dp.LanDevice)
+					sendAckWithData("DIAGNOSE_EDGE", env.CommandID, nil, diag)
+
+				case "REPAIR_EDGE":
+					var rp engine.EdgeRepairPayload
+					if len(env.Payload) > 0 {
+						if err := json.Unmarshal(env.Payload, &rp); err != nil {
+							slog.Error("Malformed REPAIR_EDGE payload", "error", err)
+							sendAck("REPAIR_EDGE", env.CommandID, err)
+							continue
+						}
+					}
+					diag, repairErr := engine.RepairEdgeSubordinate(netEngine, nftEngine, haEngine, rp)
+					if repairErr != nil {
+						slog.Error("Subordinate UKI self-repair completed with errors", "error", repairErr)
+					} else {
+						slog.Info("Subordinate UKI self-repair succeeded", "healthy", diag.Healthy)
+					}
+					sendAckWithData("REPAIR_EDGE", env.CommandID, repairErr, diag)
+
+				case "COMMIT_UKI_SLOT":
+					res, commitErr := engine.CommitPendingUKISlotOnESP()
+					if commitErr != nil {
+						slog.Error("COMMIT_UKI_SLOT failed", "error", commitErr)
+					}
+					sendAckWithData("COMMIT_UKI_SLOT", env.CommandID, commitErr, res)
 
 				case "PING":
 					// Heartbeat ack from Hub

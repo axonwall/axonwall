@@ -120,6 +120,10 @@ describe('Lean Router/NGFW Core & Plugin Migration', () => {
         expect(BUILTIN_PLUGINS.some((p) => p.id === pid), `pack ${pack.id} references unknown plugin ${pid}`).toBe(true);
       }
       const res = enableStarterPack(pack.id, DesiredStateSchema.parse({}));
+      if (pack.id === 'enterprise-ngfw') {
+        expect(res.state.ha?.enabled).not.toBe(true);
+        expect(res.haDeferredReason).toContain('High Availability (keepalived) was left off');
+      }
       for (const pid of pack.pluginIds) {
         expect(isPluginEnabled(pid, res.state), `pack ${pack.id} failed to enable ${pid}`).toBe(true);
       }

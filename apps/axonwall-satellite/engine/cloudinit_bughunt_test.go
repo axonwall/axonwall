@@ -87,3 +87,23 @@ func TestSetForwardingChecksIPv6Errors(t *testing.T) {
 		t.Fatal("expected SetForwarding to return error when IPv6 forwarding path exists but fails write")
 	}
 }
+
+func TestMergeInterfaceSpecsPreservesMultiIPOnSameDevice(t *testing.T) {
+	base := mergeInterfaceSpecs(nil, []EdgeInterfaceSpec{
+		{Name: "wan", Device: "eth0", Address: "dhcp", Enabled: true},
+		{Name: "lan", Device: "eth1", Address: "10.11.5.3/24", Enabled: true},
+	})
+	merged := mergeInterfaceSpecs(base, []EdgeInterfaceSpec{
+		{Name: "lan-vip4", Device: "eth1", Address: "10.11.5.1/24", Enabled: true},
+	})
+	if len(merged) != 3 {
+		t.Fatalf("expected 3 interfaces (wan, lan, lan-vip4), got %d: %+v", len(merged), merged)
+	}
+	// Updating an existing named interface still replaces it
+	updated := mergeInterfaceSpecs(merged, []EdgeInterfaceSpec{
+		{Name: "lan", Device: "eth1", Address: "10.11.5.4/24", Enabled: true},
+	})
+	if len(updated) != 3 || updated[1].Address != "10.11.5.4/24" {
+		t.Fatalf("expected named interface update in-place, got %+v", updated)
+	}
+}

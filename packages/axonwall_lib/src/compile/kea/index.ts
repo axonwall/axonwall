@@ -140,6 +140,10 @@ export function compileKeaDhcp4(
       'interfaces-config': {
         interfaces: activeInterfaces,
         'dhcp-socket-type': 'raw',
+        're-detect': true,
+        'service-sockets-require-all': false,
+        'service-sockets-max-retries': 30,
+        'service-sockets-retry-wait-time': 2000,
       },
       'lease-database': {
         type: 'memfile',
@@ -175,10 +179,18 @@ export function compileKeaDhcp4(
             data: sub.routers.join(', '),
           });
         }
-        if (sub.dnsServers.length > 0) {
+        const matchedIface = ifaceByName.get(sub.interface);
+        const ifaceIp = matchedIface?.ipv4Address ? matchedIface.ipv4Address.split('/')[0].trim() : '';
+        const effectiveDnsServers =
+          sub.dnsServers.length > 0
+            ? sub.dnsServers
+            : ifaceIp
+              ? [ifaceIp]
+              : sub.routers.slice(0, 1);
+        if (effectiveDnsServers.length > 0) {
           optionData.push({
             name: 'domain-name-servers',
-            data: sub.dnsServers.join(', '),
+            data: effectiveDnsServers.join(', '),
           });
         }
 
@@ -192,11 +204,24 @@ export function compileKeaDhcp4(
             },
           ],
           'option-data': optionData,
-          reservations: sub.staticMappings.map((m) => ({
-            'hw-address': m.mac.trim().replace(/-/g, ':').toLowerCase(),
-            'ip-address': m.ip,
-            hostname: m.hostname || undefined,
-          })),
+          reservations: (() => {
+            const seenIps = new Set<string>();
+            const seenMacs = new Set<string>();
+            const res: Array<{ 'hw-address': string; 'ip-address': string; hostname?: string }> = [];
+            for (const m of sub.staticMappings) {
+              const mac = m.mac.trim().replace(/-/g, ':').toLowerCase();
+              const ip = m.ip.trim();
+              if (!mac || !ip || seenIps.has(ip) || seenMacs.has(mac)) continue;
+              seenIps.add(ip);
+              seenMacs.add(mac);
+              res.push({
+                'hw-address': mac,
+                'ip-address': ip,
+                hostname: m.hostname || undefined,
+              });
+            }
+            return res;
+          })(),
         };
       }),
     },
@@ -250,6 +275,10 @@ export function compileKeaDhcp6AndRadvd(
       Dhcp6: {
         'interfaces-config': {
           interfaces: dhcp6Interfaces,
+          're-detect': true,
+          'service-sockets-require-all': false,
+          'service-sockets-max-retries': 30,
+          'service-sockets-retry-wait-time': 2000,
         },
         'lease-database': {
           type: 'memfile',

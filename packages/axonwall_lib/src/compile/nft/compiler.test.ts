@@ -291,7 +291,9 @@ describe('Axonwall nftables Compiler', () => {
     expect(edgeUki.nftScript).toContain('flowtable fastpath {');
     expect(edgeUki.nftScript).toContain('devices = { "eth0", "eth1" };');
     expect(edgeUki.nftScript).toContain('meta l4proto { tcp, udp } ct state established flow add @fastpath comment "wire-speed-flowtable-offload"');
-    expect(edgeUki.nftScript).toContain('icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment "rfc4890-icmpv6"');
+    expect(edgeUki.nftScript).toContain('icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply } accept comment "rfc4890-icmpv6"');
+    expect(edgeUki.nftScript).toContain('ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment "rfc4890-ndp-hoplimit-255"');
+    expect(edgeUki.nftScript).toContain('iifname "eth0" meta l4proto udp udp sport 67 udp dport 68 accept comment "allow-dhcpv4-client"');
     expect(edgeUki.nftScript).toContain('iifname "eth0" meta l4proto udp udp sport 547 udp dport 546 accept comment "allow-dhcpv6-client"');
     expect(edgeUki.nftScript).toContain('oifname "eth0" masquerade comment "edge-ngfw-wan-masquerade"');
     expect(edgeUki.nftScript).toContain('log prefix "axonwall-rule:wan-drop: "');
@@ -686,6 +688,161 @@ describe('Axonwall nftables Compiler — Device Validation and Flowtable Handlin
     expect(sanitized.nftScript).toContain('# Node: sat-1_flush_ruleset___ | Role: satellite | SKU: sku-vm-virtio_add_rule');
     expect(sanitized.nftScript).not.toContain('\nflush ruleset;');
     expect(sanitized.nftScript).not.toContain('\nadd rule');
+  });
+
+  it('excludes wan-delegated ports and bridge devices from ft_fastpath', () => {
+    const bridgeState = DesiredStateSchema.parse({
+      system: {
+        flowtableOffload: true,
+      },
+      interfaces: [
+        { name: 'wan', role: 'wan-delegated', device: 'enp2s0', type: 'dhcp', enabled: true },
+        { name: 'lan', role: 'lan', device: 'br-lan', type: 'static', ipv4Address: '10.11.5.2/24', enabled: true },
+        { name: 'opt1', role: 'opt', device: 'enp4s0', type: 'static', ipv4Address: '10.11.7.1/24', enabled: true },
+      ],
+      hostedEdge: {
+        enabled: true,
+        wan: { hostDevice: 'enp2s0', bridgeName: 'br-wan' },
+        lan: { bridgeName: 'br-lan', hostDevices: ['enp3s0'], edgeAddress: '10.11.5.1/24', edgeMgmtAddress: '10.11.5.3/24', hostAddress: '10.11.5.2/24' },
+      },
+    });
+
+    const res = compileNftables(bridgeState);
+    const ftBlock = res.nftScript.match(/flowtable ft_fastpath \{[\s\S]*?\n  \}/)?.[0] || '';
+    expect(ftBlock).toContain('flowtable ft_fastpath {');
+    expect(ftBlock).toContain('devices = { "enp4s0" };');
+    expect(ftBlock).not.toContain('"enp2s0"');
+    expect(ftBlock).not.toContain('"br-lan"');
+    expect(res.nftScript).toContain('iifname "br-wan" oifname "br-wan" accept comment "hosted-edge-wan-bridge-l2"');
+    expect(res.nftScript).toContain('iifname "br-lan" oifname "br-lan" accept comment "hosted-edge-lan-bridge-l2"');
+    expect(res.nftScript).not.toContain('flow add @ft_fastpath');
+  });
+
+  it('scopes flow add @ft_fastpath strictly to routed ports after bridge L2 accept rules', () => {
+    const multiRouted = DesiredStateSchema.parse({
+      system: { flowtableOffload: true },
+      interfaces: [
+        { name: 'wan', role: 'wan-delegated', device: 'enp2s0', type: 'dhcp', enabled: true },
+        { name: 'lan', role: 'lan', device: 'br-lan', type: 'static', ipv4Address: '10.11.5.2/24', enabled: true },
+        { name: 'opt1', role: 'opt', device: 'enp4s0', type: 'static', ipv4Address: '10.11.7.1/24', enabled: true },
+        { name: 'opt2', role: 'opt', device: 'enp5s0', type: 'static', ipv4Address: '10.11.6.1/24', enabled: true },
+      ],
+      bridges: [{ name: 'br-extra', ports: ['enp6s0'], enabled: true }],
+      hostedEdge: {
+        enabled: true,
+        wan: { hostDevice: 'enp2s0', bridgeName: 'br-wan' },
+        lan: { bridgeName: 'br-lan', hostDevices: ['enp3s0'], edgeAddress: '10.11.5.1/24', edgeMgmtAddress: '10.11.5.3/24', hostAddress: '10.11.5.2/24' },
+      },
+    });
+    const res = compileNftables(multiRouted);
+    expect(res.nftScript).toContain('iifname "br-extra" oifname "br-extra" accept comment "bridge-l2-forward"');
+    expect(res.nftScript).toContain('iifname { "enp4s0", "enp5s0" } oifname { "enp4s0", "enp5s0" } meta l4proto { tcp, udp } ct state established flow add @ft_fastpath');
+    const brLanPos = res.nftScript.indexOf('hosted-edge-lan-bridge-l2');
+    const ftAddPos = res.nftScript.indexOf('flow add @ft_fastpath');
+    expect(brLanPos).toBeGreaterThan(-1);
+    expect(ftAddPos).toBeGreaterThan(brLanPos);
+  });
+
+  it('prevents br_netfilter and unconfigured tlsDecryption from hijacking Hosted Edge br-lan HTTPS traffic', () => {
+    const stateNoCa = DesiredStateSchema.parse({
+      plugins: [{ id: 'tls-decryption', enabled: true }],
+      tlsDecryption: { enabled: true, transparentProxyPort: 3129 },
+      interfaces: [
+        { name: 'wan', role: 'wan-delegated', device: 'enp2s0', type: 'dhcp', enabled: true },
+        { name: 'lan', role: 'lan', device: 'br-lan', type: 'static', ipv4Address: '10.11.5.2/24', enabled: true },
+        { name: 'opt1', role: 'opt', device: 'enp4s0', type: 'static', ipv4Address: '10.11.7.1/24', enabled: true },
+      ],
+      hostedEdge: {
+        enabled: true,
+        wan: { hostDevice: 'enp2s0', bridgeName: 'br-wan' },
+        lan: { bridgeName: 'br-lan', hostDevices: ['enp3s0'], edgeAddress: '10.11.5.1/24', edgeMgmtAddress: '10.11.5.3/24', hostAddress: '10.11.5.2/24' },
+      },
+    });
+    const resNoCa = compileNftables(stateNoCa);
+    expect(resNoCa.nftScript).toContain('iifname "br-wan" accept comment "hosted-edge-wan-bridge-l2-bypass"');
+    expect(resNoCa.nftScript).toContain('iifname "br-lan" fib daddr type != local accept comment "hosted-edge-lan-bridge-l2-bypass"');
+    expect(resNoCa.nftScript).not.toContain('tls-decryption-intercept');
+    expect(resNoCa.warnings.some((w) => w.includes('caCertificateId'))).toBe(true);
+
+    const stateWithCa = DesiredStateSchema.parse({
+      ...stateNoCa,
+      tlsDecryption: {
+        enabled: true,
+        caCertificateId: '11111111-1111-4111-8111-111111111111',
+        transparentProxyPort: 3129,
+      },
+    });
+    const resWithCa = compileNftables(stateWithCa);
+    expect(resWithCa.nftScript).not.toContain('iifname "br-lan" fib daddr type != local tcp dport 443 redirect');
+    expect(resWithCa.nftScript).toContain('iifname "enp4s0" fib daddr type != local tcp dport 443 redirect to :3129 comment "tls-decryption-intercept"');
+  });
+
+  it('emits kea-dhcp4-server input allow, opt-to-lan SNAT, and edge-ngfw subordinate transit accept', () => {
+    const state = DesiredStateSchema.parse({
+      interfaces: [
+        { name: 'wan', role: 'wan-delegated', device: 'enp2s0', type: 'dhcp', enabled: true },
+        {
+          name: 'lan',
+          role: 'lan',
+          device: 'br-lan',
+          type: 'static',
+          ipv4Address: '10.11.5.2/24',
+          ipv4Gateway: '10.11.5.1',
+          dhcpServer: true,
+          enabled: true,
+        },
+        {
+          name: 'opt1',
+          role: 'opt',
+          device: 'enp4s0',
+          type: 'static',
+          ipv4Address: '10.11.7.1/24',
+          dhcpServer: true,
+          enabled: true,
+        },
+        {
+          name: 'opt2',
+          role: 'opt',
+          device: 'enp5s0',
+          type: 'static',
+          ipv4Address: '10.11.6.1/24',
+          dhcpServer: true,
+          enabled: true,
+        },
+      ],
+      hostedEdge: {
+        enabled: true,
+        wan: { hostDevice: 'enp2s0', bridgeName: 'br-wan' },
+        lan: {
+          bridgeName: 'br-lan',
+          hostDevices: ['enp3s0'],
+          edgeAddress: '10.11.5.1/24',
+          edgeMgmtAddress: '10.11.5.3/24',
+          hostAddress: '10.11.5.2/24',
+        },
+      },
+    });
+
+    const hostRes = compileNftables(state);
+    expect(hostRes.nftScript).toContain(
+      'iifname { "br-lan", "enp4s0", "enp5s0" } udp sport 68 udp dport 67 accept comment "kea-dhcp4-server"',
+    );
+    expect(hostRes.nftScript).toContain(
+      'iifname { "enp4s0", "enp5s0" } oifname "br-lan" ip daddr 10.11.5.0/24 ip daddr != { 10.11.5.1, 10.11.5.3 } masquerade comment "hosted-edge-opt-to-lan-snat"',
+    );
+
+    const edgeRes = compileSatelliteNftables({
+      id: 'zeus',
+      role: 'edge-ngfw',
+      wanInterface: 'eth0',
+      lanInterface: 'eth1',
+    });
+    const transitIdx = edgeRes.nftScript.indexOf(
+      'iifname "eth1" oifname "eth1" accept comment "allow-lan-subordinate-transit"',
+    );
+    const invalidIdx = edgeRes.nftScript.indexOf('ct state invalid drop');
+    expect(transitIdx).toBeGreaterThan(-1);
+    expect(invalidIdx).toBeGreaterThan(transitIdx);
   });
 });
 

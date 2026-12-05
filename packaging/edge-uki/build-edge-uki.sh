@@ -220,12 +220,38 @@ if [[ -e "${INITRAMFS_ROOT}/bin/sh" || -e "${INITRAMFS_ROOT}/bin/bash" || -e "${
   exit 1
 fi
 
-# 3. Pack initramfs cpio.gz archive with root:root ownership
+# 3. Pack initramfs cpio.gz archive with root:root ownership and essential /dev nodes
 INITRAMFS_OUT="${OUTPUT_DIR}/axonwall-edge-${SKU}-initramfs.cpio.gz"
 echo "[+] Packing zero-shell initramfs archive: ${INITRAMFS_OUT}..."
 (
   cd "${INITRAMFS_ROOT}"
-  find . -print0 | cpio --null -o --format=newc --owner=0:0 2>/dev/null | gzip -9 > "${INITRAMFS_OUT}"
+  {
+    python3 - << 'PY'
+def cpio_entry(name: str, mode: int, rdev_maj: int = 0, rdev_min: int = 0) -> bytes:
+    nb = name.encode("ascii") + b"\x00"
+    nlink = 2 if (mode & 0o170000) == 0o040000 else 1
+    hdr = (
+        f"070701"
+        f"{0:08x}{mode:08x}{0:08x}{0:08x}"
+        f"{nlink:08x}{0:08x}{0:08x}"
+        f"{0:08x}{0:08x}{rdev_maj:08x}{rdev_min:08x}"
+        f"{len(nb):08x}{0:08x}"
+    ).encode("ascii")
+    rec = hdr + nb
+    if len(rec) % 4:
+        rec += b"\x00" * (4 - len(rec) % 4)
+    return rec
+
+import sys
+sys.stdout.buffer.write(b"".join([
+    cpio_entry("dev", 0o040755),
+    cpio_entry("dev/console", 0o020600, 5, 1),
+    cpio_entry("dev/null", 0o020666, 1, 3),
+    cpio_entry("TRAILER!!!", 0, 0, 0),
+]))
+PY
+    find . -print0 | cpio --null -o --format=newc --owner=0:0 2>/dev/null
+  } | gzip -9 > "${INITRAMFS_OUT}"
 )
 
 # 4. Generate merged monolithic kernel configuration

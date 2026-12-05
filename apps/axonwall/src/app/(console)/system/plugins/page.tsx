@@ -579,9 +579,10 @@ export default function PluginManagerPage() {
       }
       const installSummary =
         installedNow.length > 0 ? `Installed OS packages for ${installedNow.join(', ')}. ` : '';
+      const haNotice = packRes.haDeferredReason ? ` ${packRes.haDeferredReason}` : '';
       setStatusBanner({
         type: 'success',
-        text: `${installSummary}Enabled ${pack.name} (${packRes.enabledPlugins.length} plugins). (${applyRes.message})`,
+        text: `${installSummary}Enabled ${pack.name} (${packRes.enabledPlugins.length} plugins). (${applyRes.message})${haNotice}`,
       });
     } catch (err: any) {
       if (err?.message?.includes('Failed to find Server Action')) {

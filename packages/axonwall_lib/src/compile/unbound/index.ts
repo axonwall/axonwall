@@ -30,6 +30,7 @@ export function compileUnbound(
   lines.push(`  port: ${dns.listenPort}`);
   lines.push('  interface: 0.0.0.0');
   lines.push('  interface: ::0');
+  lines.push('  interface-automatic: yes');
   lines.push('  access-control: 127.0.0.0/8 allow');
   lines.push('  access-control: 10.0.0.0/8 allow');
   lines.push('  access-control: 172.16.0.0/12 allow');

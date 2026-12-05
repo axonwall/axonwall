@@ -24,10 +24,12 @@ import { compileK3s } from '../k3s/index.js';
 import { compileKeaDhcp4 } from '../kea/index.js';
 import { compileFrr } from '../frr/index.js';
 import { compileUnbound, type UnboundConvergedRecord } from '../unbound/index.js';
-import { compileWireGuard } from '../wireguard/index.js';
+import { compileWireGuard, compileWireGuardInstance } from '../wireguard/index.js';
+import { compileAcmeManagedConfig } from '../acme/index.js';
 import { compileRosenpass } from '../rosenpass/index.js';
 import { compileVigilanteBundle } from '../vigilante/index.js';
 import { compileVowBundle } from '../vow/index.js';
+import { withHostedEdgeVrrpTracking } from '../ha/index.js';
 import { compileNetBoxBundle } from '../netbox/index.js';
 import { compileLibreNmsBundle } from '../librenms/index.js';
 import { compileTopologyBundle } from '../topology/index.js';
@@ -40,8 +42,24 @@ import { compileNutUps } from '../nut/index.js';
 import { compileTrafficShaper } from '../tc/index.js';
 import { compileIpsec } from '../ipsec/index.js';
 import { compileOpenVpn } from '../openvpn/index.js';
+import { compileMailGateway } from '../mail-gateway/index.js';
+import { compileCachingProxy } from '../caching-proxy/index.js';
+import { compileNetbootPxe } from '../netboot-pxe/index.js';
+import { compileReverseProxyWaf } from '../reverse-proxy-waf/index.js';
 import { compileVirtBundle, compileHostedEdge, HOSTED_EDGE_VMID } from '../virt/index.js';
 import { compileCaptivePortal } from '../../captive/index.js';
+
+function getEnabledExtraWireGuardInstances(state: DesiredState) {
+  if (!state.wireguard?.enabled) return [];
+  const seen = new Set<string>(['wg0']);
+  const out = [];
+  for (const inst of state.wireguard.additionalInstances ?? []) {
+    if (!inst.enabled || !/^wg[0-9]{1,2}$/.test(inst.name) || seen.has(inst.name)) continue;
+    seen.add(inst.name);
+    out.push(inst);
+  }
+  return out;
+}
 
 function buildNetFlowInputRules(state: DesiredState, lanExpr?: string): string[] {
   const resolved = resolveNetFlowConfig(state);
@@ -75,6 +93,26 @@ function buildObservabilityScrapeRules(state: DesiredState, trustExpr?: string):
     return [`    tcp dport ${port} accept comment "observability-metrics-scrape"`];
   }
   return [`    iifname ${trustExpr} tcp dport ${port} accept comment "observability-metrics-scrape"`];
+}
+
+function appendHostedEdgeBridgeForwardRules(lines: string[], state: DesiredState): void {
+  const seen = new Set<string>();
+  if (state.hostedEdge?.enabled) {
+    const rawWanBridge = (state.hostedEdge.wan?.bridgeName || 'br-wan').trim();
+    const wanBridge = isValidDevice(rawWanBridge) ? rawWanBridge : 'br-wan';
+    const rawLanBridge = (state.hostedEdge.lan?.bridgeName || 'br-lan').trim();
+    const lanBridge = isValidDevice(rawLanBridge) ? rawLanBridge : 'br-lan';
+    lines.push(`    iifname "${wanBridge}" oifname "${wanBridge}" accept comment "hosted-edge-wan-bridge-l2"`);
+    lines.push(`    iifname "${lanBridge}" oifname "${lanBridge}" accept comment "hosted-edge-lan-bridge-l2"`);
+    seen.add(wanBridge);
+    seen.add(lanBridge);
+  }
+  for (const br of state.bridges ?? []) {
+    const brName = (br.name || '').trim();
+    if (!brName || !isValidDevice(brName) || seen.has(brName)) continue;
+    lines.push(`    iifname "${brName}" oifname "${brName}" accept comment "bridge-l2-forward"`);
+    seen.add(brName);
+  }
 }
 
 export interface CompileResult {
@@ -848,7 +886,7 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   if (state.ha) {
     files.push({
       path: '/etc/axonwall/managed/ha_config.json',
-      content: JSON.stringify(state.ha, null, 2),
+      content: JSON.stringify(withHostedEdgeVrrpTracking(state.ha, state.hostedEdge), null, 2),
       fileMode: 0o600,
     });
   }
@@ -1179,6 +1217,11 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
         content: srv.serverConf,
         fileMode: 0o600,
       });
+      files.push({
+        path: `/etc/openvpn/ccd/${safeSrv}/.keep`,
+        content: '# Managed by Axonwall\n',
+        fileMode: 0o600,
+      });
       for (const [cn, ccdContent] of Object.entries(srv.ccdFiles)) {
         const safeCn = cn.replace(/[^a-zA-Z0-9_.-]/g, '_');
         if (!safeCn || safeCn.includes('..') || safeCn.startsWith('.')) continue;
@@ -1188,7 +1231,49 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
           fileMode: 0o600,
         });
       }
+      for (const [pkiName, pkiContent] of Object.entries(srv.pkiFiles ?? {})) {
+        const safePki = pkiName.replace(/[^a-zA-Z0-9_.-]/g, '_');
+        if (!safePki || safePki.includes('..') || safePki.startsWith('.')) continue;
+        files.push({
+          path: `/var/lib/axonwall/openvpn/${safeSrv}/${safePki}`,
+          content: pkiContent,
+          fileMode: 0o600,
+        });
+      }
       reloadServices.push(`openvpn-server@${safeSrv}`);
+    }
+  }
+
+  // Emit Phase B extension plugin configurations when enabled
+  if (isPluginEnabled('mail-gateway', state) && state.mailGateway?.enabled) {
+    const compiledMail = compileMailGateway(state.mailGateway);
+    if (compiledMail) {
+      files.push({ path: '/etc/postfix/main.cf', content: compiledMail.mainCf, fileMode: 0o644 });
+      reloadServices.push('postfix');
+      if (compiledMail.rspamdEnabled) {
+        reloadServices.push('rspamd');
+      }
+    }
+  }
+  if (isPluginEnabled('caching-proxy', state) && state.cachingProxy?.enabled) {
+    const squidConf = compileCachingProxy(state.cachingProxy);
+    if (squidConf) {
+      files.push({ path: '/etc/squid/squid.conf', content: squidConf, fileMode: 0o644 });
+      reloadServices.push('squid');
+    }
+  }
+  if (isPluginEnabled('netboot-pxe', state) && state.netbootPxe?.enabled) {
+    const tftpConf = compileNetbootPxe(state.netbootPxe);
+    if (tftpConf) {
+      files.push({ path: '/etc/default/tftpd-hpa', content: tftpConf, fileMode: 0o644 });
+      reloadServices.push('tftpd-hpa');
+    }
+  }
+  if (isPluginEnabled('reverse-proxy-waf', state) && state.reverseProxyWaf?.enabled) {
+    const nginxConf = compileReverseProxyWaf(state.reverseProxyWaf);
+    if (nginxConf) {
+      files.push({ path: '/etc/nginx/conf.d/axonwall-waf.conf', content: nginxConf, fileMode: 0o644 });
+      reloadServices.push('nginx');
     }
   }
 
@@ -1218,6 +1303,7 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   }
 
   // Emit WireGuard configuration (including Rosenpass Fail-Closed PostUp seed when enabled)
+  const extraWgInstances = getEnabledExtraWireGuardInstances(state);
   if (state.wireguard?.enabled) {
     const wgCompiled = compileWireGuard(state.wireguard, state.rosenpass);
     files.push({
@@ -1226,6 +1312,15 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
       fileMode: 0o600,
     });
     reloadServices.push('wg-quick@wg0');
+    for (const inst of extraWgInstances) {
+      const instCompiled = compileWireGuardInstance(inst, state.rosenpass);
+      files.push({
+        path: `/etc/wireguard/${inst.name}.conf`,
+        content: instCompiled.wgConfig,
+        fileMode: 0o600,
+      });
+      reloadServices.push(`wg-quick@${inst.name}`);
+    }
   }
 
   // Emit Rosenpass Post-Quantum Hybrid Dual-KEM configuration
@@ -1384,6 +1479,42 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
       }
     }
 
+    // Inject ACME HTTP-01 challenge backend on HTTP (:80) frontends when ACME HTTP-01 certs are configured
+    const hasHttp01Certs = Boolean(
+      state.acme?.enabled && (state.acme.certificates ?? []).some((c) => c.challengeType === 'http-01'),
+    );
+    if (hasHttp01Certs) {
+      const http01Port = state.acme?.http01ListenPort ?? 43580;
+      const acmeBackendName = 'be_axonwall_acme_http01';
+      let injectedAnyFrontend = false;
+      for (const fe of mergedFrontends) {
+        if (fe.bindPort !== 80 || fe.ssl) continue;
+        const hasChallengeRule = (fe.pathRules ?? []).some((pr) =>
+          pr.path.includes('/.well-known/acme-challenge'),
+        );
+        if (!hasChallengeRule) {
+          fe.pathRules = [
+            {
+              matchType: 'beg',
+              path: '/.well-known/acme-challenge/',
+              methods: ['GET', 'HEAD'],
+              backend: acmeBackendName,
+            },
+            ...(fe.pathRules ?? []),
+          ];
+          injectedAnyFrontend = true;
+        }
+      }
+      if (injectedAnyFrontend && !mergedBackends.some((b) => b.name === acmeBackendName)) {
+        mergedBackends.push({
+          name: acmeBackendName,
+          mode: 'http',
+          balance: 'roundrobin',
+          servers: [{ name: 'local_acme', address: '127.0.0.1', port: http01Port, check: false }],
+        });
+      }
+    }
+
     if (state.haproxy?.enabled || k3sHaproxyWorkloads.length > 0 || wanInviteCfg.enabled) {
       files.push({
         path: '/etc/haproxy/haproxy.cfg',
@@ -1393,6 +1524,17 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
       reloadServices.push('haproxy');
     }
   }
+
+  // Always emit native ACME & TLS certificate state for axonwalld
+  const acmeManaged = compileAcmeManagedConfig(
+    state,
+    wanInviteCfg.enabled ? [wanInviteCfg.certName] : [],
+  );
+  files.push({
+    path: '/etc/axonwall/managed/acme_config.json',
+    content: JSON.stringify(acmeManaged, null, 2),
+    fileMode: 0o600,
+  });
 
   // Always emit Headscale WAN Invite Access configuration so axonwalld tracks effective state on enable, disable, collision, and rollback
   files.push({
@@ -1498,7 +1640,8 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
     lines.push('    ct state invalid drop');
     lines.push('    iif "lo" accept');
     lines.push('    icmp type { echo-request, echo-reply, destination-unreachable, time-exceeded } accept');
-    lines.push('    icmpv6 type { echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept');
+    lines.push('    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply } accept comment "rfc4890-icmpv6-input"');
+  lines.push('    ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment "rfc4890-ndp-hoplimit-255"');
 
     if (state.system.antiLockout?.enabled && (state.system.antiLockout.ports?.length ?? 0) > 0) {
       const ifaceList = normalizeAntiLockoutInterfaces(state.system.antiLockout);
@@ -1532,6 +1675,9 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
     // WireGuard listener & tunnel input in Host Mode
     if (state.wireguard?.enabled) {
       lines.push(`    udp dport ${state.wireguard.listenPort} accept comment "wireguard-service"`);
+      for (const inst of getEnabledExtraWireGuardInstances(state)) {
+        lines.push(`    udp dport ${inst.listenPort} accept comment "wireguard-service-${inst.name}"`);
+      }
       lines.push('    iifname "wg*" accept comment "wireguard-tunnel-input"');
     }
 
@@ -1581,6 +1727,7 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
       lines.push('    iifname "vmbr*" accept comment "virt-bridge-forward"');
       lines.push('    oifname "vmbr*" accept comment "virt-bridge-forward"');
     }
+    appendHostedEdgeBridgeForwardRules(lines, state);
     if (state.wireguard?.enabled) {
       lines.push('    iifname "wg*" accept comment "wireguard-forward"');
       lines.push('    oifname "wg*" accept comment "wireguard-forward"');
@@ -1621,6 +1768,15 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   );
   const geoipCompiled = compileGeoIp(state.geoip);
 
+  const hostedEdgeWanBridge =
+    state.hostedEdge?.enabled && isValidDevice(state.hostedEdge.wan?.bridgeName || 'br-wan')
+      ? state.hostedEdge.wan?.bridgeName || 'br-wan'
+      : null;
+  const hostedEdgeLanBridge =
+    state.hostedEdge?.enabled && isValidDevice(state.hostedEdge.lan?.bridgeName || 'br-lan')
+      ? state.hostedEdge.lan?.bridgeName || 'br-lan'
+      : null;
+
   // Compile Captive Portal redirection rules when enabled (mapping zone interface names -> OS device names)
   let captiveNftRules: string[] = [];
   const captiveAllowPorts: Array<{ dev: string; port: number; safeZoneName: string }> = [];
@@ -1631,6 +1787,12 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
       const dev = ifDeviceMap.get(z.interface) || z.interface;
       if (!isValidDevice(dev)) {
         warnings.push(`Skipped captive portal zone "${z.name}" with invalid interface "${z.interface}".`);
+        continue;
+      }
+      if (dev === hostedEdgeLanBridge || dev === hostedEdgeWanBridge) {
+        warnings.push(
+          `Skipped captive portal zone "${z.name}" on Hosted Edge L2 transit bridge "${dev}" to prevent hijacking bridged LAN/WAN traffic.`,
+        );
         continue;
       }
       const port = Math.max(1, Math.min(65535, Math.trunc(Number(z.listenPort) || 8999)));
@@ -1781,10 +1943,27 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   }
 
   // 3. Flowtable for hardware/software fastpath offloading
+  // Exclude bridge devices (which may not exist in the kernel yet during `nft -c -f`
+  // pre-validation before netdev reconciliation) and `wan-delegated` L2 bridge ports.
+  const bridgeDeviceNames = new Set<string>(
+    [
+      ...(state.bridges || []).map((b) => b.name),
+      state.hostedEdge?.wan?.bridgeName,
+      state.hostedEdge?.lan?.bridgeName,
+    ].filter((n): n is string => Boolean(n && n.trim())),
+  );
+  const nonFastpathPrefixes = ['br-', 'vmbr', 'vxlan', 'cni', 'flannel', 'cilium', 'virbr', 'ovs', 'tap', 'veth', 'wg', 'tailscale'];
   const enabledDevices = Array.from(
     new Set(
       state.interfaces
-        .filter((i) => i.enabled && isValidDevice(i.device))
+        .filter(
+          (i) =>
+            i.enabled &&
+            isValidDevice(i.device) &&
+            i.role !== 'wan-delegated' &&
+            !nonFastpathPrefixes.some((pfx) => i.device.startsWith(pfx)) &&
+            !bridgeDeviceNames.has(i.device),
+        )
         .map((i) => `"${i.device}"`),
     ),
   );
@@ -1835,15 +2014,34 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   // Prerouting (DNAT, 1:1 BINAT, NPTv6, Hairpin NAT Reflection)
   lines.push('  chain prerouting {');
   lines.push('    type nat hook prerouting priority dstnat - 10; policy accept;');
+  if (hostedEdgeWanBridge) {
+    lines.push(`    iifname "${hostedEdgeWanBridge}" accept comment "hosted-edge-wan-bridge-l2-bypass"`);
+  }
+  if (hostedEdgeLanBridge) {
+    lines.push(`    iifname "${hostedEdgeLanBridge}" fib daddr type != local accept comment "hosted-edge-lan-bridge-l2-bypass"`);
+  }
 
   const tlsDecryption = state.tlsDecryption?.enabled ? state.tlsDecryption : state.suricata?.tlsDecryption;
-  if (tlsDecryption?.enabled) {
-    const tlsConfig = tlsDecryption;
-    lines.push(`    # TLS Decryption Interception`);
-    for (const iface of state.interfaces) {
-      if (iface.enabled && inferInterfaceRole(iface) !== 'wan' && isValidDevice(iface.device)) {
-        const dev = iface.device;
-        lines.push(`    iifname "${dev}" tcp dport 443 redirect to :${tlsConfig.transparentProxyPort} comment "tls-decryption-intercept"`);
+  if (tlsDecryption?.enabled && isPluginEnabled('tls-decryption', state)) {
+    if (!tlsDecryption.caCertificateId) {
+      warnings.push(
+        'TLS decryption is enabled without a CA certificate (caCertificateId); skipping tcp/443 transparent redirect to prevent blackholing HTTPS traffic.',
+      );
+    } else {
+      const tlsConfig = tlsDecryption;
+      lines.push(`    # TLS Decryption Interception`);
+      for (const iface of state.interfaces) {
+        if (
+          iface.enabled &&
+          inferInterfaceRole(iface) !== 'wan' &&
+          isValidDevice(iface.device) &&
+          iface.device !== hostedEdgeLanBridge
+        ) {
+          const dev = iface.device;
+          lines.push(
+            `    iifname "${dev}" fib daddr type != local tcp dport 443 redirect to :${tlsConfig.transparentProxyPort} comment "tls-decryption-intercept"`,
+          );
+        }
       }
     }
   }
@@ -2006,7 +2204,8 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   lines.push('    ct state invalid drop');
   lines.push('    iif "lo" accept');
   lines.push('    icmp type { echo-request, echo-reply, destination-unreachable, time-exceeded } accept');
-  lines.push('    icmpv6 type { echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept');
+  lines.push('    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply } accept comment "rfc4890-icmpv6-input"');
+  lines.push('    ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment "rfc4890-ndp-hoplimit-255"');
 
   // Anti-Lockout Rule (Evaluated BEFORE dynamic AI/SOAR blocklists so management access can never be locked out)
   if (state.system.antiLockout?.enabled && (state.system.antiLockout.ports?.length ?? 0) > 0) {
@@ -2059,7 +2258,34 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
     lines.push(`    iifname "${cp.dev}" tcp dport ${cp.port} accept comment "captive-${cp.safeZoneName}-portal"`);
   }
 
-  // DHCPv6 server, mDNS reflector, UPnP IGD, IPsec IKEv2, and OpenVPN DCO listeners
+  // DHCPv4/v6 server, mDNS reflector, UPnP IGD, IPsec IKEv2, and OpenVPN DCO listeners
+  if (state.dhcp && state.dhcp.enabled !== false) {
+    const dhcp4Devices = Array.from(
+      new Set(
+        state.interfaces
+          .filter(
+            (i) =>
+              i.enabled &&
+              inferInterfaceRole(i) !== 'wan' &&
+              isValidDevice(i.device) &&
+              i.type === 'static' &&
+              Boolean(i.ipv4Address) &&
+              (i.dhcpServer === true ||
+                (state.dhcp?.subnets ?? []).some(
+                  (s) =>
+                    s.enabled &&
+                    (s.interface === i.name || s.interface === i.device) &&
+                    i.dhcpServer !== false,
+                )),
+          )
+          .map((i) => `"${i.device}"`),
+      ),
+    );
+    if (dhcp4Devices.length > 0) {
+      const dhcp4Expr = dhcp4Devices.length === 1 ? dhcp4Devices[0]! : `{ ${dhcp4Devices.join(', ')} }`;
+      lines.push(`    iifname ${dhcp4Expr} udp sport 68 udp dport 67 accept comment "kea-dhcp4-server"`);
+    }
+  }
   if ((state.dhcp?.dhcp6Enabled || (state.dhcp?.subnets6?.length ?? 0) > 0) && lanDevicesSet.length > 0) {
     const lanExpr = lanDevicesSet.length === 1 ? lanDevicesSet[0]! : `{ ${lanDevicesSet.join(', ')} }`;
     lines.push(`    iifname ${lanExpr} udp dport 547 accept comment "kea-dhcp6-server"`);
@@ -2084,18 +2310,43 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
       lines.push(`    ${srv.protocol} dport ${srv.port} accept comment "openvpn-${sanitizeIdentifier(srv.name)}"`);
     }
   }
+  if (isPluginEnabled('mail-gateway', state) && state.mailGateway?.enabled) {
+    const smtpPort = Number.isInteger(state.mailGateway.smtpPort) ? state.mailGateway.smtpPort : 25;
+    lines.push(`    tcp dport ${smtpPort} accept comment "mail-gateway-smtp"`);
+  }
+  if (isPluginEnabled('caching-proxy', state) && state.cachingProxy?.enabled && lanDevicesSet.length > 0) {
+    const lanExpr = lanDevicesSet.length === 1 ? lanDevicesSet[0]! : `{ ${lanDevicesSet.join(', ')} }`;
+    const proxyPort = Number.isInteger(state.cachingProxy.listenPort) ? state.cachingProxy.listenPort : 3128;
+    lines.push(`    iifname ${lanExpr} tcp dport ${proxyPort} accept comment "caching-proxy-squid"`);
+  }
+  if (isPluginEnabled('netboot-pxe', state) && state.netbootPxe?.enabled && lanDevicesSet.length > 0) {
+    const lanExpr = lanDevicesSet.length === 1 ? lanDevicesSet[0]! : `{ ${lanDevicesSet.join(', ')} }`;
+    const tftpPort = Number.isInteger(state.netbootPxe.tftpPort) ? state.netbootPxe.tftpPort : 69;
+    lines.push(`    iifname ${lanExpr} udp dport ${tftpPort} accept comment "netboot-pxe-tftp"`);
+  }
+  if (isPluginEnabled('reverse-proxy-waf', state) && state.reverseProxyWaf?.enabled) {
+    const wafPorts = Array.from(
+      new Set((state.reverseProxyWaf.upstreams ?? []).map((u) => u.listenPort).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)),
+    );
+    if (wafPorts.length > 0) {
+      lines.push(`    tcp dport { ${wafPorts.join(', ')} } accept comment "reverse-proxy-waf"`);
+    }
+  }
 
   const isFloating = (ifaceName: string) => ifaceName === 'any' || ifaceName === 'floating';
-  const hasExplicitWg0Interface = state.interfaces.some((i) => i.enabled && i.device === 'wg0');
+  const extraWgNames = new Set(extraWgInstances.map((inst) => inst.name));
+  const explicitEnabledDevices = new Set(state.interfaces.filter((i) => i.enabled).map((i) => i.device));
+  const hasExplicitWg0Interface = explicitEnabledDevices.has('wg0');
+  const unboundExtraWgInstances = extraWgInstances.filter((inst) => !explicitEnabledDevices.has(inst.name));
   const wgExplicitRules = state.rules.filter(
-    (r) => r.enabled && (r.interface === 'wg0' || r.interface === 'wireguard'),
+    (r) => r.enabled && (r.interface === 'wg0' || r.interface === 'wireguard' || extraWgNames.has(r.interface)),
   );
   const hasExplicitWgInboundRules = wgExplicitRules.some((r) => r.direction !== 'out');
   const hasExplicitWgOutboundRules =
     wgExplicitRules.some((r) => r.direction === 'out') ||
     (hasExplicitWgInboundRules && state.rules.some((r) => r.enabled && r.direction === 'out' && isFloating(r.interface)));
 
-  const hasExplicitTs0Interface = state.interfaces.some((i) => i.enabled && i.device === 'tailscale0');
+  const hasExplicitTs0Interface = explicitEnabledDevices.has('tailscale0');
   const tsExplicitRules = state.rules.filter(
     (r) => r.enabled && (r.interface === 'tailscale0' || r.interface === 'tailscale'),
   );
@@ -2114,11 +2365,17 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
     nflogRateLimitPerSec: state.observability?.offload?.logs?.nflog?.rateLimitPerSec ?? 50,
   };
 
-  // WireGuard listener (& tunnel input when wg0 has no explicit interface or inbound rules)
+  // WireGuard listener (& tunnel input when wg* has no explicit interface or inbound rules)
   if (state.wireguard?.enabled) {
     lines.push(`    udp dport ${state.wireguard.listenPort} accept comment "wireguard-service"`);
     if (!hasExplicitWg0Interface && !hasExplicitWgInboundRules) {
       lines.push('    iifname "wg0" accept comment "wireguard-tunnel-input"');
+    }
+    for (const inst of extraWgInstances) {
+      lines.push(`    udp dport ${inst.listenPort} accept comment "wireguard-service-${inst.name}"`);
+      if (!explicitEnabledDevices.has(inst.name) && !hasExplicitWgInboundRules) {
+        lines.push(`    iifname "${inst.name}" accept comment "wireguard-tunnel-input-${inst.name}"`);
+      }
     }
   }
 
@@ -2149,7 +2406,7 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   const trustedTelemetryDevices = Array.from(
     new Set([
       ...lanDevicesSet,
-      ...(state.wireguard?.enabled ? ['"wg0"'] : []),
+      ...(state.wireguard?.enabled ? ['"wg0"', ...extraWgInstances.map((inst) => `"${inst.name}"`)] : []),
     ]),
   );
   const nfLanExpr =
@@ -2172,6 +2429,11 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   }
   if (state.wireguard?.enabled && !hasExplicitWg0Interface && hasExplicitWgInboundRules) {
     lines.push(`    iifname "wg0" jump input_wireguard`);
+  }
+  if (state.wireguard?.enabled && hasExplicitWgInboundRules) {
+    for (const inst of unboundExtraWgInstances) {
+      lines.push(`    iifname "${inst.name}" jump input_wireguard`);
+    }
   }
   if (state.headscale?.enabled && !hasExplicitTs0Interface && hasExplicitTsInboundRules) {
     lines.push(`    iifname "tailscale0" jump input_tailscale`);
@@ -2249,8 +2511,11 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
     lines.push(`    oifname "${binding.devName}" jump virt_sg_${binding.sgChain}_in`);
   }
 
-  if (state.system.flowtableOffload && enabledDevices.length > 0) {
-    lines.push('    meta l4proto { tcp, udp } ct state established flow add @ft_fastpath');
+  appendHostedEdgeBridgeForwardRules(lines, state);
+
+  if (state.system.flowtableOffload && enabledDevices.length >= 2) {
+    const ftDevs = `{ ${enabledDevices.join(', ')} }`;
+    lines.push(`    iifname ${ftDevs} oifname ${ftDevs} meta l4proto { tcp, udp } ct state established flow add @ft_fastpath`);
   }
   lines.push('    ct state established,related accept');
   lines.push('    ct state invalid drop');
@@ -2293,6 +2558,12 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
     lines.push('    iifname "wg0" accept comment "wireguard-forward"');
     lines.push('    oifname "wg0" accept comment "wireguard-forward"');
   }
+  if (state.wireguard?.enabled && !hasExplicitWgInboundRules) {
+    for (const inst of unboundExtraWgInstances) {
+      lines.push(`    iifname "${inst.name}" accept comment "wireguard-forward-${inst.name}"`);
+      lines.push(`    oifname "${inst.name}" accept comment "wireguard-forward-${inst.name}"`);
+    }
+  }
   if (state.headscale?.enabled && !hasExplicitTs0Interface && !hasExplicitTsInboundRules) {
     lines.push('    iifname "tailscale0" accept comment "tailscale-forward"');
     lines.push('    oifname "tailscale0" accept comment "tailscale-forward"');
@@ -2316,6 +2587,11 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   if (state.wireguard?.enabled && !hasExplicitWg0Interface && hasExplicitWgInboundRules) {
     lines.push(`    iifname "wg0" jump forward_wireguard`);
   }
+  if (state.wireguard?.enabled && hasExplicitWgInboundRules) {
+    for (const inst of unboundExtraWgInstances) {
+      lines.push(`    iifname "${inst.name}" jump forward_wireguard`);
+    }
+  }
   if (state.headscale?.enabled && !hasExplicitTs0Interface && hasExplicitTsInboundRules) {
     lines.push(`    iifname "tailscale0" jump forward_tailscale`);
   }
@@ -2334,6 +2610,11 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   if (state.wireguard?.enabled && !hasExplicitWg0Interface && hasExplicitWgOutboundRules) {
     forwardEgressIfaceLines.push(`    oifname "wg0" jump forward_out_wireguard`);
   }
+  if (state.wireguard?.enabled && hasExplicitWgOutboundRules) {
+    for (const inst of unboundExtraWgInstances) {
+      forwardEgressIfaceLines.push(`    oifname "${inst.name}" jump forward_out_wireguard`);
+    }
+  }
   if (state.headscale?.enabled && !hasExplicitTs0Interface && hasExplicitTsOutboundRules) {
     forwardEgressIfaceLines.push(`    oifname "tailscale0" jump forward_out_tailscale`);
   }
@@ -2350,6 +2631,12 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   if (suricataCompiled.nftRules.length > 0) {
     lines.push('  chain forward_suricata {');
     lines.push('    type filter hook forward priority filter + 10; policy accept;');
+    if (hostedEdgeWanBridge) {
+      lines.push(`    iifname "${hostedEdgeWanBridge}" oifname "${hostedEdgeWanBridge}" accept comment "hosted-edge-wan-bridge-l2"`);
+    }
+    if (hostedEdgeLanBridge) {
+      lines.push(`    iifname "${hostedEdgeLanBridge}" oifname "${hostedEdgeLanBridge}" accept comment "hosted-edge-lan-bridge-l2"`);
+    }
     lines.push(...suricataCompiled.nftRules.map((r) => `    ${r}`));
     lines.push('  }');
     lines.push('');
@@ -2368,6 +2655,11 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   if (state.wireguard?.enabled && !hasExplicitWg0Interface && hasExplicitWgOutboundRules) {
     lines.push(`    oifname "wg0" jump output_wireguard`);
   }
+  if (state.wireguard?.enabled && hasExplicitWgOutboundRules) {
+    for (const inst of unboundExtraWgInstances) {
+      lines.push(`    oifname "${inst.name}" jump output_wireguard`);
+    }
+  }
   if (state.headscale?.enabled && !hasExplicitTs0Interface && hasExplicitTsOutboundRules) {
     lines.push(`    oifname "tailscale0" jump output_tailscale`);
   }
@@ -2377,6 +2669,58 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   // Postrouting chain (SNAT, Masquerade, 1:1 BINAT, NPTv6, Hairpin NAT)
   lines.push('  chain postrouting {');
   lines.push('    type nat hook postrouting priority srcnat; policy accept;');
+  if (hostedEdgeWanBridge) {
+    lines.push(`    iifname "${hostedEdgeWanBridge}" oifname "${hostedEdgeWanBridge}" accept comment "hosted-edge-wan-bridge-l2-bypass"`);
+  }
+  if (hostedEdgeLanBridge) {
+    lines.push(`    iifname "${hostedEdgeLanBridge}" oifname "${hostedEdgeLanBridge}" accept comment "hosted-edge-lan-bridge-l2-bypass"`);
+  }
+  if ((state.wireguard?.enabled || state.openvpn?.enabled) && lanDevicesSet.length > 0) {
+    lines.push(
+      `    iifname { "wg*", "ovpn*" } oifname { ${lanDevicesSet.join(', ')} } masquerade comment "vpn-to-lan-snat"`,
+    );
+  }
+  if (hostedEdgeLanBridge) {
+    const optToLanDevs = Array.from(
+      new Set(
+        lanInterfaces
+          .filter((i) => i.device !== hostedEdgeLanBridge && i.device !== hostedEdgeWanBridge)
+          .map((i) => `"${i.device}"`),
+      ),
+    );
+    const lanBridgeIface = state.interfaces.find(
+      (i) => i.enabled && i.device === hostedEdgeLanBridge && Boolean(i.ipv4Address),
+    );
+    const cidrSource = [
+      lanBridgeIface?.ipv4Address,
+      state.hostedEdge?.lan?.hostAddress,
+      state.hostedEdge?.lan?.edgeAddress,
+    ].find((candidate) => Boolean(candidate && isValidIPv4(candidate.split('/')[0]?.trim() || '')));
+    const hostedLanCidr = cidrSource ? ipv4ToNetworkCidr(cidrSource) : '';
+    const edgeGatewayIps = Array.from(
+      new Set(
+        [
+          state.hostedEdge?.lan?.edgeAddress,
+          state.hostedEdge?.lan?.edgeMgmtAddress,
+          lanBridgeIface?.ipv4Gateway,
+        ]
+          .map((raw) => (raw || '').split('/')[0]?.trim() || '')
+          .filter((ip) => isValidIPv4(ip)),
+      ),
+    );
+    if (optToLanDevs.length > 0 && hostedLanCidr && isValidCIDR(hostedLanCidr)) {
+      const optExpr = optToLanDevs.length === 1 ? optToLanDevs[0]! : `{ ${optToLanDevs.join(', ')} }`;
+      const exclExpr =
+        edgeGatewayIps.length === 0
+          ? ''
+          : edgeGatewayIps.length === 1
+            ? ` ip daddr != ${edgeGatewayIps[0]}`
+            : ` ip daddr != { ${edgeGatewayIps.join(', ')} }`;
+      lines.push(
+        `    iifname ${optExpr} oifname "${hostedEdgeLanBridge}" ip daddr ${hostedLanCidr}${exclExpr} masquerade comment "hosted-edge-opt-to-lan-snat"`,
+      );
+    }
+  }
   for (const hpLine of hairpinPostroutingLines) {
     lines.push(hpLine);
   }
@@ -2714,10 +3058,11 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
     }
   }
 
-  // WireGuard pseudo-interface chains (when custom rules exist for wg0/wireguard)
-  if (state.wireguard?.enabled && !hasExplicitWg0Interface && (hasExplicitWgInboundRules || hasExplicitWgOutboundRules)) {
+  // WireGuard pseudo-interface chains (when custom rules exist for wg0/wireguard/wgN)
+  const hasAnyUnboundWgInterface = !hasExplicitWg0Interface || unboundExtraWgInstances.length > 0;
+  if (state.wireguard?.enabled && hasAnyUnboundWgInterface && (hasExplicitWgInboundRules || hasExplicitWgOutboundRules)) {
     const wgRules = state.rules
-      .filter((r) => r.enabled && (r.interface === 'wg0' || r.interface === 'wireguard' || isFloating(r.interface)))
+      .filter((r) => r.enabled && (r.interface === 'wg0' || r.interface === 'wireguard' || extraWgNames.has(r.interface) || isFloating(r.interface)))
       .sort((a, b) => a.sortOrder - b.sortOrder);
 
     if (hasExplicitWgInboundRules) {
@@ -2815,7 +3160,7 @@ export function compileSatelliteNftables(node: any): CompileResult {
   const isEdgeNgfw = node?.role === 'edge-ngfw';
   const wanDev = isValidDevice(node?.wanInterface || 'eth0') ? (node?.wanInterface || 'eth0') : 'eth0';
   const lanDev = isValidDevice(node?.lanInterface || 'eth1') ? (node?.lanInterface || 'eth1') : 'eth1';
-  const fastpathOffload = isEdgeNgfw ? node?.fastpathOffload !== false : Boolean(node?.fastpathOffload);
+  const fastpathOffload = isEdgeNgfw ? node?.fastpathOffload === true : Boolean(node?.fastpathOffload);
   const hwOffload = Boolean(node?.hardwareOffload || node?.skuProfile === 'sku-x86-enterprise-10g-25g');
 
   const disabledV6Set = new Set<string>();
@@ -2928,6 +3273,10 @@ export function compileSatelliteNftables(node: any): CompileResult {
   lines.push('    ip6 saddr @blocked_ips6 drop comment "ai-micro-segmentation"');
   lines.push('    ether saddr @blocked_macs drop comment "ai-micro-segmentation"');
 
+  if (isEdgeNgfw) {
+    lines.push(`    iifname "${lanDev}" oifname "${lanDev}" accept comment "allow-lan-subordinate-transit"`);
+  }
+
   lines.push('    ct state established,related accept');
   lines.push('    ct state invalid drop');
   lines.push('    iif "lo" accept');
@@ -2938,7 +3287,11 @@ export function compileSatelliteNftables(node: any): CompileResult {
   } else {
     lines.push('    # Zero-Shell Edge NGFW UKI: no SSH daemon; permit RFC 4890 ICMPv6, DHCPv6 client & LAN control-plane');
     lines.push(
-      '    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment "rfc4890-icmpv6"',
+      '    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply } accept comment "rfc4890-icmpv6"',
+      '    ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept comment "rfc4890-ndp-hoplimit-255"',
+    );
+    lines.push(
+      `    iifname "${wanDev}" meta l4proto udp udp sport 67 udp dport 68 accept comment "allow-dhcpv4-client"`,
     );
     lines.push(
       `    iifname "${wanDev}" meta l4proto udp udp sport 547 udp dport 546 accept comment "allow-dhcpv6-client"`,
@@ -2981,7 +3334,13 @@ export function compileSatelliteNftables(node: any): CompileResult {
   if (fastpathOffload && wanDev !== lanDev) {
     // Only offload flows conntrack has already confirmed; offloading on the first
     // packet would bypass the accept/drop decision below.
-    lines.push('    meta l4proto { tcp, udp } ct state established flow add @fastpath comment "wire-speed-flowtable-offload"');
+    lines.push(
+      `    iifname { "${wanDev}", "${lanDev}" } oifname { "${wanDev}", "${lanDev}" } meta l4proto { tcp, udp } ct state established flow add @fastpath comment "wire-speed-flowtable-offload"`,
+    );
+  }
+
+  if (isEdgeNgfw) {
+    lines.push(`    iifname "${lanDev}" oifname "${lanDev}" accept comment "allow-lan-subordinate-transit"`);
   }
 
   lines.push('    ct state established,related accept');

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -23,13 +25,137 @@ var nlSeq atomic.Uint32
 // directly via Linux Netlink sockets (NETLINK_ROUTE) and sysfs/ioctl without requiring
 // external userland binaries (/sbin/ip or /sbin/ifconfig).
 type EdgeNetworkEngine struct {
-	SysClassNetDir string
+	SysClassNetDir   string
+	dhcpMu           sync.Mutex
+	dhcpRenewCancels map[string]context.CancelFunc
 }
 
 func NewEdgeNetworkEngine() *EdgeNetworkEngine {
 	return &EdgeNetworkEngine{
-		SysClassNetDir: "/sys/class/net",
+		SysClassNetDir:   "/sys/class/net",
+		dhcpRenewCancels: make(map[string]context.CancelFunc),
 	}
+}
+
+func (e *EdgeNetworkEngine) cancelDHCPv4Renewal(dev string) {
+	e.dhcpMu.Lock()
+	defer e.dhcpMu.Unlock()
+	if e.dhcpRenewCancels == nil {
+		return
+	}
+	if cancel, ok := e.dhcpRenewCancels[dev]; ok {
+		cancel()
+		delete(e.dhcpRenewCancels, dev)
+	}
+}
+
+func (e *EdgeNetworkEngine) hasDHCPv4Renewal(dev string) bool {
+	e.dhcpMu.Lock()
+	defer e.dhcpMu.Unlock()
+	_, ok := e.dhcpRenewCancels[dev]
+	return ok
+}
+
+func currentInterfaceGlobalIPv4(dev string) (cidr string, ip net.IP) {
+	iface, err := net.InterfaceByName(dev)
+	if err != nil {
+		return "", nil
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return "", nil
+	}
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		ip4 := ipNet.IP.To4()
+		if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
+			continue
+		}
+		ones, _ := ipNet.Mask.Size()
+		if ones == 0 {
+			ones = 24
+		}
+		return fmt.Sprintf("%s/%d", ip4.String(), ones), ip4
+	}
+	return "", nil
+}
+
+func (e *EdgeNetworkEngine) startDHCPv4Renewal(dev string, initial DHCPv4Lease, expectedServer net.IP, explicitGw string) {
+	if e.SysClassNetDir != "/sys/class/net" {
+		return
+	}
+	e.dhcpMu.Lock()
+	if e.dhcpRenewCancels == nil {
+		e.dhcpRenewCancels = make(map[string]context.CancelFunc)
+	}
+	if prev, ok := e.dhcpRenewCancels[dev]; ok {
+		prev()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.dhcpRenewCancels[dev] = cancel
+	e.dhcpMu.Unlock()
+
+	go func() {
+		current := initial
+		for {
+			waitDur := current.LeaseTime / 2
+			if waitDur < 60*time.Second {
+				waitDur = 60 * time.Second
+			}
+			if waitDur > 12*time.Hour {
+				waitDur = 12 * time.Hour
+			}
+
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+
+			renewed, err := RenewDHCPv4Lease(dev, current, 6*time.Second, expectedServer)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				slog.Warn("DHCPv4 lease renewal failed; keeping current address and retrying", "device", dev, "error", err)
+				retryTimer := time.NewTimer(60 * time.Second)
+				select {
+				case <-ctx.Done():
+					retryTimer.Stop()
+					return
+				case <-retryTimer.C:
+				}
+				continue
+			}
+
+			if renewed.CIDR != "" {
+				if err := addInterfaceAddressNetlink(dev, renewed.CIDR); err != nil {
+					slog.Warn("DHCPv4 renewal failed to apply address", "device", dev, "cidr", renewed.CIDR, "error", err)
+				} else if current.CIDR != "" && current.CIDR != renewed.CIDR {
+					_ = delInterfaceAddressNetlink(dev, current.CIDR)
+				}
+			}
+			gw := strings.TrimSpace(explicitGw)
+			if gw == "" {
+				gw = strings.TrimSpace(renewed.Gateway)
+			}
+			if gw != "" {
+				if err := e.AddRoute(EdgeRouteSpec{Destination: "default", Gateway: gw, Device: dev}); err != nil {
+					slog.Warn("DHCPv4 renewal failed to refresh default route", "device", dev, "gateway", gw, "error", err)
+				}
+			}
+			if renewed.IP != nil {
+				_ = SendGratuitousARP(dev, renewed.IP)
+			}
+			slog.Info("Renewed edge WAN DHCPv4 lease", "device", dev, "cidr", renewed.CIDR, "gateway", gw, "leaseTime", renewed.LeaseTime.String())
+			current = renewed
+		}
+	}()
 }
 
 // ValidateInterfaceSpec checks that an EdgeInterfaceSpec is free of injection or malformed values.
@@ -176,6 +302,7 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 	}
 
 	if !spec.Enabled {
+		e.cancelDHCPv4Renewal(dev)
 		return nil
 	}
 
@@ -189,18 +316,32 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 	}
 
 	// 3. Assign CIDR address via native Netlink RTM_NEWADDR (or pure-Go DHCPv4 DORA handshake)
-	addr := strings.TrimSpace(spec.Address)
+	rawAddr := strings.TrimSpace(spec.Address)
+	addr := rawAddr
 	gw := strings.TrimSpace(spec.Gateway)
+	if !strings.EqualFold(addr, "dhcp") {
+		e.cancelDHCPv4Renewal(dev)
+	}
 	if strings.EqualFold(addr, "dhcp") {
+		var expectedServer net.IP
+		if srv := strings.TrimSpace(spec.ExpectedDHCPServer); srv != "" {
+			expectedServer = net.ParseIP(srv)
+		}
+		if !spec.ForceDHCP && spec.ExpectedDHCPServer == "" && HasActiveIPv4AndDefaultRoute(dev, "/proc/net/route") {
+			if !e.hasDHCPv4Renewal(dev) {
+				curCIDR, curIP := currentInterfaceGlobalIPv4(dev)
+				if curIP != nil {
+					e.startDHCPv4Renewal(dev, DHCPv4Lease{CIDR: curCIDR, IP: curIP, LeaseTime: 30 * time.Minute}, expectedServer, gw)
+				}
+			}
+			slog.Debug("Preserving active WAN DHCPv4 lease and default route during interface sync", "device", dev)
+			return nil
+		}
 		// Audit C7: the lease is validated (offer/ack sender, gateway in
 		// the offered subnet, sane lease time) and, when a DHCP server is
 		// pinned on the interface spec, only that server is accepted.
 		// A DHCP-supplied gateway is used only when no gateway was
 		// explicitly configured — DHCP must never override explicit config.
-		var expectedServer net.IP
-		if srv := strings.TrimSpace(spec.ExpectedDHCPServer); srv != "" {
-			expectedServer = net.ParseIP(srv)
-		}
 		lease, dhcpErr := AcquireDHCPv4LeaseWithServer(dev, 4*time.Second, expectedServer)
 		if dhcpErr != nil {
 			return fmt.Errorf("DHCPv4 lease acquisition failed on %s: %w", dev, dhcpErr)
@@ -208,6 +349,7 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 		if err := ValidateDHCPv4Lease(lease); err != nil {
 			return fmt.Errorf("DHCPv4 lease on %s failed validation: %w", dev, err)
 		}
+		e.startDHCPv4Renewal(dev, lease, expectedServer, gw)
 		addr = lease.CIDR
 		if gw == "" && lease.Gateway != "" {
 			gw = lease.Gateway
@@ -226,6 +368,21 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 				}
 			} else {
 				return fmt.Errorf("netlink address assignment failed on %s (%s): %w", dev, addr, err)
+			}
+		}
+		if e.SysClassNetDir == "/sys/class/net" {
+			if ip, _, pErr := net.ParseCIDR(addr); pErr == nil && ip != nil {
+				if ip4 := ip.To4(); ip4 != nil {
+					_ = SendGratuitousARP(dev, ip4)
+					if !strings.EqualFold(rawAddr, "dhcp") {
+						go func(d string, gip net.IP) {
+							time.Sleep(3 * time.Second)
+							_ = SendGratuitousARP(d, gip)
+							time.Sleep(5 * time.Second)
+							_ = SendGratuitousARP(d, gip)
+						}(dev, append(net.IP(nil), ip4...))
+					}
+				}
 			}
 		}
 	}

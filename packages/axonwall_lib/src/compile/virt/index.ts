@@ -1013,6 +1013,170 @@ export function compileVxlan(zones: VxlanZone[], interfaces: Interface[] = []): 
   return { ipCommands };
 }
 
+export interface HostedEdgeSyncPlan {
+  edgeIds: string[];
+  primaryEdgeId: string;
+  skuProfile: string;
+  wanDevice: string;
+  lanDevice: string;
+  wanIpv6Mode: string;
+  lanIpv6Mode: string;
+  disabledIpv6Interfaces: string[];
+  interfaces: Array<{
+    name: string;
+    device: string;
+    address: string;
+    gateway?: string;
+    ipv6Mode: string;
+    mtu: number;
+    enabled: boolean;
+  }>;
+  routes: Array<{
+    destination: string;
+    gateway: string;
+    device: string;
+  }>;
+}
+
+export function buildHostedEdgeSyncPlan(
+  state: DesiredState,
+  opts?: { hostname?: string }
+): HostedEdgeSyncPlan | null {
+  if (!state.hostedEdge?.enabled) return null;
+  const edgeCfg = HostedEdgeConfigSchema.parse(state.hostedEdge ?? {});
+  const sku = edgeCfg.skuProfile || 'sku-vm-virtio';
+  const hostHostname = sanitizeIdentifier(opts?.hostname || state.system?.hostname || 'axonwall');
+  const defaultEdgeId = `edge-${hostHostname}`;
+  const primaryEdgeId = edgeCfg.hostname ? sanitizeIdentifier(edgeCfg.hostname) : defaultEdgeId;
+  const edgeIds = Array.from(new Set([primaryEdgeId, defaultEdgeId].filter(Boolean)));
+
+  const hubIpOnly = (edgeCfg.lan.hostAddress || '10.0.0.2/24').split('/')[0] || '10.0.0.2';
+  const safeHubHost = hubIpOnly.replace(/[^a-zA-Z0-9.:_-]/g, '') || '10.0.0.2';
+
+  const wanIpv6Mode = edgeCfg.wan.ipv6Mode || 'auto';
+  const lanIpv6Mode = edgeCfg.lan.ipv6Mode || 'delegated';
+  const disabledIpv6Interfaces: string[] = [];
+  if (wanIpv6Mode === 'disabled') disabledIpv6Interfaces.push('eth0');
+  if (lanIpv6Mode === 'disabled') disabledIpv6Interfaces.push('eth1');
+
+  const wanAddrSpec =
+    edgeCfg.wan.ipv4Mode === 'static' && edgeCfg.wan.ipv4Address
+      ? edgeCfg.wan.ipv4Address
+      : 'dhcp';
+  const wanGateway =
+    edgeCfg.wan.ipv4Mode === 'static' && edgeCfg.wan.ipv4Gateway
+      ? edgeCfg.wan.ipv4Gateway
+      : undefined;
+
+  const interfaces: HostedEdgeSyncPlan['interfaces'] = [
+    {
+      name: 'wan',
+      device: 'eth0',
+      address: wanAddrSpec,
+      ...(wanGateway ? { gateway: wanGateway } : {}),
+      ipv6Mode: wanIpv6Mode,
+      mtu: 1500,
+      enabled: true,
+    },
+  ];
+
+  const mgmtAddr = edgeCfg.lan.edgeMgmtAddress?.trim();
+  const edgeVipAddr = edgeCfg.lan.edgeAddress?.trim() || '10.0.0.1/24';
+  if (mgmtAddr) {
+    interfaces.push({
+      name: 'lan',
+      device: 'eth1',
+      address: mgmtAddr,
+      ipv6Mode: lanIpv6Mode,
+      mtu: 1500,
+      enabled: true,
+    });
+    if (edgeVipAddr && edgeVipAddr !== mgmtAddr) {
+      interfaces.push({
+        name: 'lan-vip4',
+        device: 'eth1',
+        address: edgeVipAddr,
+        ipv6Mode: lanIpv6Mode,
+        mtu: 1500,
+        enabled: true,
+      });
+    }
+  } else {
+    interfaces.push({
+      name: 'lan',
+      device: 'eth1',
+      address: edgeVipAddr,
+      ipv6Mode: lanIpv6Mode,
+      mtu: 1500,
+      enabled: true,
+    });
+  }
+
+  const lanNetwork = ipv4CidrToNetwork(edgeVipAddr);
+  const edgeRoutesByDest = new Map<string, { destination: string; gateway: string; device: string }>();
+  const addEdgeRoute = (destRaw: string, gwRaw: string, devRaw = 'eth1') => {
+    const destination = String(destRaw || '').trim();
+    const gateway = String(gwRaw || '').trim();
+    const device = String(devRaw || 'eth1').trim() || 'eth1';
+    if (
+      !destination ||
+      !gateway ||
+      destination === '0.0.0.0/0' ||
+      destination === '::/0' ||
+      destination.toLowerCase() === 'default' ||
+      (lanNetwork && destination === lanNetwork) ||
+      edgeRoutesByDest.has(destination)
+    ) {
+      return;
+    }
+    edgeRoutesByDest.set(destination, { destination, gateway, device });
+  };
+
+  for (const r of edgeCfg.routes ?? []) {
+    addEdgeRoute(r.destination, r.gateway, r.device || 'eth1');
+  }
+  for (const iface of state.interfaces ?? []) {
+    if (!iface.enabled) continue;
+    if (iface.role !== 'opt' && iface.role !== 'dmz') continue;
+    if (!iface.ipv4Address) continue;
+    const net = ipv4CidrToNetwork(iface.ipv4Address);
+    if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+  }
+  if (state.wireguard?.enabled && state.wireguard.address) {
+    for (const part of String(state.wireguard.address).split(',')) {
+      const net = ipv4CidrToNetwork(part);
+      if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+    }
+  }
+  for (const inst of state.wireguard?.additionalInstances ?? []) {
+    if (!inst.enabled || !inst.address) continue;
+    for (const part of String(inst.address).split(',')) {
+      const net = ipv4CidrToNetwork(part);
+      if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+    }
+  }
+  if (state.openvpn?.enabled) {
+    for (const srv of state.openvpn.servers ?? []) {
+      if (!srv.enabled || !srv.tunnelNetwork) continue;
+      const net = ipv4CidrToNetwork(srv.tunnelNetwork);
+      if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+    }
+  }
+
+  return {
+    edgeIds,
+    primaryEdgeId,
+    skuProfile: sku,
+    wanDevice: 'eth0',
+    lanDevice: 'eth1',
+    wanIpv6Mode,
+    lanIpv6Mode,
+    disabledIpv6Interfaces,
+    interfaces,
+    routes: Array.from(edgeRoutesByDest.values()),
+  };
+}
+
 export function compileHostedEdge(
   state: DesiredState,
   opts?: { ztpToken?: string; caCertPem?: string; hostname?: string }
@@ -1021,7 +1185,7 @@ export function compileHostedEdge(
   const slot = edgeCfg.ukiSlot || 'A';
   const sku = edgeCfg.skuProfile || 'sku-vm-virtio';
   const hostHostname = sanitizeIdentifier(opts?.hostname || state.system?.hostname || 'axonwall');
-  const edgeId = `edge-${hostHostname}`;
+  const edgeId = edgeCfg.hostname ? sanitizeIdentifier(edgeCfg.hostname) : `edge-${hostHostname}`;
   const ztpToken = opts?.ztpToken?.trim();
   if (!ztpToken) {
     throw new Error('compileHostedEdge requires an explicit non-empty ztpToken');
@@ -1054,7 +1218,7 @@ export function compileHostedEdge(
     skuProfile: sku,
     wanInterface: 'eth0',
     lanInterface: 'eth1',
-    fastpathOffload: true,
+    fastpathOffload: false,
     hardwareOffload: sku === 'sku-x86-enterprise-10g-25g',
     disabledIpv6Interfaces,
     portForwards: edgeCfg.portForwards,
@@ -1153,13 +1317,32 @@ export function compileHostedEdge(
   if (edgeCfg.wan.ipv4Mode === 'static' && edgeCfg.wan.ipv4Gateway) {
     userDataLines.push(`      gateway: ${sanitizeCloudInitScalar(edgeCfg.wan.ipv4Gateway)}`);
   }
-  userDataLines.push(
-    `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.wan.ipv6Mode)}`,
-    '    - name: lan',
-    '      device: eth1',
-    `      address: ${sanitizeCloudInitScalar(edgeCfg.lan.edgeAddress)}`,
-    `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.lan.ipv6Mode)}`,
-  );
+  const mgmtAddr = edgeCfg.lan.edgeMgmtAddress?.trim();
+  if (mgmtAddr) {
+    userDataLines.push(
+      `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.wan.ipv6Mode)}`,
+      '    - name: lan',
+      '      device: eth1',
+      `      address: ${sanitizeCloudInitScalar(mgmtAddr)}`,
+      `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.lan.ipv6Mode)}`,
+    );
+    if (edgeCfg.lan.edgeAddress && edgeCfg.lan.edgeAddress.trim() !== mgmtAddr) {
+      userDataLines.push(
+        '    - name: lan-vip4',
+        '      device: eth1',
+        `      address: ${sanitizeCloudInitScalar(edgeCfg.lan.edgeAddress)}`,
+        `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.lan.ipv6Mode)}`,
+      );
+    }
+  } else {
+    userDataLines.push(
+      `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.wan.ipv6Mode)}`,
+      '    - name: lan',
+      '      device: eth1',
+      `      address: ${sanitizeCloudInitScalar(edgeCfg.lan.edgeAddress)}`,
+      `      ipv6_mode: ${sanitizeCloudInitScalar(edgeCfg.lan.ipv6Mode)}`,
+    );
+  }
 
   const lanNetwork = ipv4CidrToNetwork(edgeCfg.lan.edgeAddress || '');
   const edgeRoutesByDest = new Map<string, { destination: string; gateway: string; device: string }>();
@@ -1196,6 +1379,13 @@ export function compileHostedEdge(
 
   if (state.wireguard?.enabled && state.wireguard.address) {
     for (const part of String(state.wireguard.address).split(',')) {
+      const net = ipv4CidrToNetwork(part);
+      if (net) addEdgeRoute(net, safeHubHost, 'eth1');
+    }
+  }
+  for (const inst of state.wireguard?.additionalInstances ?? []) {
+    if (!inst.enabled || !inst.address) continue;
+    for (const part of String(inst.address).split(',')) {
       const net = ipv4CidrToNetwork(part);
       if (net) addEdgeRoute(net, safeHubHost, 'eth1');
     }

@@ -390,7 +390,15 @@ describe('Axonwall v0.16.2 verified bug fixes', () => {
       } as any,
       [{ name: 'lan', device: 'eth1', type: 'static', enabled: true, ipv4Address: '192.168.1.1/24' }] as any,
     );
-    expect(JSON.parse(kea.keaDhcp4Config).Dhcp4.subnet4[0].reservations[0]['hw-address']).toBe('aa:bb:cc:11:22:33');
+    const parsedKea = JSON.parse(kea.keaDhcp4Config);
+    expect(parsedKea.Dhcp4.subnet4[0].reservations[0]['hw-address']).toBe('aa:bb:cc:11:22:33');
+    expect(parsedKea.Dhcp4['interfaces-config']).toMatchObject({
+      'dhcp-socket-type': 'raw',
+      're-detect': true,
+      'service-sockets-require-all': false,
+      'service-sockets-max-retries': 30,
+      'service-sockets-retry-wait-time': 2000,
+    });
 
     // 3. Rootkit C token_detail buffer & blocked flag
     const bpfC = compileBpfLsmGuardC({

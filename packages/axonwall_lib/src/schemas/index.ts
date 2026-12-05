@@ -201,12 +201,29 @@ export const WireGuardPeerSchema = z.object({
   enabled: z.boolean().default(true),
 });
 
+export const WireGuardInstanceSchema = z.object({
+  id: z.string().uuid().optional(),
+  name: z.string().regex(/^wg[0-9]{1,2}$/, 'WireGuard interface name must be wg0-wg99'),
+  description: z.string().optional(),
+  enabled: z.boolean().default(true),
+  listenPort: z.number().int().min(1).max(65535),
+  privateKey: z.string().min(32).optional(),
+  address: z.string().min(1),
+  mtu: z.number().int().min(576).max(9000).optional(),
+  tableOff: z.boolean().default(false),
+  peers: z.array(WireGuardPeerSchema).default([]),
+});
+export type WireGuardInstance = z.infer<typeof WireGuardInstanceSchema>;
+
 export const WireGuardConfigSchema = z.object({
   enabled: z.boolean().default(false),
   listenPort: z.number().int().min(1).max(65535).default(51820),
   privateKey: z.string().min(32).optional(),
   address: z.string().default('10.10.0.1/24'),
+  mtu: z.number().int().min(576).max(9000).optional(),
+  tableOff: z.boolean().optional(),
   peers: z.array(WireGuardPeerSchema).default([]),
+  additionalInstances: z.array(WireGuardInstanceSchema).optional(),
 });
 export type WireGuardConfig = z.infer<typeof WireGuardConfigSchema>;
 export type WireGuardPeer = z.infer<typeof WireGuardPeerSchema>;
@@ -416,7 +433,7 @@ export type UpnpConfig = z.infer<typeof UpnpConfigSchema>;
 
 export const DdnsEntrySchema = z.object({
   id: z.string().optional(),
-  provider: z.enum(['cloudflare', 'route53', 'duckdns', 'desec', 'linode', 'custom']).default('cloudflare'),
+  provider: z.enum(['cloudflare', 'route53', 'duckdns', 'desec', 'linode', 'freemyip', 'custom']).default('cloudflare'),
   hostname: z.string().min(1).regex(/^[a-zA-Z0-9_.-]+$/, 'Invalid DDNS hostname'),
   zone: z.string().optional(),
   interface: z.string().default('wan'),
@@ -606,6 +623,9 @@ export const OpenVpnServerSchema = z.object({
   serverCert: z.string().optional(),
   serverKey: z.string().optional(),
   dhParams: z.string().optional(),
+  tlsCryptKey: z.string().optional(),
+  tlsAuthKey: z.string().optional(),
+  tlsAuthDirection: z.enum(['0', '1']).optional(),
   clientToClient: z.boolean().default(false),
   duplicateCn: z.boolean().default(false),
   cso: z.array(OpenVpnCsoSchema).default([]),
@@ -780,6 +800,7 @@ export const AcmeCertificateSchema = z.object({
   altNames: z.array(z.string().regex(/^(?:\*\.)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/, 'Invalid altName')).default([]),
   challengeType: z.enum(['http-01', 'dns-01']).default('http-01'),
   dnsProvider: z.string().regex(/^[a-zA-Z0-9_-]+$/).optional(),
+  accountName: z.string().optional(),
   autoRenew: z.boolean().default(true),
   renewDaysBeforeExpiry: z.number().int().default(30),
   deployServices: z.array(z.enum(['webgui', 'openvpn', 'ipsec', 'haproxy'])).default(['webgui']),
@@ -787,6 +808,15 @@ export const AcmeCertificateSchema = z.object({
   expiresAt: z.string().optional(),
 });
 export type AcmeCertificate = z.infer<typeof AcmeCertificateSchema>;
+
+export const ImportedTlsCertificateSchema = z.object({
+  name: z.string().min(1).regex(/^[a-zA-Z0-9_.-]+$/),
+  certPem: z.string().min(1),
+  keyPem: z.string().optional(),
+  caPem: z.string().optional(),
+  expiresAt: z.string().optional(),
+});
+export type ImportedTlsCertificate = z.infer<typeof ImportedTlsCertificateSchema>;
 
 export const InternalCASchema = z.object({
   id: z.string().uuid().optional(),
@@ -801,8 +831,10 @@ export type InternalCA = z.infer<typeof InternalCASchema>;
 
 export const AcmeConfigSchema = z.object({
   enabled: z.boolean().default(false),
+  http01ListenPort: z.number().int().min(1).max(65535).optional(),
   accounts: z.array(AcmeAccountSchema).default([]),
   certificates: z.array(AcmeCertificateSchema).default([]),
+  importedCertificates: z.array(ImportedTlsCertificateSchema).optional(),
   internalCAs: z.array(InternalCASchema).default([]),
 });
 export type AcmeConfig = z.infer<typeof AcmeConfigSchema>;
@@ -825,6 +857,7 @@ export const VrrpInstanceSchema = z.object({
   nopreempt: z.boolean().optional(),
   virtualIps: z.array(z.string()).default([]),
   authPassword: z.string().optional(),
+  trackHostedEdgeIp: z.string().optional(),
 });
 export type VrrpInstance = z.infer<typeof VrrpInstanceSchema>;
 
@@ -1091,6 +1124,20 @@ export const HaProxyPathRuleSchema = z.object({
 });
 export type HaProxyPathRule = z.infer<typeof HaProxyPathRuleSchema>;
 
+export const HaProxyAclConditionSchema = z.object({
+  expression: z.enum(['hdr', 'hdr_sub', 'path_beg', 'path']),
+  value: z.string().min(1),
+  negate: z.boolean().default(false).optional(),
+});
+export type HaProxyAclCondition = z.infer<typeof HaProxyAclConditionSchema>;
+
+export const HaProxyAclGroupSchema = z.object({
+  backend: z.string().min(1),
+  operator: z.enum(['and', 'or']).default('or'),
+  acls: z.array(HaProxyAclConditionSchema).min(1),
+});
+export type HaProxyAclGroup = z.infer<typeof HaProxyAclGroupSchema>;
+
 export const HaProxyFrontendSchema = z.object({
   name: z.string().min(1),
   bindPort: z.number().int().min(1).max(65535),
@@ -1098,9 +1145,12 @@ export const HaProxyFrontendSchema = z.object({
   hsts: z.boolean().optional(),
   defaultBackend: z.string().min(1),
   certName: z.string().optional(),
+  certNames: z.array(z.string()).default([]).optional(),
+  redirectHttpToHttps: z.boolean().default(false).optional(),
   hostRules: z.array(HaProxyHostRuleSchema).default([]).optional(),
   strictHost: z.string().optional(),
   pathRules: z.array(HaProxyPathRuleSchema).optional(),
+  aclGroups: z.array(HaProxyAclGroupSchema).default([]).optional(),
   silentDropUnmatched: z.boolean().optional(),
   sanitizeProxyHeaders: z.boolean().optional(),
 });
@@ -3661,6 +3711,7 @@ export type NetFlowConfig = z.infer<typeof NetFlowConfigSchema>;
 
 export const HostedEdgeConfigSchema = z.object({
   enabled: z.boolean().default(false),
+  hostname: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/).optional(),
   placement: z.enum(['hosted', 'dedicated']).default('hosted'),
   ukiSlot: z.enum(['A', 'B']).default('A'),
   skuProfile: z.enum(['sku-vm-virtio', 'sku-x86-intel-n100-i226', 'sku-x86-enterprise-10g-25g', 'sku-arm64-router']).default('sku-vm-virtio'),
@@ -3682,6 +3733,7 @@ export const HostedEdgeConfigSchema = z.object({
     bridgeName: z.string().default('br-lan'),
     hostDevices: z.array(z.string()).optional(),
     edgeAddress: z.string().default('10.0.0.1/24'),
+    edgeMgmtAddress: z.string().optional(),
     hostAddress: z.string().default('10.0.0.2/24'),
     ipv6Mode: z.enum(['disabled', 'delegated', 'ula-only', 'static']).default('delegated'),
     ulaPrefix: z.string().optional(),
@@ -3714,6 +3766,48 @@ export const HostedEdgeConfigSchema = z.object({
   })).default([]),
 });
 export type HostedEdgeConfig = z.infer<typeof HostedEdgeConfigSchema>;
+
+export const MailGatewayConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  myhostname: z.string().min(1).default('mail.axonwall.local'),
+  mydomain: z.string().min(1).default('axonwall.local'),
+  relayDomains: z.array(z.string().min(1)).default([]),
+  mynetworks: z.array(z.string().min(1)).default(['127.0.0.0/8', '10.0.0.0/8']),
+  rspamdEnabled: z.boolean().default(true),
+  smtpPort: z.number().int().min(1).max(65535).default(25),
+});
+export type MailGatewayConfig = z.infer<typeof MailGatewayConfigSchema>;
+
+export const CachingProxyConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  listenPort: z.number().int().min(1).max(65535).default(3128),
+  transparent: z.boolean().default(false),
+  allowedSubnets: z.array(z.string().min(1)).default(['10.0.0.0/8', '192.168.0.0/16']),
+  cacheSizeMb: z.number().int().min(64).max(102400).default(1024),
+});
+export type CachingProxyConfig = z.infer<typeof CachingProxyConfigSchema>;
+
+export const NetbootPxeConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  tftpPort: z.number().int().min(1).max(65535).default(69),
+  rootDir: z.string().min(1).default('/srv/tftp'),
+  listenInterface: z.string().default('lan'),
+});
+export type NetbootPxeConfig = z.infer<typeof NetbootPxeConfigSchema>;
+
+export const ReverseProxyWafUpstreamSchema = z.object({
+  serverName: z.string().min(1),
+  upstreamUrl: z.string().min(1),
+  listenPort: z.number().int().min(1).max(65535).default(443),
+  ssl: z.boolean().default(true),
+  wafEnabled: z.boolean().default(true),
+});
+
+export const ReverseProxyWafConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  upstreams: z.array(ReverseProxyWafUpstreamSchema).default([]),
+});
+export type ReverseProxyWafConfig = z.infer<typeof ReverseProxyWafConfigSchema>;
 
 export const DesiredStateSchema = z.object({
   version: z.number().int().default(1),
@@ -3775,6 +3869,10 @@ export const DesiredStateSchema = z.object({
   topology: TopologyConfigSchema.optional(),
   netflow: NetFlowConfigSchema.optional(),
   mcp: McpServerConfigSchema.optional(),
+  mailGateway: MailGatewayConfigSchema.optional(),
+  cachingProxy: CachingProxyConfigSchema.optional(),
+  netbootPxe: NetbootPxeConfigSchema.optional(),
+  reverseProxyWaf: ReverseProxyWafConfigSchema.optional(),
 });
 export type DesiredState = z.infer<typeof DesiredStateSchema>;
 

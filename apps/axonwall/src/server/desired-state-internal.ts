@@ -535,7 +535,26 @@ function buildBaselineState(): DesiredState {
         : []),
     ],
     aliases: [],
-    rules: [],
+    rules: isMinimal
+      ? []
+      : [
+          {
+            id: '00000000-0000-4000-8000-000000000001',
+            action: 'pass',
+            direction: 'in',
+            interface: 'lan',
+            quick: true,
+            protocol: 'any',
+            source: 'any',
+            sourcePort: '',
+            destination: 'any',
+            destinationPort: '',
+            log: false,
+            enabled: true,
+            description: 'Default Allow LAN to Any',
+            sortOrder: 100,
+          },
+        ],
     nat: [],
     gateways: [],
     gatewayGroups: [],
@@ -799,8 +818,30 @@ export function buildNetworkInterfacesFilesContent(state: DesiredState): {
     .map((s) => (typeof s === 'string' ? s.trim() : ''))
     .filter((s) => s.length > 0 && (isValidIPv4(s) || isValidIPv6(s)));
 
+  const allIfaces = state.interfaces || [];
+  const hasDelegatedWan =
+    Boolean(state.hostedEdge?.enabled) ||
+    allIfaces.some((i) => i.enabled && i.role === 'wan-delegated');
+  const bridgedOrVirtualDevs = new Set<string>();
+  for (const br of state.bridges || []) {
+    if (br?.name) bridgedOrVirtualDevs.add(br.name.trim());
+    for (const member of br?.members || []) {
+      const m = typeof member === 'string' ? member : member?.interface;
+      if (m) bridgedOrVirtualDevs.add(m.trim());
+    }
+  }
+  if (state.hostedEdge?.enabled) {
+    if (state.hostedEdge.wan?.hostDevice) bridgedOrVirtualDevs.add(state.hostedEdge.wan.hostDevice.trim());
+    bridgedOrVirtualDevs.add((state.hostedEdge.wan?.bridgeName || 'br-wan').trim());
+    bridgedOrVirtualDevs.add((state.hostedEdge.lan?.bridgeName || 'br-lan').trim());
+    for (const dev of state.hostedEdge.lan?.hostDevices || []) {
+      if (dev) bridgedOrVirtualDevs.add(dev.trim());
+    }
+  }
+
   const confLines = [
     `WAN_INTERFACE=${cleanDev(wanIface)}`,
+    `WAN_ROLE=${wanIface?.role === 'wan-delegated' ? 'wan-delegated' : 'wan'}`,
     `WAN_MODE=${wanIface?.type || 'dhcp'}`,
     `WAN_IPV4_ADDRESS=${wanIface?.ipv4Address || ''}`,
     `WAN_IPV4_GATEWAY=${safeIpv4(wanIface?.ipv4Gateway)}`,
@@ -809,6 +850,7 @@ export function buildNetworkInterfacesFilesContent(state: DesiredState): {
     `LAN_INTERFACE=${cleanDev(lanIface)}`,
     `LAN_MODE=${lanIface?.type || 'static'}`,
     `LAN_IPV4_ADDRESS=${lanIface?.ipv4Address || '192.168.1.1/24'}`,
+    `LAN_IPV4_GATEWAY=${safeIpv4(lanIface?.ipv4Gateway)}`,
     `LAN_DHCP_ENABLED=${Boolean(cleanDev(lanIface)) && isInterfaceAuthoritativeDhcp(lanIface || { name: 'lan', type: 'static' }, state.dhcp)}`,
     `OPT1_INTERFACE=${cleanDev(opt1Iface)}`,
     `OPT1_MODE=${opt1Iface?.type || 'dhcp'}`,
@@ -818,7 +860,6 @@ export function buildNetworkInterfacesFilesContent(state: DesiredState): {
     `OPT2_IPV4_ADDRESS=${opt2Iface?.ipv4Address || ''}`,
   ];
 
-  const allIfaces = state.interfaces || [];
   const activeNames = allIfaces.filter((i) => Boolean(cleanDev(i))).map((i) => i.name);
   confLines.push(`AXONWALL_INTERFACES=${activeNames.join(',')}`);
   for (const iface of allIfaces) {
@@ -826,13 +867,14 @@ export function buildNetworkInterfacesFilesContent(state: DesiredState): {
     if (!dev) continue;
     const keyPrefix = `IFACE_${iface.name.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`;
     const role = inferInterfaceRole(iface);
+    const serializedRole = iface.role === 'wan-delegated' ? 'wan-delegated' : role;
     const authDhcp = isInterfaceAuthoritativeDhcp(iface, state.dhcp);
     confLines.push(`${keyPrefix}_NAME=${iface.name}`);
     confLines.push(`${keyPrefix}_DEVICE=${dev}`);
-    confLines.push(`${keyPrefix}_ROLE=${role}`);
+    confLines.push(`${keyPrefix}_ROLE=${serializedRole}`);
     confLines.push(`${keyPrefix}_MODE=${iface.type}`);
     confLines.push(`${keyPrefix}_IPV4_ADDRESS=${iface.ipv4Address || ''}`);
-    confLines.push(`${keyPrefix}_IPV4_GATEWAY=${role === 'wan' ? safeIpv4(iface.ipv4Gateway) : ''}`);
+    confLines.push(`${keyPrefix}_IPV4_GATEWAY=${serializedRole === 'wan' || hasDelegatedWan ? safeIpv4(iface.ipv4Gateway) : ''}`);
     confLines.push(`${keyPrefix}_DHCP_SERVER=${authDhcp ? 'true' : 'false'}`);
   }
 
@@ -897,6 +939,9 @@ export function buildNetworkInterfacesFilesContent(state: DesiredState): {
   const seenDevices = new Set<string>();
   for (const ifaceObj of allIfaces) {
     if (!ifaceObj || !ifaceObj.device || !ifaceObj.enabled || !isValidDevice(ifaceObj.device)) continue;
+    if (ifaceObj.role === 'wan-delegated' || bridgedOrVirtualDevs.has(ifaceObj.device) || ifaceObj.device.startsWith('br-')) {
+      continue;
+    }
     if (seenDevices.has(ifaceObj.device)) continue;
     seenDevices.add(ifaceObj.device);
     ifaces += renderIfaceStanza(ifaceObj.name.toUpperCase(), ifaceObj);
@@ -1133,7 +1178,16 @@ function reconcileStateWithInterfacesConf(state: DesiredState): boolean {
     if (!isValidDevice(dev)) continue;
 
     const rawRole = (kv[`${keyPrefix}_ROLE`] || '').trim().toLowerCase();
-    const role: InterfaceRole = rawRole === 'wan' ? 'wan' : rawRole === 'lan' ? 'lan' : name.startsWith('wan') ? 'wan' : 'lan';
+    const role: InterfaceRole =
+      rawRole === 'wan-delegated'
+        ? 'wan-delegated'
+        : rawRole === 'wan'
+          ? 'wan'
+          : rawRole === 'lan'
+            ? 'lan'
+            : name.startsWith('wan')
+              ? 'wan'
+              : 'lan';
     const rawMode = (kv[`${keyPrefix}_MODE`] || '').trim().toLowerCase();
     const mode: 'dhcp' | 'static' = rawMode === 'static' ? 'static' : 'dhcp';
     const ipv4Address = (kv[`${keyPrefix}_IPV4_ADDRESS`] || '').trim() || undefined;
@@ -1175,7 +1229,7 @@ function reconcileStateWithInterfacesConf(state: DesiredState): boolean {
         state.interfaces[existingIdx] = InterfaceSchema.parse({
           ...cur,
           name,
-          role,
+          role: cur.role === 'wan-delegated' ? 'wan-delegated' : role,
           device: dev,
           enabled: true,
           type: mode,

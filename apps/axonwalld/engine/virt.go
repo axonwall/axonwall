@@ -2,13 +2,21 @@ package engine
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1157,7 +1166,11 @@ func (m *VirtManager) ApplyVirtBundleJSON(rawJSON []byte) error {
 	m.vmSpecs = nextVMs
 	m.ctSpecs = nextCTs
 	m.savePersistedSpecsLocked()
+	edgeSpec, hasEdgeSpec := nextVMs[100]
 	m.mu.Unlock()
+	if hasEdgeSpec && len(edgeSpec.FwCfg) > 0 {
+		_ = writeFwCfgFiles(edgeSpec.FwCfg)
+	}
 	return nil
 }
 
@@ -1183,6 +1196,12 @@ func (m *VirtManager) UnregisterVMSpec(vmid int) {
 	defer m.mu.Unlock()
 	delete(m.vmSpecs, vmid)
 	m.savePersistedSpecsLocked()
+}
+
+func (m *VirtManager) isStartingVM(vmid int) bool {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+	return m.startingVMs[vmid]
 }
 
 // AutostartAll starts all registered VMs with Autostart: true, booting any "edge" VM first.
@@ -1211,7 +1230,13 @@ func (m *VirtManager) AutostartAll() {
 	})
 
 	for _, s := range specs {
-		_, _ = m.StartVM(s.VMID, "system@autostart")
+		_, startErr := m.StartVM(s.VMID, "system@autostart")
+		if startErr == nil && isEdge(s) {
+			deadline := time.Now().Add(15 * time.Second)
+			for m.isStartingVM(s.VMID) && time.Now().Before(deadline) {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
 	}
 }
 
@@ -1290,11 +1315,194 @@ func sanitizeCloudInitScalar(s string) string {
 	return strconv.Quote(cleaned)
 }
 
+var (
+	hostedEdgeCaCertPath    = "/etc/axonwall/certs/ca.crt"
+	hostedEdgeCaKeyPath     = "/etc/axonwall/certs/ca.key"
+	hostedEdgeClientCertDir = "/var/lib/axonwall/edge"
+)
+
+func parseHostedEdgePrivateKeyPEM(raw []byte) (any, error) {
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return nil, fmt.Errorf("no PEM block found")
+	}
+	if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		return key, nil
+	}
+	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return key, nil
+	}
+	if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+		return key, nil
+	}
+	return nil, fmt.Errorf("unsupported CA private key type %q", block.Type)
+}
+
+func extractHostedEdgeID(userData string) string {
+	inAxonwall := false
+	for _, rawLine := range strings.Split(strings.ReplaceAll(userData, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(rawLine) == "axonwall:" {
+			inAxonwall = true
+			continue
+		}
+		if !inAxonwall {
+			continue
+		}
+		if len(rawLine) > 0 && rawLine[0] != ' ' && rawLine[0] != '\t' {
+			break
+		}
+		trimmed := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(trimmed, "id:") {
+			id := strings.TrimSpace(strings.TrimPrefix(trimmed, "id:"))
+			return strings.Trim(id, `"'`)
+		}
+	}
+	return ""
+}
+
+func ensureHostedEdgeClientMtlsCert(edgeID string) (string, string, error) {
+	caCertBytes, err := os.ReadFile(hostedEdgeCaCertPath)
+	if err != nil {
+		return "", "", err
+	}
+	caKeyBytes, err := os.ReadFile(hostedEdgeCaKeyPath)
+	if err != nil {
+		return "", "", err
+	}
+	caBlock, _ := pem.Decode(caCertBytes)
+	if caBlock == nil {
+		return "", "", fmt.Errorf("invalid CA cert PEM")
+	}
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		return "", "", err
+	}
+	caKey, err := parseHostedEdgePrivateKeyPEM(caKeyBytes)
+	if err != nil {
+		return "", "", err
+	}
+
+	certPath := filepath.Join(hostedEdgeClientCertDir, "client.crt")
+	keyPath := filepath.Join(hostedEdgeClientCertDir, "client.key")
+	if existingCert, err1 := os.ReadFile(certPath); err1 == nil {
+		if existingKey, err2 := os.ReadFile(keyPath); err2 == nil {
+			if leafBlock, _ := pem.Decode(existingCert); leafBlock != nil {
+				if leaf, pErr := x509.ParseCertificate(leafBlock.Bytes); pErr == nil {
+					roots := x509.NewCertPool()
+					roots.AddCert(caCert)
+					_, vErr := leaf.Verify(x509.VerifyOptions{
+						Roots:     roots,
+						KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+					})
+					if vErr == nil && time.Until(leaf.NotAfter) > 30*24*time.Hour && slices.Contains(leaf.DNSNames, edgeID) {
+						return strings.TrimSpace(string(existingCert)), strings.TrimSpace(string(existingKey)), nil
+					}
+				}
+			}
+		}
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now()
+	dnsSANs := []string{edgeID}
+	if hostName, hErr := os.Hostname(); hErr == nil {
+		cleanHost := strings.ToLower(strings.TrimSpace(hostName))
+		if cleanHost != "" {
+			fallbackEdgeID := "edge-" + cleanHost
+			if !slices.Contains(dnsSANs, fallbackEdgeID) {
+				dnsSANs = append(dnsSANs, fallbackEdgeID)
+			}
+		}
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   edgeID,
+			Organization: []string{"Axonwall"},
+		},
+		DNSNames:              dnsSANs,
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(825 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &priv.PublicKey, caKey)
+	if err != nil {
+		return "", "", err
+	}
+	pkcs8Key, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return "", "", err
+	}
+	certPEM := strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})))
+	keyPEM := strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8Key})))
+
+	_ = os.MkdirAll(hostedEdgeClientCertDir, 0700)
+	_ = os.WriteFile(keyPath, []byte(keyPEM+"\n"), 0600)
+	_ = os.WriteFile(certPath, []byte(certPEM+"\n"), 0600)
+	return certPEM, keyPEM, nil
+}
+
+func injectHostedEdgeClientMtlsCert(userData string) string {
+	if strings.Contains(userData, "client_cert:") || !strings.Contains(userData, "axonwall:") {
+		return userData
+	}
+	edgeID := extractHostedEdgeID(userData)
+	if edgeID == "" {
+		return userData
+	}
+	certPEM, keyPEM, err := ensureHostedEdgeClientMtlsCert(edgeID)
+	if err != nil || certPEM == "" || keyPEM == "" {
+		return userData
+	}
+	lines := strings.Split(strings.ReplaceAll(userData, "\r\n", "\n"), "\n")
+	var out []string
+	injected := false
+	inAxonwall := false
+	for _, line := range lines {
+		out = append(out, line)
+		if strings.TrimSpace(line) == "axonwall:" {
+			inAxonwall = true
+			continue
+		}
+		if inAxonwall && !injected {
+			if len(line) > 0 && line[0] != ' ' && line[0] != '\t' {
+				inAxonwall = false
+				continue
+			}
+			if strings.HasPrefix(strings.TrimSpace(line), "id:") {
+				out = append(out, "  client_cert: |")
+				for _, pl := range strings.Split(certPEM, "\n") {
+					out = append(out, "    "+pl)
+				}
+				out = append(out, "  client_key: |")
+				for _, kl := range strings.Split(keyPEM, "\n") {
+					out = append(out, "    "+kl)
+				}
+				injected = true
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 func writeFwCfgFiles(fwCfg map[string]string) error {
 	for rawPath, content := range fwCfg {
 		cleanPath := filepath.Clean(strings.TrimSpace(rawPath))
 		if !isAllowedQemuFwCfgPath(cleanPath) {
 			return fmt.Errorf("fw_cfg file path %q is outside permitted directories (/run/axonwall/{fwcfg,edge,cloudinit}/, /var/lib/axonwall/{cloudinit,edge}/)", cleanPath)
+		}
+		if cleanPath == "/run/axonwall/edge/user-data" {
+			content = injectHostedEdgeClientMtlsCert(content)
 		}
 		if err := os.MkdirAll(filepath.Dir(cleanPath), 0700); err != nil {
 			return fmt.Errorf("failed to create fw_cfg directory for %s: %w", cleanPath, err)
@@ -1708,6 +1916,7 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 			return err
 		}
 		qemuArgs := ensurePidFileArg(ensureDaemonizeArg(spec.Args), pidFile)
+		qemuArgs = ensureHostedEdgeDevNodesInitrd(qemuArgs, "/run/axonwall/edge/devnodes.cpio", logger)
 		logger("Executing %s with %d arguments...", binary, len(qemuArgs))
 		cmd := exec.Command(binary, qemuArgs...)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -1731,6 +1940,9 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 			vlanTag := 0
 			if spec.VlanTags != nil {
 				vlanTag = spec.VlanTags[tapDev]
+			}
+			if bridgeName == "br-wan" || strings.Contains(tapDev, "wan") {
+				ensureUniqueDelegatedBridgeMemberMacs(bridgeName, tapDev, qemuArgs, logger)
 			}
 			if err := AttachTapToBridge(tapDev, bridgeName, vlanTag); err != nil {
 				// Fallback to br0 if br-lan does not exist yet
@@ -1867,6 +2079,46 @@ func (m *VirtManager) ResetVM(vmid int) error {
 	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	_, err := SendQMPCommand(qmpSock, "system_reset", nil)
 	return err
+}
+
+// RestartHostedEdgeVM performs a full stop + cold boot of Hosted Edge VM 100 so QEMU
+// reloads updated fw_cfg user-data, mTLS client certificates, and /usr/lib/axonwall/edge/init-overlay.
+func (m *VirtManager) RestartHostedEdgeVM() error {
+	m.mu.RLock()
+	_, exists := m.vmSpecs[100]
+	m.mu.RUnlock()
+	if !exists {
+		return fmt.Errorf("hosted edge VM 100 is not registered")
+	}
+
+	pidFile := filepath.Join(virtPidDir, "vm-100.pid")
+	if pid := readPidFile(pidFile); pid > 0 && isPidRunning(pid) {
+		_, _ = m.StopVM(100, true, "system-self-heal")
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) {
+			if p := readPidFile(pidFile); p <= 0 || !isPidRunning(p) {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if p := readPidFile(pidFile); p > 0 && isPidRunning(p) {
+			_ = syscall.Kill(p, syscall.SIGKILL)
+			time.Sleep(200 * time.Millisecond)
+		}
+		_ = os.Remove(pidFile)
+	}
+
+	if _, err := m.StartVM(100, "system-self-heal"); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if p := readPidFile(pidFile); p > 0 && isPidRunning(p) {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return fmt.Errorf("hosted edge VM 100 did not start within 8s")
 }
 
 // PauseVM suspends VM execution via QMP
@@ -2887,6 +3139,122 @@ func deterministicCloneMac(vmid, nicIdx int) string {
 
 var qemuMacParamRe = regexp.MustCompile(`(?i)\bmac=([0-9a-f]{2}:){5}[0-9a-f]{2}`)
 
+func extractMacForTapFromArgs(qemuArgs []string, tapDev string) string {
+	netdevID := ""
+	for i := 0; i < len(qemuArgs)-1; i++ {
+		if qemuArgs[i] != "-netdev" {
+			continue
+		}
+		val := qemuArgs[i+1]
+		hasTap := false
+		id := ""
+		for _, part := range strings.Split(val, ",") {
+			p := strings.TrimSpace(part)
+			if k, v, ok := strings.Cut(p, "="); ok {
+				switch strings.ToLower(k) {
+				case "ifname":
+					if v == tapDev {
+						hasTap = true
+					}
+				case "id":
+					id = v
+				}
+			}
+		}
+		if hasTap && id != "" {
+			netdevID = id
+			break
+		}
+	}
+	if netdevID == "" {
+		return ""
+	}
+	for i := 0; i < len(qemuArgs)-1; i++ {
+		if qemuArgs[i] != "-device" {
+			continue
+		}
+		val := qemuArgs[i+1]
+		matchesNetdev := false
+		mac := ""
+		for _, part := range strings.Split(val, ",") {
+			p := strings.TrimSpace(part)
+			if k, v, ok := strings.Cut(p, "="); ok {
+				switch strings.ToLower(k) {
+				case "netdev":
+					if v == netdevID {
+						matchesNetdev = true
+					}
+				case "mac":
+					mac = strings.ToLower(v)
+				}
+			}
+		}
+		if matchesNetdev && mac != "" {
+			return mac
+		}
+	}
+	return ""
+}
+
+func alternateLocallyAdministeredMac(macStr string) (string, bool) {
+	hw, err := net.ParseMAC(strings.TrimSpace(macStr))
+	if err != nil || len(hw) != 6 {
+		return "", false
+	}
+	alt := make(net.HardwareAddr, len(hw))
+	copy(alt, hw)
+	alt[0] = (alt[0] ^ 0x02) &^ 0x01
+	if strings.EqualFold(alt.String(), hw.String()) {
+		alt[0] = (alt[0] ^ 0x04) &^ 0x01
+	}
+	return strings.ToLower(alt.String()), true
+}
+
+func ensureUniqueDelegatedBridgeMemberMacs(bridgeName, tapDev string, qemuArgs []string, logger func(string, ...any)) {
+	vmMac := extractMacForTapFromArgs(qemuArgs, tapDev)
+	if vmMac == "" {
+		return
+	}
+	brifDir := filepath.Join("/sys/class/net", bridgeName, "brif")
+	entries, err := os.ReadDir(brifDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		member := entry.Name()
+		if member == tapDev || strings.HasPrefix(member, "tap") || strings.HasPrefix(member, "vnet") || strings.HasPrefix(member, "tun") {
+			continue
+		}
+		addrBytes, err := os.ReadFile(filepath.Join("/sys/class/net", member, "address"))
+		if err != nil {
+			continue
+		}
+		curMac := strings.ToLower(strings.TrimSpace(string(addrBytes)))
+		if curMac != vmMac {
+			continue
+		}
+		altMac, ok := alternateLocallyAdministeredMac(curMac)
+		if !ok {
+			continue
+		}
+		if out, setErr := exec.Command("ip", "link", "set", "dev", member, "address", altMac).CombinedOutput(); setErr != nil {
+			// Some NIC drivers require link-down to change station MAC.
+			_ = exec.Command("ip", "link", "set", "dev", member, "down").Run()
+			out2, setErr2 := exec.Command("ip", "link", "set", "dev", member, "address", altMac).CombinedOutput()
+			_ = exec.Command("ip", "link", "set", "dev", member, "up").Run()
+			if setErr2 != nil {
+				if logger != nil {
+					logger("Warning: failed to reassign delegated bridge member %s MAC (%s / %s): %v", member, strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)), setErr2)
+				}
+				continue
+			}
+		}
+		if logger != nil {
+			logger("Reassigned delegated bridge member %s MAC %s -> %s so bridge %s forwards %s to %s.", member, curMac, altMac, bridgeName, vmMac, tapDev)
+		}
+	}
+}
+
 // CloneVM creates either an instant Zero-Copy ZFS Linked Clone (`zfs clone`) or an independent
 // Full Clone (`zfs send | zfs receive`) from a registered VM or Template.
 func (m *VirtManager) CloneVM(sourceVMID, newVMID int, newName string, linked bool) (CompiledVmSpec, error) {
@@ -3391,4 +3759,80 @@ func (m *VirtManager) ExportLibvirtXML(vmid int) (string, error) {
 	}
 	fmt.Fprintf(&b, "    <graphics type='vnc' socket='/run/axonwall/vnc/vm-%d.sock'/>\n  </devices>\n</domain>\n", vmid)
 	return b.String(), nil
+}
+
+func buildCpioNewcEntry(name string, mode uint32, rdevMaj, rdevMin uint32, data []byte) []byte {
+	nb := append([]byte(name), 0)
+	var nlink uint32 = 1
+	if mode&0o170000 == 0o040000 {
+		nlink = 2
+	}
+	hdr := fmt.Sprintf("070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x",
+		0, mode, 0, 0, nlink, 0, len(data), 0, 0, rdevMaj, rdevMin, len(nb), 0)
+	var buf bytes.Buffer
+	buf.WriteString(hdr)
+	buf.Write(nb)
+	for buf.Len()%4 != 0 {
+		buf.WriteByte(0)
+	}
+	if len(data) > 0 {
+		buf.Write(data)
+		for buf.Len()%4 != 0 {
+			buf.WriteByte(0)
+		}
+	}
+	return buf.Bytes()
+}
+
+var hostedEdgeInitOverlayPath = "/usr/lib/axonwall/edge/init-overlay"
+
+// buildHostedEdgeDevNodesCpio produces a minimal newc initramfs overlay providing
+// /dev/console and /dev/null (plus optional updated /init binary) so static Go PID 1 UKIs
+// boot cleanly even when the embedded initramfs archive omitted device nodes.
+func buildHostedEdgeDevNodesCpio() []byte {
+	var out bytes.Buffer
+	out.Write(buildCpioNewcEntry("dev", 0o040755, 0, 0, nil))
+	out.Write(buildCpioNewcEntry("dev/console", 0o020600, 5, 1, nil))
+	out.Write(buildCpioNewcEntry("dev/null", 0o020666, 1, 3, nil))
+	if hostedEdgeInitOverlayPath != "" {
+		if initData, err := os.ReadFile(hostedEdgeInitOverlayPath); err == nil && len(initData) > 0 {
+			out.Write(buildCpioNewcEntry("init", 0o100755, 0, 0, initData))
+		}
+	}
+	out.Write(buildCpioNewcEntry("TRAILER!!!", 0, 0, 0, nil))
+	return out.Bytes()
+}
+
+func ensureHostedEdgeDevNodesInitrd(args []string, cpioPath string, logger func(string, ...any)) []string {
+	hasEdgeKernel := false
+	hasInitrd := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-kernel" && i+1 < len(args) && strings.HasPrefix(args[i+1], "/usr/lib/axonwall/edge/") {
+			hasEdgeKernel = true
+		}
+		if args[i] == "-initrd" || strings.HasPrefix(args[i], "-initrd=") {
+			hasInitrd = true
+		}
+	}
+	if !hasEdgeKernel {
+		return args
+	}
+	if err := os.MkdirAll(filepath.Dir(cpioPath), 0700); err != nil {
+		if logger != nil {
+			logger("Warning: failed to create devnodes initrd dir: %v", err)
+		}
+		return args
+	}
+	if err := os.WriteFile(cpioPath, buildHostedEdgeDevNodesCpio(), 0600); err != nil {
+		if logger != nil {
+			logger("Warning: failed to write %s: %v", cpioPath, err)
+		}
+		return args
+	}
+	if hasInitrd {
+		return args
+	}
+	out := make([]string, len(args), len(args)+2)
+	copy(out, args)
+	return append(out, "-initrd", cpioPath)
 }

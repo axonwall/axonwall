@@ -325,40 +325,14 @@ static __always_inline void parse_tcp_options(struct __sk_buff *skb, __u32 opt_o
 	if (opt_len > 40)
 		opt_len = 40;
 
-	__u8 optbuf[40] = {};
-	__u32 load_len = opt_len;
-	if (load_len > sizeof(optbuf))
-		load_len = sizeof(optbuf);
-	/* Always load 1..40 bytes via verifier-friendly constant-bounded helper calls */
-	if (load_len >= 40) {
-		if (bpf_skb_load_bytes(skb, opt_off, optbuf, 40) != 0)
-			return;
-	} else if (load_len >= 32) {
-		if (bpf_skb_load_bytes(skb, opt_off, optbuf, 32) != 0)
-			return;
-		__u32 rem = load_len & 0x07;
-		barrier_var(rem);
-		rem &= 0x07;
-		if (rem > 0) {
-			if (bpf_skb_load_bytes(skb, opt_off + 32, optbuf + 32, rem) != 0)
-				return;
-		}
-	} else {
-		__u32 bounded = load_len & 0x1F;
-		barrier_var(bounded);
-		bounded &= 0x1F;
-		if (bounded == 0)
-			return;
-		if (bpf_skb_load_bytes(skb, opt_off, optbuf, bounded) != 0)
-			return;
-	}
-
 	__u32 idx = 0;
 #pragma unroll
 	for (int iter = 0; iter < 8; iter++) {
-		if (idx >= opt_len || idx >= 39)
+		if (idx >= opt_len || idx >= 40)
 			break;
-		__u8 kind = optbuf[idx];
+		__u8 kind = 0;
+		if (bpf_skb_load_bytes(skb, opt_off + idx, &kind, sizeof(kind)) != 0)
+			break;
 		if (kind == 0)
 			break;
 		if (kind == 1) {
@@ -367,15 +341,21 @@ static __always_inline void parse_tcp_options(struct __sk_buff *skb, __u32 opt_o
 		}
 		if (idx + 1 >= opt_len || idx + 1 >= 40)
 			break;
-		__u8 olen = optbuf[idx + 1];
-		if (olen < 2 || idx + olen > 40)
+		__u8 olen = 0;
+		if (bpf_skb_load_bytes(skb, opt_off + idx + 1, &olen, sizeof(olen)) != 0)
 			break;
-		if (kind == 2 && olen == 4 && idx + 3 < 40) {
-			*out_mss = (((__u16)optbuf[idx + 2]) << 8) | ((__u16)optbuf[idx + 3]);
-		} else if (kind == 3 && olen == 3 && idx + 2 < 40) {
-			*out_wscale = optbuf[idx + 2];
+		if (olen < 2 || idx + (__u32)olen > opt_len || idx + (__u32)olen > 40)
+			break;
+		if (kind == 2 && olen == 4) {
+			__be16 mss_be = 0;
+			if (bpf_skb_load_bytes(skb, opt_off + idx + 2, &mss_be, sizeof(mss_be)) == 0)
+				*out_mss = bpf_ntohs(mss_be);
+		} else if (kind == 3 && olen == 3) {
+			__u8 ws = 0;
+			if (bpf_skb_load_bytes(skb, opt_off + idx + 2, &ws, sizeof(ws)) == 0)
+				*out_wscale = ws;
 		}
-		idx += olen;
+		idx += (__u32)olen;
 	}
 }
 

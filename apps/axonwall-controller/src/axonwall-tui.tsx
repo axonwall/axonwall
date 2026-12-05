@@ -927,7 +927,8 @@ export function AxonwallTuiApp({
       }
       setState(packRes.state);
       const pkgNote = installedNow.length > 0 ? ` (installed OS pkgs: ${installedNow.join(', ')})` : '';
-      setStatusMessage(`✔ Enabled Starter Pack '${pack.name}'${pkgNote}. Press [a] to apply.`);
+      const haNote = packRes.haDeferredReason ? ` — ${packRes.haDeferredReason}` : '';
+      setStatusMessage(`✔ Enabled Starter Pack '${pack.name}'${pkgNote}. Press [a] to apply.${haNote}`);
       await refreshAll();
     } finally {
       setBusyAction(null);
@@ -963,7 +964,7 @@ export function AxonwallTuiApp({
       id: 'rosenpass',
       name: 'Rosenpass Post-Quantum WireGuard PSK',
       enabled: Boolean(state.rosenpass?.enabled),
-      detail: `Classic McEliece + Kyber PSK rotation on UDP ${state.rosenpass?.listenPort || 9999} ([g] Keygen)`,
+      detail: `PQ-PSK on ${state.rosenpass?.wgDevice || 'wg0'} / UDP ${state.rosenpass?.listenPort || 9999} ([g] Keygen, [w] Isolate/Cycle WG)`,
     },
     {
       id: 'headscale',
@@ -1902,6 +1903,35 @@ export function AxonwallTuiApp({
       setCursorIdx((prev) => Math.max(0, prev - 1));
     } else if (key.downArrow) {
       setCursorIdx((prev) => prev + 1);
+    } else if (input === 'w' && activeTab === 'services' && serviceRows.length > 0) {
+      const row = serviceRows[cursorIdx % serviceRows.length];
+      if (row && row.id === 'rosenpass') {
+        const next = structuredClone(state);
+        const existing = ['wg0', ...(next.wireguard?.additionalInstances ?? []).map((i: any) => i.name)];
+        const curDev = next.rosenpass?.wgDevice || 'wg0';
+        if (existing.length === 1) {
+          const newInst = {
+            name: 'wg6',
+            enabled: true,
+            address: '10.11.8.1/24',
+            listenPort: 51289,
+            description: 'Dedicated Rosenpass PQ-VPN',
+            peers: [],
+          };
+          next.wireguard = {
+            ...(next.wireguard || ({ enabled: true, listenPort: 51820, address: '10.11.4.1/24', peers: [] } as any)),
+            enabled: true,
+            additionalInstances: [...(next.wireguard?.additionalInstances ?? []), newInst],
+          };
+          next.rosenpass = { ...(next.rosenpass || ({} as any)), wgDevice: 'wg6' };
+          commitInlineStateEdit(next, 'Created isolated wg6 (10.11.8.1/24, UDP 51289) and bound Rosenpass to wg6. Press [a] to apply.');
+        } else {
+          const idx = existing.indexOf(curDev);
+          const nextDev = existing[(idx + 1) % existing.length] || 'wg0';
+          next.rosenpass = { ...(next.rosenpass || ({} as any)), wgDevice: nextDev };
+          commitInlineStateEdit(next, `Rosenpass WireGuard interface set to ${nextDev}. Press [a] to apply.`);
+        }
+      }
     } else if (input === ' ' || key.return) {
       if (readOnly && activeTab !== 'cli_ops') {
         setStatusMessage('Read-only operator session: configuration modifications are disabled.');

@@ -101,9 +101,17 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
     const safeFeName = safeIdentifier(fe.name);
     lines.push(`frontend ${safeFeName}`);
     let bindLine = `    bind *:${fe.bindPort}`;
-    if (fe.ssl && fe.certName) {
-      const safeCert = safeIdentifier(fe.certName);
-      bindLine += ` ssl crt /etc/axonwall/certs/${safeCert}.pem`;
+    const allCerts: string[] = [];
+    const seenCerts = new Set<string>();
+    for (const c of [fe.certName, ...(fe.certNames ?? [])]) {
+      if (!c) continue;
+      const safeCert = safeIdentifier(c);
+      if (!safeCert || seenCerts.has(safeCert)) continue;
+      seenCerts.add(safeCert);
+      allCerts.push(`/etc/axonwall/certs/${safeCert}.pem`);
+    }
+    if (fe.ssl && allCerts.length > 0) {
+      bindLine += ` ssl crt ${allCerts.join(' crt ')}`;
     }
     lines.push(bindLine);
     lines.push(`    mode ${safeConfigMode}`);
@@ -172,17 +180,57 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
         }
       }
 
+      const compiledHostRules: Array<{ aclId: string; backend: string }> = [];
       (fe.hostRules ?? []).forEach((hr, idx) => {
         const cleanHost = sanitizeHaProxyHostname(hr.hostname);
         if (!cleanHost) return;
         const aclId = `host_rule_${idx}`;
         lines.push(`    acl ${aclId} req.hdr(host),field(1,:) -i ${cleanHost}`);
-        lines.push(`    use_backend ${safeIdentifier(hr.backend)} if ${aclId}`);
+        compiledHostRules.push({ aclId, backend: safeIdentifier(hr.backend) });
       });
+
+      if (fe.redirectHttpToHttps && !fe.ssl) {
+        lines.push('    http-request set-var(txn.redirect_bypass) int(1) if { path_beg /.well-known/acme-challenge/ }');
+        for (const hr of compiledHostRules) {
+          lines.push(`    http-request set-var(txn.redirect_bypass) int(1) if ${hr.aclId}`);
+        }
+        for (const pr of compiledPathRules) {
+          lines.push(`    http-request set-var(txn.redirect_bypass) int(1) if ${pr.cond}`);
+        }
+        lines.push('    http-request redirect scheme https code 301 if !{ ssl_fc } !{ var(txn.redirect_bypass) -m int eq 1 }');
+      }
+
+      for (const hr of compiledHostRules) {
+        lines.push(`    use_backend ${hr.backend} if ${hr.aclId}`);
+      }
 
       for (const pr of compiledPathRules) {
         lines.push(`    use_backend ${pr.backend} if ${pr.cond}`);
       }
+
+      (fe.aclGroups ?? []).forEach((grp, gIdx) => {
+        const terms: string[] = [];
+        grp.acls.forEach((cond, cIdx) => {
+          const aclId = `acl_grp_${gIdx}_${cIdx}`;
+          if (cond.expression === 'hdr' || cond.expression === 'hdr_sub') {
+            const cleanHost = sanitizeHaProxyHostname(cond.value);
+            if (!cleanHost) return;
+            const matcher = cond.expression === 'hdr_sub' ? 'req.hdr(host),field(1,:) -m sub -i' : 'req.hdr(host),field(1,:) -i';
+            lines.push(`    acl ${aclId} ${matcher} ${cleanHost}`);
+            terms.push(cond.negate ? `!${aclId}` : aclId);
+          } else {
+            const cleanPath = safeHaProxyPath(cond.value);
+            if (!cleanPath) return;
+            const matcher = cond.expression === 'path' ? 'path' : 'path_beg';
+            lines.push(`    acl ${aclId} ${matcher} ${cleanPath}`);
+            terms.push(cond.negate ? `!${aclId}` : aclId);
+          }
+        });
+        if (terms.length > 0) {
+          const expr = grp.operator === 'and' ? terms.join(' ') : terms.join(' or ');
+          lines.push(`    use_backend ${safeIdentifier(grp.backend)} if ${expr}`);
+        }
+      });
     }
     if (!fe.silentDropUnmatched) {
       lines.push(`    default_backend ${safeIdentifier(fe.defaultBackend)}`);

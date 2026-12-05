@@ -311,7 +311,26 @@ function loadFallbackState(): DesiredState {
       },
     },
     interfaces: interfacesList,
-    rules: [],
+    rules: isMinimal
+      ? []
+      : [
+          {
+            id: '00000000-0000-4000-8000-000000000001',
+            action: 'pass',
+            direction: 'in',
+            interface: 'lan',
+            quick: true,
+            protocol: 'any',
+            source: 'any',
+            sourcePort: '',
+            destination: 'any',
+            destinationPort: '',
+            log: false,
+            enabled: true,
+            description: 'Default Allow LAN to Any',
+            sortOrder: 100,
+          },
+        ],
   });
 }
 
@@ -620,7 +639,12 @@ function reconcileInterfacesFromConf(state: DesiredState): void {
       const dev = (rawKv[`${keyPrefix}_DEVICE`] || '').trim();
       if (!isValidDevice(dev)) continue;
       const roleRaw = (rawKv[`${keyPrefix}_ROLE`] || '').toLowerCase();
-      const role: 'wan' | 'lan' = roleRaw === 'wan' || name.startsWith('wan') ? 'wan' : 'lan';
+      const role: 'wan' | 'lan' | 'wan-delegated' =
+        roleRaw === 'wan-delegated'
+          ? 'wan-delegated'
+          : roleRaw === 'wan' || name.startsWith('wan')
+            ? 'wan'
+            : 'lan';
       const modeRaw = (rawKv[`${keyPrefix}_MODE`] || '').toLowerCase();
       const type: 'dhcp' | 'static' = modeRaw === 'static' ? 'static' : 'dhcp';
       const ipv4Address = rawKv[`${keyPrefix}_IPV4_ADDRESS`] || undefined;
@@ -2601,16 +2625,21 @@ async function cmdPlugin(args: string[]) {
         }
 
         let releaseLock: (() => void) | null = null;
+        let haDeferredReason: string | undefined;
         try {
           releaseLock = acquireMcpLockFile(desiredStateLockPath());
           const state = cmdValidate(true);
           const res = enableStarterPack(pack.id, state);
+          haDeferredReason = res.haDeferredReason;
           persistDesiredStateAtomic(res.state);
         } finally {
           try { releaseLock?.(); } catch {}
         }
         await cmdApply(true);
         console.log(`${cGreen}[✓] Starter Pack '${pack.id}' enabled (${orderedPluginIds.join(', ')}).${cReset}`);
+        if (haDeferredReason) {
+          console.log(`${cYellow}[i] ${haDeferredReason}${cReset}`);
+        }
         break;
       }
       console.error(`${cRed}Usage: axonwallctl plugin pack <list|install <pack-id> [--offline-config-only]>${cReset}`);
