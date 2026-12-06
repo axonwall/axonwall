@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -109,5 +110,46 @@ func TestDecodeLsmEventAndAuditIntegration(t *testing.T) {
 	}
 	if audit.OverallVerdict != "COMPROMISED_CRITICAL" {
 		t.Fatalf("expected verdict COMPROMISED_CRITICAL when LSM denial is recorded, got %s", audit.OverallVerdict)
+	}
+}
+
+func TestLsmGuardTrustedContainerRuntimeAllowlistAndRefresh(t *testing.T) {
+	cfg := DefaultLsmGuardPolicyConfig()
+	for _, want := range []string{
+		"/var/lib/rancher/k3s/data/current/bin/runc",
+		"/var/lib/axonwall/core-k3s/bin/k3s",
+		"/usr/bin/lxc-start",
+	} {
+		if !slices.Contains(cfg.TrustedBpfLoaderPaths, want) {
+			t.Fatalf("DefaultLsmGuardPolicyConfig missing %q", want)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	runcDir := filepath.Join(tmpDir, "9c5025828cb319", "bin")
+	if err := os.MkdirAll(runcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	unpackedRunc := filepath.Join(runcDir, "runc")
+	if err := os.WriteFile(unpackedRunc, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	discovered := discoverDynamicBpfLoaderPaths([]string{"/usr/sbin/bpftool", "/usr/sbin/bpftool"}, filepath.Join(tmpDir, "*", "bin", "runc"))
+	if !slices.Contains(discovered, unpackedRunc) {
+		t.Fatalf("expected discoverDynamicBpfLoaderPaths to find %q, got %v", unpackedRunc, discovered)
+	}
+	if len(discovered) != 2 {
+		t.Fatalf("expected deduplicated 2 paths, got %v", discovered)
+	}
+
+	var nilMgr *LsmGuardManager
+	if got := nilMgr.RefreshAllowlist(); got != 0 {
+		t.Fatalf("expected nilMgr.RefreshAllowlist() = 0, got %d", got)
+	}
+	unattached := NewLsmGuardManager()
+	defer unattached.Stop()
+	if got := unattached.RefreshAllowlist(); got != 0 {
+		t.Fatalf("expected unattached RefreshAllowlist() = 0, got %d", got)
 	}
 }

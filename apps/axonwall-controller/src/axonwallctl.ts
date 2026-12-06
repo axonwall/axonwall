@@ -590,10 +590,18 @@ async function cmdStatus() {
 
   try {
     const status = await sendAgentSocketRequest<any>('/v1/status', 'GET');
-    console.log(`  ${cBold}Privileged Daemon:${cReset} ${cGreen}ONLINE${cReset} (${status.nodeId || 'axonwalld'}, v${status.version || '0.5.2'})`);
-    console.log(`  ${cBold}Active Bundle:${cReset}     ${status.activeBundleHash ? status.activeBundleHash.slice(0, 12) : 'none'}`);
-    if (status.pendingConfirm) {
-      const remaining = status.secondsUntilRollback ?? 0;
+    const nodeId = status.nodeId || status.node_id || 'axonwalld';
+    const bundleHash = status.activeBundleHash || status.active_bundle_hash;
+    console.log(`  ${cBold}Privileged Daemon:${cReset} ${cGreen}ONLINE${cReset} (${nodeId}, v${status.version || '0.5.2'})`);
+    console.log(`  ${cBold}Active Bundle:${cReset}     ${bundleHash ? String(bundleHash).slice(0, 12) : 'none'}`);
+    if (status.pendingConfirm ?? status.pending_confirm) {
+      const deadlineUnix = Number(status.confirmDeadlineUnix ?? status.confirm_deadline_unix ?? 0);
+      const remaining =
+        typeof status.secondsUntilRollback === 'number'
+          ? status.secondsUntilRollback
+          : deadlineUnix > 0
+            ? Math.max(0, Math.ceil(deadlineUnix - Date.now() / 1000))
+            : 0;
       console.log(
         `  ${cRed}${cBold}Commit-Confirm:${cReset}    ${cRed}PENDING (Auto-rollback in ${remaining}s)${cReset} — run '${cCyan}axonwallctl confirm${cReset}' to confirm or '${cYellow}axonwallctl rollback${cReset}' to revert`
       );

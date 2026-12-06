@@ -13,20 +13,34 @@ export function compileRosenpass(config?: RosenpassConfig): RosenpassCompileResu
   const lines: string[] = [];
 
   const listenPort = config?.listenPort && config.listenPort >= 1 && config.listenPort <= 65535 ? config.listenPort : 9999;
+  const cleanedAddrs = (config?.listenAddresses ?? []).map((addr) => sanitizeTomlString(addr)).filter(Boolean);
   const isDefaultListenList =
-    config?.listenAddresses &&
-    config.listenAddresses.length === 2 &&
-    config.listenAddresses[0] === '0.0.0.0:9999' &&
-    config.listenAddresses[1] === '[::]:9999';
-  const rawListen =
-    config?.listenAddresses && config.listenAddresses.length > 0 && !(isDefaultListenList && listenPort !== 9999)
-      ? config.listenAddresses
-      : [`0.0.0.0:${listenPort}`, `[::]:${listenPort}`];
-  const listenList = rawListen
-    .map((addr) => sanitizeTomlString(addr))
-    .filter(Boolean)
-    .map((addr) => `"${addr}"`)
-    .join(', ');
+    (cleanedAddrs.length === 1 && (cleanedAddrs[0] === '[::]:9999' || cleanedAddrs[0] === '0.0.0.0:9999')) ||
+    (cleanedAddrs.length === 2 &&
+      cleanedAddrs[0] === '0.0.0.0:9999' &&
+      cleanedAddrs[1] === '[::]:9999');
+  const selectedAddrs =
+    cleanedAddrs.length > 0 && !(isDefaultListenList && listenPort !== 9999)
+      ? cleanedAddrs
+      : [`[::]:${listenPort}`];
+
+  // Deduplicate colliding dual-stack wildcard listeners: binding both 0.0.0.0:<p>
+  // and [::]:<p> fails in rosenpass 0.2.3 on Linux (bindv6only=0) with EADDRINUSE.
+  const ipv6WildcardPorts = new Set<string>();
+  for (const addr of selectedAddrs) {
+    const m = addr.match(/^\[::\]:(\d+)$/);
+    if (m) ipv6WildcardPorts.add(m[1]!);
+  }
+  const rawListen: string[] = [];
+  const seenListen = new Set<string>();
+  for (const addr of selectedAddrs) {
+    const m4 = addr.match(/^0\.0\.0\.0:(\d+)$/);
+    if (m4 && ipv6WildcardPorts.has(m4[1]!)) continue;
+    if (seenListen.has(addr)) continue;
+    seenListen.add(addr);
+    rawListen.push(addr);
+  }
+  const listenList = rawListen.map((addr) => `"${addr}"`).join(', ');
 
   const pubKeyPath = sanitizeTomlString(config?.publicKeyPath || '/etc/rosenpass/pq.pk');
   const secKeyPath = sanitizeTomlString(config?.secretKeyPath || '/etc/rosenpass/pq.sk');
@@ -44,6 +58,7 @@ export function compileRosenpass(config?: RosenpassConfig): RosenpassCompileResu
   lines.push('');
 
   const peers = config?.peers ?? [];
+  let emittedPeers = 0;
   for (const peer of peers) {
     if (!peer.enabled) continue;
     const safeName = peer.name.replace(/[^a-zA-Z0-9_-]/g, '');
@@ -79,6 +94,11 @@ export function compileRosenpass(config?: RosenpassConfig): RosenpassCompileResu
       lines.push(`wg_device = "${wgDev}"`);
       lines.push(`wg_peer = "${wgPeerKey}"`);
     }
+    lines.push('');
+    emittedPeers++;
+  }
+  if (emittedPeers === 0) {
+    lines.push('peers = []');
     lines.push('');
   }
 

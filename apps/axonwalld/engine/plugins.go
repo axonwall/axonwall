@@ -4903,6 +4903,7 @@ Delegate=yes
 User=root
 LimitNOFILE=1048576
 LimitNPROC=infinity
+LimitMEMLOCK=infinity
 LimitCORE=infinity
 TasksMax=infinity
 TimeoutStartSec=0

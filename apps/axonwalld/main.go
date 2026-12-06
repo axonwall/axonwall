@@ -244,7 +244,7 @@ func snapshotLkgConfig(bundleDir string) {
 			if !isSnapshotEligibleName(base) {
 				return nil
 			}
-			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "mfa.env" || base == "slapd.seed" {
+			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "fleet-admin.token" || base == "ztp.token" || base == "mfa.env" || base == "slapd.seed" {
 				return nil
 			}
 			rel, err := filepath.Rel(srcDir, path)
@@ -349,13 +349,14 @@ func normalizeConfigTreePermissions() {
 				name == "state.json" || name == "admin.env" || name == "mfa.env" ||
 				name == "mcp-keys.json" || name == "mcp-settings.json" {
 				ensureSharedConfigPerm(fullPath, 0660)
-			} else if name == "controller.env" {
+			} else if name == "controller.env" || name == "ztp.token" || name == "fleet-admin.token" {
 				ensureSharedConfigPerm(fullPath, 0640)
 			} else if name == "interfaces.conf" || name == "slot_versions.json" {
 				ensureSharedConfigPerm(fullPath, 0664)
 			}
 		}
 	}
+	syncZtpTokenFileFromControllerEnv("/etc/axonwall", "/var/lib/axonwall/etc-axonwall", gid)
 
 	for _, sharedVarFile := range []string{
 		"/var/lib/axonwall/state.json",
@@ -407,7 +408,7 @@ func restoreLkgConfig(bundleDir string) bool {
 			return nil
 		}
 		name := d.Name()
-		if name == "admin.env" || name == "axonwall.env" || name == "agent.token" || name == "controller.env" || name == "mfa.env" || name == "slapd.seed" {
+		if name == "admin.env" || name == "axonwall.env" || name == "agent.token" || name == "controller.env" || name == "fleet-admin.token" || name == "ztp.token" || name == "mfa.env" || name == "slapd.seed" {
 			return nil
 		}
 		rel, err := filepath.Rel(lkgConfigDir, srcPath)
@@ -474,7 +475,7 @@ func restoreLkgConfig(bundleDir string) bool {
 			if rel == "state.json" || !isSnapshotEligibleName(base) || snapshotRels[rel] {
 				return nil
 			}
-			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "mfa.env" || base == "slapd.seed" {
+			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "fleet-admin.token" || base == "ztp.token" || base == "mfa.env" || base == "slapd.seed" {
 				return nil
 			}
 			if err := os.Remove(p); err == nil {
@@ -777,6 +778,7 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 		"/etc/radvd.conf":        true,
 		"/etc/default/minio":     true,
 		"/etc/default/tftpd-hpa": true,
+		"/etc/default/lxc-net":   true,
 	}
 	out := make([]validatedBundleFile, 0, len(files))
 	for _, f := range files {
@@ -797,6 +799,8 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 			cleanPath == "/etc/axonwall/axonwall.env" ||
 			cleanPath == "/etc/axonwall/agent.token" ||
 			cleanPath == "/etc/axonwall/controller.env" ||
+			cleanPath == "/etc/axonwall/ztp.token" ||
+			cleanPath == "/etc/axonwall/fleet-admin.token" ||
 			cleanPath == "/etc/axonwall/mfa.env" ||
 			cleanPath == "/etc/axonwall/slapd.seed" ||
 			cleanPath == "/etc/axonwall/pki" ||
@@ -4582,9 +4586,11 @@ func main() {
 			agentServer.mu.Unlock()
 			statusMap := map[string]interface{}{
 				"node_id":               resp.NodeId,
+				"nodeId":                resp.NodeId,
 				"version":               resp.Version,
 				"uptime_seconds":        resp.UptimeSeconds,
 				"active_bundle_hash":    resp.ActiveBundleHash,
+				"activeBundleHash":      resp.ActiveBundleHash,
 				"pending_confirm":       resp.PendingConfirm,
 				"pendingConfirm":        resp.PendingConfirm,
 				"confirm_deadline_unix": resp.ConfirmDeadlineUnix,
@@ -8501,6 +8507,12 @@ func main() {
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	if runtimeMode != engine.ModeDev && runtimeMode != engine.ModeCollector {
 		fixSuricataLogrotateAt("/etc/logrotate.d/suricata")
+		fixCrowdSecLapiAt("/etc/crowdsec/config.yaml", "/etc/crowdsec/local_api_credentials.yaml", "/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml")
+		fixChkrootkitConfAt("/etc/chkrootkit/chkrootkit.conf", hasExecutableOnPath("mail"))
+		if isRealSystemctlBinary() && !suricataIsConfigured() && systemdUnitFileExists("suricata") {
+			_ = exec.Command("systemctl", "--no-ask-password", "disable", "--now", "suricata").Run()
+			_ = exec.Command("systemctl", "--no-ask-password", "reset-failed", "suricata").Run()
+		}
 		go startKeaInterfaceSocketWatcher(daemonCtx)
 	}
 	sigChan := make(chan os.Signal, 1)

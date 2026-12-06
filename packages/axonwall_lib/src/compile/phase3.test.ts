@@ -238,6 +238,9 @@ describe('Phase 3: ACME Client & CrowdSec Integration', () => {
     });
 
     expect(res.bouncerYaml).toContain('api_url: http://127.0.0.1:8080/');
+    expect(res.bouncerYaml).toContain('update_frequency: 10s');
+    expect(res.bouncerYaml).toContain('blacklists_ipv4: set_crowdsec_blacklists');
+    expect(res.bouncerYaml).toContain('blacklists_ipv6: set_crowdsec_blacklists_v6');
     expect(res.bouncerYaml).toContain('set: set_crowdsec_blacklists');
     expect(res.bouncerYaml).toContain('set-only: true');
     expect(res.nftSetDefinition).toContain('set set_crowdsec_blacklists {');
@@ -245,11 +248,11 @@ describe('Phase 3: ACME Client & CrowdSec Integration', () => {
 
     const rejectRes = compileCrowdSec({
       enabled: true,
-      lapiUrl: 'http://127.0.0.1:8080/',
       remediationSetName: 'set_crowdsec_blacklists',
       action: 'reject',
       logBanned: false,
     });
+    expect(rejectRes.bouncerYaml).toContain('api_url: http://127.0.0.1:8085/');
     expect(rejectRes.nftRule).toContain('ip saddr @set_crowdsec_blacklists reject');
     expect(rejectRes.nftRule).toContain('ip6 saddr @set_crowdsec_blacklists_v6 reject');
   });

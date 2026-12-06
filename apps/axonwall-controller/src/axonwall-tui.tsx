@@ -26,8 +26,8 @@ import { enableStarterPack, getStarterPackPluginIdsWithDeps } from '@axonwall/li
 import { getMcpServerStatus, saveMcpSettings, validateVirtWorkloadSafety } from '@axonwall/lib/mcp';
 import { acquireMcpLockFile, desiredStateLockPath } from './mcp/lockfile.js';
 import { writeFileAtomicSync } from './atomic-config.js';
-import { readAgentToken, resolveControllerDirs } from './dev-paths.js';
-import type { DesiredState } from '@axonwall/lib/schemas';
+import { readAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions } from './dev-paths.js';
+import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
 import { App as NastyMapApp } from './tui/nastymap/App.js';
 
 const CONTROLLER_DIRS = resolveControllerDirs();
@@ -286,8 +286,14 @@ export function saveStateToDisk(state: DesiredState): { daemonFiles: Record<stri
     } catch {
       return null;
     }
-    const snapshot = snapshotTuiConfigFiles(state);
-    const serialized = serializeDesiredStateToYamlFiles(state);
+    let snapshot: TuiConfigSnapshot;
+    let serialized: Record<string, string>;
+    try {
+      snapshot = snapshotTuiConfigFiles(state);
+      serialized = serializeDesiredStateToYamlFiles(state);
+    } catch {
+      return null;
+    }
     const daemonFiles: Record<string, string> = {};
     for (const [fn, content] of Object.entries(serialized)) {
       daemonFiles[path.join(ETC_CONFIG_DIR, fn)] = content;
@@ -691,7 +697,10 @@ export function AxonwallTuiApp({
     }
     const diskSnapshot = saved.snapshot;
     const yamlDaemonFiles = saved.daemonFiles;
-    const { nftScript, files, reloadServices } = compileNftables(state);
+    const { nftScript, files, reloadServices } = compileNftables(
+      state,
+      resolveHostedEdgeCompileOptions(CONTROLLER_DIRS),
+    );
     const hashInput = JSON.stringify({
       nftScript,
       files: [...files]
@@ -975,8 +984,8 @@ export function AxonwallTuiApp({
     {
       id: 'openvpn',
       name: 'OpenVPN Server / Site-to-Site',
-      enabled: Boolean((state as any).openvpn?.enabled),
-      detail: `Instances: ${(state as any).openvpn?.instances?.length || 0}`,
+      enabled: Boolean(state.openvpn?.enabled),
+      detail: `Servers: ${state.openvpn?.servers?.length || 0}`,
     },
     {
       id: 'ipsec',
@@ -1041,8 +1050,8 @@ export function AxonwallTuiApp({
     {
       id: 'mdns',
       name: 'mDNS / Avahi Multicast Reflector',
-      enabled: Boolean((state as any).mdns?.enabled),
-      detail: `Reflect across: ${(state as any).mdns?.interfaces?.join(', ') || 'LAN/VLANs'}`,
+      enabled: Boolean(state.mdnsReflector?.enabled),
+      detail: `Reflect across: ${state.mdnsReflector?.interfaces?.join(', ') || 'LAN/VLANs'}`,
     },
     {
       id: 'snmp',
@@ -1375,13 +1384,29 @@ export function AxonwallTuiApp({
       }
     }
 
+    const ensurePluginEnabledInState = (draft: DesiredState, pluginId: string) => {
+      if (!Array.isArray(draft.plugins)) return;
+      const rec = draft.plugins.find((p) => p.id === pluginId);
+      if (rec && !rec.enabled) {
+        rec.enabled = true;
+      }
+    };
+
     const commitInlineStateEdit = (next: DesiredState, successMsg: string, onSaved?: () => void): boolean => {
-      if (!saveStateToDisk(next)) {
+      const parsed = DesiredStateSchema.safeParse(next);
+      if (!parsed.success) {
+        const firstIssue = parsed.error.issues[0];
+        const field = firstIssue?.path?.length ? `${firstIssue.path.join('.')}: ` : '';
+        setStatusMessage(`✖ Invalid configuration: ${field}${firstIssue?.message || 'schema validation failed'}`);
+        return false;
+      }
+      const normalized = parsed.data;
+      if (!saveStateToDisk(normalized)) {
         setStatusMessage('✖ Could not save DesiredState — lock held or disk write failed; change was not saved.');
         void refreshAll();
         return false;
       }
-      setState(next);
+      setState(normalized);
       onSaved?.();
       setStatusMessage(successMsg);
       return true;
@@ -1904,27 +1929,62 @@ export function AxonwallTuiApp({
     } else if (key.downArrow) {
       setCursorIdx((prev) => prev + 1);
     } else if (input === 'w' && activeTab === 'services' && serviceRows.length > 0) {
+      if (readOnly) {
+        setStatusMessage('Read-only operator session: configuration modifications are disabled.');
+        return;
+      }
       const row = serviceRows[cursorIdx % serviceRows.length];
       if (row && row.id === 'rosenpass') {
         const next = structuredClone(state);
-        const existing = ['wg0', ...(next.wireguard?.additionalInstances ?? []).map((i: any) => i.name)];
+        const instances = next.wireguard?.additionalInstances ?? [];
+        const existing = ['wg0', ...instances.map((i: any) => i.name)];
         const curDev = next.rosenpass?.wgDevice || 'wg0';
         if (existing.length === 1) {
+          let wgNum = 6;
+          const usedNames = new Set(existing);
+          while (usedNames.has(`wg${wgNum}`) && wgNum < 99) wgNum += 1;
+          const newDev = `wg${wgNum}`;
+
+          const usedOctets = new Set<number>([
+            ...(next.wireguard?.address || '').split(',').map((s) => {
+              const m = s.trim().match(/^10\.11\.(\d+)\./);
+              return m ? Number(m[1]) : -1;
+            }),
+            ...instances.map((i: any) => {
+              const m = String(i.address || '').match(/^10\.11\.(\d+)\./);
+              return m ? Number(m[1]) : -1;
+            }),
+          ]);
+          let octet = 8;
+          while (usedOctets.has(octet) && octet < 250) octet += 1;
+
+          const usedPorts = new Set<number>([
+            next.wireguard?.listenPort ?? 51820,
+            ...instances.map((i: any) => Number(i.listenPort || 0)),
+          ]);
+          let listenPort = 51289;
+          while (usedPorts.has(listenPort) && listenPort < 65000) listenPort += 1;
+
+          const { privateKey: privKeyObj } = crypto.generateKeyPairSync('x25519');
+          const wgPrivateKey = privKeyObj.export({ type: 'pkcs8', format: 'der' }).subarray(-32).toString('base64');
+
           const newInst = {
-            name: 'wg6',
+            name: newDev,
             enabled: true,
-            address: '10.11.8.1/24',
-            listenPort: 51289,
+            address: `10.11.${octet}.1/24`,
+            listenPort,
+            privateKey: wgPrivateKey,
             description: 'Dedicated Rosenpass PQ-VPN',
+            tableOff: false,
             peers: [],
           };
           next.wireguard = {
-            ...(next.wireguard || ({ enabled: true, listenPort: 51820, address: '10.11.4.1/24', peers: [] } as any)),
-            enabled: true,
-            additionalInstances: [...(next.wireguard?.additionalInstances ?? []), newInst],
+            ...(next.wireguard || ({ enabled: false, listenPort: 51820, address: '10.11.4.1/24', peers: [] } as any)),
+            enabled: Boolean(next.wireguard?.enabled),
+            additionalInstances: [...instances, newInst],
           };
-          next.rosenpass = { ...(next.rosenpass || ({} as any)), wgDevice: 'wg6' };
-          commitInlineStateEdit(next, 'Created isolated wg6 (10.11.8.1/24, UDP 51289) and bound Rosenpass to wg6. Press [a] to apply.');
+          next.rosenpass = { ...(next.rosenpass || ({} as any)), wgDevice: newDev };
+          commitInlineStateEdit(next, `Created isolated ${newDev} (${newInst.address}, UDP ${listenPort}) and bound Rosenpass to ${newDev}. Press [a] to apply.`);
         } else {
           const idx = existing.indexOf(curDev);
           const nextDev = existing[(idx + 1) % existing.length] || 'wg0';
@@ -2003,14 +2063,18 @@ export function AxonwallTuiApp({
           );
         } else if (rtSubView === 'frr') {
           const next = structuredClone(state);
-          const frrObj = (next.frr || { bgp: { enabled: false, asNumber: 65001, neighbors: [] }, ospf: { enabled: false, areas: [] } }) as any;
+          const frrObj = (next.frr || { enabled: false, bgp: { enabled: false, asNumber: 65001, networks: [], neighbors: [] }, ospf: { enabled: false, areas: [] } }) as any;
           let frrMsg = '';
           if (cursorIdx % 2 === 0) {
-            frrObj.bgp = { ...(frrObj.bgp || { asNumber: 65001, neighbors: [] }), enabled: !frrObj.bgp?.enabled };
+            frrObj.bgp = { ...(frrObj.bgp || { asNumber: 65001, networks: [], neighbors: [] }), enabled: !frrObj.bgp?.enabled };
             frrMsg = `Toggled FRR BGP -> ${frrObj.bgp.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`;
           } else {
             frrObj.ospf = { ...(frrObj.ospf || { areas: [] }), enabled: !frrObj.ospf?.enabled };
             frrMsg = `Toggled FRR OSPF -> ${frrObj.ospf.enabled ? 'ENABLED' : 'DISABLED'}. Press [a] to apply.`;
+          }
+          frrObj.enabled = Boolean(frrObj.bgp?.enabled || frrObj.ospf?.enabled);
+          if (frrObj.enabled) {
+            ensurePluginEnabledInState(next, 'frr-routing');
           }
           next.frr = frrObj;
           commitInlineStateEdit(next, frrMsg);
@@ -2092,6 +2156,8 @@ export function AxonwallTuiApp({
           return;
         }
         const next = structuredClone(state);
+        let toggledPluginId: string | null = null;
+        let toggledOn = false;
         if (row.id === 'dhcp') next.dhcp = { ...(next.dhcp || { subnets: [] }), enabled: !next.dhcp?.enabled };
         else if (row.id === 'dns') next.dns = { ...(next.dns || ({} as any)), enabled: !next.dns?.enabled };
         else if (row.id === 'dnsBlocklist') {
@@ -2100,40 +2166,70 @@ export function AxonwallTuiApp({
         }
         else if (row.id === 'wireguard')
           next.wireguard = { ...(next.wireguard || ({} as any)), enabled: !next.wireguard?.enabled };
-        else if (row.id === 'rosenpass')
-          next.rosenpass = { ...(next.rosenpass || ({} as any)), enabled: !next.rosenpass?.enabled };
-        else if (row.id === 'headscale')
-          next.headscale = { ...(next.headscale || ({} as any)), enabled: !next.headscale?.enabled };
-        else if (row.id === 'openvpn')
-          (next as any).openvpn = { ...((next as any).openvpn || {}), enabled: !(next as any).openvpn?.enabled };
-        else if (row.id === 'ipsec')
-          (next as any).ipsec = { ...((next as any).ipsec || {}), enabled: !(next as any).ipsec?.enabled };
-        else if (row.id === 'suricata')
-          next.suricata = { ...(next.suricata || ({} as any)), enabled: !next.suricata?.enabled };
-        else if (row.id === 'crowdsec')
-          next.crowdsec = { ...(next.crowdsec || ({} as any)), enabled: !next.crowdsec?.enabled };
-        else if (row.id === 'geoip')
+        else if (row.id === 'rosenpass') {
+          toggledOn = !next.rosenpass?.enabled;
+          next.rosenpass = { ...(next.rosenpass || ({} as any)), enabled: toggledOn };
+          toggledPluginId = 'rosenpass';
+        } else if (row.id === 'headscale') {
+          toggledOn = !next.headscale?.enabled;
+          next.headscale = { ...(next.headscale || ({} as any)), enabled: toggledOn };
+          toggledPluginId = 'headscale';
+        } else if (row.id === 'openvpn') {
+          toggledOn = !next.openvpn?.enabled;
+          next.openvpn = { ...(next.openvpn || ({ servers: [] } as any)), enabled: toggledOn };
+          toggledPluginId = 'openvpn';
+        } else if (row.id === 'ipsec') {
+          toggledOn = !next.ipsec?.enabled;
+          next.ipsec = { ...(next.ipsec || ({ tunnels: [] } as any)), enabled: toggledOn };
+          toggledPluginId = 'ipsec-strongswan';
+        } else if (row.id === 'suricata') {
+          toggledOn = !next.suricata?.enabled;
+          next.suricata = { ...(next.suricata || ({ mode: 'ids', interfaces: ['wan'] } as any)), enabled: toggledOn };
+          toggledPluginId = 'suricata-ids';
+        } else if (row.id === 'crowdsec') {
+          toggledOn = !next.crowdsec?.enabled;
+          next.crowdsec = { ...(next.crowdsec || ({ action: 'drop' } as any)), enabled: toggledOn };
+          toggledPluginId = 'crowdsec-bouncer';
+        } else if (row.id === 'geoip')
           next.geoip = { ...(next.geoip || ({} as any)), enabled: !next.geoip?.enabled };
-        else if (row.id === 'haproxy')
-          next.haproxy = { ...(next.haproxy || ({} as any)), enabled: !next.haproxy?.enabled };
-        else if (row.id === 'freeradius')
-          next.freeradius = { ...(next.freeradius || ({} as any)), enabled: !next.freeradius?.enabled };
-        else if (row.id === 'captivePortal')
-          next.captivePortal = { ...(next.captivePortal || ({} as any)), enabled: !next.captivePortal?.enabled };
-        else if (row.id === 'iap')
-          next.zeroTrust = { ...(next.zeroTrust || ({ apps: [] } as any)), enabled: !next.zeroTrust?.enabled };
-        else if (row.id === 'acme')
+        else if (row.id === 'haproxy') {
+          toggledOn = !next.haproxy?.enabled;
+          next.haproxy = { ...(next.haproxy || ({ frontends: [], backends: [] } as any)), enabled: toggledOn };
+          toggledPluginId = 'haproxy';
+        } else if (row.id === 'freeradius') {
+          toggledOn = !next.freeradius?.enabled;
+          next.freeradius = { ...(next.freeradius || ({} as any)), enabled: toggledOn };
+          toggledPluginId = 'freeradius';
+        } else if (row.id === 'captivePortal') {
+          toggledOn = !next.captivePortal?.enabled;
+          next.captivePortal = { ...(next.captivePortal || ({} as any)), enabled: toggledOn };
+          toggledPluginId = 'captive-portal';
+        } else if (row.id === 'iap') {
+          toggledOn = !next.zeroTrust?.enabled;
+          next.zeroTrust = { ...(next.zeroTrust || ({ apps: [] } as any)), enabled: toggledOn };
+          toggledPluginId = 'identity-aware-proxy';
+        } else if (row.id === 'acme')
           next.acme = { ...(next.acme || ({} as any)), enabled: !next.acme?.enabled };
         else if (row.id === 'ddns')
-          (next as any).ddns = { ...((next as any).ddns || {}), enabled: !(next as any).ddns?.enabled };
+          next.ddns = { ...(next.ddns || ({} as any)), enabled: !next.ddns?.enabled };
         else if (row.id === 'mdns')
-          (next as any).mdns = { ...((next as any).mdns || {}), enabled: !(next as any).mdns?.enabled };
-        else if (row.id === 'snmp')
-          next.snmp = { ...(next.snmp || ({} as any)), enabled: !next.snmp?.enabled };
-        else if (row.id === 'ups')
-          next.ups = { ...(next.ups || ({} as any)), enabled: !next.ups?.enabled };
-        else if (row.id === 'ha')
-          next.ha = { ...(next.ha || ({} as any)), enabled: !next.ha?.enabled };
+          next.mdnsReflector = { ...(next.mdnsReflector || ({} as any)), enabled: !next.mdnsReflector?.enabled };
+        else if (row.id === 'snmp') {
+          toggledOn = !next.snmp?.enabled;
+          next.snmp = { ...(next.snmp || ({} as any)), enabled: toggledOn };
+          toggledPluginId = 'snmp';
+        } else if (row.id === 'ups') {
+          toggledOn = !next.ups?.enabled;
+          next.ups = { ...(next.ups || ({} as any)), enabled: toggledOn };
+          toggledPluginId = 'nut-ups';
+        } else if (row.id === 'ha') {
+          toggledOn = !next.ha?.enabled;
+          next.ha = { ...(next.ha || ({} as any)), enabled: toggledOn };
+          toggledPluginId = 'high-availability';
+        }
+        if (toggledOn && toggledPluginId) {
+          ensurePluginEnabledInState(next, toggledPluginId);
+        }
         commitInlineStateEdit(next, `Toggled ${row.name}. Press [a] to compile & apply.`);
       } else if (activeTab === 'storage') {
         const next = structuredClone(state);
@@ -2508,8 +2604,8 @@ export function AxonwallTuiApp({
           )}
           {fwSubView === 'security' && (
             <Box flexDirection="column">
-              <Text wrap="truncate-end">  • Suricata IDS/IPS   : <Text bold color={state.suricata?.enabled ? 'green' : 'gray'}>{state.suricata?.enabled ? `ENABLED (${state.suricata.mode.toUpperCase()})` : 'DISABLED'}</Text></Text>
-              <Text wrap="truncate-end">  • CrowdSec IPS       : <Text bold color={state.crowdsec?.enabled ? 'green' : 'gray'}>{state.crowdsec?.enabled ? `ENABLED (${state.crowdsec.action})` : 'DISABLED'}</Text></Text>
+              <Text wrap="truncate-end">  • Suricata IDS/IPS   : <Text bold color={state.suricata?.enabled ? 'green' : 'gray'}>{state.suricata?.enabled ? `ENABLED (${(state.suricata.mode || 'ids').toUpperCase()})` : 'DISABLED'}</Text></Text>
+              <Text wrap="truncate-end">  • CrowdSec IPS       : <Text bold color={state.crowdsec?.enabled ? 'green' : 'gray'}>{state.crowdsec?.enabled ? `ENABLED (${state.crowdsec.action || 'drop'})` : 'DISABLED'}</Text></Text>
               <Text wrap="truncate-end">  • GeoIP Filtering    : <Text bold color={state.geoip?.enabled ? 'green' : 'gray'}>{state.geoip?.enabled ? `ENABLED (${state.geoip.countries?.join(', ')})` : 'DISABLED'}</Text></Text>
               <Text wrap="truncate-end">  • DNS Blocklist RPZ  : <Text bold color={state.dns?.blocklist?.enabled ? 'green' : 'gray'}>{state.dns?.blocklist?.enabled ? `ENABLED (${state.dns.blocklist.feeds?.length || 0} feeds)` : 'DISABLED'}</Text></Text>
               <Text wrap="truncate-end">  • Captive Portal     : <Text bold color={state.captivePortal?.enabled ? 'green' : 'gray'}>{state.captivePortal?.enabled ? 'ENABLED' : 'DISABLED'}</Text></Text>

@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -138,5 +140,106 @@ func TestK3sGetStatusProbesRealNodes(t *testing.T) {
 	st = mgr.GetStatus()
 	if !st.ClusterJoined || !st.HaAutoJoined || st.Role != "secondary-ha-server" {
 		t.Errorf("expected joined=true/role secondary-ha-server after a join, got %+v", st)
+	}
+}
+
+func TestDetectSingleNodeEtcdPeerIpDrift(t *testing.T) {
+	singleNodeLog := `Dec 06 10:05:05 ichabod k3s[213085]: time="2026-12-06T10:05:05Z" level=info msg="Failed to test data store connection: this server is a not a member of the etcd cluster. Found [ichabod-55eb768f=https://10.11.5.1:2380], expect: ichabod-55eb768f=https://10.11.5.2:2380"`
+	node, oldURL, newURL, drifted := detectSingleNodeEtcdPeerIpDrift(singleNodeLog)
+	if !drifted || node != "ichabod-55eb768f" || oldURL != "https://10.11.5.1:2380" || newURL != "https://10.11.5.2:2380" {
+		t.Fatalf("expected single-node drift detection, got node=%q old=%q new=%q drifted=%v", node, oldURL, newURL, drifted)
+	}
+
+	// Multi-node HA cluster must NEVER report drifted=true (unsafe to --cluster-reset)
+	haLog := `time="2026-12-06T10:05:05Z" level=info msg="Failed to test data store connection: this server is a not a member of the etcd cluster. Found [nodeA-1=https://10.11.5.1:2380, nodeB-2=https://10.11.5.2:2380], expect: nodeA-1=https://10.11.5.3:2380"`
+	if _, _, _, drifted := detectSingleNodeEtcdPeerIpDrift(haLog); drifted {
+		t.Fatal("expected multi-node HA etcd mismatch NOT to trigger single-node auto-reset")
+	}
+
+	// Same IP must return false
+	sameLog := `Failed to test data store connection: this server is a not a member of the etcd cluster. Found [ichabod-55eb768f=https://10.11.5.2:2380], expect: ichabod-55eb768f=https://10.11.5.2:2380`
+	if _, _, _, drifted := detectSingleNodeEtcdPeerIpDrift(sameLog); drifted {
+		t.Fatal("expected matching peer URL not to report drift")
+	}
+}
+
+func TestK3sConfigJoinsRemoteServerAndMemlockLimit(t *testing.T) {
+	standaloneYaml := `# Axonwall K3s
+cluster-init: true
+node-ip: "10.11.5.2"
+`
+	if k3sConfigJoinsRemoteServer(standaloneYaml) {
+		t.Fatal("expected standalone cluster-init config not to report server join")
+	}
+
+	commentedYaml := `# server: https://10.11.5.1:6443
+cluster-init: true
+`
+	if k3sConfigJoinsRemoteServer(commentedYaml) {
+		t.Fatal("expected commented server line not to report server join")
+	}
+
+	joiningYaml := `server: https://10.11.5.1:6443
+node-ip: "10.11.5.3"
+`
+	if !k3sConfigJoinsRemoteServer(joiningYaml) {
+		t.Fatal("expected explicit server: line to report remote server join")
+	}
+
+	if !strings.Contains(defaultK3sServiceUnit(), "LimitMEMLOCK=infinity") {
+		t.Fatal("expected defaultK3sServiceUnit to set LimitMEMLOCK=infinity")
+	}
+}
+
+func TestApplyVowConfigStagesAndCleansTrustedOperatorsManifest(t *testing.T) {
+	tmpDir := t.TempDir()
+	etcDir := filepath.Join(tmpDir, "etc-k3s")
+	manifestDir := filepath.Join(tmpDir, "manifests")
+	stateDir := filepath.Join(tmpDir, "state")
+	vowDir := filepath.Join(tmpDir, "etc-vow")
+	restore := SetK3sPathsForTest(etcDir, manifestDir, stateDir, vowDir)
+	defer restore()
+
+	mgr := NewK3sManager()
+	argoApp := `apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: argocd
+  namespace: argocd
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+`
+	raw, err := json.Marshal(VowRuntimeBundle{
+		Enabled:                  true,
+		K3sDependencyMet:         true,
+		CombinedK3sManifestsYaml: argoApp,
+		EnablerEnv:               "VOW_ENABLED=1\n",
+		AuthzYaml:                "version: 1\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ApplyVowConfig(raw); err != nil {
+		t.Fatalf("ApplyVowConfig failed: %v", err)
+	}
+
+	opPath := filepath.Join(manifestDir, "01-axonwall-vow-operators.yaml")
+	opBytes, err := os.ReadFile(opPath)
+	if err != nil {
+		t.Fatalf("expected %s to be created: %v", opPath, err)
+	}
+	if !strings.Contains(string(opBytes), "kind: HelmChart") || !strings.Contains(string(opBytes), "name: vow-argocd") {
+		t.Fatalf("unexpected operators bootstrap manifest:\n%s", string(opBytes))
+	}
+
+	disabledRaw, _ := json.Marshal(VowRuntimeBundle{Enabled: false, K3sDependencyMet: true})
+	if err := mgr.ApplyVowConfig(disabledRaw); err != nil {
+		t.Fatalf("ApplyVowConfig disable failed: %v", err)
+	}
+	if _, err := os.Stat(opPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s removed when VOW disabled, stat err=%v", opPath, err)
 	}
 }

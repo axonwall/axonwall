@@ -440,40 +440,59 @@ export function readAgentToken(dirs: ControllerDirs = resolveControllerDirs()): 
   return undefined;
 }
 
-export function resolveHostedEdgeCompileOptions(
-  dirs: ControllerDirs = resolveControllerDirs(),
-): { hostedEdgeZtpToken?: string; hostedEdgeCaCertPem?: string } {
-  let ztpToken = process.env.AXONWALL_ZTP_TOKEN?.trim() || undefined;
-  if (!ztpToken) {
+function readFirstNonEmptyFile(candidates: string[]): string | undefined {
+  for (const p of Array.from(new Set(candidates))) {
     try {
-      const envPath = path.join(dirs.etcDir, 'controller.env');
-      if (fs.existsSync(envPath)) {
-        const raw = fs.readFileSync(envPath, 'utf8');
-        for (const line of raw.split(/\r?\n/)) {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith('#')) continue;
-          const clean = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
-          if (!clean.startsWith('AXONWALL_ZTP_TOKEN=')) continue;
-          const val = clean
-            .slice('AXONWALL_ZTP_TOKEN='.length)
-            .trim()
-            .replace(/^(['"])(.*)\1$/, '$2')
-            .trim();
-          if (val) {
-            ztpToken = val;
-            break;
-          }
-        }
+      if (!fs.existsSync(p)) continue;
+      const val = fs.readFileSync(p, 'utf8').trim();
+      if (val) return val;
+    } catch {}
+  }
+  return undefined;
+}
+
+function readEnvVarFromFiles(candidates: string[], key: string): string | undefined {
+  for (const envPath of Array.from(new Set(candidates))) {
+    try {
+      if (!fs.existsSync(envPath)) continue;
+      const raw = fs.readFileSync(envPath, 'utf8');
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const clean = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+        if (!clean.startsWith(`${key}=`)) continue;
+        const val = clean
+          .slice(`${key}=`.length)
+          .trim()
+          .replace(/^(['"])(.*)\1$/, '$2')
+          .trim();
+        if (val) return val;
       }
     } catch {}
   }
-  let caCertPem: string | undefined;
-  try {
-    if (fs.existsSync(dirs.caPath)) {
-      const pem = fs.readFileSync(dirs.caPath, 'utf8').trim();
-      if (pem) caCertPem = pem;
-    }
-  } catch {}
+  return undefined;
+}
+
+export function resolveHostedEdgeCompileOptions(
+  dirs: ControllerDirs = resolveControllerDirs(),
+): { hostedEdgeZtpToken?: string; hostedEdgeCaCertPem?: string } {
+  const ztpToken =
+    process.env.AXONWALL_ZTP_TOKEN?.trim() ||
+    readFirstNonEmptyFile([
+      path.join(dirs.etcDir, 'ztp.token'),
+      path.join(dirs.persistYamlDir, 'ztp.token'),
+    ]) ||
+    readEnvVarFromFiles(
+      [
+        path.join(dirs.etcDir, 'controller.env'),
+        path.join(dirs.persistYamlDir, 'controller.env'),
+      ],
+      'AXONWALL_ZTP_TOKEN',
+    );
+  const caCertPem = readFirstNonEmptyFile([
+    dirs.caPath,
+    path.join(dirs.persistYamlDir, 'certs', 'ca.crt'),
+  ]);
   return {
     ...(ztpToken ? { hostedEdgeZtpToken: ztpToken } : {}),
     ...(caCertPem ? { hostedEdgeCaCertPem: caCertPem } : {}),

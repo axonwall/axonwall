@@ -12,6 +12,7 @@ import type {
   VmNic,
 } from '../../schemas/index.js';
 import { HostedEdgeConfigSchema, FORBIDDEN_RING0_BPF_PROGS } from '../../schemas/index.js';
+import { isPluginEnabled } from '../../plugins/index.js';
 import { resolveOvmfFirmwarePure as resolveOvmfFirmware, type OsFamily } from '../../os/pure.js';
 import { compileSatelliteNftables } from '../nft/index.js';
 
@@ -1162,6 +1163,9 @@ export function buildHostedEdgeSyncPlan(
       if (net) addEdgeRoute(net, safeHubHost, 'eth1');
     }
   }
+  if (isPluginEnabled('lxc', state)) {
+    addEdgeRoute('10.0.3.0/24', safeHubHost, 'eth1');
+  }
 
   return {
     edgeIds,
@@ -1397,6 +1401,9 @@ export function compileHostedEdge(
       const net = ipv4CidrToNetwork(srv.tunnelNetwork);
       if (net) addEdgeRoute(net, safeHubHost, 'eth1');
     }
+  }
+  if (isPluginEnabled('lxc', state)) {
+    addEdgeRoute('10.0.3.0/24', safeHubHost, 'eth1');
   }
 
   if (edgeRoutesByDest.size > 0) {

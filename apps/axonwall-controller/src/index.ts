@@ -54,7 +54,7 @@ import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
 import { readAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions, validateAgentTokenStat } from './dev-paths.js';
-export { validateAgentTokenStat };
+export { readAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions, validateAgentTokenStat };
 import { readCanonicalConfig, writeCanonicalConfig } from './atomic-config.js';
 import { verifyToken } from '@axonwall/lib/ldap';
 import { isPluginEnabled } from '@axonwall/lib/plugins';

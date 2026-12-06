@@ -89,6 +89,7 @@ export function synthesizeDefaultDhcpSubnet(iface: Interface): DhcpSubnet | null
 
 export interface KeaCompileOptions {
   logLeases?: boolean;
+  lxcEnabled?: boolean;
 }
 
 export function compileKeaDhcp4(

@@ -24,11 +24,13 @@ export function compileCrowdSec(config?: CrowdSecConfig): CompiledCrowdSec {
     .replace(/[^a-zA-Z0-9_]/g, '');
   const setName = rawSetName || 'set_crowdsec_blacklists';
   const verdict = config.action === 'reject' ? 'reject' : 'drop';
-  const lapiUrl = (config.lapiUrl || 'http://127.0.0.1:8080/').split(/[\r\n]/)[0].replace(/["']/g, '').trim();
+  const lapiUrl = (config.lapiUrl || 'http://127.0.0.1:8085/').split(/[\r\n]/)[0].replace(/["']/g, '').trim();
   const apiKey = (config.apiKey || 'CROWDSEC_API_KEY_HERE').split(/[\r\n]/)[0].replace(/["']/g, '').trim();
 
   const bouncerYaml = `# Axonwall CrowdSec Firewall Bouncer Configuration
 mode: nftables
+pid_dir: /var/run/
+update_frequency: 10s
 log_mode: file
 log_dir: /var/log/
 log_level: info
@@ -42,6 +44,8 @@ api_key: ${apiKey}
 insecure_skip_verify: false
 
 disable_ipv6: false
+blacklists_ipv4: ${setName}
+blacklists_ipv6: ${setName}_v6
 
 # Native nftables binding into table inet axonwall
 nftables:

@@ -109,11 +109,23 @@ func DefaultLsmGuardPolicyConfig() LsmGuardPolicyConfig {
 		SafeTokenProgMask:    DefaultSafeTokenProgMask,
 		TrustedBpfLoaderPaths: []string{
 			"/usr/sbin/bpftool",
+			"/usr/bin/bpftool",
 			"/usr/local/bin/bpftool",
 			"/usr/sbin/axonwalld",
 			"/usr/local/bin/axonwalld",
+			"/usr/bin/axonwalld",
 			"/usr/lib/systemd/systemd",
 			"/lib/systemd/systemd",
+			"/var/lib/rancher/k3s/data/current/bin/runc",
+			"/var/lib/axonwall/core-k3s/bin/k3s",
+			"/usr/local/bin/k3s",
+			"/usr/bin/runc",
+			"/usr/sbin/runc",
+			"/usr/bin/crun",
+			"/usr/bin/lxc-start",
+			"/usr/bin/lxc-execute",
+			"/usr/sbin/tc",
+			"/sbin/tc",
 		},
 		TrustedAfAlgPaths: []string{
 			"/sbin/cryptsetup",
@@ -231,6 +243,7 @@ type LsmGuardManager struct {
 	attachedHooks       []string
 	allowlisted         []BpfLsmAllowlistEntry
 	events              []BpfLsmDenialEvent
+	policyCfg           LsmGuardPolicyConfig
 	stateDir            string
 	degraded            bool
 	loadError           string
@@ -486,45 +499,12 @@ func (m *LsmGuardManager) Start(cfg LsmGuardPolicyConfig) error {
 	}
 
 	// 2. Populate unspoofable (s_dev, i_ino) allowlist before attaching hooks
-	flagByID := make(map[ebpf.LsmGuardLsmExeId]uint8)
-	pathByID := make(map[ebpf.LsmGuardLsmExeId]string)
-
-	addPathFlag := func(p string, flag uint8) {
-		id, err := ResolveExecutableID(p)
-		if err != nil {
-			return
+	allowEntries := populateLsmAllowlist(cfg, func(id ebpf.LsmGuardLsmExeId, flags uint8) error {
+		if m.objs.Allowlist == nil {
+			return nil
 		}
-		flagByID[id] |= flag
-		if _, exists := pathByID[id]; !exists {
-			pathByID[id] = p
-		}
-	}
-
-	if selfExe, err := os.Executable(); err == nil && selfExe != "" {
-		addPathFlag(selfExe, AllowFlagBpfLoad)
-	}
-	for _, p := range cfg.TrustedBpfLoaderPaths {
-		addPathFlag(p, AllowFlagBpfLoad)
-	}
-	for _, p := range cfg.TrustedAfAlgPaths {
-		addPathFlag(p, AllowFlagAfAlgAead)
-	}
-
-	var allowEntries []BpfLsmAllowlistEntry
-	for id, flags := range flagByID {
-		if m.objs.Allowlist != nil {
-			if err := m.objs.Allowlist.Put(id, flags); err != nil {
-				log.Printf("[BPF-LSM] Warning: failed to allowlist %s (dev=%d ino=%d): %v", pathByID[id], id.Dev, id.Ino, err)
-				continue
-			}
-		}
-		allowEntries = append(allowEntries, BpfLsmAllowlistEntry{
-			Path:  pathByID[id],
-			Dev:   id.Dev,
-			Ino:   id.Ino,
-			Flags: flags,
-		})
-	}
+		return m.objs.Allowlist.Put(id, flags)
+	})
 
 	// 3. Attach BPF-LSM hooks (3 universal + 2 Linux 6.9+ BPF_TOKEN hooks)
 	type hookSpec struct {
@@ -622,6 +602,7 @@ func (m *LsmGuardManager) Start(cfg LsmGuardPolicyConfig) error {
 
 	m.mu.Lock()
 	m.attached = true
+	m.policyCfg = cfg
 	m.attachedHooks = attachedHooks
 	m.allowlisted = allowEntries
 	if len(hookErrs) > 0 {
@@ -654,6 +635,112 @@ func (m *LsmGuardManager) SetBpfTokenPolicy(allowDelegated bool, auditDelegated 
 	}
 	_ = m.objs.PolicyConfig.Put(PolicyIdxAllowBpfTokens, boolToUint32(allowDelegated))
 	_ = m.objs.PolicyConfig.Put(PolicyIdxAuditBpfTokens, boolToUint32(auditDelegated))
+}
+
+const defaultK3sRuncDataGlob = "/var/lib/rancher/k3s/data/*/bin/runc"
+
+func discoverDynamicBpfLoaderPaths(basePaths []string, k3sDataGlob string) []string {
+	seen := make(map[string]struct{}, len(basePaths)+4)
+	out := make([]string, 0, len(basePaths)+4)
+	appendUnique := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	for _, p := range basePaths {
+		appendUnique(p)
+	}
+	if strings.TrimSpace(k3sDataGlob) != "" {
+		if matches, err := filepath.Glob(k3sDataGlob); err == nil {
+			for _, match := range matches {
+				appendUnique(match)
+			}
+		}
+	}
+	return out
+}
+
+func populateLsmAllowlist(cfg LsmGuardPolicyConfig, putFn func(ebpf.LsmGuardLsmExeId, uint8) error) []BpfLsmAllowlistEntry {
+	flagByID := make(map[ebpf.LsmGuardLsmExeId]uint8)
+	pathByID := make(map[ebpf.LsmGuardLsmExeId]string)
+
+	addPathFlag := func(p string, flag uint8) {
+		id, err := ResolveExecutableID(p)
+		if err != nil {
+			return
+		}
+		flagByID[id] |= flag
+		if _, exists := pathByID[id]; !exists {
+			pathByID[id] = p
+		}
+	}
+
+	if selfExe, err := os.Executable(); err == nil && selfExe != "" {
+		addPathFlag(selfExe, AllowFlagBpfLoad)
+	}
+	for _, p := range discoverDynamicBpfLoaderPaths(cfg.TrustedBpfLoaderPaths, defaultK3sRuncDataGlob) {
+		addPathFlag(p, AllowFlagBpfLoad)
+	}
+	for _, p := range cfg.TrustedAfAlgPaths {
+		addPathFlag(p, AllowFlagAfAlgAead)
+	}
+
+	allowEntries := make([]BpfLsmAllowlistEntry, 0, len(flagByID))
+	for id, flags := range flagByID {
+		if putFn != nil {
+			if err := putFn(id, flags); err != nil {
+				log.Printf("[BPF-LSM] Warning: failed to allowlist %s (dev=%d ino=%d): %v", pathByID[id], id.Dev, id.Ino, err)
+				continue
+			}
+		}
+		allowEntries = append(allowEntries, BpfLsmAllowlistEntry{
+			Path:  pathByID[id],
+			Dev:   id.Dev,
+			Ino:   id.Ino,
+			Flags: flags,
+		})
+	}
+	return allowEntries
+}
+
+// RefreshAllowlist re-resolves trusted BPF loader paths (including unpacked K3s
+// data/<hash>/bin/runc binaries) and updates the live kernel allowlist map.
+func (m *LsmGuardManager) RefreshAllowlist() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	attached := m.attached
+	cfg := m.policyCfg
+	m.mu.RUnlock()
+	if !attached {
+		return 0
+	}
+	if len(cfg.TrustedBpfLoaderPaths) == 0 {
+		cfg = DefaultLsmGuardPolicyConfig()
+	}
+
+	m.objsMu.RLock()
+	if m.objs.Allowlist == nil {
+		m.objsMu.RUnlock()
+		return 0
+	}
+	allowEntries := populateLsmAllowlist(cfg, func(id ebpf.LsmGuardLsmExeId, flags uint8) error {
+		return m.objs.Allowlist.Put(id, flags)
+	})
+	m.objsMu.RUnlock()
+
+	m.mu.Lock()
+	m.allowlisted = allowEntries
+	m.persistStatusLocked()
+	m.mu.Unlock()
+	return len(allowEntries)
 }
 
 func (m *LsmGuardManager) pollEvents(rb *ringbuf.Reader, doneCh chan struct{}) {

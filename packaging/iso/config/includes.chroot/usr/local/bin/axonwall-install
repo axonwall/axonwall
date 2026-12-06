@@ -102,7 +102,7 @@ on_install_exit() {
   _rc=$?
   cleanup_secrets
   if [ "$_rc" -ne 0 ]; then
-    for _m in /mnt/slot_a/boot/efi /mnt/slot_a/dev /mnt/slot_a/proc /mnt/slot_a/sys /mnt/slot_a/run /mnt/slot_a/var/log /mnt/slot_a/.snapshots /mnt/slot_a/var/lib/axonwall /mnt/data /mnt/slot_a /mnt/slot_b /mnt/squash_ro /mnt/btrfs_top; do
+    for _m in /mnt/slot_a/boot/efi /mnt/slot_a/dev /mnt/slot_a/proc /mnt/slot_a/sys /mnt/slot_a/run /mnt/slot_a/var/log /mnt/slot_a/.snapshots /mnt/slot_a/var/lib/rancher /mnt/slot_a/var/lib/axonwall /mnt/data /mnt/slot_a /mnt/slot_b /mnt/squash_ro /mnt/btrfs_top; do
       umount "$_m" 2>/dev/null || true
     done
     if command -v zpool >/dev/null 2>&1; then
@@ -1419,7 +1419,7 @@ fi
 
 # Stop any pre-existing swap, ZFS pools, mdadm arrays, or crypt mappings from previous runs
 swapoff -a 2>/dev/null || true
-umount /mnt/slot_a/boot/efi /mnt/slot_a/var/log /mnt/slot_a/.snapshots /mnt/slot_a/var/lib/axonwall /mnt/data /mnt/slot_a /mnt/slot_b /mnt/logs /mnt/squash_ro /mnt/btrfs_top 2>/dev/null || true
+umount /mnt/slot_a/boot/efi /mnt/slot_a/var/log /mnt/slot_a/.snapshots /mnt/slot_a/var/lib/rancher /mnt/slot_a/var/lib/axonwall /mnt/data /mnt/slot_a /mnt/slot_b /mnt/logs /mnt/squash_ro /mnt/btrfs_top 2>/dev/null || true
 if command -v zpool >/dev/null 2>&1; then
   zpool destroy -f zroot 2>/dev/null || zpool export -f zroot 2>/dev/null || true
   zpool destroy -f tank 2>/dev/null || zpool export -f tank 2>/dev/null || true
@@ -2096,10 +2096,11 @@ elif [ "$INSTALL_MODE" = "btrfs" ]; then
   BTRFS_MOUNT_OPTS="compress=zstd:1,noatime,space_cache=v2"
   mkdir -p /mnt/btrfs_top
   mount -t btrfs -o subvolid=5 "$PRIMARY_BTRFS_DEV" /mnt/btrfs_top
-  ui_echo "[+] Creating Snapper-compatible Btrfs subvolumes (@, @snapshots, @var_log)..."
+  ui_echo "[+] Creating Snapper-compatible Btrfs subvolumes (@, @snapshots, @var_log, @var_lib_rancher)..."
   btrfs subvolume create /mnt/btrfs_top/@ >/dev/null
   btrfs subvolume create /mnt/btrfs_top/@snapshots >/dev/null
   btrfs subvolume create /mnt/btrfs_top/@var_log >/dev/null
+  btrfs subvolume create /mnt/btrfs_top/@var_lib_rancher >/dev/null
   if [ -z "$TARGET_DATA_MAPPER" ]; then
     btrfs subvolume create /mnt/btrfs_top/@var_lib_axonwall >/dev/null
   fi
@@ -2107,10 +2108,11 @@ elif [ "$INSTALL_MODE" = "btrfs" ]; then
   rmdir /mnt/btrfs_top 2>/dev/null || true
 
   mount -t btrfs -o "${BTRFS_MOUNT_OPTS},subvol=@" "$PRIMARY_BTRFS_DEV" /mnt/slot_a
-  mkdir -p /mnt/slot_a/.snapshots /mnt/slot_a/var/log /mnt/slot_a/var/lib/axonwall /mnt/slot_a/boot/efi
+  mkdir -p /mnt/slot_a/.snapshots /mnt/slot_a/var/log /mnt/slot_a/var/lib/rancher /mnt/slot_a/var/lib/axonwall /mnt/slot_a/boot/efi
   chmod 0750 /mnt/slot_a/.snapshots
   mount -t btrfs -o "${BTRFS_MOUNT_OPTS},subvol=@snapshots" "$PRIMARY_BTRFS_DEV" /mnt/slot_a/.snapshots
   mount -t btrfs -o "${BTRFS_MOUNT_OPTS},subvol=@var_log" "$PRIMARY_BTRFS_DEV" /mnt/slot_a/var/log
+  mount -t btrfs -o "${BTRFS_MOUNT_OPTS},subvol=@var_lib_rancher" "$PRIMARY_BTRFS_DEV" /mnt/slot_a/var/lib/rancher
   mount "$PRIMARY_EFI" /mnt/slot_a/boot/efi
   if [ -n "$TARGET_DATA_MAPPER" ]; then
     mount "$TARGET_DATA_MAPPER" /mnt/data
@@ -2776,6 +2778,7 @@ elif [ "$INSTALL_MODE" = "btrfs" ]; then
 LABEL=axon_btrfs    /                   btrfs   ${BTRFS_FSTAB_OPTS}          0 0
 LABEL=axon_btrfs    /.snapshots         btrfs   subvol=@snapshots,${BTRFS_FSTAB_OPTS} 0 0
 LABEL=axon_btrfs    /var/log            btrfs   subvol=@var_log,${BTRFS_FSTAB_OPTS}   0 0
+LABEL=axon_btrfs    /var/lib/rancher    btrfs   subvol=@var_lib_rancher,${BTRFS_FSTAB_OPTS} 0 0
 ${BTRFS_DATA_FSTAB_LINE}
 LABEL=AXON_EFI      /boot/efi           vfat    umask=0077                            0 2
 /var/lib/axonwall/home /home            none    bind,nofail                           0 0
@@ -2839,15 +2842,15 @@ SYNC_ACL="no"
 BACKGROUND_COMPARISON="yes"
 NUMBER_CLEANUP="yes"
 NUMBER_MIN_AGE="1800"
-NUMBER_LIMIT="20"
-NUMBER_LIMIT_IMPORTANT="10"
+NUMBER_LIMIT="10"
+NUMBER_LIMIT_IMPORTANT="5"
 TIMELINE_CREATE="yes"
 TIMELINE_CLEANUP="yes"
 TIMELINE_MIN_AGE="1800"
-TIMELINE_LIMIT_HOURLY="6"
-TIMELINE_LIMIT_DAILY="7"
-TIMELINE_LIMIT_WEEKLY="4"
-TIMELINE_LIMIT_MONTHLY="3"
+TIMELINE_LIMIT_HOURLY="4"
+TIMELINE_LIMIT_DAILY="5"
+TIMELINE_LIMIT_WEEKLY="2"
+TIMELINE_LIMIT_MONTHLY="1"
 TIMELINE_LIMIT_YEARLY="0"
 EMPTY_PRE_POST_CLEANUP="yes"
 EMPTY_PRE_POST_MIN_AGE="1800"
@@ -3999,6 +4002,7 @@ fi
 umount /mnt/slot_a/boot/efi 2>/dev/null || true
 umount /mnt/slot_a/var/log 2>/dev/null || true
 umount /mnt/slot_a/.snapshots 2>/dev/null || true
+umount /mnt/slot_a/var/lib/rancher 2>/dev/null || true
 umount /mnt/slot_a/var/lib/axonwall 2>/dev/null || true
 umount /mnt/data 2>/dev/null || true
 umount /mnt/slot_a 2>/dev/null || zfs unmount -a 2>/dev/null || true

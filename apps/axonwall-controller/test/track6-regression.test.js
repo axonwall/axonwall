@@ -97,6 +97,15 @@ const fakeDaemon = http.createServer((req, res) => {
     try { body = rawBody ? JSON.parse(rawBody) : null; } catch { body = rawBody; }
     recordedDaemonRequests.push({ method: req.method, url: req.url, body });
     res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/status' && req.method === 'GET') {
+      res.end(JSON.stringify({
+        node_id: 'ichabod-test',
+        active_bundle_hash: 'deadbeef123456',
+        pending_confirm: true,
+        confirm_deadline_unix: Math.floor(Date.now() / 1000) + 42,
+      }));
+      return;
+    }
     if (req.url === '/v1/mcp/posture') {
       res.end(JSON.stringify({
         posture: {
@@ -142,6 +151,9 @@ const {
   createMcpApiKeyRecord,
   authenticateMcpToken,
   processMcpJsonRpcMessage,
+  MCP_TOOLS_CATALOG,
+  resolveControllerDirs,
+  resolveHostedEdgeCompileOptions,
   formatSatellitePromMetrics,
   normalizeFlowProtocol,
   readCachedDesiredStateBestEffort,
@@ -600,4 +612,21 @@ test('Track6 3.1-3.6: headscale mkey:, TUI HTTP-200 success:false & atomic save,
   assert.equal(updatedState.capabilities.nasEnabled, true);
   assert.equal(updatedState.nas.enabled, true);
   assert.equal(updatedState.plugins.find((p) => p.id === 'core-nas')?.enabled, true);
+
+  // 3.7: resolveHostedEdgeCompileOptions reads ztp.token & persistYamlDir fallback; mcp_trigger_edge_mitigation doc matches enforced scope; axonwallctl status computes rollback seconds
+  const ztpTokenPath = path.join(etcDir, 'ztp.token');
+  fs.writeFileSync(ztpTokenPath, 'ztp_from_token_file\n');
+  const resolvedOpts = resolveHostedEdgeCompileOptions(resolveControllerDirs());
+  assert.equal(resolvedOpts.hostedEdgeZtpToken, 'ztp_from_token_file');
+  fs.rmSync(ztpTokenPath, { force: true });
+
+  const edgeMitTool = MCP_TOOLS_CATALOG.find((t) => t.name === 'mcp_trigger_edge_mitigation');
+  assert.ok(edgeMitTool);
+  assert.match(edgeMitTool.description, /mcp:ebpf:manage/);
+
+  const statusRes = await runCtl(['status']);
+  assert.equal(statusRes.status, 0, statusRes.stderr);
+  assert.match(statusRes.stdout, /ichabod-test/);
+  assert.match(statusRes.stdout, /deadbeef1234/);
+  assert.match(statusRes.stdout, /Auto-rollback in [1-9]\d*s/);
 });

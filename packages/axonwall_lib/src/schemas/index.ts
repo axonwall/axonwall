@@ -248,7 +248,7 @@ export type RosenpassPeer = z.infer<typeof RosenpassPeerSchema>;
 export const RosenpassConfigSchema = z.object({
   enabled: z.boolean().default(false),
   listenPort: z.number().int().min(1).max(65535).default(9999),
-  listenAddresses: z.array(z.string()).default(['0.0.0.0:9999', '[::]:9999']),
+  listenAddresses: z.array(z.string()).default(['[::]:9999']),
   wgDevice: z.string().default('wg0'),
   verbosity: z.enum(['Quiet', 'Verbose']).default('Quiet'),
   rekeyIntervalSeconds: z.number().int().min(30).max(300).default(120),
@@ -506,6 +506,7 @@ export const BridgeSchema = z.object({
   members: z.array(BridgeMemberSchema).default([]),
   vlanFiltering: z.boolean().default(true),
   stp: z.boolean().default(false),
+  ipv4Address: z.string().optional(),
   description: z.string().max(255).default(''),
 });
 export type Bridge = z.infer<typeof BridgeSchema>;
@@ -841,7 +842,7 @@ export type AcmeConfig = z.infer<typeof AcmeConfigSchema>;
 
 export const CrowdSecConfigSchema = z.object({
   enabled: z.boolean().default(false),
-  lapiUrl: z.string().default('http://127.0.0.1:8080/'),
+  lapiUrl: z.string().default('http://127.0.0.1:8085/'),
   apiKey: z.string().optional(),
   remediationSetName: z.string().default('set_crowdsec_blacklists'),
   action: z.enum(['drop', 'reject']).default('drop'),
@@ -2657,8 +2658,18 @@ export const HostMalwareDefenseConfigSchema = z.object({
   ).default([
     '/usr/sbin/bpftool',
     '/usr/bin/bpftool',
+    '/usr/sbin/axonwalld',
     '/usr/local/bin/axonwalld',
     '/usr/bin/axonwalld',
+    '/usr/lib/systemd/systemd',
+    '/lib/systemd/systemd',
+    '/var/lib/rancher/k3s/data/current/bin/runc',
+    '/var/lib/axonwall/core-k3s/bin/k3s',
+    '/usr/bin/runc',
+    '/usr/sbin/runc',
+    '/usr/bin/crun',
+    '/usr/bin/lxc-start',
+    '/usr/sbin/tc',
   ]),
   blockAfAlgAeadCopyfail: z.boolean().default(true),
   trustedAfAlgPaths: z.array(
@@ -3800,6 +3811,7 @@ export const ReverseProxyWafUpstreamSchema = z.object({
   upstreamUrl: z.string().min(1),
   listenPort: z.number().int().min(1).max(65535).default(443),
   ssl: z.boolean().default(true),
+  certName: z.string().optional(),
   wafEnabled: z.boolean().default(true),
 });
 

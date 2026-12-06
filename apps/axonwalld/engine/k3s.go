@@ -566,14 +566,35 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 		return err
 	}
 
+	// Refresh BPF-LSM allowlist before and after k3s start/restart so unpacked K3s
+	// runc binaries (/var/lib/rancher/k3s/data/<hash>/bin/runc) are permitted to load cgroup eBPF.
+	if lsmMgr := GetDefaultLsmGuardManager(); lsmMgr != nil {
+		lsmMgr.RefreshAllowlist()
+	}
+
 	// A-M15: a failed k3s restart fails the apply instead of being
 	// discarded while the bundle reports success and the cluster runs
 	// the old manifests or no k3s at all.
 	if out, err := engineRunServiceAction("reload-or-restart", k3sServiceUnit); err != nil {
 		return fmt.Errorf("failed to reload-or-restart %s: %v (%s)", k3sServiceUnit, err, strings.TrimSpace(string(out)))
 	}
+	if lsmMgr := GetDefaultLsmGuardManager(); lsmMgr != nil {
+		lsmMgr.RefreshAllowlist()
+		if k3sServiceUnit == "k3s" {
+			go func() {
+				for attempt := 0; attempt < 15; attempt++ {
+					time.Sleep(1 * time.Second)
+					if _, statErr := os.Stat("/var/lib/rancher/k3s/data/current/bin/runc"); statErr == nil {
+						lsmMgr.RefreshAllowlist()
+						return
+					}
+				}
+			}()
+		}
+	}
 
 	m.mu.Lock()
+	alreadyJoined := m.haAutoJoined
 	m.cfg = bundle
 	if (bundle.Role == "backup" || bundle.Role == "secondary") && bundle.AutoJoinHaPeer {
 		if tok, rErr := os.ReadFile(filepath.Join(k3sStateDir, "k3s-join.token")); rErr == nil && strings.TrimSpace(string(tok)) != "" {
@@ -587,9 +608,143 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 	}
 	m.mu.Unlock()
 
+	if k3sEtcDir == "/etc/rancher/k3s" && k3sServiceUnit == "k3s" &&
+		strings.TrimSpace(bundle.PeerIp) == "" && !alreadyJoined &&
+		!k3sConfigJoinsRemoteServer(bundle.K3sConfigYaml) {
+		if healErr := maybeHealSingleNodeEtcdPeerIpDrift(k3sServiceUnit); healErr != nil {
+			slog.Warn("K3s single-node etcd peer IP drift recovery warning", "error", healErr)
+		}
+	}
+
 	// Ensure /etc/rancher/k3s/k3s.yaml is accessible by admin operators in group axonwall-api
 	ensureKubeconfigPermissions()
 
+	return nil
+}
+
+// k3sConfigJoinsRemoteServer returns true only when config.yaml explicitly
+// specifies a `server:` URL (multi-node join), distinguishing standalone
+// single-node K3s clusters (even when HA VRRP uses role: backup) from cluster joiners.
+func k3sConfigJoinsRemoteServer(cfgYaml string) bool {
+	for _, line := range strings.Split(cfgYaml, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "server:") {
+			return true
+		}
+	}
+	return false
+}
+
+// detectSingleNodeEtcdPeerIpDrift parses k3s logs for the embedded-etcd
+// single-node peer IP mismatch error (e.g. after a primary LAN IP migration):
+//   "Failed to test data store connection: this server is a not a member of the etcd cluster. Found [node-xxx=https://OLD:2380], expect: node-xxx=https://NEW:2380"
+// It strictly returns drifted=false whenever Found contains more than one member (','),
+// preventing unsafe --cluster-reset on multi-node HA clusters.
+func detectSingleNodeEtcdPeerIpDrift(logOutput string) (nodeName, oldPeerURL, newPeerURL string, drifted bool) {
+	lines := strings.Split(logOutput, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		if !strings.Contains(line, "not a member of the etcd cluster") {
+			continue
+		}
+		foundIdx := strings.Index(line, "Found [")
+		if foundIdx < 0 {
+			continue
+		}
+		rest := line[foundIdx+len("Found ["):]
+		expectMarker := "], expect: "
+		closeIdx := strings.Index(rest, expectMarker)
+		if closeIdx < 0 {
+			continue
+		}
+		foundList := strings.TrimSpace(rest[:closeIdx])
+		expectSpec := strings.TrimSpace(rest[closeIdx+len(expectMarker):])
+		if strings.Contains(foundList, ",") || strings.Contains(expectSpec, ",") {
+			return "", "", "", false
+		}
+		// Trim trailing quotes/whitespace from logfmt/msg wrappers
+		expectSpec = strings.TrimRight(expectSpec, `"' `)
+		if sp := strings.IndexAny(expectSpec, " \t"); sp >= 0 {
+			expectSpec = expectSpec[:sp]
+		}
+		fName, fURL, ok1 := strings.Cut(foundList, "=")
+		eName, eURL, ok2 := strings.Cut(expectSpec, "=")
+		fName = strings.TrimSpace(fName)
+		eName = strings.TrimSpace(eName)
+		fURL = strings.TrimRight(strings.TrimSpace(fURL), `"'`)
+		eURL = strings.TrimRight(strings.TrimSpace(eURL), `"'`)
+		if !ok1 || !ok2 || fName == "" || fName != eName {
+			continue
+		}
+		if !strings.HasPrefix(fURL, "https://") || !strings.HasPrefix(eURL, "https://") {
+			continue
+		}
+		fHost, _, err1 := net.SplitHostPort(strings.TrimPrefix(fURL, "https://"))
+		eHost, _, err2 := net.SplitHostPort(strings.TrimPrefix(eURL, "https://"))
+		if err1 != nil || err2 != nil || net.ParseIP(fHost) == nil || net.ParseIP(eHost) == nil {
+			continue
+		}
+		if fURL != eURL {
+			return fName, fURL, eURL, true
+		}
+	}
+	return "", "", "", false
+}
+
+func maybeHealSingleNodeEtcdPeerIpDrift(k3sUnit string) error {
+	journalctlPath, err := exec.LookPath("journalctl")
+	if err != nil {
+		return nil
+	}
+	checkDrift := func() (string, string, string, bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, journalctlPath, "-u", k3sUnit, "--since", "-2m", "-n", "60", "--no-pager").CombinedOutput()
+		if err != nil && len(out) == 0 {
+			return "", "", "", false
+		}
+		return detectSingleNodeEtcdPeerIpDrift(string(out))
+	}
+	nodeName, oldURL, newURL, drifted := checkDrift()
+	for attempt := 0; !drifted && attempt < 3; attempt++ {
+		// Give a freshly started k3s server up to ~12s to probe etcd and emit any mismatch.
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		_, probeErr := probeK3sNodes(probeCtx)
+		probeCancel()
+		if probeErr == nil {
+			return nil
+		}
+		time.Sleep(4 * time.Second)
+		nodeName, oldURL, newURL, drifted = checkDrift()
+	}
+	if !drifted {
+		return nil
+	}
+	k3sBin, err := resolveK3sBinary()
+	if err != nil {
+		return err
+	}
+	slog.Warn("Detected single-node K3s embedded-etcd peer IP drift; running --cluster-reset auto-heal",
+		"node", nodeName, "old", oldURL, "new", newURL)
+	if out, err := engineRunServiceAction("stop", k3sUnit); err != nil {
+		return fmt.Errorf("failed to stop %s before etcd peer IP reset: %v (%s)", k3sUnit, err, strings.TrimSpace(string(out)))
+	}
+	resetCtx, resetCancel := context.WithTimeout(context.Background(), 90*time.Second)
+	out, resetErr := exec.CommandContext(resetCtx, k3sBin, "server", "--cluster-reset", "--prefer-bundled-bin").CombinedOutput()
+	resetCancel()
+	if resetErr != nil {
+		_, _ = engineRunServiceAction("start", k3sUnit)
+		return fmt.Errorf("k3s single-node --cluster-reset failed: %s (%w)", strings.TrimSpace(string(out)), resetErr)
+	}
+	if startOut, startErr := engineRunServiceAction("start", k3sUnit); startErr != nil {
+		return fmt.Errorf("etcd peer IP reset succeeded, but failed to start %s: %s (%w)", k3sUnit, strings.TrimSpace(string(startOut)), startErr)
+	}
+	if lsmMgr := GetDefaultLsmGuardManager(); lsmMgr != nil {
+		lsmMgr.RefreshAllowlist()
+	}
 	return nil
 }
 
@@ -609,6 +764,52 @@ type VowRuntimeBundle struct {
 	AuthzYaml                string `json:"authzYaml"`
 }
 
+// buildTrustedVowOperatorsBootstrapManifest emits daemon-trusted HelmChart
+// installers for ArgoCD and/or FluxCD when VOW manifests declare argoproj.io
+// or toolkit.fluxcd.io CRs, solving fresh-cluster CRD bootstrap without exposing
+// HelmChart manifests to untrusted IPC callers.
+func buildTrustedVowOperatorsBootstrapManifest(combinedYaml string) string {
+	var docs []string
+	if strings.Contains(combinedYaml, "argoproj.io/") {
+		docs = append(docs, `apiVersion: v1
+kind: Namespace
+metadata:
+  name: argocd
+---
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: vow-argocd
+  namespace: kube-system
+spec:
+  repo: https://argoproj.github.io/argo-helm
+  chart: argo-cd
+  targetNamespace: argocd
+  createNamespace: true`)
+	}
+	if strings.Contains(combinedYaml, "toolkit.fluxcd.io/") {
+		docs = append(docs, `apiVersion: v1
+kind: Namespace
+metadata:
+  name: flux-system
+---
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: vow-flux2
+  namespace: kube-system
+spec:
+  repo: https://fluxcd-community.github.io/helm-charts
+  chart: flux2
+  targetNamespace: flux-system
+  createNamespace: true`)
+	}
+	if len(docs) == 0 {
+		return ""
+	}
+	return strings.Join(docs, "\n---\n") + "\n"
+}
+
 // ApplyVowConfig reconciles the Vigilant Octo Waffle (VOW) GitOps & App Platform
 // manifests and environment files onto the in-house K3s cluster.
 func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
@@ -618,9 +819,13 @@ func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
 	}
 
 	manifestPath := filepath.Join(k3sServerManifestDir, "axonwall-vow.yaml")
+	operatorsPath := filepath.Join(k3sServerManifestDir, "01-axonwall-vow-operators.yaml")
 	if !bundle.Enabled || !bundle.K3sDependencyMet {
 		if err := removeFileIfExists(manifestPath); err != nil {
 			return fmt.Errorf("failed to remove stale VOW manifest %q: %w", manifestPath, err)
+		}
+		if err := removeFileIfExists(operatorsPath); err != nil {
+			return fmt.Errorf("failed to remove stale VOW operators manifest %q: %w", operatorsPath, err)
 		}
 		return nil
 	}
@@ -640,6 +845,9 @@ func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
 	if bundle.CombinedK3sManifestsYaml == "" {
 		if err := removeFileIfExists(manifestPath); err != nil {
 			return fmt.Errorf("failed to remove stale VOW manifest %q: %w", manifestPath, err)
+		}
+		if err := removeFileIfExists(operatorsPath); err != nil {
+			return fmt.Errorf("failed to remove stale VOW operators manifest %q: %w", operatorsPath, err)
 		}
 	} else if err := validateK3sManifest(bundle.CombinedK3sManifestsYaml); err != nil {
 		return fmt.Errorf("vow bundle rejected: %w", err)
@@ -662,7 +870,18 @@ func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
 			perm:    0640,
 		})
 	}
+	opYaml := ""
 	if bundle.CombinedK3sManifestsYaml != "" {
+		opYaml = buildTrustedVowOperatorsBootstrapManifest(bundle.CombinedK3sManifestsYaml)
+		if opYaml != "" {
+			writes = append(writes, atomicFileWrite{
+				path:    operatorsPath,
+				content: opYaml,
+				perm:    0600,
+			})
+		} else {
+			_ = removeFileIfExists(operatorsPath)
+		}
 		writes = append(writes, atomicFileWrite{
 			path:    manifestPath,
 			content: bundle.CombinedK3sManifestsYaml,
@@ -984,6 +1203,7 @@ Delegate=yes
 User=root
 LimitNOFILE=1048576
 LimitNPROC=infinity
+LimitMEMLOCK=infinity
 LimitCORE=infinity
 TasksMax=infinity
 TimeoutStartSec=0

@@ -2416,7 +2416,7 @@ export async function saveInterfaceAssignment(data: {
   };
 
   try {
-    const { files } = compileNftables(normalizedState);
+    const { files } = compileNftables(normalizedState, resolveHostedEdgeCompileOptions());
     const keaFile = files.find((f) => f.path === '/etc/kea/kea-dhcp4.conf');
     if (keaFile && fs.existsSync('/etc/kea')) {
       fs.writeFileSync('/etc/kea/kea-dhcp4.conf', keaFile.content, { mode: 0o640 });

@@ -1,12 +1,16 @@
+import { createHash } from 'node:crypto';
 import type { NutUpsConfig } from '../../schemas/index.js';
 
 export interface NutUpsCompilationOutput {
   upsConf: string;
   nutConf: string;
+  upsdUsers: string;
+  upsmonConf: string;
 }
 
 /**
- * Compiles Network UPS Tools (NUT) configuration files (/etc/nut/ups.conf and /etc/nut/nut.conf).
+ * Compiles Network UPS Tools (NUT) configuration files
+ * (/etc/nut/ups.conf, /etc/nut/nut.conf, /etc/nut/upsd.users, /etc/nut/upsmon.conf).
  */
 export function compileNutUps(config: NutUpsConfig): NutUpsCompilationOutput {
   const safeName = config.name.split(/[\r\n\]]/)[0].trim().replace(/[^a-zA-Z0-9_-]/g, '') || 'ups';
@@ -14,6 +18,7 @@ export function compileNutUps(config: NutUpsConfig): NutUpsCompilationOutput {
   const safePort = config.port.split(/[\r\n]/)[0].trim().replace(/[\r\n\s]+/g, '') || 'auto';
   const safeShutdownBatteryPct = Math.max(1, Math.min(100, Number(config.shutdownBatteryPct) || 20));
   const safeLowBatteryRuntimeSec = Math.max(0, Math.min(86400, Number(config.lowBatteryRuntimeSec) || 300));
+  const monPass = createHash('sha256').update(`axonwall-nut-upsmon:${safeName}`).digest('hex').slice(0, 24);
 
   const upsLines: string[] = [];
   upsLines.push('# /etc/nut/ups.conf - Managed by Axonwall UPS');
@@ -32,8 +37,31 @@ export function compileNutUps(config: NutUpsConfig): NutUpsCompilationOutput {
   nutLines.push('MODE=standalone');
   nutLines.push('');
 
+  const usersLines: string[] = [
+    '# /etc/nut/upsd.users - Managed by Axonwall UPS',
+    '[upsmon]',
+    `    password = ${monPass}`,
+    '    upsmon master',
+    '',
+  ];
+
+  const upsmonLines: string[] = [
+    '# /etc/nut/upsmon.conf - Managed by Axonwall UPS',
+    `MONITOR ${safeName}@localhost 1 upsmon ${monPass} master`,
+    'MINSUPPLIES 1',
+    'SHUTDOWNCMD "/sbin/shutdown -h +0"',
+    'POLLFREQ 5',
+    'POLLFREQALERT 5',
+    'HOSTSYNC 15',
+    'DEADTIME 15',
+    'POWERDOWNFLAG /etc/killpower',
+    '',
+  ];
+
   return {
     upsConf: upsLines.join('\n'),
     nutConf: nutLines.join('\n'),
+    upsdUsers: usersLines.join('\n'),
+    upsmonConf: upsmonLines.join('\n'),
   };
 }

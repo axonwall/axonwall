@@ -2,6 +2,7 @@ import type { OpenVpnConfig, OpenVpnServer } from '../../schemas/index.js';
 
 export interface CompiledOpenVpnServer {
   name: string;
+  devName: string;
   serverConf: string;
   ccdFiles: Record<string, string>; // filename -> content
   pkiFiles: Record<string, string>; // filename -> PEM/key content under /var/lib/axonwall/openvpn/<name>/
@@ -21,10 +22,13 @@ export function compileOpenVpn(config?: OpenVpnConfig): CompiledOpenVpn {
   }
 
   const servers: CompiledOpenVpnServer[] = [];
+  const usedDevNames = new Set<string>();
+  let enabledIdx = 0;
 
   for (const server of config.servers) {
     if (!server.enabled) continue;
-    servers.push(compileSingleServer(server));
+    servers.push(compileSingleServer(server, enabledIdx, usedDevNames));
+    enabledIdx++;
   }
 
   return { servers };
@@ -35,10 +39,25 @@ function sanitizeSingleToken(val: string | undefined, fallback: string): string 
   return cleaned || fallback;
 }
 
-function compileSingleServer(server: OpenVpnServer): CompiledOpenVpnServer {
+function resolveUniqueDevName(rawDevName: string | undefined, usedDevNames: Set<string>): string {
+  let candidate = (rawDevName || 'ovpn-dco0').replace(/[^a-zA-Z0-9_-]/g, '') || 'ovpn-dco0';
+  if (usedDevNames.has(candidate) && (!rawDevName || rawDevName === 'ovpn-dco0')) {
+    let idx = 1;
+    while (usedDevNames.has(`ovpn-dco${idx}`)) idx++;
+    candidate = `ovpn-dco${idx}`;
+  }
+  usedDevNames.add(candidate);
+  return candidate;
+}
+
+function compileSingleServer(
+  server: OpenVpnServer,
+  serverIdx: number,
+  usedDevNames: Set<string>,
+): CompiledOpenVpnServer {
   const safeName = server.name.replace(/[^a-zA-Z0-9_-]/g, '_');
   const safeCommentName = server.name.replace(/[\r\n]+/g, ' ').trim();
-  const safeDevName = (server.devName || 'ovpn-dco0').replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeDevName = resolveUniqueDevName(server.devName, usedDevNames);
   const tunnelParts = server.tunnelNetwork.split('/');
   const networkIp = sanitizeSingleToken(tunnelParts[0], '10.8.0.0');
   const parsedTunnelPrefix = Number.parseInt(tunnelParts[1] ?? '', 10);
@@ -47,18 +66,20 @@ function compileSingleServer(server: OpenVpnServer): CompiledOpenVpnServer {
   const safeCipher = sanitizeSingleToken(server.cipher, 'AES-256-GCM');
   const safeAuth = sanitizeSingleToken(server.authDigest, 'SHA256');
   const safeDevType = server.deviceType === 'tap' ? 'tap' : 'tun';
+  const isCbcCipher = safeCipher.toUpperCase().includes('CBC');
+  const effectiveDco = server.dcoEnabled !== false && safeDevType === 'tun' && !isCbcCipher;
 
   const lines: string[] = [
     `# Axonwall OpenVPN 2.6 Server: ${safeCommentName}`,
-    `# Mode: ${server.dcoEnabled ? 'Linux Kernel DCO (Data Channel Offload)' : 'Standard tun/tap'}`,
+    `# Mode: ${effectiveDco ? 'Linux Kernel DCO (Data Channel Offload)' : 'Standard tun/tap'}`,
     `proto ${server.protocol === 'tcp' ? 'tcp-server' : 'udp'}`,
     `port ${server.port}`,
     `dev ${safeDevName}`,
     `dev-type ${safeDevType}`,
     'topology subnet',
     `server ${networkIp} ${netmask}`,
-    `data-ciphers ${safeCipher.toUpperCase().includes('CBC') ? `${safeCipher}:AES-256-GCM:CHACHA20-POLY1305` : `${safeCipher}:CHACHA20-POLY1305`}`,
-    ...(safeCipher.toUpperCase().includes('CBC') ? [`data-ciphers-fallback ${safeCipher}`] : []),
+    `data-ciphers ${isCbcCipher ? `${safeCipher}:AES-256-GCM:CHACHA20-POLY1305` : `${safeCipher}:CHACHA20-POLY1305`}`,
+    ...(isCbcCipher ? [`data-ciphers-fallback ${safeCipher}`] : []),
     `auth ${safeAuth}`,
     'keepalive 10 120',
     'persist-key',
@@ -66,7 +87,7 @@ function compileSingleServer(server: OpenVpnServer): CompiledOpenVpnServer {
     `client-config-dir /etc/openvpn/ccd/${safeName}`,
   ];
 
-  if (server.dcoEnabled !== false) {
+  if (effectiveDco) {
     lines.push('# Kernel DCO optimization enabled (ovpn-dco)');
   } else {
     lines.push('disable-dco');
@@ -112,8 +133,11 @@ function compileSingleServer(server: OpenVpnServer): CompiledOpenVpnServer {
     lines.push(`tls-auth /var/lib/axonwall/openvpn/${safeName}/tls-auth.key${dirSuffix}`);
   }
 
+  const statusPath = serverIdx === 0
+    ? '/var/log/axonwall/openvpn-status.log'
+    : `/var/log/axonwall/openvpn-${safeName}-status.log`;
   lines.push('verb 3');
-  lines.push('status /var/log/axonwall/openvpn-status.log 10');
+  lines.push(`status ${statusPath} 10`);
 
   // Client-Specific Overrides (CSO)
   const ccdFiles: Record<string, string> = {};
@@ -154,6 +178,7 @@ function compileSingleServer(server: OpenVpnServer): CompiledOpenVpnServer {
 
   return {
     name: safeName,
+    devName: safeDevName,
     serverConf: lines.join('\n') + '\n',
     ccdFiles,
     pkiFiles,

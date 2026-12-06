@@ -148,6 +148,9 @@ describe('Workstream 3 Web Console & Security Regressions', () => {
       path.join(etcDir, 'fleet-admin.token'),
       path.join(persistDir, 'fleet-admin.token'),
       path.join(etcDir, 'controller.env'),
+      path.join(etcDir, 'ztp.token'),
+      path.join(persistDir, 'ztp.token'),
+      path.join(persistDir, 'controller.env'),
     ]) {
       fs.rmSync(file, { force: true });
     }
@@ -518,6 +521,12 @@ describe('Workstream 3 Web Console & Security Regressions', () => {
     const opts = applyInternalMod.resolveHostedEdgeCompileOptions();
     expect(opts.hostedEdgeZtpToken).toBe('ztp-from-etc-dir');
     expect(opts.hostedEdgeCaCertPem).toBe('---CA-PEM---');
+
+    // ztp.token fallback works even when controller.env is absent (B-12 split permission boundary)
+    fs.rmSync(path.join(etcDir, 'controller.env'), { force: true });
+    fs.writeFileSync(path.join(persistDir, 'ztp.token'), 'ztp-from-split-file\n', 'utf8');
+    const splitOpts = applyInternalMod.resolveHostedEdgeCompileOptions();
+    expect(splitOpts.hostedEdgeZtpToken).toBe('ztp-from-split-file');
 
     const mcpPageSrc = fs.readFileSync(
       path.resolve(import.meta.dirname, '../../app/(console)/system/mcp/page.tsx'),

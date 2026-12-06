@@ -6,13 +6,24 @@ import { compileNftables, type CompileNftablesOptions } from '@axonwall/lib/comp
 import { lintRuleset } from '@axonwall/lib/lint';
 import type { DesiredState } from '@axonwall/lib/schemas';
 import { callAgentApi, callAgentApiDetailed } from './agent-client';
-import { getEtcConfigDir, isApplianceRuntime, isDevRuntime, readHostOSRelease } from './dev-paths';
+import { getEtcConfigDir, getPersistConfigDir, isApplianceRuntime, isDevRuntime, readHostOSRelease } from './dev-paths';
 import {
   invalidateDesiredStateCacheInternal,
   persistDesiredStateToDisk,
   prepareDesiredStateBundle,
   readAllYamlConfigFiles,
 } from './desired-state-internal';
+
+function readFirstNonEmptyFile(candidates: string[]): string | undefined {
+  for (const candidate of Array.from(new Set(candidates))) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const val = fs.readFileSync(candidate, 'utf8').trim();
+      if (val) return val;
+    } catch {}
+  }
+  return undefined;
+}
 
 function readEnvFileVar(filePath: string, key: string): string | undefined {
   try {
@@ -32,17 +43,24 @@ function readEnvFileVar(filePath: string, key: string): string | undefined {
 
 export function resolveHostedEdgeCompileOptions(): CompileNftablesOptions {
   const etcDir = getEtcConfigDir();
+  const persistDir = getPersistConfigDir();
+  const envCandidates = Array.from(
+    new Set([
+      path.join(etcDir, 'controller.env'),
+      path.join(persistDir, 'controller.env'),
+    ]),
+  );
   const ztpToken =
     process.env.AXONWALL_ZTP_TOKEN?.trim() ||
-    readEnvFileVar(path.join(etcDir, 'controller.env'), 'AXONWALL_ZTP_TOKEN');
-  let caCertPem: string | undefined;
-  try {
-    const caPath = path.join(etcDir, 'certs', 'ca.crt');
-    if (fs.existsSync(caPath)) {
-      const pem = fs.readFileSync(caPath, 'utf8').trim();
-      if (pem) caCertPem = pem;
-    }
-  } catch {}
+    readFirstNonEmptyFile([
+      path.join(etcDir, 'ztp.token'),
+      path.join(persistDir, 'ztp.token'),
+    ]) ||
+    envCandidates.map((p) => readEnvFileVar(p, 'AXONWALL_ZTP_TOKEN')).find(Boolean);
+  const caCertPem = readFirstNonEmptyFile([
+    path.join(etcDir, 'certs', 'ca.crt'),
+    path.join(persistDir, 'certs', 'ca.crt'),
+  ]);
   return {
     ...(ztpToken ? { hostedEdgeZtpToken: ztpToken } : {}),
     ...(caCertPem ? { hostedEdgeCaCertPem: caCertPem } : {}),

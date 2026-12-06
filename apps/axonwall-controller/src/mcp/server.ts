@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
-import { readAgentToken as readValidatedAgentToken, resolveControllerDirs } from '../dev-paths.js';
+import { readAgentToken as readValidatedAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions } from '../dev-paths.js';
 import * as crypto from 'node:crypto';
 import * as net from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -1986,7 +1986,7 @@ export const MCP_TOOLS_CATALOG = [
   {
     name: 'mcp_trigger_edge_mitigation',
     description:
-      'Dispatch a bounded XDP block (respecting protected management/WireGuard anti-lockout CIDRs and max TTL caps) to the local edge node or via webhook/hub policy. Requires scope: mcp:firewall:write or mcp:traffic:blackhole.',
+      'Dispatch a bounded XDP block (respecting protected management/WireGuard anti-lockout CIDRs and max TTL caps) to the local edge node or via webhook/hub policy. Requires scope: mcp:ebpf:manage or mcp:traffic:blackhole.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3435,7 +3435,7 @@ async function handleMcpCallToolInner(
       let applyStatus = 'staged_only';
       let applyJobId: string | undefined;
       if (req.applyImmediately) {
-        const compiled = compileNftables(liveState);
+        const compiled = compileNftables(liveState, resolveHostedEdgeCompileOptions());
         const hashInput = JSON.stringify({
           nftScript: compiled.nftScript,
           files: [...compiled.files]

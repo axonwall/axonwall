@@ -7,6 +7,12 @@ import {
 } from '../index.js';
 import { compileGeoIp } from '../compile/geoip/index.js';
 import { compileK3s } from '../compile/k3s/index.js';
+import { compileHaProxy } from '../compile/haproxy/index.js';
+import { compileNutUps } from '../compile/nut/index.js';
+import { compileOpenVpn } from '../compile/openvpn/index.js';
+import { compileCachingProxy } from '../compile/caching-proxy/index.js';
+import { compileReverseProxyWaf } from '../compile/reverse-proxy-waf/index.js';
+import { buildHostedEdgeSyncPlan, compileHostedEdge } from '../compile/virt/index.js';
 import { importOpnsenseConfig } from '../import/opnsense/index.js';
 import { importPfsenseConfig } from '../import/pfsense/index.js';
 
@@ -182,10 +188,163 @@ describe('v0.12.0 Bug Hunt Regressions (@axonwall/lib)', () => {
     });
 
     const res = compileRosenpass(cfg);
-    expect(res.configToml).toContain('0.0.0.0:19999');
-    expect(res.configToml).toContain('[::]:19999');
+    expect(res.configToml).toContain('listen = ["[::]:19999"]');
     expect(res.configToml).not.toContain('0.0.0.0:9999');
+    expect(res.configToml).not.toContain('[::]:9999');
     expect(res.configToml).toContain('/etc/rosenpass/peers/alpha-node-pq.pk');
     expect(res.configToml).toContain('/etc/rosenpass/peers/beta-node-pq.pk');
+  });
+
+  it('compiles LXC lxcbr0 bridge, /etc/default/lxc-net, Kea DHCP/DNS/NAT/forward rules, and Hosted Edge return routes', () => {
+    const state = DesiredStateSchema.parse({
+      plugins: [
+        { id: 'core-firewall', enabled: true },
+        { id: 'lxc', enabled: true },
+        { id: 'core-virt', enabled: true },
+      ],
+      hostedEdge: {
+        enabled: true,
+        wan: { hostDevice: 'enp2s0', bridgeName: 'br-wan', ipv4Mode: 'dhcp' },
+        lan: { bridgeName: 'br-lan', hostAddress: '10.11.5.2/24', edgeAddress: '10.11.5.1/24' },
+      },
+      interfaces: [
+        { name: 'wan', role: 'wan', device: 'br-wan', type: 'dhcp', enabled: true },
+        { name: 'lan', role: 'lan', device: 'br-lan', type: 'static', ipv4Address: '10.11.5.2/24', ipv4Gateway: '10.11.5.1', enabled: true },
+        { name: 'opt1', role: 'opt', device: 'enp4s0', type: 'static', ipv4Address: '10.11.7.1/24', enabled: true },
+      ],
+      dhcp: { enabled: true, subnets: [] },
+      dns: { enabled: true, listenPort: 53, dnssec: true, dotEnabled: true, dotUpstreams: ['1.1.1.1'], hostOverrides: [] },
+      nat: [{ id: '00000000-0000-4000-8000-000000000001', type: 'masquerade', interface: 'wan', source: '10.11.5.0/24', destination: 'any', enabled: true }],
+    });
+
+    const compiled = compileNftables(state, { hostedEdgeZtpToken: 'ztp-test-lxc-123' });
+    const lxcNetFile = compiled.files.find((f) => f.path === '/etc/default/lxc-net');
+    expect(lxcNetFile?.content).toContain('USE_LXC_BRIDGE="false"');
+
+    const netdevFile = compiled.files.find((f) => f.path === '/etc/axonwall/managed/netdev_config.json');
+    const netdevJson = JSON.parse(netdevFile!.content);
+    const lxcBr = netdevJson.bridges.find((b: any) => b.name === 'lxcbr0');
+    expect(lxcBr?.ipv4Address).toBe('10.0.3.1/24');
+
+    expect(compiled.nftScript).toContain('iifname "lxcbr0" udp dport 67 accept comment "kea-dhcp4-lxcbr0"');
+    expect(compiled.nftScript).toContain('iifname "lxcbr0" meta l4proto { tcp, udp } th dport 53 accept comment "lxcbr0-dns"');
+    expect(compiled.nftScript).toContain('iifname "lxcbr0" accept comment "lxc-bridge-forward"');
+    expect(compiled.nftScript).toContain('oifname "lxcbr0" accept comment "lxc-bridge-forward"');
+    expect(compiled.nftScript).toContain('oifname "br-lan" ip daddr 10.11.5.0/24');
+    expect(compiled.nftScript).toContain('"lxcbr0"');
+    expect(compiled.nftScript).toContain('ip saddr 10.0.3.0/24 oifname "br-wan" masquerade comment "lxcbr0-outbound-nat"');
+
+    const edgeCompiled = compileHostedEdge(state, { ztpToken: 'ztp-test-lxc-123' });
+    expect(edgeCompiled.userData).toContain('destination: 10.0.3.0/24');
+    const syncPlan = buildHostedEdgeSyncPlan(state);
+    expect(syncPlan.routes.some((r) => r.destination === '10.0.3.0/24')).toBe(true);
+
+    // Host-Mode LXC ruleset + CrowdSec enforcement
+    const hostModeState = DesiredStateSchema.parse({
+      plugins: [
+        { id: 'core-firewall', enabled: false },
+        { id: 'lxc', enabled: true },
+        { id: 'crowdsec-bouncer', enabled: true },
+      ],
+      interfaces: [{ name: 'lan', role: 'lan', device: 'enp2s0', type: 'static', ipv4Address: '10.80.0.202/24', enabled: true }],
+      crowdsec: { enabled: true, remediationSetName: 'crowdsec_blackhole', action: 'drop' },
+    });
+    const hostCompiled = compileNftables(hostModeState);
+    expect(hostCompiled.nftScript).toContain('iifname "lxcbr0" accept comment "lxc-bridge-input"');
+    expect(hostCompiled.nftScript).toContain('ip saddr 10.0.3.0/24 oifname != "lxcbr0" masquerade comment "lxcbr0-hostmode-nat"');
+    expect(hostCompiled.nftScript).toContain('set crowdsec_blackhole');
+    expect(hostCompiled.nftScript).toContain('comment "crowdsec-drop"');
+    expect(hostCompiled.files.some((f) => f.path === '/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml')).toBe(true);
+  });
+
+  it('decouples WireGuard additionalInstances (wg6) from wg0 enabled flag and fixes HAProxy/WAF/Squid/NUT/OpenVPN compilers', () => {
+    // 1. wg6 works with wg0 disabled
+    const wg6State = DesiredStateSchema.parse({
+      wireguard: {
+        enabled: false,
+        listenPort: 51820,
+        address: '10.11.4.1/24',
+        additionalInstances: [
+          {
+            name: 'wg6',
+            enabled: true,
+            address: '10.11.8.1/24',
+            listenPort: 51289,
+            privateKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+            peers: [],
+          },
+        ],
+      },
+      interfaces: [{ name: 'lan', role: 'lan', device: 'eth1', type: 'static', ipv4Address: '10.11.5.2/24', enabled: true }],
+    });
+    const wg6Nft = compileNftables(wg6State);
+    expect(wg6Nft.files.some((f) => f.path === '/etc/wireguard/wg6.conf')).toBe(true);
+    expect(wg6Nft.files.some((f) => f.path === '/etc/wireguard/wg0.conf')).toBe(false);
+    expect(wg6Nft.reloadServices).toContain('wg-quick@wg6');
+    expect(wg6Nft.nftScript).toContain('udp dport 51289 accept comment "wireguard-service-wg6"');
+    expect(wg6Nft.nftScript).toContain('iifname "wg6" accept comment "wireguard-tunnel-input-wg6"');
+
+    // 2. HAProxy mixed TCP backend uses mode tcp + option tcplog, fallback cert, and no ACME on TCP
+    const hapCfg = compileHaProxy({
+      enabled: true,
+      mode: 'http',
+      frontends: [
+        { name: 'fe_tls', bindPort: 443, ssl: true, certName: '', defaultBackend: 'be_http', hostRules: [], pathRules: [] },
+        { name: 'fe_pg', bindPort: 5432, ssl: false, certName: '', defaultBackend: 'be_tcp', hostRules: [], pathRules: [] },
+      ],
+      backends: [
+        { name: 'be_http', mode: 'http', balance: 'roundrobin', servers: [{ name: 'web1', address: '127.0.0.1', port: 8080, check: true }] },
+        { name: 'be_tcp', mode: 'tcp', balance: 'roundrobin', servers: [{ name: 'pg1', address: '127.0.0.1', port: 5432, check: true }] },
+      ],
+    });
+    expect(hapCfg).toContain('ssl crt /etc/axonwall/certs/haproxy-default.pem');
+    expect(hapCfg).toContain('frontend fe_pg\n    bind *:5432\n    mode tcp\n    option tcplog');
+
+    // 3. K3s workload ACME requiredCertNames + WAF SSL certificate + Squid transparent + NUT upsd.users/upsmon.conf
+    const servicesState = DesiredStateSchema.parse({
+      plugins: [
+        { id: 'core-k3s', enabled: true },
+        { id: 'reverse-proxy-waf', enabled: true },
+      ],
+      k3s: {
+        enabled: true,
+        workloads: [{ id: 'w1', name: 'grafana', image: 'grafana/grafana:latest', enabled: true, port: 3000, ingressHostname: 'grafana.local', exposeViaHaproxy: false }],
+      },
+      reverseProxyWaf: {
+        enabled: true,
+        upstreams: [{ serverName: 'app.example.com', upstreamUrl: 'http://10.11.5.50:8080', listenPort: 8443, ssl: true, wafEnabled: true }],
+      },
+      ups: { enabled: true, name: 'apc1500', driver: 'usbhid-ups', port: 'auto', shutdownBatteryPct: 20, lowBatteryRuntimeSec: 300 },
+    });
+    const svcBundle = compileNftables(servicesState);
+    const acmeJson = JSON.parse(svcBundle.files.find((f) => f.path === '/etc/axonwall/managed/acme_config.json')!.content);
+    const reqNames = (acmeJson.requiredCertNames as Array<{ safeName: string }>).map((c) => c.safeName);
+    expect(reqNames).toContain('haproxy-default');
+    expect(reqNames).toContain('axonwall-waf-default');
+    expect(svcBundle.files.find((f) => f.path === '/etc/nginx/conf.d/axonwall-waf.conf')?.content).toContain(
+      'ssl_certificate /etc/axonwall/certs/axonwall-waf-default.pem;',
+    );
+    expect(svcBundle.files.find((f) => f.path === '/etc/nut/upsd.users')?.content).toContain('[upsmon]');
+    expect(svcBundle.files.find((f) => f.path === '/etc/nut/upsmon.conf')?.content).toContain('MONITOR apc1500@localhost 1 upsmon');
+
+    const squidTransparent = compileCachingProxy({ enabled: true, listenPort: 3128, transparent: true, allowedSubnets: ['10.11.5.0/24'], cacheSizeMb: 512 });
+    expect(squidTransparent).toContain('http_port 127.0.0.1:3129\nhttp_port 3128 intercept');
+
+    // 4. OpenVPN tap/CBC auto-disables DCO + de-collides multiple default servers
+    const ovpnMulti = compileOpenVpn({
+      enabled: true,
+      servers: [
+        { name: 'srv1', enabled: true, protocol: 'udp', port: 1194, deviceType: 'tap', tunnelNetwork: '10.8.0.0/24', cipher: 'AES-256-GCM', authDigest: 'SHA256', dcoEnabled: true, clientToClient: false, duplicateCn: false, cso: [], description: '' },
+        { name: 'srv2', enabled: true, protocol: 'udp', port: 1195, deviceType: 'tun', tunnelNetwork: '10.9.0.0/24', cipher: 'AES-256-CBC', authDigest: 'SHA256', dcoEnabled: true, clientToClient: false, duplicateCn: false, cso: [], description: '' },
+      ],
+    });
+    expect(ovpnMulti.servers).toHaveLength(2);
+    expect(ovpnMulti.servers[0]!.devName).toBe('ovpn-dco0');
+    expect(ovpnMulti.servers[0]!.serverConf).toContain('disable-dco');
+    expect(ovpnMulti.servers[0]!.serverConf).toContain('status /var/log/axonwall/openvpn-status.log 10');
+    expect(ovpnMulti.servers[1]!.devName).toBe('ovpn-dco1');
+    expect(ovpnMulti.servers[1]!.serverConf).toContain('disable-dco');
+    expect(ovpnMulti.servers[1]!.serverConf).toContain('status /var/log/axonwall/openvpn-srv2-status.log 10');
+    void compileNutUps;
   });
 });

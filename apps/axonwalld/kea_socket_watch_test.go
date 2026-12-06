@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	pb "github.com/axonwall/axonwall/apps/axonwalld/gen/agent/v1"
 )
 
 func TestKeaMissingRunningInterfaceSockets(t *testing.T) {
@@ -202,4 +204,262 @@ func TestFixSuricataLogrotateAt(t *testing.T) {
 
 	// 3. Missing file is a harmless no-op
 	fixSuricataLogrotateAt(filepath.Join(tmpDir, "nonexistent"))
+}
+
+func TestNutIsConfiguredAt(t *testing.T) {
+	tmpDir := t.TempDir()
+	nutConf := filepath.Join(tmpDir, "nut.conf")
+	upsmonConf := filepath.Join(tmpDir, "upsmon.conf")
+
+	// 1. MODE=none -> false regardless of requireMonitor
+	if err := os.WriteFile(nutConf, []byte("MODE=none\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upsmonConf, []byte("MONITOR myups@localhost 1 monuser pass master\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if nutIsConfiguredAt(nutConf, upsmonConf, false) {
+		t.Fatal("expected MODE=none to be unconfigured (requireMonitor=false)")
+	}
+	if nutIsConfiguredAt(nutConf, upsmonConf, true) {
+		t.Fatal("expected MODE=none to be unconfigured (requireMonitor=true)")
+	}
+
+	// 2. MODE=standalone with no MONITOR lines -> true for server, false for monitor
+	if err := os.WriteFile(nutConf, []byte("MODE=standalone\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upsmonConf, []byte("# MONITOR commented\nMINSUPPLIES 1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !nutIsConfiguredAt(nutConf, upsmonConf, false) {
+		t.Fatal("expected MODE=standalone without MONITOR to be true when requireMonitor=false")
+	}
+	if nutIsConfiguredAt(nutConf, upsmonConf, true) {
+		t.Fatal("expected MODE=standalone without MONITOR to be false when requireMonitor=true")
+	}
+
+	// 3. MODE=standalone with active MONITOR line -> true for both
+	if err := os.WriteFile(upsmonConf, []byte("MINSUPPLIES 1\nMONITOR myups@localhost 1 monuser pass master\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !nutIsConfiguredAt(nutConf, upsmonConf, true) {
+		t.Fatal("expected MODE=standalone with MONITOR to be true when requireMonitor=true")
+	}
+}
+
+func TestFixCrowdSecLapiAt(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	credsPath := filepath.Join(tmpDir, "local_api_credentials.yaml")
+	bouncerPath := filepath.Join(tmpDir, "crowdsec-firewall-bouncer.yaml")
+
+	if err := os.WriteFile(cfgPath, []byte("api:\n  server:\n    listen_uri: 127.0.0.1:8080\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credsPath, []byte("url: http://127.0.0.1:8080\nlogin: abc\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bouncerPath, []byte("api_url: http://127.0.0.1:8080/\napi_key: test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	fixCrowdSecLapiAt(cfgPath, credsPath, bouncerPath)
+
+	gotCfg, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(gotCfg), "listen_uri: 127.0.0.1:8085") {
+		t.Fatalf("expected 8085 in config.yaml, got:\n%s", gotCfg)
+	}
+	gotCreds, _ := os.ReadFile(credsPath)
+	if !strings.Contains(string(gotCreds), "url: http://127.0.0.1:8085") {
+		t.Fatalf("expected 8085 in creds, got:\n%s", gotCreds)
+	}
+	gotBouncer, _ := os.ReadFile(bouncerPath)
+	if !strings.Contains(string(gotBouncer), "api_url: http://127.0.0.1:8085/") {
+		t.Fatalf("expected 8085 in bouncer, got:\n%s", gotBouncer)
+	}
+
+	// Idempotent second pass
+	fixCrowdSecLapiAt(cfgPath, credsPath, bouncerPath)
+	gotCfg2, _ := os.ReadFile(cfgPath)
+	if string(gotCfg2) != string(gotCfg) {
+		t.Fatalf("expected idempotent config rewrite")
+	}
+}
+
+func TestFixChkrootkitConfAt(t *testing.T) {
+	tmpDir := t.TempDir()
+	confPath := filepath.Join(tmpDir, "chkrootkit.conf")
+	orig := "RUN_DAILY=\"true\"\nMAILTO=\"root\"\n"
+	if err := os.WriteFile(confPath, []byte(orig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// When mail binary exists, MAILTO="root" is preserved.
+	fixChkrootkitConfAt(confPath, true)
+	got, _ := os.ReadFile(confPath)
+	if string(got) != orig {
+		t.Fatalf("expected MAILTO preserved when mail binary exists, got:\n%s", got)
+	}
+
+	// When mail binary is absent, MAILTO="root" is cleared to MAILTO="".
+	fixChkrootkitConfAt(confPath, false)
+	gotCleared, _ := os.ReadFile(confPath)
+	if !strings.Contains(string(gotCleared), `MAILTO=""`) {
+		t.Fatalf("expected MAILTO cleared when mail binary missing, got:\n%s", gotCleared)
+	}
+}
+
+func TestSyncZtpTokenAndBundleProtection(t *testing.T) {
+	etcDir := t.TempDir()
+	persistDir := t.TempDir()
+	envContent := "AXONWALL_FLEET_ADMIN_TOKEN=secret-fleet\nAXONWALL_ZTP_TOKEN=\"ztp-live-token-123\"\n"
+	if err := os.WriteFile(filepath.Join(etcDir, "controller.env"), []byte(envContent), 0640); err != nil {
+		t.Fatal(err)
+	}
+	syncZtpTokenFileFromControllerEnv(etcDir, persistDir, -1)
+
+	gotEtc, err := os.ReadFile(filepath.Join(etcDir, "ztp.token"))
+	if err != nil || strings.TrimSpace(string(gotEtc)) != "ztp-live-token-123" {
+		t.Fatalf("expected synced ztp.token in etcDir, got %q (err=%v)", string(gotEtc), err)
+	}
+	gotPersist, err := os.ReadFile(filepath.Join(persistDir, "ztp.token"))
+	if err != nil || strings.TrimSpace(string(gotPersist)) != "ztp-live-token-123" {
+		t.Fatalf("expected synced ztp.token in persistDir, got %q (err=%v)", string(gotPersist), err)
+	}
+
+	// /etc/default/lxc-net allowed; protected tokens denied
+	if _, err := validateBundleFiles([]*pb.BundleFile{{Path: "/etc/default/lxc-net", Content: "USE_LXC_BRIDGE=\"false\"\n", FileMode: 0644}}); err != nil {
+		t.Fatalf("expected /etc/default/lxc-net to be allowed, got: %v", err)
+	}
+	for _, protected := range []string{"/etc/axonwall/ztp.token", "/etc/axonwall/fleet-admin.token"} {
+		if _, err := validateBundleFiles([]*pb.BundleFile{{Path: protected, Content: "evil", FileMode: 0640}}); err == nil {
+			t.Fatalf("expected protected credential file %s to be rejected", protected)
+		}
+	}
+}
+
+func TestSuricataIsConfiguredAt(t *testing.T) {
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "suricata.yaml")
+	secYaml := filepath.Join(dir, "security.yaml")
+	pdJson := filepath.Join(dir, "plugins-disabled.json")
+
+	// Empty security.yaml on unconfigured appliance -> false
+	_ = os.WriteFile(secYaml, []byte("{}\n"), 0660)
+	_ = os.WriteFile(conf, []byte("# Axonwall Suricata 7.0\n"), 0644)
+	if suricataIsConfiguredAt(conf, secYaml, pdJson) {
+		t.Fatal("expected unconfigured empty security.yaml to report suricata disabled")
+	}
+
+	// Explicitly enabled in security.yaml -> true
+	_ = os.WriteFile(secYaml, []byte("suricata:\n  enabled: true\n"), 0660)
+	if !suricataIsConfiguredAt(conf, secYaml, pdJson) {
+		t.Fatal("expected enabled suricata in security.yaml to report true")
+	}
+
+	// Disabled plugin overrides enabled YAML
+	_ = os.WriteFile(pdJson, []byte(`{"suricata-ids":true}`), 0644)
+	if suricataIsConfiguredAt(conf, secYaml, pdJson) {
+		t.Fatal("expected plugins-disabled.json to force suricata disabled")
+	}
+}
+
+func TestSyncCrowdSecBouncerLocalKeyAt(t *testing.T) {
+	tmpDir := t.TempDir()
+	bouncerPath := filepath.Join(tmpDir, "crowdsec-firewall-bouncer.yaml")
+	localPath := bouncerPath + ".local"
+
+	if err := os.WriteFile(bouncerPath, []byte("api_url: http://127.0.0.1:8085/\napi_key: registered-key-xyz\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localPath, []byte("mode: nftables\napi_key: stale-key-123\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	syncCrowdSecBouncerLocalKeyAt(bouncerPath)
+
+	gotLocal, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gotLocal), "api_key: registered-key-xyz") {
+		t.Fatalf("expected registered api_key synced to .local, got:\n%s", gotLocal)
+	}
+
+	// Placeholder key must never be synced to .local
+	if err := os.WriteFile(bouncerPath, []byte("api_key: CROWDSEC_API_KEY_HERE\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	syncCrowdSecBouncerLocalKeyAt(bouncerPath)
+	gotLocalAfter, _ := os.ReadFile(localPath)
+	if strings.Contains(string(gotLocalAfter), "CROWDSEC_API_KEY_HERE") {
+		t.Fatalf("placeholder api_key must never overwrite .local")
+	}
+}
+
+func TestEnsureCrowdSecBouncerSystemdDropinAt(t *testing.T) {
+	tmpDir := t.TempDir()
+	dropinPath := filepath.Join(tmpDir, "crowdsec-firewall-bouncer.service.d", "10-axonwall-type-simple.conf")
+
+	if !ensureCrowdSecBouncerSystemdDropinAt(dropinPath) {
+		t.Fatal("expected initial drop-in write to report changed=true")
+	}
+	raw, err := os.ReadFile(dropinPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "Type=simple") {
+		t.Fatalf("expected Type=simple in drop-in, got:\n%s", raw)
+	}
+
+	// Second call is an idempotent no-op
+	if ensureCrowdSecBouncerSystemdDropinAt(dropinPath) {
+		t.Fatal("expected second call to report changed=false")
+	}
+}
+
+func TestEnsureUnboundRootKeyAt(t *testing.T) {
+	tmpDir := t.TempDir()
+	varKey := filepath.Join(tmpDir, "var-root.key")
+	seedKey := filepath.Join(tmpDir, "seed-root.key")
+	validAnchor := ". IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n"
+
+	// 1. Valid non-empty key is untouched
+	if err := os.WriteFile(varKey, []byte(validAnchor), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(seedKey, []byte("seed-content\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if ensureUnboundRootKeyAt(varKey, seedKey) {
+		t.Fatal("expected non-empty root.key not to be modified")
+	}
+	got, _ := os.ReadFile(varKey)
+	if string(got) != validAnchor {
+		t.Fatalf("expected valid key preserved, got %q", string(got))
+	}
+
+	// 2. Empty 0-byte key is restored from seed
+	if err := os.WriteFile(varKey, []byte{}, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !ensureUnboundRootKeyAt(varKey, seedKey) {
+		t.Fatal("expected 0-byte root.key to be restored from seed")
+	}
+	gotRestored, err := os.ReadFile(varKey)
+	if err != nil || string(gotRestored) != "seed-content\n" {
+		t.Fatalf("expected restored seed content, got %q (err=%v)", string(gotRestored), err)
+	}
+
+	// 3. Empty 0-byte key with missing seed is removed
+	if err := os.WriteFile(varKey, []byte{}, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !ensureUnboundRootKeyAt(varKey, filepath.Join(tmpDir, "missing.key")) {
+		t.Fatal("expected 0-byte root.key to be removed when seed missing")
+	}
+	if _, err := os.Stat(varKey); !os.IsNotExist(err) {
+		t.Fatalf("expected 0-byte root.key removed, stat err=%v", err)
+	}
 }

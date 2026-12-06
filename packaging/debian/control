@@ -11,6 +11,7 @@ Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends},
  nftables (>= 1.1.0),
  iproute2,
+ dbus,
  wireguard-tools,
  keepalived,
  conntrack,

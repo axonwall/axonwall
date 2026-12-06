@@ -63,7 +63,7 @@ export default function RosenpassPage() {
   const [config, setConfig] = useState<RosenpassConfig>({
     enabled: false,
     listenPort: 9999,
-    listenAddresses: ['0.0.0.0:9999', '[::]:9999'],
+    listenAddresses: ['[::]:9999'],
     wgDevice: 'wg0',
     verbosity: 'Quiet',
     rekeyIntervalSeconds: 120,
@@ -101,7 +101,7 @@ export default function RosenpassPage() {
         setConfig({
           enabled: st.rosenpass.enabled ?? false,
           listenPort: st.rosenpass.listenPort ?? 9999,
-          listenAddresses: st.rosenpass.listenAddresses ?? ['0.0.0.0:9999', '[::]:9999'],
+          listenAddresses: st.rosenpass.listenAddresses ?? ['[::]:9999'],
           wgDevice: st.rosenpass.wgDevice ?? 'wg0',
           verbosity: st.rosenpass.verbosity ?? 'Quiet',
           rekeyIntervalSeconds: st.rosenpass.rekeyIntervalSeconds ?? 120,
@@ -601,11 +601,17 @@ export default function RosenpassPage() {
                         ]);
                         let octet = 8;
                         while (usedOctets.has(octet) && octet < 250) octet += 1;
+                        const rawPriv = new Uint8Array(32);
+                        globalThis.crypto.getRandomValues(rawPriv);
+                        rawPriv[0] = (rawPriv[0] ?? 0) & 248;
+                        rawPriv[31] = ((rawPriv[31] ?? 0) & 127) | 64;
+                        const generatedPrivKey = btoa(String.fromCharCode(...rawPriv));
                         const newInst = {
                           name: newDev,
                           enabled: true,
                           address: `10.11.${octet}.1/24`,
                           listenPort: port,
+                          privateKey: generatedPrivKey,
                           description: 'Dedicated Rosenpass PQ-VPN',
                           tableOff: false,
                           peers: [],
@@ -614,8 +620,8 @@ export default function RosenpassPage() {
                         const nextState = {
                           ...fullState,
                           wireguard: {
-                            ...(fullState.wireguard ?? { enabled: true, listenPort: 51820, address: '10.11.4.1/24', peers: [] }),
-                            enabled: true,
+                            ...(fullState.wireguard ?? { enabled: false, listenPort: 51820, address: '10.11.4.1/24', peers: [] }),
+                            enabled: Boolean(fullState.wireguard?.enabled),
                             additionalInstances: [
                               ...(fullState.wireguard?.additionalInstances ?? []),
                               newInst,

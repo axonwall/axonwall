@@ -59,15 +59,43 @@ describe('Rosenpass Post-Quantum Hybrid Dual-KEM Plugin', () => {
     const res = compileRosenpass(cfg);
     expect(res.configToml).toContain('public_key = "/etc/rosenpass/pq.pk"');
     expect(res.configToml).toContain('secret_key = "/etc/rosenpass/pq.sk"');
-    expect(res.configToml).toContain('listen = ["0.0.0.0:9999", "[::]:9999"]');
+    expect(res.configToml).toContain('listen = ["[::]:9999"]');
+    expect(res.configToml).not.toContain('0.0.0.0:9999');
     expect(res.configToml).toContain('verbosity = "Quiet"');
     expect(res.configToml).toContain('[[peers]]');
+    expect(res.configToml).not.toContain('peers = []');
     expect(res.configToml).toContain('public_key = "/etc/rosenpass/peers/beta-node-pq.pk"');
     expect(res.configToml).toContain('endpoint = "203.0.113.20:9999"');
     expect(res.configToml).toContain('wg_device = "wg0"');
     expect(res.configToml).toContain('wg_peer = "PeerBetaCurve25519Base64PublicKeyHere000000="');
     expect(res.systemdUnit).toContain('ExecStart=/usr/bin/rosenpass exchange-config /etc/rosenpass/config.toml');
     expect(res.systemdUnit).toContain('MemoryDenyWriteExecute=true');
+  });
+
+  it('emits peers = [] when no enabled peers exist so rosenpass TOML parsing succeeds', () => {
+    const emptyCfg = RosenpassConfigSchema.parse({
+      enabled: true,
+      peers: [],
+    });
+    const emptyRes = compileRosenpass(emptyCfg);
+    expect(emptyRes.configToml).toContain('peers = []');
+    expect(emptyRes.configToml).not.toContain('[[peers]]');
+
+    const disabledOnlyCfg = RosenpassConfigSchema.parse({
+      enabled: true,
+      peers: [
+        {
+          name: 'disabled-peer',
+          wgPeerPublicKey: 'PeerBetaCurve25519Base64PublicKeyHere000000=',
+          pqPublicKeyPath: '/etc/rosenpass/peers/disabled-pq.pk',
+          wgDevice: 'wg6',
+          enabled: false,
+        },
+      ],
+    });
+    const disabledRes = compileRosenpass(disabledOnlyCfg);
+    expect(disabledRes.configToml).toContain('peers = []');
+    expect(disabledRes.configToml).not.toContain('[[peers]]');
   });
 
   it('injects fail-closed PostUp /dev/urandom PSK seed into wg0.conf when failClosedBootGuard is enabled', () => {

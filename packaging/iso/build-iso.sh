@@ -975,6 +975,7 @@ tpm2-tools
 xfsprogs
 btrfs-progs
 snapper
+dbus
 etckeeper
 git
 openssh-server
@@ -1098,6 +1099,7 @@ tpm2-tools
 xfsprogs
 btrfs-progs
 snapper
+dbus
 etckeeper
 git
 openssh-server
@@ -1195,6 +1197,7 @@ tpm2-tools
 xfsprogs
 btrfs-progs
 snapper
+dbus
 openssh-server
 openssh-client
 libpam-modules
@@ -1283,6 +1286,7 @@ tpm2-tools
 xfsprogs
 btrfs-progs
 snapper
+dbus
 openssh-server
 openssh-client
 libpam-modules

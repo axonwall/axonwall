@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/axonwall/axonwall/apps/axonwalld/engine"
+	"gopkg.in/yaml.v3"
 )
 
 // serviceCommandTimeout bounds every systemctl/service invocation made
@@ -427,11 +429,12 @@ func trySyncLiveWireGuard(ctx context.Context, iface string) ([]byte, bool, erro
 	return syncOut, true, nil
 }
 
-func nutIsConfigured() bool {
-	data, err := os.ReadFile("/etc/nut/nut.conf")
+func nutIsConfiguredAt(nutConfPath, upsmonConfPath string, requireMonitor bool) bool {
+	data, err := os.ReadFile(nutConfPath)
 	if err != nil {
 		return false
 	}
+	modeConfigured := false
 	for _, line := range strings.Split(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -439,10 +442,143 @@ func nutIsConfigured() bool {
 		}
 		if strings.HasPrefix(trimmed, "MODE=") {
 			mode := strings.Trim(strings.TrimPrefix(trimmed, "MODE="), `"' `)
-			return mode != "" && !strings.EqualFold(mode, "none")
+			if mode != "" && !strings.EqualFold(mode, "none") {
+				modeConfigured = true
+				break
+			}
+		}
+	}
+	if !modeConfigured {
+		return false
+	}
+	if !requireMonitor {
+		return true
+	}
+	monData, err := os.ReadFile(upsmonConfPath)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(monData), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "MONITOR ") || strings.HasPrefix(trimmed, "MONITOR\t") {
+			return true
 		}
 	}
 	return false
+}
+
+func nutIsConfigured() bool {
+	return nutIsConfiguredAt("/etc/nut/nut.conf", "/etc/nut/upsmon.conf", false)
+}
+
+// syncZtpTokenFileFromControllerEnv extracts AXONWALL_ZTP_TOKEN from controller.env
+// and writes a group axonwall-api readable copy at ztp.token so axonwall-ui, the TUI,
+// and controller workers can read the ZTP token without sharing controller.env secrets.
+func syncZtpTokenFileFromControllerEnv(etcDir, persistDir string, apiGid int) {
+	if etcDir == "" {
+		return
+	}
+	var token string
+	for _, candidate := range []string{filepath.Join(etcDir, "controller.env"), filepath.Join(persistDir, "controller.env")} {
+		data, err := os.ReadFile(candidate)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			clean := strings.TrimSpace(strings.TrimPrefix(trimmed, "export "))
+			if !strings.HasPrefix(clean, "AXONWALL_ZTP_TOKEN=") {
+				continue
+			}
+			val := strings.TrimSpace(strings.TrimPrefix(clean, "AXONWALL_ZTP_TOKEN="))
+			val = strings.Trim(val, `"' `)
+			if val != "" {
+				token = val
+			}
+		}
+		if token != "" {
+			break
+		}
+	}
+	if token == "" {
+		return
+	}
+	desired := []byte(token + "\n")
+	targets := []string{filepath.Join(etcDir, "ztp.token")}
+	if persistDir != "" {
+		if fi, err := os.Stat(persistDir); err == nil && fi.IsDir() {
+			targets = append(targets, filepath.Join(persistDir, "ztp.token"))
+		}
+	}
+	for _, dst := range targets {
+		existing, err := os.ReadFile(dst)
+		if err != nil || string(existing) != string(desired) {
+			if err := os.WriteFile(dst, desired, 0640); err != nil {
+				continue
+			}
+		}
+		if apiGid >= 0 {
+			_ = os.Lchown(dst, 0, apiGid)
+		}
+		_ = os.Chmod(dst, 0640)
+	}
+}
+
+func suricataIsConfiguredAt(suricataConfPath, securityYamlPath, pluginsDisabledPath string) bool {
+	if pdRaw, err := os.ReadFile(pluginsDisabledPath); err == nil {
+		var disabledMap map[string]bool
+		if json.Unmarshal(pdRaw, &disabledMap) == nil && disabledMap["suricata-ids"] {
+			return false
+		}
+	}
+	if secRaw, err := os.ReadFile(securityYamlPath); err == nil {
+		var doc struct {
+			Suricata struct {
+				Enabled bool `yaml:"enabled"`
+			} `yaml:"suricata"`
+		}
+		if yaml.Unmarshal(secRaw, &doc) == nil {
+			return doc.Suricata.Enabled
+		}
+	}
+	confRaw, err := os.ReadFile(suricataConfPath)
+	if err != nil {
+		return false
+	}
+	text := string(confRaw)
+	return strings.Contains(text, "Axonwall Suricata") && !strings.Contains(text, "# Suricata IDS/IPS is disabled")
+}
+
+func suricataIsConfigured() bool {
+	return suricataIsConfiguredAt(
+		"/etc/suricata/suricata.yaml",
+		"/etc/axonwall/security.yaml",
+		"/var/lib/axonwall/plugins-disabled.json",
+	)
+}
+
+func ensureNutConfigGroupOwnershipAt(nutDir string) {
+	grp, err := user.LookupGroup("nut")
+	if err != nil || grp == nil {
+		return
+	}
+	gid, err := strconv.Atoi(grp.Gid)
+	if err != nil || gid < 0 {
+		return
+	}
+	for _, fname := range []string{"nut.conf", "ups.conf", "upsd.conf", "upsd.users", "upsmon.conf"} {
+		fullPath := filepath.Join(nutDir, fname)
+		if _, statErr := os.Stat(fullPath); statErr == nil {
+			_ = os.Lchown(fullPath, 0, gid)
+			_ = os.Chmod(fullPath, 0640)
+		}
+	}
 }
 
 func reloadOrRestartService(svc string) ([]byte, error) {
@@ -451,6 +587,14 @@ func reloadOrRestartService(svc string) ([]byte, error) {
 	}
 	unit := strings.TrimSuffix(svc, ".service")
 	resolvedSvc := resolveDistroServiceUnit(svc)
+	if unit == "suricata" && isRealSystemctlBinary() && !suricataIsConfigured() {
+		if systemdUnitFileExists(resolvedSvc) {
+			_ = exec.Command("systemctl", "--no-ask-password", "disable", resolvedSvc).Run()
+		}
+		out, err := stopSystemService(svc)
+		_ = exec.Command("systemctl", "--no-ask-password", "reset-failed", resolvedSvc).Run()
+		return out, err
+	}
 	if (unit == "kea-dhcp4-server" || unit == "kea-dhcp4") && !keaHasActiveInterfaces() {
 		if isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
 			_ = exec.Command("systemctl", "--no-ask-password", "disable", resolvedSvc).Run()
@@ -463,20 +607,44 @@ func reloadOrRestartService(svc string) ([]byte, error) {
 		}
 		return stopSystemService(svc)
 	}
-	if (unit == "nut-client" || unit == "nut-monitor" || unit == "nut-server") && !nutIsConfigured() {
-		if isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
-			_ = exec.Command("systemctl", "--no-ask-password", "disable", resolvedSvc).Run()
+	if unit == "nut-client" || unit == "nut-monitor" || unit == "nut-server" {
+		if !nutIsConfiguredAt("/etc/nut/nut.conf", "/etc/nut/upsmon.conf", unit == "nut-monitor" || unit == "nut-client") {
+			if isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
+				_ = exec.Command("systemctl", "--no-ask-password", "disable", resolvedSvc).Run()
+			}
+			return stopSystemService(svc)
 		}
-		return stopSystemService(svc)
+		ensureNutConfigGroupOwnershipAt("/etc/nut")
 	}
 	cleanStaleKeaLeasePidFiles(unit)
 	ctx, cancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
 	defer cancel()
+	if unit == "lxc" && isRealSystemctlBinary() && systemdUnitFileExists("lxc-net") {
+		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "disable", "--now", "lxc-net.service").Run()
+	}
 	if hasSystemdOrFakeSystemctl() && shouldAutoManageServiceBootEnablement(unit) && isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
 		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", resolvedSvc).Run()
 	}
-	if unit == "unbound" && hasSystemdOrFakeSystemctl() && isRealSystemctlBinary() {
+	if (unit == "unbound" || unit == "crowdsec" || unit == "crowdsec-firewall-bouncer") && hasSystemdOrFakeSystemctl() && isRealSystemctlBinary() {
 		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "reset-failed", resolvedSvc).Run()
+	}
+	if unit == "unbound" {
+		ensureUnboundRootKeyAt("/var/lib/unbound/root.key", "/usr/share/dns/root.key")
+	}
+	if unit == "crowdsec" || unit == "crowdsec-firewall-bouncer" {
+		fixCrowdSecLapiAt("/etc/crowdsec/config.yaml", "/etc/crowdsec/local_api_credentials.yaml", "/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml")
+	}
+	if unit == "crowdsec-firewall-bouncer" {
+		if hasSystemdOrFakeSystemctl() && isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
+			if ensureCrowdSecBouncerSystemdDropinAt("/etc/systemd/system/crowdsec-firewall-bouncer.service.d/10-axonwall-type-simple.conf") {
+				_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "daemon-reload").Run()
+			}
+			if exec.CommandContext(ctx, "systemctl", "--no-ask-password", "is-active", "--quiet", "crowdsec").Run() != nil {
+				_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "reset-failed", "crowdsec").Run()
+				_, _ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "start", "crowdsec").CombinedOutput()
+			}
+		}
+		ensureCrowdSecBouncerRegistered("/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml", "/var/lib/crowdsec/pending-registration")
 	}
 	if strings.HasPrefix(unit, "wg-quick@") {
 		iface := strings.TrimPrefix(unit, "wg-quick@")
@@ -485,7 +653,11 @@ func reloadOrRestartService(svc string) ([]byte, error) {
 		}
 	}
 	if hasSystemdOrFakeSystemctl() {
-		return exec.CommandContext(ctx, "systemctl", "--no-ask-password", "reload-or-restart", resolvedSvc).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "reload-or-restart", resolvedSvc).CombinedOutput()
+		if err != nil && unit == "suricata" && isRealSystemctlBinary() {
+			return exec.CommandContext(ctx, "systemctl", "--no-ask-password", "restart", resolvedSvc).CombinedOutput()
+		}
+		return out, err
 	}
 	rcUnit := resolveOpenRCServiceName(resolvedSvc)
 	if _, err := exec.LookPath("rc-service"); err == nil {
@@ -1129,29 +1301,203 @@ func cleanStaleKeaLeasePidFiles(unit string) {
 	}
 }
 
+// ensureUnboundRootKeyAt repairs a truncated 0-byte DNSSEC trust-anchor file
+// (for example after an out-of-space crash) by restoring the packaged seed
+// root.key or removing the empty file so unbound-anchor can regenerate it.
+func ensureUnboundRootKeyAt(varKeyPath, seedKeyPath string) bool {
+	fi, err := os.Stat(varKeyPath)
+	if err != nil || fi.Size() > 0 {
+		return false
+	}
+	seedBytes, readErr := os.ReadFile(seedKeyPath)
+	if readErr != nil || len(bytes.TrimSpace(seedBytes)) == 0 {
+		if rmErr := os.Remove(varKeyPath); rmErr == nil {
+			log.Printf("[Agent] Removed empty 0-byte %s (no non-empty seed at %s)", varKeyPath, seedKeyPath)
+			return true
+		}
+		return false
+	}
+	tmpPath := varKeyPath + ".tmp"
+	if wErr := os.WriteFile(tmpPath, seedBytes, 0644); wErr != nil {
+		return false
+	}
+	if u, uErr := user.Lookup("unbound"); uErr == nil {
+		uid, err1 := strconv.Atoi(u.Uid)
+		gid, err2 := strconv.Atoi(u.Gid)
+		if err1 == nil && err2 == nil {
+			_ = os.Chown(tmpPath, uid, gid)
+		}
+	}
+	if rErr := os.Rename(tmpPath, varKeyPath); rErr != nil {
+		_ = os.Remove(tmpPath)
+		return false
+	}
+	log.Printf("[Agent] Restored empty 0-byte %s from %s", varKeyPath, seedKeyPath)
+	return true
+}
+
+func rewriteFileIfContains(path, oldStr, newStr string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	content := string(raw)
+	if !strings.Contains(content, oldStr) || strings.Contains(content, newStr) {
+		return false
+	}
+	updated := strings.ReplaceAll(content, oldStr, newStr)
+	if updated == content {
+		return false
+	}
+	return os.WriteFile(path, []byte(updated), info.Mode().Perm()) == nil
+}
+
 // fixSuricataLogrotateAt guards Debian's unguarded `/bin/kill -HUP $(cat /var/run/suricata.pid)`
 // postrotate line so logrotate does not exit non-zero and print kill usage when Suricata is stopped
 // or has no pidfile.
 func fixSuricataLogrotateAt(path string) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
 	const unguardedLine = "/bin/kill -HUP $(cat /var/run/suricata.pid)"
 	const guardedLine = `[ -s /var/run/suricata.pid ] && /bin/kill -HUP "$(cat /var/run/suricata.pid)" 2>/dev/null || true`
-	content := string(raw)
-	if strings.Contains(content, guardedLine) || !strings.Contains(content, unguardedLine) {
-		return
-	}
-	updated := strings.ReplaceAll(content, unguardedLine, guardedLine)
-	if updated == content {
-		return
-	}
-	if err := os.WriteFile(path, []byte(updated), info.Mode().Perm()); err == nil {
+	if rewriteFileIfContains(path, unguardedLine, guardedLine) {
 		log.Printf("[Agent] Hardened postrotate script in %s", path)
+	}
+}
+
+// fixCrowdSecLapiAt moves CrowdSec's LAPI listener and local client/bouncer URLs
+// off 127.0.0.1:8080 (which collides with Headscale) onto 127.0.0.1:8085.
+func fixCrowdSecLapiAt(configPath, credsPath, bouncerPath string) {
+	if rewriteFileIfContains(configPath, "listen_uri: 127.0.0.1:8080", "listen_uri: 127.0.0.1:8085") {
+		log.Printf("[Agent] Updated CrowdSec LAPI listen_uri to 127.0.0.1:8085 in %s", configPath)
+	}
+	if rewriteFileIfContains(credsPath, "url: http://127.0.0.1:8080", "url: http://127.0.0.1:8085") {
+		log.Printf("[Agent] Updated CrowdSec LAPI credentials URL to 127.0.0.1:8085 in %s", credsPath)
+	}
+	if rewriteFileIfContains(bouncerPath, "api_url: http://127.0.0.1:8080", "api_url: http://127.0.0.1:8085") {
+		log.Printf("[Agent] Updated CrowdSec bouncer api_url to 127.0.0.1:8085 in %s", bouncerPath)
+	}
+}
+
+func extractCrowdSecYamlValue(content, key string) string {
+	prefix := key + ":"
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") || !strings.HasPrefix(trimmed, prefix) {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+		val = strings.Trim(val, `"'`)
+		return val
+	}
+	return ""
+}
+
+// syncCrowdSecBouncerLocalKeyAt ensures Debian's drop-in override file
+// (<bouncerPath>.local) carries the exact same registered api_key as
+// bouncerPath so it never overrides bouncerPath with an unregistered
+// package-install token.
+func syncCrowdSecBouncerLocalKeyAt(bouncerPath string) {
+	raw, err := os.ReadFile(bouncerPath)
+	if err != nil {
+		return
+	}
+	key := extractCrowdSecYamlValue(string(raw), "api_key")
+	if key == "" || key == "CROWDSEC_API_KEY_HERE" {
+		return
+	}
+	localPath := bouncerPath + ".local"
+	if localRaw, err := os.ReadFile(localPath); err == nil {
+		if extractCrowdSecYamlValue(string(localRaw), "api_key") == key {
+			return
+		}
+		desired := fmt.Sprintf("mode: nftables\napi_key: %s\n", key)
+		if err := os.WriteFile(localPath, []byte(desired), 0600); err == nil {
+			log.Printf("[Agent] Synced registered CrowdSec bouncer api_key into %s", localPath)
+		}
+	}
+}
+
+func ensureCrowdSecBouncerRegistered(bouncerPath, pendingRegPath string) {
+	info, err := os.Stat(bouncerPath)
+	if err != nil {
+		return
+	}
+	raw, err := os.ReadFile(bouncerPath)
+	if err != nil {
+		return
+	}
+	content := string(raw)
+	_, pendErr := os.Stat(pendingRegPath)
+	if pendErr != nil && !strings.Contains(content, "CROWDSEC_API_KEY_HERE") {
+		syncCrowdSecBouncerLocalKeyAt(bouncerPath)
+		return
+	}
+	cscliPath, err := exec.LookPath("cscli")
+	if err != nil {
+		syncCrowdSecBouncerLocalKeyAt(bouncerPath)
+		return
+	}
+	_ = exec.Command(cscliPath, "bouncers", "delete", "axonwall-firewall-bouncer").Run()
+	out, err := exec.Command(cscliPath, "bouncers", "add", "axonwall-firewall-bouncer", "-o", "raw").Output()
+	if err != nil {
+		log.Printf("[Agent] CrowdSec bouncer registration failed: %v", err)
+		return
+	}
+	key := strings.TrimSpace(string(out))
+	if key == "" {
+		return
+	}
+	lines := strings.Split(content, "\n")
+	replaced := false
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "api_key:") {
+			lines[i] = "api_key: " + key
+			replaced = true
+		}
+	}
+	if !replaced {
+		return
+	}
+	if err := os.WriteFile(bouncerPath, []byte(strings.Join(lines, "\n")), info.Mode().Perm()); err != nil {
+		return
+	}
+	syncCrowdSecBouncerLocalKeyAt(bouncerPath)
+	if pendErr == nil {
+		_ = os.Remove(pendingRegPath)
+	}
+	log.Printf("[Agent] Registered CrowdSec firewall bouncer in %s", bouncerPath)
+}
+
+func ensureCrowdSecBouncerSystemdDropinAt(dropinPath string) bool {
+	const desired = "# Managed by Axonwall — prevent 90s Type=notify start timeout on Debian 13\n[Service]\nType=simple\n"
+	if existing, err := os.ReadFile(dropinPath); err == nil && string(existing) == desired {
+		return false
+	}
+	if err := os.MkdirAll(filepath.Dir(dropinPath), 0755); err != nil {
+		return false
+	}
+	if err := os.WriteFile(dropinPath, []byte(desired), 0644); err != nil {
+		return false
+	}
+	log.Printf("[Agent] Installed Type=simple systemd override at %s", dropinPath)
+	return true
+}
+
+func hasExecutableOnPath(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
+// fixChkrootkitConfAt clears MAILTO="root" when no `mail` binary exists so
+// Debian's chkrootkit-daily unit writes to the journal instead of exiting 127.
+func fixChkrootkitConfAt(path string, hasMailBinary bool) {
+	if hasMailBinary {
+		return
+	}
+	if rewriteFileIfContains(path, `MAILTO="root"`, `MAILTO=""`) {
+		log.Printf("[Agent] Cleared MAILTO in %s (no mail binary on PATH)", path)
 	}
 }

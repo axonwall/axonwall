@@ -907,6 +907,25 @@ if [[ -f /etc/axonwall/fleet-admin.token ]]; then
   chmod 0640 /etc/axonwall/fleet-admin.token 2>/dev/null || true
 fi
 
+_cur_ztp_tok=""
+if [[ -f /etc/axonwall/ztp.token ]]; then
+  _cur_ztp_tok=$(tr -d ' \t\r\n' < /etc/axonwall/ztp.token 2>/dev/null || true)
+fi
+if [[ -n "${ZTP_TOKEN}" && ( "${_cur_ztp_tok}" != "${ZTP_TOKEN}" || ! -s /etc/axonwall/ztp.token ) ]]; then
+  (
+    umask 077
+    _tmp_ztok=$(mktemp /etc/axonwall/.ztp.token.XXXXXX) || exit 1
+    printf '%s\n' "${ZTP_TOKEN}" > "${_tmp_ztok}"
+    chown root:axonwall-api "${_tmp_ztok}" 2>/dev/null || chown root:axonwall "${_tmp_ztok}" 2>/dev/null || true
+    chmod 0640 "${_tmp_ztok}" 2>/dev/null || true
+    mv -f "${_tmp_ztok}" /etc/axonwall/ztp.token
+  )
+fi
+if [[ -f /etc/axonwall/ztp.token ]]; then
+  chown root:axonwall-api /etc/axonwall/ztp.token 2>/dev/null || chown root:axonwall /etc/axonwall/ztp.token 2>/dev/null || true
+  chmod 0640 /etc/axonwall/ztp.token 2>/dev/null || true
+fi
+
 # Ensure immutable root ownership of Axonwall application code directory
 chown -R root:root /opt/axonwall 2>/dev/null || true
 chmod -R go-w /opt/axonwall 2>/dev/null || true

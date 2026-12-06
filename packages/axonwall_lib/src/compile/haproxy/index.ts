@@ -97,8 +97,11 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
     lines.push('');
   }
 
+  const backendModeByName = new Map(config.backends.map((b) => [safeIdentifier(b.name), safeIdentifier(b.mode)]));
+
   for (const fe of config.frontends) {
     const safeFeName = safeIdentifier(fe.name);
+    const feMode = backendModeByName.get(safeIdentifier(fe.defaultBackend)) === 'tcp' ? 'tcp' : safeConfigMode;
     lines.push(`frontend ${safeFeName}`);
     let bindLine = `    bind *:${fe.bindPort}`;
     const allCerts: string[] = [];
@@ -110,12 +113,18 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
       seenCerts.add(safeCert);
       allCerts.push(`/etc/axonwall/certs/${safeCert}.pem`);
     }
+    if (fe.ssl && allCerts.length === 0) {
+      allCerts.push('/etc/axonwall/certs/haproxy-default.pem');
+    }
     if (fe.ssl && allCerts.length > 0) {
       bindLine += ` ssl crt ${allCerts.join(' crt ')}`;
     }
     lines.push(bindLine);
-    lines.push(`    mode ${safeConfigMode}`);
-    if (safeConfigMode === 'http') {
+    lines.push(`    mode ${feMode}`);
+    if (feMode === 'tcp' && safeConfigMode === 'http') {
+      lines.push('    option tcplog');
+    }
+    if (feMode === 'http') {
       if (fe.hsts && fe.ssl) {
         lines.push('    http-response set-header Strict-Transport-Security "max-age=15768000; includeSubDomains; preload"');
       }
