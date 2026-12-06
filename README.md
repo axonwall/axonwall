@@ -14,7 +14,7 @@
 [![Control Plane](https://img.shields.io/badge/Daemon-Go_1.26+%20%26%20TypeScript-00ADD8.svg)](https://golang.org/)
 [![Appliance](https://img.shields.io/badge/Appliance-Debian_13_Trixie_%7C_ZFSBootMenu_&_Btrfs+Snapper-A80030.svg)](https://www.debian.org/)
 
-[Website](https://axonwall.com) • [Documentation (26 Guides)](https://axonwall.com/docs) • [Releases & Checksums](https://axonwall.com/releases) • [Release Notes](RELEASE_NOTES.md) • [2-Host HA Setup Guide](docs/HIGH_AVAILABILITY_SETUP.md) • [Proxmox Mini EFI Edge Guide](docs/PROXMOX_MINI_EDGE.md) • [Terraform Provider](apps/terraform-provider-axonwall/README.md) • [Business Plan](business-plan.md)
+[Website](https://axonwall.com) • [Documentation (26 Guides)](https://axonwall.com/docs) • [Releases & Checksums](https://axonwall.com/releases) • [Release Notes](RELEASE_NOTES.md) • [2-Host HA Setup Guide](https://axonwall.com/docs/high-availability) • [Proxmox Mini EFI Edge Guide](https://axonwall.com/docs/proxmox-mini-edge) • [Vault Operator Guide](https://axonwall.com/docs/vault-operator-guide) • [Terraform Provider](apps/terraform-provider-axonwall/README.md) • [Business Plan](business-plan.md)
 
 </div>
 
@@ -146,7 +146,7 @@ axonwall/
 │   └── debian/                       # Standalone axonwall_<ver>_amd64.deb packager
 ├── scripts/                          # Release, bundle & CI helpers (release-tagger.sh, build-docs-bundle.sh, build-plugins-bundle.sh, ci-preflight.sh, update-kubeconfig.sh)
 ├── deploy/                           # Docker Compose, multi-arch images, and K3s Helm charts (axonwall & axonwall-analytics)
-├── docs/                             # Standalone operational guides (HIGH_AVAILABILITY_SETUP.md, PROXMOX_MINI_EDGE.md)
+├── docs/                             # Audit closeout (audit-closeout.md); operational guides live at https://axonwall.com/docs
 ├── RELEASE_NOTES.md                  # Full changelog & SHA-256 build artifact release notes
 ├── axonwall.com/                     # Public website, releases portal, 26-guide docs & interactive demo
 ├── LICENSE                           # GNU General Public License v2.0 (GPL-2.0-or-later)

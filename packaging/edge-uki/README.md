@@ -3,7 +3,7 @@
 ## 1. Overview
 `packaging/edge-uki` builds a **Zero-Surface, Stateless Edge NGFW** designed to sit on the untrusted WAN perimeter while managed by a **Full Axonwall Host** running behind the firewall on the internal LAN.
 
-> **Step-by-Step Proxmox Guide:** See [Proxmox Mini EFI Edge Guide](../../docs/PROXMOX_MINI_EDGE.md) for complete instructions on running the `sku-vm-virtio` Mini EFI VM at the WAN edge alongside an internal LAN-only Full Axonwall Hub VM on Proxmox VE.
+> **Step-by-Step Proxmox Guide:** See [Proxmox Mini EFI Edge Guide](https://axonwall.com/docs/proxmox-mini-edge) for complete instructions on running the `sku-vm-virtio` Mini EFI VM at the WAN edge alongside an internal LAN-only Full Axonwall Hub VM on Proxmox VE.
 
 Instead of shipping a traditional Linux distribution (Debian, Alpine, or OpenWrt) with shells, package managers, and thousands of loadable kernel modules, the Super-Slim Edge NGFW consists of:
 1. **A Hardware-Specific Monolithic Linux Kernel (`CONFIG_MODULES=n`)**: Compiled specifically for the target hardware SKU with only the exact NIC, crypto, and netfilter drivers built-in.
