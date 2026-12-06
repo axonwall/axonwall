@@ -677,6 +677,14 @@ ENV_EOF
             if [ -f /lib/systemd/system/dbus.socket ] || [ -f /usr/lib/systemd/system/dbus.socket ]; then
                 systemctl enable --now dbus.socket >/dev/null 2>&1 || true
             fi
+            # Mask lxc-net.service so lxc.service's Wants=lxc-net.service never launches
+            # a conflicting dnsmasq on UDP :67/:53 (Axonwall Kea/Unbound owns lxcbr0).
+            if [ -f /lib/systemd/system/lxc-net.service ] || [ -f /usr/lib/systemd/system/lxc-net.service ]; then
+                systemctl mask --now lxc-net.service >/dev/null 2>&1 || true
+            fi
+            if [ -f /etc/default/lxc-net ]; then
+                sed -i 's/^USE_LXC_BRIDGE="true"/USE_LXC_BRIDGE="false"/' /etc/default/lxc-net 2>/dev/null || true
+            fi
             case "${AXONWALL_EDITION}" in
                 minimal)
                     if ! systemctl enable axonwalld.service axonwall-controller.service axonwall-ui.service axonwall-console.service axonwall-hub-cert-renew.timer ssh.service chrony.service; then

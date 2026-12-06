@@ -619,8 +619,8 @@ func reloadOrRestartService(svc string) ([]byte, error) {
 	cleanStaleKeaLeasePidFiles(unit)
 	ctx, cancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
 	defer cancel()
-	if unit == "lxc" && isRealSystemctlBinary() && systemdUnitFileExists("lxc-net") {
-		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "disable", "--now", "lxc-net.service").Run()
+	if unit == "lxc" || unit == "kea-dhcp4-server" || unit == "kea-dhcp4" || unit == "unbound" {
+		maskAndStopLxcNet()
 	}
 	if hasSystemdOrFakeSystemctl() && shouldAutoManageServiceBootEnablement(unit) && isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
 		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", resolvedSvc).Run()
@@ -1334,6 +1334,48 @@ func ensureUnboundRootKeyAt(varKeyPath, seedKeyPath string) bool {
 	}
 	log.Printf("[Agent] Restored empty 0-byte %s from %s", varKeyPath, seedKeyPath)
 	return true
+}
+
+// disableLxcNetBridgeAt ensures /etc/default/lxc-net sets USE_LXC_BRIDGE="false"
+// when the file exists so lxc-net never launches a conflicting dnsmasq on UDP :67/:53.
+func disableLxcNetBridgeAt(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	content := string(raw)
+	if strings.Contains(content, `USE_LXC_BRIDGE="false"`) && !strings.Contains(content, `USE_LXC_BRIDGE="true"`) {
+		return false
+	}
+	var updated string
+	if strings.Contains(content, `USE_LXC_BRIDGE="true"`) {
+		updated = strings.ReplaceAll(content, `USE_LXC_BRIDGE="true"`, `USE_LXC_BRIDGE="false"`)
+	} else {
+		updated = strings.TrimRight(content, "\n") + "\nUSE_LXC_BRIDGE=\"false\"\n"
+	}
+	if err := os.WriteFile(path, []byte(updated), 0644); err != nil {
+		return false
+	}
+	log.Printf("[Agent] Disabled USE_LXC_BRIDGE in %s (Axonwall Kea/Unbound owns lxcbr0 DHCP/DNS)", path)
+	return true
+}
+
+// maskAndStopLxcNet permanently masks and stops lxc-net.service (required because
+// Debian's lxc.service declares Wants=lxc-net.service, which starts a disabled unit).
+func maskAndStopLxcNet() {
+	disableLxcNetBridgeAt("/etc/default/lxc-net")
+	if !isRealSystemctlBinary() || !systemdUnitFileExists("lxc-net") {
+		return
+	}
+	// Fast path: already masked and inactive.
+	if out, err := exec.Command("systemctl", "--no-ask-password", "is-enabled", "lxc-net.service").Output(); err == nil &&
+		strings.TrimSpace(string(out)) == "masked" &&
+		exec.Command("systemctl", "--no-ask-password", "is-active", "--quiet", "lxc-net.service").Run() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "mask", "--now", "lxc-net.service").Run()
 }
 
 func rewriteFileIfContains(path, oldStr, newStr string) bool {

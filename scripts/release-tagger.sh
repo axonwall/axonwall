@@ -297,9 +297,13 @@ if [ "${SKIP_SITE}" != true ]; then
       (cd "${REPO_ROOT}/axonwall.com" && ./node_modules/.bin/tsc --noEmit)
     fi
 
-    if [ -n "$(git -C "${REPO_ROOT}/axonwall.com" status --porcelain)" ]; then
+    # Exclude the nested SHA-256 docs submodule from status/add -A to avoid
+    # cross-hash errors ("cannot add a submodule of a different hash algorithm");
+    # pre-staged docs gitlink updates are still committed via --cached check.
+    if [ -n "$(git -C "${REPO_ROOT}/axonwall.com" status --porcelain -- ':!docs')" ] || \
+       ! git -C "${REPO_ROOT}/axonwall.com" diff --cached --quiet; then
       echo ">> Committing axonwall.com release update..."
-      git -C "${REPO_ROOT}/axonwall.com" add -A
+      git -C "${REPO_ROOT}/axonwall.com" add -A -- ':!docs'
       git -C "${REPO_ROOT}/axonwall.com" commit -m "chore(release): prepare axonwall.com docs and release notes for ${TAG_NAME}"
     fi
     SITE_SYNCED=true

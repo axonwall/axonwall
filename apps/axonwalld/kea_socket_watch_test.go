@@ -463,3 +463,33 @@ func TestEnsureUnboundRootKeyAt(t *testing.T) {
 		t.Fatalf("expected 0-byte root.key removed, stat err=%v", err)
 	}
 }
+
+func TestDisableLxcNetBridgeAt(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "lxc-net")
+
+	// Missing file is a safe no-op
+	if disableLxcNetBridgeAt(cfgPath) {
+		t.Fatal("expected missing file to return false")
+	}
+
+	// Rewrites USE_LXC_BRIDGE="true" to "false"
+	if err := os.WriteFile(cfgPath, []byte("USE_LXC_BRIDGE=\"true\"\n# comment\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !disableLxcNetBridgeAt(cfgPath) {
+		t.Fatal("expected USE_LXC_BRIDGE=true to be rewritten")
+	}
+	got, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), `USE_LXC_BRIDGE="false"`) || strings.Contains(string(got), `USE_LXC_BRIDGE="true"`) {
+		t.Fatalf("unexpected lxc-net content:\n%s", string(got))
+	}
+
+	// Idempotent on second call
+	if disableLxcNetBridgeAt(cfgPath) {
+		t.Fatal("expected already-disabled lxc-net to return false")
+	}
+}
