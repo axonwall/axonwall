@@ -460,6 +460,35 @@ jobs:
           name: axonwall-docs-bundle
           path: packaging/docs/output
 
+      - name: Recompute Docs Bundle Checksums (docs-built artifact)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # Track C (docs bundle signing): the docs tarball is now built
+          # in axonwall/docs CI and consumed here as the prebuilt
+          # `axonwall-docs-bundle` artifact -- the monorepo no longer
+          # builds it. The release signature must attest a checksum the
+          # monorepo itself computed from the artifact it holds, never
+          # a checksum file shipped in from another repo, so drop any
+          # .sha256 the artifact carried and recompute each docs
+          # checksum from its tarball here. The Stage step below
+          # re-verifies (sha256sum -c) and the Sign step signs every
+          # release-assets/*.tar.gz.sha256, so the docs tarball is
+          # signed and published exactly like every other release
+          # asset. Fails closed if the artifact carries no tarball.
+          rm -f packaging/docs/output/*.tar.gz.sha256
+          found=0
+          for tar in packaging/docs/output/axonwall-docs-*.tar.gz; do
+            [ -s "$tar" ] || continue
+            found=1
+            (cd packaging/docs/output && sha256sum "$(basename "$tar")" > "$(basename "$tar").sha256" && sha256sum -c "$(basename "$tar").sha256")
+            echo "Recomputed checksum for $tar"
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::No axonwall-docs-*.tar.gz in the axonwall-docs-bundle artifact; refusing to publish a release without a signed docs bundle."
+            exit 1
+          fi
+
       - name: Download Super-Slim Edge NGFW UKI Artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -665,6 +694,35 @@ jobs:
         with:
           name: axonwall-docs-bundle
           path: packaging/docs/output
+
+      - name: Recompute Docs Bundle Checksums (docs-built artifact)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # Track C (docs bundle signing): the docs tarball is now built
+          # in axonwall/docs CI and consumed here as the prebuilt
+          # `axonwall-docs-bundle` artifact -- the monorepo no longer
+          # builds it. The release signature must attest a checksum the
+          # monorepo itself computed from the artifact it holds, never
+          # a checksum file shipped in from another repo, so drop any
+          # .sha256 the artifact carried and recompute each docs
+          # checksum from its tarball here. The Stage step below
+          # re-verifies (sha256sum -c) and the Sign step signs every
+          # release-assets/*.tar.gz.sha256, so the docs tarball is
+          # signed and published exactly like every other release
+          # asset. Fails closed if the artifact carries no tarball.
+          rm -f packaging/docs/output/*.tar.gz.sha256
+          found=0
+          for tar in packaging/docs/output/axonwall-docs-*.tar.gz; do
+            [ -s "$tar" ] || continue
+            found=1
+            (cd packaging/docs/output && sha256sum "$(basename "$tar")" > "$(basename "$tar").sha256" && sha256sum -c "$(basename "$tar").sha256")
+            echo "Recomputed checksum for $tar"
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::No axonwall-docs-*.tar.gz in the axonwall-docs-bundle artifact; refusing to publish a release without a signed docs bundle."
+            exit 1
+          fi
 
       - name: Download Super-Slim Edge NGFW UKI Artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
