@@ -144,7 +144,7 @@ axonwall/
 │   ├── alpine/                       # Lightweight musl/OpenRC Alpine ISO builder (NGFW, Vault & K3s-Storage)
 │   ├── vault/                        # Axonwall Vault Edition immutable SeaweedFS S3 Object-Lock appliance
 │   └── debian/                       # Standalone axonwall_<ver>_amd64.deb packager
-├── scripts/                          # Release, bundle & CI helpers (release-tagger.sh, build-docs-bundle.sh, build-plugins-bundle.sh, ci-preflight.sh, update-kubeconfig.sh)
+├── scripts/                          # Release, bundle & CI helpers (release-tagger.sh, build-plugins-bundle.sh, ci-preflight.sh, update-kubeconfig.sh)
 ├── deploy/                           # Docker Compose, multi-arch images, and K3s Helm charts (axonwall & axonwall-analytics)
 ├── docs/                             # Audit closeout (audit-closeout.md); operational guides live at https://axonwall.com/docs
 ├── RELEASE_NOTES.md                  # Full changelog & SHA-256 build artifact release notes

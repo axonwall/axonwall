@@ -234,9 +234,33 @@ jobs:
           ./packaging/debian/build-deb.sh --edition vault
           ./packaging/debian/build-deb.sh --edition k3s-storage
 
-      - name: Build Offline Documentation Bundle (axonwall-docs)
+      - name: Download Prebuilt Documentation Bundle (axonwall/docs)
         run: |
-          ./scripts/build-docs-bundle.sh
+          set -euo pipefail
+          # Track B: the docs bundle is now built in axonwall/docs CI and
+          # published to its rolling `latest` release. Download the
+          # prebuilt tarball (public release asset, no auth needed) and
+          # stamp it with this repo's release version. The release jobs
+          # recompute the checksums from the tarballs (see the Recompute
+          # Docs Bundle Checksums step) and sign them, so the .sha256
+          # files produced here are only the build job's upload-glob
+          # inputs. Fails closed if the docs release or its checksum is
+          # missing or mismatched.
+          VERSION="$(node -p "require('./package.json').version")"
+          VERSION="${VERSION#v}"
+          mkdir -p packaging/docs/output
+          DOCS_BASE="https://github.com/axonwall/docs/releases/download/latest"
+          curl -fsSL --retry 3 --retry-delay 5 -o /tmp/axonwall-docs-latest.tar.gz "${DOCS_BASE}/axonwall-docs-latest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 5 -o /tmp/axonwall-docs-latest.tar.gz.sha256 "${DOCS_BASE}/axonwall-docs-latest.tar.gz.sha256"
+          (cd /tmp && sha256sum -c axonwall-docs-latest.tar.gz.sha256)
+          cp /tmp/axonwall-docs-latest.tar.gz "packaging/docs/output/axonwall-docs-${VERSION}.tar.gz"
+          cp /tmp/axonwall-docs-latest.tar.gz "packaging/docs/output/axonwall-docs-latest.tar.gz"
+          (
+            cd packaging/docs/output
+            sha256sum "axonwall-docs-${VERSION}.tar.gz" > "axonwall-docs-${VERSION}.tar.gz.sha256"
+            sha256sum "axonwall-docs-latest.tar.gz" > "axonwall-docs-latest.tar.gz.sha256"
+          )
+          echo "Downloaded prebuilt docs bundle (monorepo version ${VERSION})"
 
       - name: Upload Debian Package Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

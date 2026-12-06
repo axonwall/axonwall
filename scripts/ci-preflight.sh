@@ -67,7 +67,6 @@ BASH_SCRIPTS=(
   packaging/iso/build-iso.sh
   packaging/alpine/build-alpine-iso.sh
   packaging/iso/config/includes.chroot/usr/local/bin/axonwall-cloud-init
-  scripts/build-docs-bundle.sh
   scripts/build-plugins-bundle.sh
   scripts/ci-preflight.sh
   scripts/release-tagger.sh
