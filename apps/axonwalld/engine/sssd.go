@@ -353,6 +353,33 @@ func sssdRunning() bool {
 	return exec.Command("pgrep", "-x", "sssd").Run() == nil
 }
 
+var sssdSystemctlRunner = func(args ...string) error {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return err
+	}
+	return exec.Command("systemctl", args...).Run()
+}
+
+// disableConflictingSSSDSockets disables socket-activated SSSD responder
+// units because BuildSSSDConfigWithBind explicitly configures
+// `services = nss, pam, ssh` in /etc/sssd/sssd.conf. On Debian 13, leaving
+// these sockets enabled causes sssd_check_socket_activated_responders to
+// fail with status 17.
+func disableConflictingSSSDSockets() {
+	sockets := []string{
+		"sssd-nss.socket",
+		"sssd-pam.socket",
+		"sssd-ssh.socket",
+		"sssd-sudo.socket",
+		"sssd-autofs.socket",
+		"sssd-pac.socket",
+	}
+	disableArgs := append([]string{"--no-ask-password", "disable", "--now"}, sockets...)
+	_ = sssdSystemctlRunner(disableArgs...)
+	resetArgs := append([]string{"--no-ask-password", "reset-failed"}, sockets...)
+	_ = sssdSystemctlRunner(resetArgs...)
+}
+
 // restartSSSD restarts SSSD (systemctl, falling back to pkill + a direct
 // start on non-systemd hosts) and verifies the daemon is actually
 // running afterwards.
@@ -361,6 +388,7 @@ func sssdRunning() bool {
 // returned nil, so a dead sssd was invisible to Bootstrap (which only
 // warns on a returned error) while LDAP logins via SSSD failed.
 func restartSSSD() error {
+	disableConflictingSSSDSockets()
 	_ = exec.Command("systemctl", "--no-ask-password", "enable", "sssd").Run()
 	if err := exec.Command("systemctl", "--no-ask-password", "restart", "sssd").Run(); err != nil {
 		_ = exec.Command("pkill", "-x", "sssd").Run()

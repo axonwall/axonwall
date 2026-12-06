@@ -8500,6 +8500,7 @@ func main() {
 	// Graceful shutdown
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	if runtimeMode != engine.ModeDev && runtimeMode != engine.ModeCollector {
+		fixSuricataLogrotateAt("/etc/logrotate.d/suricata")
 		go startKeaInterfaceSocketWatcher(daemonCtx)
 	}
 	sigChan := make(chan os.Signal, 1)

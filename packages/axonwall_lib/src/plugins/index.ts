@@ -54,6 +54,22 @@ export const CORE_ROLE_PLUGIN_IDS = new Set([
 
 export const BUILTIN_PLUGINS: PluginManifest[] = [
   {
+    id: 'lxc',
+    name: 'LXC Linux Containers (Kea-backed)',
+    version: '0.1.0',
+    category: 'extension',
+    description:
+      'Optional Linux Containers (LXC) runtime using Kea DHCPv4 on lxcbr0 (10.0.3.0/24) instead of dnsmasq to avoid UDP/67 conflicts.',
+    author: 'Axonwall Core',
+    systemdUnits: ['lxc.service'],
+    privileges: ['virt.admin', 'network.routing'],
+    packages: {
+      debian: ['lxc', 'lxc-templates'],
+      alpine: ['lxc', 'lxc-templates'],
+      arch: ['lxc'],
+    },
+  },
+  {
     id: 'core-firewall',
     name: 'Axonwall Lean NGFW & Router Core',
     version: '0.3.1',

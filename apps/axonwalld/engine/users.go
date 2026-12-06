@@ -32,7 +32,7 @@ var privilegedSystemGroups = map[string]bool{
 	"nogroup":      true,
 }
 
-func (m *UserManager) validateRequestedUserGroups(groups []string) ([]string, error) {
+func (m *UserManager) validateRequestedUserGroups(groups []string, allowedExisting map[string]bool) ([]string, error) {
 	if len(groups) == 0 {
 		return nil, nil
 	}
@@ -54,7 +54,7 @@ func (m *UserManager) validateRequestedUserGroups(groups []string) ([]string, er
 		if !validGroupNameRegex.MatchString(g) {
 			return nil, fmt.Errorf("invalid group name: %s", g)
 		}
-		if privilegedSystemGroups[g] || sysGroups[g] {
+		if (privilegedSystemGroups[g] || sysGroups[g]) && !allowedExisting[g] {
 			return nil, fmt.Errorf("cannot assign privileged or system group %q", g)
 		}
 		if !seen[g] {
@@ -645,7 +645,7 @@ func (m *UserManager) CreateUser(req CreateUserRequest) error {
 	}
 
 	// Determine groups to attach
-	validatedReqGroups, err := m.validateRequestedUserGroups(req.Groups)
+	validatedReqGroups, err := m.validateRequestedUserGroups(req.Groups, nil)
 	if err != nil {
 		return err
 	}
@@ -746,8 +746,16 @@ func (m *UserManager) UpdateUser(username string, req UpdateUserRequest) error {
 	}
 	var validatedReqGroups []string
 	if req.Groups != nil {
+		existingSet := make(map[string]bool)
+		if gids, gErr := u.GroupIds(); gErr == nil {
+			for _, gid := range gids {
+				if grp, lErr := user.LookupGroupId(gid); lErr == nil && grp != nil {
+					existingSet[grp.Name] = true
+				}
+			}
+		}
 		var err error
-		validatedReqGroups, err = m.validateRequestedUserGroups(*req.Groups)
+		validatedReqGroups, err = m.validateRequestedUserGroups(*req.Groups, existingSet)
 		if err != nil {
 			return err
 		}

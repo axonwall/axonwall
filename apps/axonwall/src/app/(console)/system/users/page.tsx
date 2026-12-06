@@ -1330,7 +1330,27 @@ export default function LocalUsersPage() {
                 </label>
                 <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto p-2 bg-slate-950 border border-slate-800 rounded-lg">
                   {groups
-                    .filter((g) => !['axonwall-admin', 'axonwall-operator', 'axonwall-readonly'].includes(g.name))
+                    .filter(
+                      (g) =>
+                        !g.isSystem &&
+                        g.name !== editingUser?.primaryGroup &&
+                        ![
+                          'root',
+                          'shadow',
+                          'disk',
+                          'kmem',
+                          'axonwall-api',
+                          'axonwall',
+                          'sudo',
+                          'wheel',
+                          'adm',
+                          'nogroup',
+                          'axonwall-admin',
+                          'axonwall-operator',
+                          'axonwall-readonly',
+                          'axonwall-vpn',
+                        ].includes(g.name),
+                    )
                     .map((g) => {
                       const isSelected = formGroups.includes(g.name);
                       return (

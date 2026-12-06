@@ -52,6 +52,7 @@ var managedServices = map[string]bool{
 	"clamav-freshclam": true, "clamav-daemon": true, "vector": true,
 	"postfix": true, "rspamd": true, "redis-server": true, "redis": true,
 	"squid": true, "tftpd-hpa": true, "tftp-hpa": true, "nginx": true,
+	"lxc": true,
 	"NetworkManager": true, "systemd-networkd": true, "systemd-resolved": true,
 }
 
@@ -468,10 +469,14 @@ func reloadOrRestartService(svc string) ([]byte, error) {
 		}
 		return stopSystemService(svc)
 	}
+	cleanStaleKeaLeasePidFiles(unit)
 	ctx, cancel := context.WithTimeout(context.Background(), serviceCommandTimeout)
 	defer cancel()
 	if hasSystemdOrFakeSystemctl() && shouldAutoManageServiceBootEnablement(unit) && isRealSystemctlBinary() && systemdUnitFileExists(resolvedSvc) {
 		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", resolvedSvc).Run()
+	}
+	if unit == "unbound" && hasSystemdOrFakeSystemctl() && isRealSystemctlBinary() {
+		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "reset-failed", resolvedSvc).Run()
 	}
 	if strings.HasPrefix(unit, "wg-quick@") {
 		iface := strings.TrimPrefix(unit, "wg-quick@")
@@ -934,7 +939,7 @@ func keaMissingRunningInterfaceSockets(
 			boundUDP67[localAddr] = true
 		}
 	}
-	if boundUDP67["00000000:0043"] {
+	if boundUDP67["00000000:0043"] && slices.Contains(ifaces, "*") {
 		return nil
 	}
 
@@ -1067,11 +1072,86 @@ func startKeaInterfaceSocketWatcher(ctx context.Context) {
 
 		lastRestart = time.Now()
 		consecMissing = 0
+		cleanStaleKeaLeasePidFiles("kea-dhcp4-server")
 		log.Printf("[Agent] Kea DHCPv4 missing bound :67 socket on running interface(s) %v; restarting %s", missing, resolvedUnit)
 		rCtx, rCancel := context.WithTimeout(ctx, serviceCommandTimeout)
 		if out, err := exec.CommandContext(rCtx, "systemctl", "--no-ask-password", "restart", resolvedUnit).CombinedOutput(); err != nil {
 			log.Printf("[Agent] Kea DHCPv4 socket healer restart of %s failed: %s (%v)", resolvedUnit, strings.TrimSpace(string(out)), err)
 		}
 		rCancel()
+	}
+}
+
+func defaultIsLiveKeaPid(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	if err := proc.Signal(syscall.Signal(0)); err != nil {
+		return false
+	}
+	cmdline, err := os.ReadFile(filepath.Join(dhcpProcRoot, strconv.Itoa(pid), "cmdline"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(cmdline)), "kea")
+}
+
+// cleanStaleKeaLeasePidFile removes a Kea memfile lease PID file if it is empty,
+// malformed, or references a dead or non-Kea process, preventing Kea from
+// failing on startup with DHCPSRV_MEMFILE_FAILED_TO_OPEN.
+func cleanStaleKeaLeasePidFile(pidPath string, isLiveKea func(int) bool) {
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		return
+	}
+	if isLiveKea == nil {
+		isLiveKea = defaultIsLiveKeaPid
+	}
+	pidStr := strings.TrimSpace(string(data))
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 || !isLiveKea(pid) {
+		if rmErr := os.Remove(pidPath); rmErr == nil {
+			log.Printf("[Agent] Removed stale Kea lease PID file %s", pidPath)
+		}
+	}
+}
+
+func cleanStaleKeaLeasePidFiles(unit string) {
+	switch unit {
+	case "kea-dhcp4-server", "kea-dhcp4":
+		cleanStaleKeaLeasePidFile("/var/lib/kea/kea-leases4.csv.pid", nil)
+	case "kea-dhcp6-server", "kea-dhcp6":
+		cleanStaleKeaLeasePidFile("/var/lib/kea/kea-leases6.csv.pid", nil)
+	}
+}
+
+// fixSuricataLogrotateAt guards Debian's unguarded `/bin/kill -HUP $(cat /var/run/suricata.pid)`
+// postrotate line so logrotate does not exit non-zero and print kill usage when Suricata is stopped
+// or has no pidfile.
+func fixSuricataLogrotateAt(path string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	const unguardedLine = "/bin/kill -HUP $(cat /var/run/suricata.pid)"
+	const guardedLine = `[ -s /var/run/suricata.pid ] && /bin/kill -HUP "$(cat /var/run/suricata.pid)" 2>/dev/null || true`
+	content := string(raw)
+	if strings.Contains(content, guardedLine) || !strings.Contains(content, unguardedLine) {
+		return
+	}
+	updated := strings.ReplaceAll(content, unguardedLine, guardedLine)
+	if updated == content {
+		return
+	}
+	if err := os.WriteFile(path, []byte(updated), info.Mode().Perm()); err == nil {
+		log.Printf("[Agent] Hardened postrotate script in %s", path)
 	}
 }

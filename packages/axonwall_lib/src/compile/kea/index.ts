@@ -7,6 +7,11 @@ import {
 } from '../../schemas/index.js';
 import { isValidCIDR, isValidDevice } from '../../util/index.js';
 
+export interface KeaCompileOptions {
+  logLeases?: boolean;
+  lxcEnabled?: boolean;
+}
+
 export interface KeaCompileResult {
   keaDhcp4Config: string;
   keaDhcp6Config?: string;
@@ -99,6 +104,21 @@ export function compileKeaDhcp4(
   }
 
   const candidateSubnets: DhcpSubnet[] = [...(dhcp.subnets || [])];
+  if (dhcp.enabled !== false && options?.lxcEnabled) {
+    const hasLxcbr0 = candidateSubnets.some((s) => s.interface === 'lxcbr0');
+    if (!hasLxcbr0) {
+      candidateSubnets.push({
+        interface: 'lxcbr0',
+        subnet: '10.0.3.0/24',
+        poolStart: '10.0.3.2',
+        poolEnd: '10.0.3.254',
+        routers: ['10.0.3.1'],
+        dnsServers: ['10.0.3.1'],
+        staticMappings: [],
+        enabled: true,
+      });
+    }
+  }
   if (dhcp.enabled !== false) {
     for (const iface of interfaces) {
       if (!iface.enabled || !isValidDevice(iface.device)) continue;

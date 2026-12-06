@@ -259,4 +259,27 @@ func TestUserGroupsValidationAndPrivilegedBlocking(t *testing.T) {
 	if err := mgr.UpdateUser("root", UpdateUserRequest{Groups: &missingList}); err == nil || !strings.Contains(err.Error(), "failed to ensure group") {
 		t.Fatalf("expected UpdateUser to propagate EnsureGroupExists failure, got: %v", err)
 	}
+
+	// validateRequestedUserGroups rejects newly assigned privileged/system groups
+	// when allowedExisting is nil or omits them.
+	for _, grp := range []string{"root", "sudo", "daemon", "axonwall-api"} {
+		if _, err := mgr.validateRequestedUserGroups([]string{grp}, nil); err == nil {
+			t.Fatalf("expected validateRequestedUserGroups(%q, nil) to fail", grp)
+		}
+		if _, err := mgr.validateRequestedUserGroups([]string{grp}, map[string]bool{"customers": true}); err == nil {
+			t.Fatalf("expected validateRequestedUserGroups(%q, without it) to fail", grp)
+		}
+	}
+
+	// validateRequestedUserGroups allows preserving existing privileged/system groups
+	// in allowedExisting while also attaching a new non-system custom group.
+	allowed := map[string]bool{"root": true, "sudo": true, "daemon": true}
+	got, err := mgr.validateRequestedUserGroups([]string{"root", "sudo", "customers", "customers"}, allowed)
+	if err != nil {
+		t.Fatalf("expected preserving existing privileged groups + custom group to succeed, got: %v", err)
+	}
+	want := []string{"root", "sudo", "customers"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("validateRequestedUserGroups returned %v, want %v", got, want)
+	}
 }

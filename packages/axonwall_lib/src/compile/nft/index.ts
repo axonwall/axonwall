@@ -1104,7 +1104,8 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
         state.observability?.offload?.logs?.keaDhcp?.enabled !== false),
   );
   if (capabilities.firewallEnabled && state.dhcp) {
-    const kea = compileKeaDhcp4(state.dhcp, state.interfaces, { logLeases: logKeaLeases });
+    const lxcEnabled = isPluginEnabled('lxc', state);
+    const kea = compileKeaDhcp4(state.dhcp, state.interfaces, { logLeases: logKeaLeases, lxcEnabled });
     files.push({
       path: '/etc/kea/kea-dhcp4.conf',
       content: kea.keaDhcp4Config,

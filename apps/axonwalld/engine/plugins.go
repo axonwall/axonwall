@@ -501,6 +501,21 @@ func findPluginDefinition(pluginID string) (PluginDefinition, bool) {
 func GetExtensionPluginDefinitions() []PluginDefinition {
 	return []PluginDefinition{
 		{
+			ID:               "lxc",
+			Name:             "LXC Linux Containers (Kea-backed)",
+			Version:          "0.1.0",
+			Category:         "extension",
+			Description:      "Optional Linux Containers (LXC) runtime using Kea DHCPv4 on lxcbr0 (10.0.3.0/24) instead of dnsmasq to avoid UDP/67 conflicts.",
+			Author:           "Axonwall Core",
+			DefaultEnabled:   false,
+			SystemdUnits:     []string{"lxc.service"},
+			Privileges:       []string{"virt.admin", "network.routing"},
+			DebianPackages:   []string{"lxc", "lxc-templates"},
+			AlpinePackages:   []string{"lxc", "lxc-templates"},
+			ArchPackages:     []string{"lxc"},
+			RequiredBinaries: []string{"lxc-start"},
+		},
+		{
 			ID:             "cli-workstation",
 			Name:           "Modern Operator Shell & Editor (ZSH, Oh My Zsh, Starship, VIM & Neovim Super Configurator)",
 			Version:        "1.2.0",
