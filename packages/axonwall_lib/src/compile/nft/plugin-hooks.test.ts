@@ -46,10 +46,13 @@ describe('nft plugin hook registry (Batch 0)', () => {
     for (const hook of BUILTIN_NFT_PLUGIN_HOOKS) {
       expect(hook.source, `${hook.pluginId} must carry a source`).toBeDefined();
       expect(hook.source.official, `${hook.pluginId} must be official`).toBe(true);
-      // Batch 1 M1/M2: reverse-proxy-waf and caching-proxy moved to
-      // the official plugins repo; the rest still live in the monorepo.
+      // Batch 1 M1/M2/M3: reverse-proxy-waf, caching-proxy, and
+      // netboot-pxe moved to the official plugins repo; the rest still
+      // live in the monorepo.
       const expectedSource =
-        hook.pluginId === 'reverse-proxy-waf' || hook.pluginId === 'caching-proxy'
+        hook.pluginId === 'reverse-proxy-waf' ||
+        hook.pluginId === 'caching-proxy' ||
+        hook.pluginId === 'netboot-pxe'
           ? OFFICIAL_PLUGINS_SOURCE
           : BUILTIN_PLUGIN_SOURCE;
       expect(hook.source, `${hook.pluginId} must come from its owning repo`).toEqual(

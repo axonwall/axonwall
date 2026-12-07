@@ -1673,6 +1673,10 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
       icon: 'Globe',
     },
   },
+  // Batch 1 M3: canonical manifest is plugins/plugins/netboot-pxe/plugin.json
+  // in the `axonwall/plugins` submodule (submodule path plugins/netboot-pxe/
+  // plugin.json). This literal stays until the Batch-1 completion PR deletes it;
+  // scripts/check-sync.mjs asserts it matches the canonical manifest.
   {
     id: 'netboot-pxe',
     name: 'PXE / TFTP Netboot Server',
