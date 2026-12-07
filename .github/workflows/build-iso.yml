@@ -164,32 +164,32 @@ jobs:
             fi
           done
 
-          # Audit D17: these apt packages are intentionally NOT
-          # version-pinned here. Exact ubuntu-24.04 (noble) versions must
-          # be captured from a live runner (apt-cache policy <pkg>) and
-          # pinned as pkg=version, or the install moved to a Debian
-          # snapshot. Pinning invented versions would break the build;
-          # see the Slice D PR plan.
+          # Audit D17: apt packages pinned to exact ubuntu-24.04 (noble)
+          # versions captured from the Ubuntu archive on 2026-12-06
+          # (highest version across noble / noble-updates / noble-security).
+          # Do NOT merge without a green build-iso run: a wrong or stale pin
+          # fails the install step outright. Re-check versions against the
+          # archive if this PR sits unmerged; see PR #262 for the version table.
           # Install basic dependencies first (including Linux kernel UKI build deps)
           pkgs=(
-            bc
-            bison
-            cpio
-            flex
-            libelf-dev
-            libssl-dev
-            xz-utils
-            debootstrap
-            debian-archive-keyring
-            xorriso
-            isolinux
-            syslinux-efi
-            syslinux-common
-            grub-pc-bin
-            grub-efi-amd64-bin
-            dosfstools
-            mtools
-            qemu-utils
+            "bc=1.07.1-3ubuntu4"
+            "bison=2:3.8.2+dfsg-1ubuntu0.24.04.1"
+            "cpio=2.15+dfsg-1ubuntu2.1"
+            "flex=2.6.4-8.2build1"
+            "libelf-dev=0.190-1.1ubuntu0.2"
+            "libssl-dev=3.0.13-0ubuntu3.18"
+            "xz-utils=5.6.1+really5.4.5-1ubuntu0.4"
+            "debootstrap=1.0.134ubuntu2"
+            "debian-archive-keyring=2023.4ubuntu1"
+            "xorriso=1:1.5.6-1.1ubuntu3"
+            "isolinux=3:6.04~git20190206.bf6db5b4+dfsg1-3ubuntu3"
+            "syslinux-efi=3:6.04~git20190206.bf6db5b4+dfsg1-3ubuntu3"
+            "syslinux-common=3:6.04~git20190206.bf6db5b4+dfsg1-3ubuntu3"
+            "grub-pc-bin=2.12-1ubuntu7.3"
+            "grub-efi-amd64-bin=2.12-1ubuntu7.3"
+            "dosfstools=4.2-1.1build1"
+            "mtools=4.0.43-1build1"
+            "qemu-utils=1:8.2.2+ds-0ubuntu1.20"
           )
           for attempt in 1 2 3; do
             echo "apt-get install attempt $attempt..."

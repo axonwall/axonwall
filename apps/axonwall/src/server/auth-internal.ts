@@ -260,8 +260,10 @@ export async function verifyTotpCode(
 // (auth.ts) and self-service directory passwords (mesh/self/password).
 // Minimum 12 characters, at least 3 of 4 character classes, never the
 // current password again, never containing the default 'axonwall'.
-// There is no password-history store yet, so reuse is checked only
-// against the current password; a history store is a follow-up.
+// Audit A7 (history, #192): reuse is additionally checked against a
+// history of the last PASSWORD_HISTORY_LENGTH passwords below —
+// validateStrongPassword still covers the current password, and
+// checkPasswordHistory covers the older ones.
 export function validateStrongPassword(password: string, currentPassword?: string): string | null {
   if (typeof password !== 'string' || password.length < 12) {
     return 'New password must be at least 12 characters long';
@@ -285,6 +287,209 @@ export function validateStrongPassword(password: string, currentPassword?: strin
     return 'New password must be different from the current password';
   }
   return null;
+}
+
+// Audit A7 (history, #192): password-history store.
+//
+// validateStrongPassword above rejects only the *current* password, so
+// a user could previously cycle new -> old -> new and defeat the reuse
+// rule. The history below keeps the last PASSWORD_HISTORY_LENGTH
+// scrypt hashes per user and rejects any new password matching one of
+// them. History is additive: the 12-char / complexity /
+// current-password checks are unchanged and still run first.
+//
+// Storage mirrors the file's other file-backed auth state
+// (login-failures.json): one `password-history.json` in the state dir
+// and one in the etc config dir, written atomically via
+// writeAuthFileSafe with mode 0o600 — the entries are password hashes,
+// so they get the same treatment as admin.env / mfa.env, not the
+// 0o660 of the lockout counters. File shape (newest first per user):
+//   { "version": 1, "users": { "<source>:<lowercase username>": ["scrypt$<salt hex>$<hash hex>", ...] } }
+// The key format mirrors session userIds (`local:<username>`); JSON
+// object keys take any punctuation, so unlike the mfa.env keys no hex
+// encoding is needed, and usernames differing only in case deliberately
+// collide, matching login keying (`username.toLowerCase()`).
+//
+// Hash format is exactly the one changeAdminPasswordAction already
+// wrote to admin.env: scrypt N=16384, r=8, p=1, keyLen=64, 16-byte
+// random salt, `scrypt$<salt hex>$<hash hex>`. The salt is stored and
+// reused as the hex *string* (not raw bytes) in both hash and verify,
+// matching the original `crypto.scryptSync(password, saltHex, 64)` call.
+//
+// Callers must check history only AFTER the current password has been
+// verified (see auth.ts), so history membership cannot be probed
+// without knowing the current password, and must rotate the history
+// only AFTER the new password has been persisted, so a failed change
+// never records a password that is not in effect.
+export const PASSWORD_HISTORY_LENGTH = 5;
+const PASSWORD_HISTORY_MAX_USERS = 2000;
+
+const SCRYPT_N = 16384;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+const SCRYPT_KEYLEN = 64;
+const SCRYPT_SALT_BYTES = 16;
+
+function scryptHash(password: string, saltHex: string): string {
+  // Options passed explicitly (never rely on scryptSync defaults):
+  // N=16384, r=8, p=1, keyLen=64 — the parameters auth.ts has used
+  // for admin.env since PR #241.
+  return crypto
+    .scryptSync(password, saltHex, SCRYPT_KEYLEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P })
+    .toString('hex');
+}
+
+export function hashPasswordScrypt(password: string): string {
+  const salt = crypto.randomBytes(SCRYPT_SALT_BYTES).toString('hex');
+  return `scrypt$${salt}$${scryptHash(password, salt)}`;
+}
+
+export function isScryptPasswordHash(value: string): boolean {
+  if (typeof value !== 'string') return false;
+  const parts = value.split('$');
+  return (
+    parts.length === 3 &&
+    parts[0] === 'scrypt' &&
+    /^[0-9a-f]+$/.test(parts[1]) &&
+    parts[1].length === SCRYPT_SALT_BYTES * 2 &&
+    /^[0-9a-f]+$/.test(parts[2]) &&
+    parts[2].length === SCRYPT_KEYLEN * 2
+  );
+}
+
+export function verifyPasswordAgainstScryptHash(password: string, storedHash: string): boolean {
+  if (!isScryptPasswordHash(storedHash)) return false;
+  const [, saltHex, expectedHex] = storedHash.split('$');
+  let actual: Buffer;
+  try {
+    actual = Buffer.from(scryptHash(password, saltHex), 'hex');
+  } catch {
+    return false;
+  }
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+function passwordHistoryKey(username: string, source: string): string {
+  const user = typeof username === 'string' ? username.trim().toLowerCase() : '';
+  const src = typeof source === 'string' ? source.trim().toLowerCase() : '';
+  if (!user || !src) return '';
+  return `${src}:${user}`;
+}
+
+function getPasswordHistoryPaths(): string[] {
+  return Array.from(
+    new Set([
+      path.join(getStateDir(), 'password-history.json'),
+      path.join(getEtcConfigDir(), 'password-history.json'),
+    ])
+  );
+}
+
+type PasswordHistoryFile = { version?: number; users?: Record<string, string[]> };
+
+function loadPasswordHistory(): Map<string, string[]> {
+  const history = new Map<string, string[]>();
+  for (const p of getPasswordHistoryPaths()) {
+    try {
+      if (!fs.existsSync(p)) continue;
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf-8')) as PasswordHistoryFile;
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.users !== 'object') continue;
+      for (const [key, entries] of Object.entries(parsed.users)) {
+        if (!Array.isArray(entries)) continue;
+        const clean = entries.filter((e) => isScryptPasswordHash(e));
+        if (clean.length === 0) continue;
+        const existing = history.get(key) ?? [];
+        for (const entry of clean) {
+          if (!existing.includes(entry)) existing.push(entry);
+        }
+        history.set(key, existing.slice(0, PASSWORD_HISTORY_LENGTH));
+      }
+    } catch {}
+  }
+  return history;
+}
+
+function persistPasswordHistory(history: Map<string, string[]>): void {
+  // Evict the least-recently-touched users first (Map keeps insertion
+  // order; callers re-set the touched key so it sorts last).
+  while (history.size > PASSWORD_HISTORY_MAX_USERS) {
+    const oldest = history.keys().next().value;
+    if (oldest === undefined) break;
+    history.delete(oldest);
+  }
+  const payload =
+    JSON.stringify({ version: 1, users: Object.fromEntries(history) }, null, 2) + '\n';
+  for (const p of getPasswordHistoryPaths()) {
+    try {
+      writeAuthFileSafe(p, payload, 0o600);
+    } catch (err) {
+      console.error(`Failed to persist password history to ${p}: ${err}`);
+    }
+  }
+}
+
+export function getPasswordHistory(username: string, source: string): string[] {
+  const key = passwordHistoryKey(username, source);
+  if (!key) return [];
+  return [...(loadPasswordHistory().get(key) ?? [])];
+}
+
+export function isPasswordInHistory(password: string, username: string, source: string): boolean {
+  if (typeof password !== 'string' || !password) return false;
+  for (const entry of getPasswordHistory(username, source)) {
+    if (verifyPasswordAgainstScryptHash(password, entry)) return true;
+  }
+  return false;
+}
+
+export function checkPasswordHistory(
+  password: string,
+  username: string,
+  source: string
+): string | null {
+  if (isPasswordInHistory(password, username, source)) {
+    return `New password must not match any of your last ${PASSWORD_HISTORY_LENGTH} passwords`;
+  }
+  return null;
+}
+
+// Prepend the previous password's stored hash to the user's history
+// (newest first, capped at PASSWORD_HISTORY_LENGTH). The entry is
+// stored verbatim — it is already a scrypt hash in the canonical
+// format. Never throws: a history-write failure is logged by
+// persistPasswordHistory and must not fail a password change that
+// already succeeded.
+export function recordPasswordHistoryHash(
+  username: string,
+  source: string,
+  previousHash: string
+): void {
+  if (!isScryptPasswordHash(previousHash)) return;
+  const key = passwordHistoryKey(username, source);
+  if (!key) return;
+  try {
+    const history = loadPasswordHistory();
+    const entries = (history.get(key) ?? []).filter((e) => e !== previousHash);
+    entries.unshift(previousHash);
+    history.delete(key);
+    history.set(key, entries.slice(0, PASSWORD_HISTORY_LENGTH));
+    persistPasswordHistory(history);
+  } catch {}
+}
+
+// Same rotation, for callers that do not hold the previous stored hash
+// (e.g. directory users whose password lives in the daemon/LDAP, not
+// in admin.env): the just-verified current plaintext is hashed first
+// with the same parameters/format, then recorded.
+export function recordPasswordHistoryPassword(
+  username: string,
+  source: string,
+  previousPlaintext: string
+): void {
+  if (typeof previousPlaintext !== 'string' || !previousPlaintext) return;
+  recordPasswordHistoryHash(username, source, hashPasswordScrypt(previousPlaintext));
 }
 
 const LOGIN_MAX_FAILURES = 5;

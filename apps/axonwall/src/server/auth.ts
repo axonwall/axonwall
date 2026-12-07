@@ -2,7 +2,6 @@
 
 import { cookies, headers } from 'next/headers';
 import { redirect } from 'next/navigation';
-import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -21,8 +20,13 @@ import {
 import { SESSION_COOKIE, getJwtSecret } from './auth-constants';
 import { assertActionPermitted, isVpnPortalOnlyUser, passwordChangeRequiredNow } from './auth-guard';
 import {
+  checkPasswordHistory,
   extractClientIpFromHeaders,
+  hashPasswordScrypt,
+  isScryptPasswordHash,
   performAuthentication,
+  recordPasswordHistoryHash,
+  recordPasswordHistoryPassword,
   totpPlugins,
   userMfaLastStepKey,
   validateStrongPassword,
@@ -327,10 +331,20 @@ export async function changeAdminPasswordAction(formData: FormData) {
     return { error: 'Current password is incorrect' };
   }
 
-  // Hash new password using scrypt (N=16384, r=8, p=1, keyLen=64)
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(newPassword, salt, 64).toString('hex');
-  const hashedSecret = `scrypt$${salt}$${hash}`;
+  // Audit A7 (history, #192): reject reuse of any of the last 5
+  // passwords, not just the current one. Checked only now — after the
+  // current password has verified — so history membership cannot be
+  // probed without knowing the current password. The 12-char /
+  // complexity / current-password checks above are unchanged.
+  const historyError = checkPasswordHistory(newPassword, session.username, 'local_admin');
+  if (historyError) {
+    return { error: historyError };
+  }
+
+  // Hash new password with the shared scrypt helper (N=16384, r=8, p=1,
+  // keyLen=64, `scrypt$<salt hex>$<hash hex>`) — the same format the
+  // password-history store uses, so history entries stay comparable.
+  const hashedSecret = hashPasswordScrypt(newPassword);
 
   try {
     const envContent = `LOCAL_ADMIN_USER=${localAdminUser}\nLOCAL_ADMIN_PASSWORD=${hashedSecret}\n`;
@@ -379,6 +393,22 @@ export async function changeAdminPasswordAction(formData: FormData) {
     } catch {}
 
     process.env.LOCAL_ADMIN_PASSWORD = hashedSecret;
+
+    // Audit A7 (history, #192): rotate the old password into the
+    // history (last 5) now that the new one is persisted. Best-effort:
+    // a history-write failure must not report the change itself as
+    // failed. The stored hash is reused verbatim when it is a valid
+    // scrypt hash; a legacy non-scrypt value is hashed from the
+    // just-verified current password instead. localAdminPass still
+    // holds the pre-change value here (only process.env was reassigned).
+    try {
+      if (isScryptPasswordHash(localAdminPass)) {
+        recordPasswordHistoryHash(session.username, 'local_admin', localAdminPass);
+      } else {
+        recordPasswordHistoryPassword(session.username, 'local_admin', currentPassword);
+      }
+    } catch {}
+
     return { success: true };
   } catch (err: any) {
     return { error: `Failed to persist new credentials: ${err.message}` };
