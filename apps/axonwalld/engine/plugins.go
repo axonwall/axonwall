@@ -2149,7 +2149,34 @@ func validBinDir(dir string) bool {
 // non-http(s) archive URL, or a distroPackage entry for a distro
 // other than this host's all refuse the install rather than
 // proceeding with an unverified or wrong-distro artifact.
+//
+// It is validateBundledBinaryEntries plus the host check: a
+// distroPackage entry cannot install on a non-debian host. The
+// host-independent half lives in validateBundledBinaryEntries so
+// the plugin.json manifest reader (plugin_manifest_reader.go) can
+// reuse the same fail-closed shape validation at catalog-read
+// time, on any host, without pretending to install anything.
 func (pm *PluginManager) validateBundledBinaries(def PluginDefinition) error {
+	if err := validateBundledBinaryEntries(def); err != nil {
+		return err
+	}
+	for _, b := range def.Binaries {
+		if b.Kind == "distroPackage" && pm.osFamily != "debian" {
+			return fmt.Errorf("bundled binary %q (distroPackage): host osFamily is %q, not debian; distroPackage entries cannot install here", b.Name, pm.osFamily)
+		}
+	}
+	return nil
+}
+
+// validateBundledBinaryEntries is the host-independent half of
+// validateBundledBinaries: every Binaries/BinDirs/Env shape rule,
+// including the fail-closed sha256 rule (a missing pin or a
+// SHA256_TODO_* marker is never a valid digest), but NOT the
+// install-time host check (a distroPackage entry cannot install on
+// a non-debian host — that check stays in the method, because a
+// manifest is valid data on any host; only the install is
+// host-bound). The manifest reader calls this directly.
+func validateBundledBinaryEntries(def PluginDefinition) error {
 	seenNames := make(map[string]bool, len(def.Binaries))
 	for _, b := range def.Binaries {
 		if b.Name == "" {
@@ -2269,9 +2296,9 @@ func (pm *PluginManager) validateBundledBinaries(def PluginDefinition) error {
 			if b.Distro != "debian" {
 				return fmt.Errorf("bundled binary %q (distroPackage): distro %q is not supported (debian only)", b.Name, b.Distro)
 			}
-			if pm.osFamily != "debian" {
-				return fmt.Errorf("bundled binary %q (distroPackage): host osFamily is %q, not debian; distroPackage entries cannot install here", b.Name, pm.osFamily)
-			}
+			// No host check here: whether this host can install
+			// a distroPackage entry is install-time, not
+			// manifest-validity — see validateBundledBinaries.
 			if !debNamePattern.MatchString(b.Package) {
 				return fmt.Errorf("bundled binary %q (distroPackage): package %q is not a valid Debian package name", b.Name, b.Package)
 			}
