@@ -641,6 +641,15 @@ apply_staged_tree() {
       fi
     done
   fi
+  # Ensure lxc-net.service is masked in the staged root so lxc.service's
+  # Wants=lxc-net.service never starts dnsmasq on :67/:53 after reboot.
+  if [ -f "${dest_root}/lib/systemd/system/lxc-net.service" ] || [ -f "${dest_root}/usr/lib/systemd/system/lxc-net.service" ]; then
+    mkdir -p "${dest_root}/etc/systemd/system" 2>/dev/null || true
+    ln -sf /dev/null "${dest_root}/etc/systemd/system/lxc-net.service" 2>/dev/null || true
+  fi
+  if [ -f "${dest_root}/etc/default/lxc-net" ]; then
+    sed -i 's/^USE_LXC_BRIDGE="true"/USE_LXC_BRIDGE="false"/' "${dest_root}/etc/default/lxc-net" 2>/dev/null || true
+  fi
 
   if [ -d "${pkg_stage}/etc/axonwall" ]; then
     sync_static_etc_axonwall "${pkg_stage}/etc/axonwall" "${dest_root}/etc/axonwall"

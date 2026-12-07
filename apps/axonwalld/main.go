@@ -4223,6 +4223,7 @@ func main() {
 				}
 			}
 			if !hostModeDisabledFw {
+				maskAndStopLxcNet()
 				if keaHasActiveInterfaces() {
 					_, _ = reloadOrRestartService("kea-dhcp4-server")
 				}
