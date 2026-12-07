@@ -867,7 +867,7 @@ export default function HostedEdgeSettingsPage() {
                     onChange={(e) =>
                       setForm({ ...form, lan: { ...form.lan, edgeMgmtAddress: e.target.value } })
                     }
-                    placeholder="e.g. 10.11.5.3/24"
+                    placeholder="e.g. 10.0.0.3/24"
                     className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white font-mono focus:border-cyan-500 focus:outline-none"
                   />
                 </div>
