@@ -512,11 +512,19 @@ export default function VmHardwareEditorPage() {
 
       {/* Read-only Hosted Edge Banner */}
       {readOnly && (
-        <div className="flex items-center gap-3 p-4 rounded-lg border bg-amber-500/10 border-amber-500/30 text-amber-300 text-sm">
-          <ShieldAlert className="w-5 h-5 flex-shrink-0" />
-          <span>
-            Managed by Hosted Edge. Edit via Hosted Edge settings (<code className="text-amber-200">hostedEdge</code> in virt.yaml / Fleet).
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-lg border bg-amber-500/10 border-amber-500/30 text-amber-300 text-sm">
+          <div className="flex items-center gap-3">
+            <ShieldAlert className="w-5 h-5 flex-shrink-0" />
+            <span>
+              Managed by Hosted Edge. Edit hardware, UKI slot, runtime, WAN/LAN, and edge firewall settings in Hosted Edge Settings.
+            </span>
+          </div>
+          <Link
+            href="/compute/hosted-edge"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 border border-amber-400/40"
+          >
+            Open Hosted Edge Settings →
+          </Link>
         </div>
       )}
 

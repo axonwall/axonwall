@@ -210,6 +210,7 @@ export const NAV_SECTIONS: NavSection[] = [
     capability: 'virt',
     items: [
       { name: 'Virtual Machines (KVM)', href: '/compute/vms', icon: Cpu, badge: 'KVM' },
+      { name: 'Hosted Edge (NGFW)', href: '/compute/hosted-edge', icon: Shield, badge: 'Edge' },
       { name: 'LXC Containers', href: '/compute/lxc', icon: Boxes, badge: 'LXC' },
       { name: 'ISO Images & Media', href: '/compute/isos', icon: HardDrive },
       { name: 'PCIe VFIO & SR-IOV', href: '/compute/pci', icon: Network },
