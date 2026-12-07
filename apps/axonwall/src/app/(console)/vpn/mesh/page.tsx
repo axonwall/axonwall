@@ -4,6 +4,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
   AlertCircle,
+  AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -15,6 +17,7 @@ import {
   Key,
   Link2,
   Loader2,
+  Network,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -32,12 +35,15 @@ import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
 import {
   buildPortKnockPreviewCommand,
   buildTailscaleConnectCommand,
+  buildTailscaleGatewayCommand,
+  buildTailscaleRoamingCommand,
+  sanitizeCidrList,
   sanitizeHostname,
 } from '@/lib/shell-quote';
 import type { DesiredState } from '@axonwall/lib/schemas';
 import { generateRandomKnockSequence, isWellKnownKnockSequence } from '@axonwall/lib/schemas';
 
-type Tab = 'people' | 'machines' | 'keys';
+type Tab = 'people' | 'machines' | 'keys' | 'gateways';
 
 interface PersonRow {
   id: string | number;
@@ -192,6 +198,16 @@ export default function MeshVpnPage() {
   const [loadingRoutes, setLoadingRoutes] = useState(false);
   const [savingRoutes, setSavingRoutes] = useState(false);
 
+  // Site-to-Site & Gateways tab state
+  const [gwUser, setGwUser] = useState('gateways');
+  const [gwHostname, setGwHostname] = useState('site-a-gw');
+  const [gwRoutesInput, setGwRoutesInput] = useState('10.0.0.0/24');
+  const [gwAuthKey, setGwAuthKey] = useState('');
+  const [gwAcceptRoutes, setGwAcceptRoutes] = useState(true);
+  const [gwExitNode, setGwExitNode] = useState(false);
+  const [creatingGatewayKey, setCreatingGatewayKey] = useState(false);
+  const [approvingMachineId, setApprovingMachineId] = useState<string | number | null>(null);
+
   useEffect(() => {
     getCurrentDesiredState()
       .then((state) => {
@@ -269,7 +285,7 @@ export default function MeshVpnPage() {
         setEligibleExisting(d.eligibleExistingUsers || []);
         setInvites(d.invites || []);
         void fetchWanWindowStatus();
-      } else if (activeTab === 'machines') {
+      } else if (activeTab === 'machines' || activeTab === 'gateways') {
         const [mRes, uRes] = await Promise.all([
           fetch('/api/v1/vpn/mesh/machines', { cache: 'no-store' }),
           fetch('/api/v1/vpn/mesh/users', { cache: 'no-store' }),
@@ -769,6 +785,136 @@ export default function MeshVpnPage() {
     }
   };
 
+  const applyMultiDcAlwaysOnPreset = () => {
+    setHeadscaleEnabled(true);
+    setWanInviteEnabled(true);
+    setWanExposeControl(true);
+    setWanAutoWindow(false);
+    setWanSectionOpen(true);
+
+    const cleanHost = sanitizeHostname(wanHostname);
+    const trimmedServer = serverUrl.trim();
+    const isLoopbackOrBlank =
+      !trimmedServer ||
+      /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(trimmedServer);
+    if (cleanHost && isLoopbackOrBlank) {
+      const portSuffix = wanBindPort === 443 ? '' : `:${wanBindPort}`;
+      setServerUrl(`https://${cleanHost}${portSuffix}`);
+    }
+    setStatusMsg(
+      'Multi-DC Always-On preset staged (Auto-Close Window disabled and Headscale Control co-hosted on WAN). Click Save Settings to apply.'
+    );
+  };
+
+  const handleApprovePendingRoutes = async (machine: any) => {
+    setApprovingMachineId(machine.id);
+    setError(null);
+    try {
+      const merged = Array.from(
+        new Set([
+          ...(Array.isArray(machine.approvedRoutes) ? machine.approvedRoutes : []),
+          ...(Array.isArray(machine.availableRoutes) ? machine.availableRoutes : []),
+        ])
+      );
+      const res = await fetch('/api/v1/vpn/mesh/routes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ machineId: machine.id, routes: merged }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || json?.status !== 'ok') {
+        throw new Error(json?.error || 'Failed to approve pending routes');
+      }
+      setStatusMsg(`Approved all advertised routes for ${machine.name}.`);
+      void fetchTabData();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to approve pending routes');
+    } finally {
+      setApprovingMachineId(null);
+    }
+  };
+
+  const handleCreateGatewaysUserAndKey = async () => {
+    const targetUser = (gwUser || 'gateways').trim() || 'gateways';
+    setCreatingGatewayKey(true);
+    setError(null);
+    try {
+      const exists = users.some((u: any) => u?.name === targetUser);
+      if (!exists) {
+        const uRes = await fetch('/api/v1/vpn/mesh/users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'create', name: targetUser }),
+        });
+        const uJson = await uRes.json().catch(() => null);
+        if (!uRes.ok || uJson?.status !== 'ok') {
+          throw new Error(uJson?.error || `Failed to create Headscale user '${targetUser}'`);
+        }
+      }
+
+      const kRes = await fetch('/api/v1/vpn/mesh/keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'create',
+          user: targetUser,
+          reusable: true,
+          ephemeral: false,
+          expiration: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString(),
+        }),
+      });
+      const kJson = await kRes.json().catch(() => null);
+      if (!kRes.ok || kJson?.status !== 'ok' || !kJson?.data?.key) {
+        throw new Error(kJson?.error || 'Failed to create reusable gateway pre-auth key');
+      }
+      setGwUser(targetUser);
+      setGwAuthKey(kJson.data.key);
+      setStatusMsg(`Minted reusable 7-day gateway pre-auth key for user '${targetUser}'.`);
+      void fetchTabData();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to provision gateway pre-auth key');
+    } finally {
+      setCreatingGatewayKey(false);
+    }
+  };
+
+  const handleFillLocalSubnets = () => {
+    const cidrs = new Set<string>();
+    for (const iface of fullState?.interfaces ?? []) {
+      if (iface.role === 'wan' || iface.role === 'wan-delegated') continue;
+      if (!iface.ipv4Address) continue;
+      const [ip, prefixStr] = iface.ipv4Address.split('/');
+      const prefix = Number.parseInt(prefixStr || '', 10);
+      if (!ip || !Number.isInteger(prefix) || prefix < 1 || prefix > 32) continue;
+      const octets = ip.split('.').map((o) => Number.parseInt(o, 10));
+      if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) continue;
+      const ipInt = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+      const mask = (0xffffffff << (32 - prefix)) >>> 0;
+      const net = (ipInt & mask) >>> 0;
+      cidrs.add(
+        `${(net >>> 24) & 255}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${prefix}`
+      );
+    }
+    if (cidrs.size > 0) {
+      setGwRoutesInput(Array.from(cidrs).join(', '));
+    }
+  };
+
+  const trimmedServerUrl = serverUrl.trim();
+  const isLoopbackServerUrl =
+    !trimmedServerUrl ||
+    /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(trimmedServerUrl);
+  const hasHaHeadscaleSync = Boolean(
+    fullState?.ha?.enabled &&
+      fullState.ha.sqliteSync?.databases?.some((d) => d.includes('headscale/db.sqlite'))
+  );
+  const gwCidrCheck = sanitizeCidrList(gwRoutesInput);
+  const gatewayMachines = machines.filter(
+    (m: any) =>
+      (Array.isArray(m.availableRoutes) && m.availableRoutes.length > 0) ||
+      (Array.isArray(m.approvedRoutes) && m.approvedRoutes.length > 0)
+  );
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-12">
       {/* Header */}
@@ -839,6 +985,96 @@ export default function MeshVpnPage() {
           </button>
         </div>
       )}
+
+      {/* Multi-Site Mesh Readiness Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div className="bg-slate-900 border border-slate-800 rounded-xl px-4 py-3 flex items-center justify-between">
+          <div>
+            <div className="text-[11px] text-slate-400 uppercase tracking-wider">Control Plane</div>
+            <div className="font-semibold text-white mt-0.5">
+              {headscaleEnabled ? 'Active' : 'Disabled'}
+            </div>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+              headscaleEnabled
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                : 'bg-slate-800 text-slate-400 border-slate-700'
+            }`}
+          >
+            {headscaleEnabled ? 'Enabled' : 'Off'}
+          </span>
+        </div>
+
+        <div className="bg-slate-900 border border-slate-800 rounded-xl px-4 py-3 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[11px] text-slate-400 uppercase tracking-wider">Public Control URL</div>
+            <div
+              className={`font-mono truncate mt-0.5 ${
+                isLoopbackServerUrl ? 'text-amber-300' : 'text-emerald-300'
+              }`}
+              title={trimmedServerUrl || 'Not configured'}
+            >
+              {trimmedServerUrl || 'Not set'}
+            </div>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[11px] font-medium border shrink-0 ${
+              isLoopbackServerUrl
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+            }`}
+          >
+            {isLoopbackServerUrl ? 'Set WAN URL' : 'Routable'}
+          </span>
+        </div>
+
+        <div className="bg-slate-900 border border-slate-800 rounded-xl px-4 py-3 flex items-center justify-between gap-2">
+          <div>
+            <div className="text-[11px] text-slate-400 uppercase tracking-wider">WAN Control Access</div>
+            <div className="font-semibold text-white mt-0.5">
+              {wanInviteEnabled && wanExposeControl && !wanAutoWindow
+                ? `Always-On :${wanBindPort}`
+                : wanInviteEnabled && wanExposeControl && wanAutoWindow
+                  ? 'Window-Gated'
+                  : 'LAN Only'}
+            </div>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+              wanInviteEnabled && wanExposeControl && !wanAutoWindow
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                : wanInviteEnabled && wanExposeControl && wanAutoWindow
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  : 'bg-slate-800 text-slate-400 border-slate-700'
+            }`}
+          >
+            {wanInviteEnabled && wanExposeControl && !wanAutoWindow
+              ? 'Multi-DC OK'
+              : wanInviteEnabled && wanExposeControl && wanAutoWindow
+                ? 'Auto-Closes!'
+                : 'Closed'}
+          </span>
+        </div>
+
+        <div className="bg-slate-900 border border-slate-800 rounded-xl px-4 py-3 flex items-center justify-between gap-2">
+          <div>
+            <div className="text-[11px] text-slate-400 uppercase tracking-wider">HA SQLite Sync</div>
+            <div className="font-semibold text-white mt-0.5">
+              {hasHaHeadscaleSync ? 'Synced (db.sqlite)' : 'Standalone'}
+            </div>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+              hasHaHeadscaleSync
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                : 'bg-slate-800 text-slate-400 border-slate-700'
+            }`}
+          >
+            {hasHaHeadscaleSync ? 'HA Ready' : 'Single'}
+          </span>
+        </div>
+      </div>
 
       {/* Control Plane Configuration */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
@@ -975,6 +1211,14 @@ export default function MeshVpnPage() {
           </button>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={applyMultiDcAlwaysOnPreset}
+              className="px-2.5 py-1 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 rounded font-medium cursor-pointer transition"
+              title="Enable always-on WAN control plane exposure for multi-DC subnet routers and roaming clients"
+            >
+              Apply Multi-DC Always-On Preset
+            </button>
             {wanInviteEnabled && wanAutoWindow && (
               <>
                 <button
@@ -1141,6 +1385,17 @@ export default function MeshVpnPage() {
               </label>
             </div>
 
+            {wanInviteEnabled && wanExposeControl && wanAutoWindow && (
+              <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-3 text-xs text-amber-200 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <strong>Auto-Close Window is active:</strong> When no pending invites exist, port{' '}
+                  <code className="font-mono">{wanBindPort}</code> closes on WAN and remote Tailscale gateways or laptops will lose Headscale coordination reachability. Uncheck{' '}
+                  <strong>Auto-Close Window</strong> (or click <strong>Apply Multi-DC Always-On Preset</strong>) for persistent multi-site mesh routing.
+                </div>
+              </div>
+            )}
+
             {/* Optional Kernel-Native Port Knocking */}
             <div className="bg-slate-950 border border-slate-800 rounded-lg p-4 space-y-3">
               <div className="flex items-center justify-between gap-3">
@@ -1280,6 +1535,18 @@ export default function MeshVpnPage() {
           >
             <Key className="w-4 h-4" />
             <span>Auth Keys</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('gateways')}
+            className={`whitespace-nowrap py-3.5 px-1 border-b-2 font-medium text-sm flex items-center gap-2 cursor-pointer transition ${
+              activeTab === 'gateways'
+                ? 'border-emerald-500 text-emerald-400'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Network className="w-4 h-4" />
+            <span>Site-to-Site &amp; Gateways</span>
           </button>
         </nav>
 
@@ -1877,6 +2144,346 @@ export default function MeshVpnPage() {
                 </table>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* SITE-TO-SITE & GATEWAYS TAB */}
+      {activeTab === 'gateways' && (
+        <div className="space-y-6">
+          {/* 4-Step Multi-DC Checklist */}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Network className="w-4 h-4 text-emerald-400" />
+                  Multi-Data Center Subnet Mesh Walkthrough
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Connect all Axonwall appliances and roaming devices through one central HA Headscale plane.
+                </p>
+              </div>
+              <Link
+                href="/docs/headscale-mesh-vpn"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-emerald-300 transition"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Full Step-by-Step Guide</span>
+              </Link>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-1">
+                <div className="font-semibold text-emerald-300">1. Set Public Control URL</div>
+                <p className="text-slate-400">
+                  Enable Headscale on your HA coordination pair and set a routable HTTPS URL (e.g.{' '}
+                  <code className="text-slate-200 font-mono">https://vpn.example.com:8443</code>).
+                </p>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-1">
+                <div className="font-semibold text-emerald-300">2. Expose Always-On WAN</div>
+                <p className="text-slate-400">
+                  Click <strong>Apply Multi-DC Always-On Preset</strong> above and <strong>Save Settings</strong> so gateways and laptops can reach Headscale permanently.
+                </p>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-1">
+                <div className="font-semibold text-emerald-300">3. Join Each DC Gateway</div>
+                <p className="text-slate-400">
+                  Mint a reusable <code className="text-slate-200 font-mono">gateways</code> auth key below and run the generated{' '}
+                  <code className="text-slate-200 font-mono">tailscale up --advertise-routes=...</code> command on each Axonwall host.
+                </p>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-1">
+                <div className="font-semibold text-emerald-300">4. Approve Subnets &amp; Roam</div>
+                <p className="text-slate-400">
+                  Click <strong>Approve Pending</strong> on each site router, then join your laptop with{' '}
+                  <code className="text-slate-200 font-mono">--accept-routes</code>.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Connected Site Gateways & Pending Route Approvals */}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+            <div className="p-5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-white">Site Subnet Routers &amp; Route Approvals</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Devices advertising site LAN subnets. Approve pending CIDRs so every mesh member can reach them.
+                </p>
+              </div>
+            </div>
+            {loading ? (
+              <div className="p-5 text-sm text-slate-400">Loading gateways...</div>
+            ) : gatewayMachines.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-400">
+                No subnet routers are advertising routes yet. Generate a gateway join command below and run it on each site Axonwall host.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-950 text-slate-400 uppercase border-b border-slate-800">
+                    <tr>
+                      <th className="px-4 py-3">Gateway</th>
+                      <th className="px-4 py-3">Mesh IP</th>
+                      <th className="px-4 py-3">User</th>
+                      <th className="px-4 py-3">Advertised &amp; Approved Subnets</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {gatewayMachines.map((m: any) => {
+                      const approved = Array.isArray(m.approvedRoutes) ? m.approvedRoutes : [];
+                      const pending = (Array.isArray(m.availableRoutes) ? m.availableRoutes : []).filter(
+                        (r: string) => !approved.includes(r)
+                      );
+                      return (
+                        <tr key={m.id} className="hover:bg-slate-800/40 transition">
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`w-2 h-2 rounded-full ${
+                                  m.online ? 'bg-emerald-400' : 'bg-slate-600'
+                                }`}
+                              />
+                              <div>
+                                <div className="font-semibold text-white">{m.name}</div>
+                                <div className="text-slate-500 font-mono">ID {m.id}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-emerald-400 font-mono tabular-nums">
+                            {m.ipAddresses?.join(', ') || '-'}
+                          </td>
+                          <td className="px-4 py-3 text-slate-200 font-mono">{m.user?.name || '-'}</td>
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {approved.map((r: string) => (
+                                <span
+                                  key={r}
+                                  className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono"
+                                >
+                                  {r}
+                                </span>
+                              ))}
+                              {pending.map((r: string) => (
+                                <span
+                                  key={r}
+                                  className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono"
+                                >
+                                  {r} (pending)
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center justify-end gap-2">
+                              {pending.length > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={approvingMachineId === m.id}
+                                  onClick={() => void handleApprovePendingRoutes(m)}
+                                  className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded font-medium cursor-pointer"
+                                >
+                                  {approvingMachineId === m.id
+                                    ? 'Approving...'
+                                    : `Approve Pending (${pending.length})`}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void openRoutesModal(m)}
+                                className="px-2.5 py-1 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded text-cyan-300 flex items-center gap-1 cursor-pointer"
+                              >
+                                <Route className="w-3 h-3" />
+                                <span>Edit Routes</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Site Gateway Join Command Generator */}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+              <div>
+                <h2 className="text-base font-bold text-white">Site Gateway Join Command Generator</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Generate safe copy-paste commands to enroll any remote Axonwall site router or roaming workstation.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={creatingGatewayKey}
+                onClick={() => void handleCreateGatewaysUserAndKey()}
+                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                {creatingGatewayKey ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Key className="w-3.5 h-3.5" />
+                )}
+                <span>Create &apos;{gwUser || 'gateways'}&apos; User &amp; Reusable Key</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                  Headscale Gateway Namespace / User
+                </label>
+                <input
+                  type="text"
+                  value={gwUser}
+                  onChange={(e) => setGwUser(e.target.value)}
+                  placeholder="gateways"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-mono focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                  Site Gateway Hostname
+                </label>
+                <input
+                  type="text"
+                  value={gwHostname}
+                  onChange={(e) => setGwHostname(e.target.value)}
+                  placeholder="site-a-gw"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-100 font-mono focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[11px] font-medium text-slate-400">
+                    Advertised Site Subnets (CIDRs)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleFillLocalSubnets}
+                    className="text-[11px] text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                  >
+                    Use Local LAN/OPT Subnets
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={gwRoutesInput}
+                  onChange={(e) => setGwRoutesInput(e.target.value)}
+                  placeholder="10.0.0.0/24, 10.10.0.0/24"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-emerald-300 font-mono focus:outline-none focus:border-emerald-500"
+                />
+                {gwCidrCheck.invalid.length > 0 && (
+                  <p className="mt-1 text-[11px] text-amber-300">
+                    Ignoring invalid CIDR(s): {gwCidrCheck.invalid.join(', ')}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                  Reusable Pre-Auth Key
+                </label>
+                <input
+                  type="text"
+                  value={gwAuthKey}
+                  onChange={(e) => setGwAuthKey(e.target.value)}
+                  placeholder="Click Create Reusable Key or paste"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-amber-200 font-mono focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-6 text-slate-300">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={gwAcceptRoutes}
+                  onChange={(e) => setGwAcceptRoutes(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>Accept remote site routes (<code>--accept-routes</code>)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={gwExitNode}
+                  onChange={(e) => setGwExitNode(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>Offer as Internet Exit Node (<code>--advertise-exit-node</code>)</span>
+              </label>
+            </div>
+
+            {(() => {
+              const gwInstallCmd =
+                'sudo axonwallctl plugin install tailscale && sudo axonwallctl plugin enable tailscale';
+              const gwUpCmd = buildTailscaleGatewayCommand({
+                serverUrl,
+                authKey: gwAuthKey,
+                hostname: gwHostname,
+                advertiseRoutes: gwCidrCheck.valid,
+                acceptRoutes: gwAcceptRoutes,
+                advertiseExitNode: gwExitNode,
+              });
+              const gwCombinedCmd = `${gwInstallCmd}\n${gwUpCmd}`;
+              const roamingCmd = buildTailscaleRoamingCommand(serverUrl, true);
+              return (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
+                  <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white">Axonwall Site Gateway Commands</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(gwCombinedCmd, 'gw-join')}
+                        className="px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-emerald-300 flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedId === 'gw-join' ? (
+                          <Check className="w-3 h-3" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedId === 'gw-join' ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <pre className="font-mono text-[11px] text-emerald-300 whitespace-pre-wrap break-all">
+                      {gwCombinedCmd}
+                    </pre>
+                  </div>
+
+                  <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white">Roaming Laptop / Client Command</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(roamingCmd, 'roaming-join')}
+                        className="px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedId === 'roaming-join' ? (
+                          <Check className="w-3 h-3" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedId === 'roaming-join' ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <pre className="font-mono text-[11px] text-cyan-300 whitespace-pre-wrap break-all">
+                      {roamingCmd}
+                    </pre>
+                    <p className="text-[11px] text-slate-400">
+                      Or share an onboarding invite link from the <strong>People &amp; Invites</strong> tab for 1-click user enrollment.
+                    </p>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

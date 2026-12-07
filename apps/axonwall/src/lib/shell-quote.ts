@@ -213,6 +213,71 @@ export function sanitizeKnockPorts(raw: string, minPort = 1, maxCount = 5): numb
     .slice(0, maxCount);
 }
 
+export function sanitizeCidrList(raw: string): { valid: string[]; invalid: string[] } {
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  for (const part of String(raw || '').split(/[,\s]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (isValidCidr(trimmed)) {
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        valid.push(trimmed);
+      }
+    } else {
+      invalid.push(trimmed);
+    }
+  }
+  return { valid, invalid };
+}
+
+export interface TailscaleGatewayCommandOptions {
+  serverUrl?: string | null;
+  authKey?: string | null;
+  hostname?: string | null;
+  advertiseRoutes?: string[];
+  acceptRoutes?: boolean;
+  advertiseExitNode?: boolean;
+  placeholderUrl?: string;
+}
+
+export function buildTailscaleGatewayCommand(opts: TailscaleGatewayCommandOptions): string {
+  const placeholder = opts.placeholderUrl ?? '<YOUR_HEADSCALE_URL>';
+  const cleanUrl = sanitizeHttpUrl(opts.serverUrl) ?? placeholder;
+  const cleanKey = isValidToken(opts.authKey?.trim()) ? opts.authKey!.trim() : '<YOUR_AUTH_KEY>';
+  const cleanHost = sanitizeHostname(opts.hostname);
+  const cleanRoutes = (opts.advertiseRoutes ?? []).filter((r) => isValidCidr(r));
+
+  const args: string[] = [
+    `--login-server=${posixShellQuote(cleanUrl)}`,
+    `--authkey=${posixShellQuote(cleanKey)}`,
+  ];
+  if (cleanHost) {
+    args.push(`--hostname=${posixShellQuote(cleanHost)}`);
+  }
+  if (cleanRoutes.length > 0) {
+    args.push(`--advertise-routes=${posixShellQuote(cleanRoutes.join(','))}`);
+  }
+  if (opts.acceptRoutes !== false) {
+    args.push('--accept-routes');
+  }
+  if (opts.advertiseExitNode) {
+    args.push('--advertise-exit-node');
+  }
+  return `sudo tailscale up ${args.join(' ')}`;
+}
+
+export function buildTailscaleRoamingCommand(
+  serverUrl: string | null | undefined,
+  acceptRoutes = true,
+  placeholderUrl = '<YOUR_HEADSCALE_URL>'
+): string {
+  const cleanUrl = sanitizeHttpUrl(serverUrl) ?? placeholderUrl;
+  const suffix = acceptRoutes ? ' --accept-routes' : '';
+  return `sudo tailscale up --login-server=${posixShellQuote(cleanUrl)}${suffix}`;
+}
+
 export type TailscaleCommandTarget = 'linux' | 'macos' | 'windows' | 'docker';
 
 export function buildTailscaleConnectCommand(
