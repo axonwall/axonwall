@@ -5,7 +5,11 @@ import { getSession } from '@/server/auth';
 import { getJwtSecret, SESSION_COOKIE } from '@/server/auth-constants';
 import { assertMeshSelfServicePermitted } from '@/server/auth-guard';
 import { callAgentApiResponse } from '@/server/agent-client';
-import { validateStrongPassword } from '@/server/auth-internal';
+import {
+  checkPasswordHistory,
+  recordPasswordHistoryPassword,
+  validateStrongPassword,
+} from '@/server/auth-internal';
 import { bumpUserSessionEpoch, stampSessionEpoch } from '@/server/session-revocation';
 import { checkPluginApiGuard } from '@/server/plugin-guard';
 
@@ -52,6 +56,17 @@ export async function POST(req: NextRequest) {
     if (policyError) {
       return NextResponse.json({ status: 'error', error: policyError }, { status: 400 });
     }
+    // Audit A7: reject reuse of any of the last 5 passwords (history
+    // store in auth-internal.ts). Checked here, alongside the policy
+    // check, before the daemon call — the same point at which
+    // validateStrongPassword already rejects the current password, so
+    // this adds no new oracle class: the daemon is the only place the
+    // current password is verified, and verification and change are a
+    // single daemon call with no verify-only endpoint.
+    const historyError = checkPasswordHistory(newPassword, session.username, session.source);
+    if (historyError) {
+      return NextResponse.json({ status: 'error', error: historyError }, { status: 400 });
+    }
     if (/[\r\n\x00]/.test(currentPassword)) {
       return NextResponse.json(
         { status: 'error', error: 'Password contains invalid control characters' },
@@ -83,6 +98,12 @@ export async function POST(req: NextRequest) {
         { status: isAuthErr ? 401 : 400 }
       );
     }
+
+    // Audit A7: record the outgoing password in history now that the
+    // daemon change has succeeded, so reuse is rejected next time.
+    // Rotation is best-effort (logged server-side on failure) and never
+    // fails a change that already succeeded.
+    recordPasswordHistoryPassword(session.username, session.source, currentPassword);
 
     // Audit A1: this route only serves 'local' sessions, so pass the
     // session's source to revoke the right epoch key.

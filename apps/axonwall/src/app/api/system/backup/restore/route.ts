@@ -41,14 +41,38 @@ export async function POST(request: NextRequest) {
     const arrayBuffer = await file.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
 
-    const { metadata, state } = await restoreEncryptedBackup(buffer, passphrase);
+    // Audit A8 (#196): restoreEncryptedBackup returns wasV1 + a fresh v2
+    // reencryptedBuffer for v1 (AXB1, 100k PBKDF2) archives. The previous
+    // code destructured only { metadata, state }, silently dropping both,
+    // so the weak v1 archive stayed in use. There is no server-side stored
+    // backup file in this flow — the archive arrives as an operator upload
+    // and lives on the operator's machine — so the server cannot overwrite
+    // it directly. Instead the v2 archive is returned in the response (only
+    // when wasV1 is true) so the operator/client can replace the stored v1
+    // copy with it. The deprecation warning is still logged by
+    // restoreEncryptedBackup in @/server/backup.
+    const { metadata, state, wasV1, reencryptedBuffer } = await restoreEncryptedBackup(buffer, passphrase);
     const parsedState = DesiredStateSchema.parse(state);
     await applyDesiredState(parsedState, 120);
 
     return NextResponse.json({
       success: true,
-      message: `Successfully decrypted, validated, and applied backup ${metadata.id}.`,
+      message:
+        wasV1 === true
+          ? `Successfully decrypted, validated, and applied backup ${metadata.id}. ` +
+            'This was a v1 (AXB1) backup with deprecated 100k PBKDF2 iterations; ' +
+            'it has been re-encrypted as v2 (600k) and is returned in reencryptedBackupBase64. ' +
+            'Replace your stored backup file with the re-encrypted v2 archive and delete the v1 copy.'
+          : `Successfully decrypted, validated, and applied backup ${metadata.id}.`,
       metadata,
+      wasV1: wasV1 === true,
+      // Only present for v1 restores, when a re-encrypted v2 archive exists.
+      ...(wasV1 === true && reencryptedBuffer
+        ? {
+            reencryptedBackupBase64: reencryptedBuffer.toString('base64'),
+            reencryptedBackupFilename: `${metadata.id}.axb`,
+          }
+        : {}),
       stateSummary: {
         hostname: parsedState.system.hostname,
         rulesCount: parsedState.rules.length,
