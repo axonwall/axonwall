@@ -151,10 +151,59 @@ export default function HostedEdgeSettingsPage() {
         await loadSettings();
       }
     } catch (err: any) {
-      setBanner({
-        type: 'error',
-        message: err?.message || 'Failed to save Hosted Edge configuration.',
-      });
+      const msg = String(err?.message || '');
+      const isProxyDrop =
+        msg.includes('An unexpected response was received from the server') ||
+        msg.includes('Failed to fetch') ||
+        msg.includes('NetworkError');
+      if (isProxyDrop) {
+        // Full appliance apply can outlast the reverse-proxy timeout (e.g., when
+        // haproxy/suricata reload). Re-fetch state to verify whether the save landed.
+        let confirmed = false;
+        for (let attempt = 0; attempt < 5; attempt++) {
+          await new Promise((r) => setTimeout(r, 2500));
+          try {
+            const latest = await getHostedEdgeSettingsAction();
+            if (latest.fingerprint && latest.fingerprint !== meta.fingerprint) {
+              confirmed = true;
+              setMeta({
+                hasZtpToken: latest.hasZtpToken,
+                live: latest.live,
+                libvirtPluginEnabled: latest.libvirtPluginEnabled,
+                fingerprint: latest.fingerprint,
+              });
+              setForm(latest.config as HostedEdgeConfig);
+              setInitialJson(JSON.stringify(latest.config));
+              setLanHostDevicesText((latest.config.lan?.hostDevices ?? []).join(', '));
+              setNewZtpToken('');
+              const isLiveRunning = latest.live?.status === 'running';
+              setRestartRequired(isLiveRunning);
+              setBanner({
+                type: 'success',
+                message: isLiveRunning
+                  ? 'Hosted Edge configuration saved and applied (proxy connection recycled during service reload). Cold-restart VM 100 to apply vCPU/memory/slot changes.'
+                  : 'Hosted Edge configuration saved and applied.',
+              });
+              break;
+            }
+          } catch {
+            // Keep retrying briefly while proxy reloads
+          }
+        }
+        if (!confirmed) {
+          await loadSettings();
+          setBanner({
+            type: 'error',
+            message:
+              'The HTTP connection was interrupted while applying configuration. Reloaded the latest state from disk—verify your changes below.',
+          });
+        }
+      } else {
+        setBanner({
+          type: 'error',
+          message: msg || 'Failed to save Hosted Edge configuration.',
+        });
+      }
     } finally {
       setSaving(false);
     }
