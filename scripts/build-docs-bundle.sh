@@ -54,20 +54,22 @@ if [[ ! -d "${SITE_DIR}/node_modules" ]]; then
   pnpm --dir "${SITE_DIR}" install --frozen-lockfile
 fi
 
-WORK="$(mktemp -d "${SITE_DIR}/.bundle-work.XXXXXX")"
-trap 'rm -rf "${WORK}"' EXIT
-
-cp -a "${SITE_DIR}/package.json" "${SITE_DIR}/postcss.config.mjs" "${SITE_DIR}/tsconfig.json" "${WORK}/"
-cp -a "${SITE_DIR}/src" "${WORK}/src"
-if [[ -d "${SITE_DIR}/docs" ]]; then
-  cp -a "${SITE_DIR}/docs" "${WORK}/docs"
-fi
-mkdir -p "${WORK}/public"
-for asset in favicon.svg logo-icon.svg; do
-  if [[ -f "${SITE_DIR}/public/${asset}" ]]; then
-    cp -a "${SITE_DIR}/public/${asset}" "${WORK}/public/${asset}"
+BACKUP="$(mktemp -d)"
+WORK="${SITE_DIR}"
+cleanup() {
+  if [[ -d "${BACKUP}/src" ]]; then
+    rm -rf "${SITE_DIR}/src"
+    mv "${BACKUP}/src" "${SITE_DIR}/src"
   fi
-done
+  if [[ -f "${BACKUP}/next.config.mjs" ]]; then
+    mv "${BACKUP}/next.config.mjs" "${SITE_DIR}/next.config.mjs"
+  fi
+  rm -rf "${BACKUP}"
+}
+trap cleanup EXIT
+
+cp -a "${SITE_DIR}/src" "${BACKUP}/src"
+cp -a "${SITE_DIR}/next.config.mjs" "${BACKUP}/next.config.mjs"
 
 # Strip marketing-only pages so only /docs/* and shared app shell are built.
 rm -rf "${WORK}/src/app/architecture" "${WORK}/src/app/demo" "${WORK}/src/app/releases"
@@ -222,6 +224,7 @@ stripTopTargets(path.join(work, "src"));
 echo "[docs-bundle] Exporting static offline documentation bundle (v${VERSION})..."
 (
   cd "${WORK}"
+  rm -rf .next out
   NEXT_TELEMETRY_DISABLED=1 "${SITE_DIR}/node_modules/.bin/next" build >/dev/null
 )
 
