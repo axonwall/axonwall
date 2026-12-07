@@ -1623,6 +1623,10 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
       icon: 'Binary',
     },
   },
+  // Batch 1 M4: canonical manifest is plugins/plugins/mail-gateway/plugin.json
+  // in the `axonwall/plugins` submodule (submodule path plugins/mail-gateway/
+  // plugin.json). This literal stays until the Batch-1 completion PR deletes it;
+  // scripts/check-sync.mjs asserts it matches the canonical manifest.
   {
     id: 'mail-gateway',
     name: 'Postfix + Rspamd Mail Gateway',
