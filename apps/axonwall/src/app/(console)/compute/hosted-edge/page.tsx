@@ -316,7 +316,7 @@ export default function HostedEdgeSettingsPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <Link
-            href="/compute/console/100"
+            href="/compute/console/100?kind=vm"
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
           >
             <Terminal className="w-3.5 h-3.5 text-cyan-400" />
