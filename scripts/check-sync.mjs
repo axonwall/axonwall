@@ -14,14 +14,15 @@
  *
  * Runs per source (design doc §8.4: cross-source id collisions are a
  * separate, explicit check, not a drift failure). Today there is one
- * source — the monorepo itself. When Batch 1 moves plugins to
- * `axonwall/plugins`, add it as a second source entry with its own
- * TS/Go/plugin.json paths.
+ * source — the monorepo itself — with its plugin.json leg reading the
+ * `axonwall/plugins` submodule at `plugins/plugins/`.
  *
- * TODO(Batch 1): the plugin.json leg. No `plugin.json` files exist yet,
- * so the gate cannot assert TS == Go == plugin.json; it asserts TS ==
- * Go and records this leg as TODO. Do not invent plugin.json files to
- * satisfy the gate — the leg lands when the plugins repo has them.
+ * TODO(Batch 1): the plugin.json leg. The plugins repo now has
+ * `plugin.json` files (Batch 1 moves them there one plugin at a time),
+ * so the gate asserts TS == Go == plugin.json for every plugin.json
+ * found under the source's `pluginJsonDir` (the `axonwall/plugins`
+ * submodule, `plugins/plugins/` in the monorepo). A missing submodule
+ * checkout fails closed — run `git submodule update --init plugins`.
  *
  * Usage: `node scripts/check-sync.mjs` (from the repo root).
  * Exit 0 when every compared plugin matches; exit 1 with a field-level
@@ -42,10 +43,10 @@ const SOURCES = [
     name: 'monorepo',
     tsPath: 'packages/axonwall_lib/src/plugins/index.ts',
     goPath: 'apps/axonwalld/engine/plugins.go',
-    // TODO(Batch 1): pluginJsonDir: '<plugins-repo>/plugins' — the
-    // plugin.json leg (TS == Go == plugin.json) lands with the plugins
-    // repo skeleton. No plugin.json files exist yet.
-    pluginJsonDir: null,
+    // Batch 1: the plugin.json leg — every plugin.json under the
+    // `axonwall/plugins` submodule must agree with the TS manifest and
+    // the Go definition on the same field set.
+    pluginJsonDir: 'plugins/plugins',
   },
 ];
 
@@ -244,9 +245,108 @@ for (const source of SOURCES) {
     warnings = [];
   }
   if (source.pluginJsonDir) {
-    console.log(`  plugin.json leg: ${source.pluginJsonDir} (not yet implemented)`);
-  } else {
-    console.log(`  plugin.json leg: TODO(Batch 1) — no plugin.json files exist yet, leg skipped`);
+    // Batch 1 plugin.json leg: every plugin.json under the submodule
+    // must agree with the TS manifest and the Go definition on the same
+    // field set the TS==Go leg checks. cliBinaries vs Go RequiredBinaries
+    // stays a warning, as in the TS==Go leg.
+    const pluginJsonRoot = path.join(ROOT, source.pluginJsonDir);
+    if (!fs.existsSync(pluginJsonRoot)) {
+      console.log(
+        `  FAIL plugin.json leg: ${source.pluginJsonDir} not present — run \`git submodule update --init plugins\``,
+      );
+      failures++;
+    } else {
+      const dirs = fs
+        .readdirSync(pluginJsonRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .sort((a, b) => a.name.localeCompare(b.name));
+      let checked = 0;
+      for (const dir of dirs) {
+        const pluginJsonPath = path.join(pluginJsonRoot, dir.name, 'plugin.json');
+        if (!fs.existsSync(pluginJsonPath)) continue;
+        const p = JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8'));
+        const id = p.id;
+        if (!id) {
+          console.log(`  FAIL ${dir.name}/plugin.json: missing id`);
+          failures++;
+          continue;
+        }
+        checked++;
+        const pj = {
+          version: p.version,
+          defaultEnabled: p.defaultEnabled ?? false,
+          dependencies: p.dependencies ?? [],
+          systemdUnits: p.systemdUnits ?? [],
+          packages: {
+            debian: p.packages?.debian ?? [],
+            alpine: p.packages?.alpine ?? [],
+            arch: p.packages?.arch ?? [],
+          },
+          cliBinaries: p.cliBinaries ?? [],
+          binaries: (p.binaries ?? []).map((b) => ({
+            kind: b.kind,
+            name: b.name,
+            sha256: b.sha256,
+          })),
+        };
+        const binKey = (b) => `${b.kind ?? ''}:${b.name}:${b.sha256 ?? ''}`;
+        for (const [otherName, other] of [
+          ['TS', ts.get(id)],
+          ['Go', go.get(id)],
+        ]) {
+          if (!other) {
+            console.log(`  FAIL ${id}: plugin.json present but ${otherName} literal missing`);
+            failures++;
+            continue;
+          }
+          const diffs = [];
+          if (pj.version !== other.version) diffs.push(`version plugin.json=${pj.version} ${otherName}=${other.version}`);
+          if (pj.defaultEnabled !== other.defaultEnabled) {
+            diffs.push(`defaultEnabled plugin.json=${pj.defaultEnabled} ${otherName}=${other.defaultEnabled}`);
+          }
+          if (!eq(pj.dependencies, other.dependencies)) {
+            diffs.push(`dependencies plugin.json=[${sorted(pj.dependencies)}] ${otherName}=[${sorted(other.dependencies)}]`);
+          }
+          if (!eq(pj.systemdUnits, other.systemdUnits)) {
+            diffs.push(`systemdUnits plugin.json=[${sorted(pj.systemdUnits)}] ${otherName}=[${sorted(other.systemdUnits)}]`);
+          }
+          for (const os of ['debian', 'alpine', 'arch']) {
+            if (!eq(pj.packages[os], other.packages[os])) {
+              diffs.push(`packages.${os} plugin.json=[${sorted(pj.packages[os])}] ${otherName}=[${sorted(other.packages[os])}]`);
+            }
+          }
+          const otherBinaries = otherName === 'TS' ? other.cliBinaries : other.requiredBinaries;
+          if (otherName === 'TS' && !eq(pj.cliBinaries, otherBinaries)) {
+            diffs.push(`cliBinaries plugin.json=[${sorted(pj.cliBinaries)}] TS=[${sorted(otherBinaries)}]`);
+          }
+          if (otherName === 'Go' && !eq(pj.cliBinaries, otherBinaries)) {
+            warnings.push(
+              `  WARN ${id}: cliBinaries plugin.json=[${sorted(pj.cliBinaries)}] Go RequiredBinaries=[${sorted(otherBinaries)}]`,
+            );
+          }
+          if (!eq(pj.binaries.map(binKey), other.binaries.map(binKey))) {
+            diffs.push(
+              `binaries(bundled) plugin.json=[${sorted(pj.binaries.map(binKey))}] ${otherName}=[${sorted(other.binaries.map(binKey))}]`,
+            );
+          }
+          for (const b of pj.binaries) {
+            if (typeof b.sha256 === 'string' && b.sha256.startsWith('SHA256_TODO_')) {
+              diffs.push(`bundled binary ${b.name} still carries a SHA256_TODO_* marker`);
+            }
+          }
+          if (diffs.length > 0) {
+            console.log(`  FAIL ${id} (plugin.json vs ${otherName}): ${diffs.join('; ')}`);
+            failures += diffs.length;
+          }
+        }
+      }
+      console.log(`  plugin.json leg: ${checked} manifest(s) checked under ${source.pluginJsonDir}`);
+    }
+  }
+  if (warnings.length > 0) {
+    console.log(`  ${warnings.length} cliBinaries/RequiredBinaries warning(s) (non-failing, see gate header):`);
+    for (const w of warnings) console.log(w);
+    warnings = [];
   }
 }
 

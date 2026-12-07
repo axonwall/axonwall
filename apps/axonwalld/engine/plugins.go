@@ -1873,6 +1873,10 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			ArchPackages:     []string{"tftp-hpa"},
 			RequiredBinaries: []string{"in.tftpd"},
 		},
+		// Batch 1 M1: canonical manifest is plugins/plugins/reverse-proxy-waf/plugin.json
+		// in the `axonwall/plugins` submodule (submodule path plugins/reverse-proxy-waf/
+		// plugin.json). This literal stays until the Batch-1 completion PR deletes it;
+		// scripts/check-sync.mjs asserts it matches the canonical manifest.
 		{
 			ID:               "reverse-proxy-waf",
 			Name:             "Nginx Reverse Proxy & WAF",
