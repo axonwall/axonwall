@@ -1456,10 +1456,41 @@ export const PluginEnvSchema = z
   );
 export type PluginEnv = z.infer<typeof PluginEnvSchema>;
 
+// Provenance: which repo a plugin definition comes from (Batch 0,
+// custom plugin repos design §8.1). Built-in definitions resolve to the
+// monorepo today and to the `axonwall/plugins` submodule once Batch 1
+// moves them; a custom repo fills in its own name/URL/pinned ref.
+// `verification` reserves the per-repo catalog-signature fields (same
+// mechanism as the docs bundle: sha256 + detached signature over the
+// checksum file, verified against the key pinned at registration). The
+// trust model (D2) is decided later — nothing verifies these fields yet,
+// and a registered repo is trusted as much as the monorepo itself.
+export const PluginSourceSchema = z.object({
+  repo: z.string().min(1),
+  url: z.string().url().optional(),
+  ref: z
+    .string()
+    .regex(/^[0-9a-f]{40}$|^[0-9a-f]{64}$/, 'source ref must be a pinned commit SHA')
+    .optional(),
+  official: z.boolean().default(true),
+  verification: z
+    .object({
+      catalogSha256: z
+        .string()
+        .regex(/^[0-9a-f]{64}$/, 'catalogSha256 must be a 64-char hex digest')
+        .optional(),
+      signatureAlgorithm: z.string().optional(),
+      signingKeyFingerprint: z.string().optional(),
+    })
+    .optional(),
+});
+export type PluginSource = z.infer<typeof PluginSourceSchema>;
+
 export const PluginManifestSchema = z.object({
   id: z.string().regex(/^[a-z0-9-]+$/, 'plugin id must match ^[a-z0-9-]+$'),
   name: z.string().min(1),
   version: z.string().min(1),
+  source: PluginSourceSchema.optional(),
   category: PluginCategorySchema.default('extension').optional(),
   defaultEnabled: z.boolean().optional(),
   dependencies: z.array(z.string()).default([]).optional(),

@@ -28,6 +28,23 @@ import (
 	"time"
 )
 
+// PluginSource records which repo a plugin definition comes from (Batch 0,
+// custom plugin repos design §8.1). The manifest reader / codegen that
+// lands with Batch 1 populates it; until then it is nil (omitted from
+// JSON) for every compiled-in definition. The verification fields reserve
+// the per-repo catalog-signature mechanism (same shape as the docs
+// bundle); the trust model (D2) is decided later and nothing verifies
+// these fields yet.
+type PluginSource struct {
+	Repo                  string `json:"repo"`
+	URL                   string `json:"url,omitempty"`
+	Ref                   string `json:"ref,omitempty"`
+	Official              bool   `json:"official"`
+	CatalogSHA256         string `json:"catalogSha256,omitempty"`
+	SignatureAlgorithm    string `json:"signatureAlgorithm,omitempty"`
+	SigningKeyFingerprint string `json:"signingKeyFingerprint,omitempty"`
+}
+
 type PluginDefinition struct {
 	ID               string   `json:"id"`
 	Name             string   `json:"name"`
@@ -64,6 +81,7 @@ type PluginDefinition struct {
 	BinDirs         []string              `json:"binDirs,omitempty"`
 	Env             map[string]string     `json:"env,omitempty"`
 	LdapIntegration *PluginLDAPSpec       `json:"ldapIntegration,omitempty"`
+	Source          *PluginSource         `json:"source,omitempty"`
 }
 
 // PluginBundledBinary declares one binary artifact bundled with a
@@ -218,6 +236,7 @@ type PluginStatus struct {
 	InstalledAt     string          `json:"installedAt,omitempty"`
 	SystemdUnits    []string        `json:"systemdUnits"`
 	LdapIntegration *PluginLDAPSpec `json:"ldapIntegration,omitempty"`
+	Source          *PluginSource  `json:"source,omitempty"`
 }
 
 type PluginActionRequest struct {
@@ -455,7 +474,12 @@ func GetCorePluginDefinitions() []PluginDefinition {
 			Category:         "core_role",
 			Description:      "Lightweight multi-node Kubernetes control plane with automatic HA second-node cluster join, OpenEBS ZFS-LocalPV, and synchronous 2-node Replicated Persistent Volumes.",
 			Author:           "CNCF / OpenEBS / Axonwall Core",
-			DefaultEnabled:   true,
+			// DefaultEnabled: false — k3s is opt-in. Matches the TS
+			// manifest (defaultEnabled: false), the DesiredState schema
+			// default (k3sEnabled defaults to false), and
+			// isPluginEnabled('core-k3s') on a fresh state. Was `true`
+			// (the outlier); check-sync.mjs caught the drift.
+			DefaultEnabled:   false,
 			SystemdUnits:     []string{"k3s.service"},
 			Privileges:       []string{"k3s.cluster", "storage.openebs"},
 			DebianPackages:   []string{"curl", "iptables", "open-iscsi"},
@@ -1337,7 +1361,7 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 		{
 			ID:               "ebpf-threat-harvester",
 			Name:             "eBPF Threat-LLM Harvester (Blackbox)",
-			Version:          "1.0.0",
+			Version:          "0.3.1",
 			Category:         "extension",
 			DefaultEnabled:   false,
 			Description:      "Extreme multi-plane CO-RE eBPF flight recorder (tcx ingress/egress, socket_cookie + cgroup_id process/memfd lineage, and guarded TLS uprobes) that correlates Gold honeypot/LSM and Silver IDS/XDP oracles into scrubbed SFT/RLVR Causal Episode JSONL and Apache Parquet datasets for custom Threat Detection LLMs.",
@@ -2125,7 +2149,34 @@ func validBinDir(dir string) bool {
 // non-http(s) archive URL, or a distroPackage entry for a distro
 // other than this host's all refuse the install rather than
 // proceeding with an unverified or wrong-distro artifact.
+//
+// It is validateBundledBinaryEntries plus the host check: a
+// distroPackage entry cannot install on a non-debian host. The
+// host-independent half lives in validateBundledBinaryEntries so
+// the plugin.json manifest reader (plugin_manifest_reader.go) can
+// reuse the same fail-closed shape validation at catalog-read
+// time, on any host, without pretending to install anything.
 func (pm *PluginManager) validateBundledBinaries(def PluginDefinition) error {
+	if err := validateBundledBinaryEntries(def); err != nil {
+		return err
+	}
+	for _, b := range def.Binaries {
+		if b.Kind == "distroPackage" && pm.osFamily != "debian" {
+			return fmt.Errorf("bundled binary %q (distroPackage): host osFamily is %q, not debian; distroPackage entries cannot install here", b.Name, pm.osFamily)
+		}
+	}
+	return nil
+}
+
+// validateBundledBinaryEntries is the host-independent half of
+// validateBundledBinaries: every Binaries/BinDirs/Env shape rule,
+// including the fail-closed sha256 rule (a missing pin or a
+// SHA256_TODO_* marker is never a valid digest), but NOT the
+// install-time host check (a distroPackage entry cannot install on
+// a non-debian host — that check stays in the method, because a
+// manifest is valid data on any host; only the install is
+// host-bound). The manifest reader calls this directly.
+func validateBundledBinaryEntries(def PluginDefinition) error {
 	seenNames := make(map[string]bool, len(def.Binaries))
 	for _, b := range def.Binaries {
 		if b.Name == "" {
@@ -2245,9 +2296,9 @@ func (pm *PluginManager) validateBundledBinaries(def PluginDefinition) error {
 			if b.Distro != "debian" {
 				return fmt.Errorf("bundled binary %q (distroPackage): distro %q is not supported (debian only)", b.Name, b.Distro)
 			}
-			if pm.osFamily != "debian" {
-				return fmt.Errorf("bundled binary %q (distroPackage): host osFamily is %q, not debian; distroPackage entries cannot install here", b.Name, pm.osFamily)
-			}
+			// No host check here: whether this host can install
+			// a distroPackage entry is install-time, not
+			// manifest-validity — see validateBundledBinaries.
 			if !debNamePattern.MatchString(b.Package) {
 				return fmt.Errorf("bundled binary %q (distroPackage): package %q is not a valid Debian package name", b.Name, b.Package)
 			}
@@ -4037,6 +4088,7 @@ func (pm *PluginManager) ListPlugins() []PluginStatus {
 			InstalledAt:      installedAt,
 			SystemdUnits:     d.SystemdUnits,
 			LdapIntegration:  d.LdapIntegration,
+			Source:           d.Source,
 		})
 	}
 	return results

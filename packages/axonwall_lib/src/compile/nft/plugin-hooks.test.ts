@@ -1,0 +1,186 @@
+import { describe, expect, it } from 'vitest';
+import { DesiredStateSchema } from '../../schemas/index.js';
+import {
+  BUILTIN_NFT_PLUGIN_HOOKS,
+  BUILTIN_PLUGIN_SOURCE,
+  NftPluginHookRegistry,
+  createDefaultNftPluginHookRegistry,
+  defaultNftPluginHookRegistry,
+  getNftPluginHook,
+  type NftPluginHook,
+} from './plugin-hooks.js';
+
+const EXPECTED_PLUGIN_IDS = [
+  'suricata-ids',
+  'crowdsec-bouncer',
+  'frr-routing',
+  'rosenpass',
+  'core-vigilante',
+  'vigilant-octo-waffle',
+  'high-availability',
+  'netbox',
+  'librenms',
+  'topology-studio',
+  'netflow-collector',
+  'observability',
+  'haproxy',
+  'freeradius',
+  'snmp',
+  'nut-ups',
+  'ipsec-strongswan',
+  'openvpn',
+  'mail-gateway',
+  'caching-proxy',
+  'netboot-pxe',
+  'reverse-proxy-waf',
+  'core-virt',
+  'captive-portal',
+];
+
+describe('nft plugin hook registry (Batch 0)', () => {
+  it('registers one hook per built-in plugin compiler, all from the official source', () => {
+    expect(BUILTIN_NFT_PLUGIN_HOOKS.map((h) => h.pluginId).sort()).toEqual(
+      [...EXPECTED_PLUGIN_IDS].sort(),
+    );
+    for (const hook of BUILTIN_NFT_PLUGIN_HOOKS) {
+      expect(hook.source, `${hook.pluginId} must carry a source`).toEqual(BUILTIN_PLUGIN_SOURCE);
+      expect(hook.source.official, `${hook.pluginId} must be official`).toBe(true);
+    }
+    expect(defaultNftPluginHookRegistry.sources).toEqual([BUILTIN_PLUGIN_SOURCE]);
+    for (const id of EXPECTED_PLUGIN_IDS) {
+      expect(getNftPluginHook(id)?.pluginId, `missing hook for ${id}`).toBe(id);
+    }
+  });
+
+  it('is built from an ordered list of sources and first registration wins per id', () => {
+    const customSource = {
+      repo: 'example/custom-plugins',
+      url: 'https://example.invalid/custom-plugins',
+      ref: 'a'.repeat(40),
+      official: false,
+    } as const;
+    const registry = new NftPluginHookRegistry([BUILTIN_PLUGIN_SOURCE, customSource]);
+    expect(registry.sources).toEqual([BUILTIN_PLUGIN_SOURCE, customSource]);
+    for (const hook of BUILTIN_NFT_PLUGIN_HOOKS) registry.register(hook);
+
+    const customSuricata: NftPluginHook = {
+      pluginId: 'suricata-ids',
+      source: customSource,
+      compileNftRules: () => ({ sets: [], rules: ['custom-rule'] }),
+    };
+    registry.register(customSuricata);
+
+    // Official wins by default: the custom hook is shadowed, never silent.
+    expect(registry.get('suricata-ids')?.source).toEqual(BUILTIN_PLUGIN_SOURCE);
+    expect(registry.shadowed('suricata-ids')).toEqual([customSuricata]);
+
+    // A custom-only id registers normally.
+    const customOnly: NftPluginHook = { pluginId: 'my-custom-plugin', source: customSource };
+    registry.register(customOnly);
+    expect(registry.get('my-custom-plugin')).toBe(customOnly);
+  });
+
+  it('throws on require() for an unregistered id', () => {
+    expect(() => createDefaultNftPluginHookRegistry().require('no-such-plugin')).toThrow(
+      "No nft plugin hook registered for 'no-such-plugin'",
+    );
+  });
+
+  it('returns empty contributions when plugins are disabled', () => {
+    const state = DesiredStateSchema.parse({});
+    for (const id of EXPECTED_PLUGIN_IDS) {
+      const hook = getNftPluginHook(id)!;
+      if (hook.compileNftRules) {
+        expect(hook.compileNftRules(state), `${id} rules`).toEqual({ sets: [], rules: [] });
+      }
+      if (hook.compileFiles) {
+        // Observability always emits its config file, even with nothing enabled.
+        if (id === 'observability') {
+          expect(hook.compileFiles(state).files.map((f) => f.path)).toEqual([
+            '/etc/axonwall/managed/observability_config.json',
+          ]);
+        } else {
+          expect(hook.compileFiles(state).files, `${id} files`).toEqual([]);
+        }
+      }
+    }
+  });
+
+  it('mail-gateway hook emits postfix main.cf and reloads postfix + rspamd when enabled', () => {
+    const state = DesiredStateSchema.parse({
+      plugins: [{ id: 'mail-gateway', enabled: true }],
+      mailGateway: { enabled: true, rspamdEnabled: true },
+    });
+    const out = getNftPluginHook('mail-gateway')!.compileFiles!(state);
+    expect(out.files.map((f) => f.path)).toEqual(['/etc/postfix/main.cf']);
+    expect(out.files[0]!.fileMode).toBe(0o644);
+    expect(out.reloadServices).toEqual(['postfix', 'rspamd']);
+  });
+
+  it('caching-proxy hook emits squid.conf only when enabled', () => {
+    const disabled = DesiredStateSchema.parse({
+      plugins: [{ id: 'caching-proxy', enabled: true }],
+      cachingProxy: { enabled: false },
+    });
+    expect(getNftPluginHook('caching-proxy')!.compileFiles!(disabled).files).toEqual([]);
+  });
+
+  it('suricata hook returns nft rules for an enabled IPS config', () => {
+    const state = DesiredStateSchema.parse({
+      interfaces: [
+        { name: 'wan', role: 'wan', device: 'eth0', type: 'dhcp', enabled: true },
+        { name: 'lan', role: 'lan', device: 'br-lan', type: 'static', ipv4Address: '10.11.5.2/24', enabled: true },
+      ],
+      plugins: [{ id: 'suricata-ids', enabled: true }],
+      suricata: { enabled: true, mode: 'ips', interfaces: ['wan'], homeNet: ['10.11.5.0/24'] },
+    });
+    const hook = getNftPluginHook('suricata-ids')!;
+    const rules = hook.compileNftRules!(state, {
+      ifDeviceMap: new Map([
+        ['wan', 'eth0'],
+        ['lan', 'br-lan'],
+      ]),
+    });
+    expect(rules.rules.length).toBeGreaterThan(0);
+    const files = hook.compileFiles!(state, {
+      ifDeviceMap: new Map([
+        ['wan', 'eth0'],
+        ['lan', 'br-lan'],
+      ]),
+    });
+    expect(files.files.map((f) => f.path)).toEqual(['/etc/suricata/suricata.yaml']);
+    expect(files.reloadServices).toEqual(['suricata']);
+  });
+
+  it('captive-portal hook resolves zones to nft rules and allow-ports', () => {
+    const state = DesiredStateSchema.parse({
+      interfaces: [
+        { name: 'guest', role: 'lan', device: 'eth2', type: 'static', ipv4Address: '10.99.0.1/24', enabled: true },
+      ],
+      plugins: [{ id: 'captive-portal', enabled: true }],
+      captivePortal: {
+        enabled: true,
+        zones: [
+          {
+            name: 'guest',
+            interface: 'guest',
+            enabled: true,
+            listenPort: 8999,
+            passThroughMacs: [],
+            passThroughIps: [],
+          },
+        ],
+      },
+    });
+    const warnings: string[] = [];
+    const out = getNftPluginHook('captive-portal')!.compileNftRules!(state, {
+      ifDeviceMap: new Map([['guest', 'eth2']]),
+      warnings,
+    });
+    expect(warnings).toEqual([]);
+    expect(out.rules).toContain(
+      'iifname "eth2" tcp dport 80 redirect to :8999 comment "captive-guest-http"',
+    );
+    expect(out.allowPorts).toEqual([{ dev: 'eth2', port: 8999, safeZoneName: 'guest' }]);
+  });
+});
