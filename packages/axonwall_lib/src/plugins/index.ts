@@ -1646,6 +1646,10 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
       icon: 'Mail',
     },
   },
+  // Batch 1 M2: canonical manifest is plugins/plugins/caching-proxy/plugin.json
+  // in the `axonwall/plugins` submodule (submodule path plugins/caching-proxy/
+  // plugin.json). This literal stays until the Batch-1 completion PR deletes it;
+  // scripts/check-sync.mjs asserts it matches the canonical manifest.
   {
     id: 'caching-proxy',
     name: 'Squid Caching & Filtering Proxy',
