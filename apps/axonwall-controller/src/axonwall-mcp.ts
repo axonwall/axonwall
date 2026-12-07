@@ -8,7 +8,7 @@ import { resolveControllerDirs } from './dev-paths.js';
 import { readCanonicalConfig } from './atomic-config.js';
 import { authenticateMcpToken } from './mcp/authz.js';
 import { processMcpJsonRpcMessage, type JsonRpcRequest } from './mcp/server.js';
-import { recordMcpAuditEntry } from './mcp/audit.js';
+import { assertMcpAuditWritable, recordMcpAuditEntry } from './mcp/audit.js';
 
 function checkMcpPluginEnabledForStdio(): { enabled: boolean; reason?: string } {
   const status = getMcpServerStatus();
@@ -136,6 +136,15 @@ function startBoundedStdinLineReader(
 }
 
 async function runStdioMcpServer() {
+  try {
+    assertMcpAuditWritable();
+  } catch (err: any) {
+    const uidHint =
+      typeof err?.message === 'string' && err.message.includes('not owned by the controller UID')
+        ? ' Run stdio MCP as the axonwall-controller service user (e.g. `sudo -u axonwall-controller`).'
+        : '';
+    process.stderr.write(`[Axonwall MCP] Audit preflight error: ${err?.message || err}.${uidHint}\n`);
+  }
   const clientIp = process.env.SSH_CLIENT?.split(' ')[0] || '127.0.0.1';
   const pluginCheck = checkMcpPluginEnabledForStdio();
   if (!pluginCheck.enabled) {

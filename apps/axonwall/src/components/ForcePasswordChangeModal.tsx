@@ -21,8 +21,8 @@ export function ForcePasswordChangeModal() {
       return;
     }
 
-    if (newPassword.length < 8) {
-      setError('New password must be at least 8 characters long.');
+    if (newPassword.length < 12) {
+      setError('New password must be at least 12 characters long.');
       return;
     }
 
@@ -123,7 +123,7 @@ export function ForcePasswordChangeModal() {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                    New Password (Min. 8 characters)
+                    New Password (Min. 12 chars, 3 of 4 character classes)
                   </label>
                   <div className="relative">
                     <Lock className="absolute left-3 top-2.5 w-4 h-4 text-slate-500" />
@@ -133,7 +133,7 @@ export function ForcePasswordChangeModal() {
                       onChange={(e) => setNewPassword(e.target.value)}
                       placeholder="Enter new strong password"
                       required
-                      minLength={8}
+                      minLength={12}
                       className="w-full pl-9 pr-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
                     />
                   </div>
@@ -151,7 +151,7 @@ export function ForcePasswordChangeModal() {
                       onChange={(e) => setConfirmPassword(e.target.value)}
                       placeholder="Re-enter new password"
                       required
-                      minLength={8}
+                      minLength={12}
                       className="w-full pl-9 pr-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
                     />
                   </div>

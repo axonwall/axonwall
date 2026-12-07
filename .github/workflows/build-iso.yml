@@ -153,10 +153,25 @@ jobs:
           sudo rm -rf /var/lib/apt/lists/*
           sudo mkdir -p /var/lib/apt/lists/partial
 
+          # Audit D17 / #226: install pinned ubuntu-24.04 (noble) packages from a
+          # reproducible Ubuntu Snapshot timestamp (20261207T000000Z) so future
+          # USNs never evict pinned -updates/-security .deb versions from live
+          # mirrors, allow downgrades on newer weekly runner images, and always
+          # clean /var/cache/apt/archives afterwards so Ubuntu .debs never leak
+          # into the Debian 13 ISO bootloader cache.
+          SNAP_TS="20261207T000000Z"
+          SNAP_SOURCES="$(mktemp /tmp/noble-snapshot.XXXXXX.list)"
+          trap 'rm -f "$SNAP_SOURCES"' EXIT
+          cat > "$SNAP_SOURCES" <<EOF
+deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/${SNAP_TS} noble main restricted universe multiverse
+deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/${SNAP_TS} noble-updates main restricted universe multiverse
+deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/${SNAP_TS} noble-security main restricted universe multiverse
+EOF
+
           # Retry update up to 5 times with exponential backoff
           for attempt in 1 2 3 4 5; do
-            echo "Update attempt $attempt..."
-            if sudo apt-get update -y; then
+            echo "Update attempt $attempt (snapshot ${SNAP_TS})..."
+            if sudo apt-get -o Dir::Etc::sourcelist="$SNAP_SOURCES" -o Dir::Etc::sourceparts=- update -y; then
               echo "Update successful"
               break
             fi
@@ -171,13 +186,6 @@ jobs:
             fi
           done
 
-          # Audit D17: apt packages pinned to exact ubuntu-24.04 (noble)
-          # versions captured from the Ubuntu archive on 2026-12-06
-          # (highest version across noble / noble-updates / noble-security).
-          # Do NOT merge without a green build-iso run: a wrong or stale pin
-          # fails the install step outright. Re-check versions against the
-          # archive if this PR sits unmerged; see PR #262 for the version table.
-          # Install basic dependencies first (including Linux kernel UKI build deps)
           pkgs=(
             "bc=1.07.1-3ubuntu4"
             "bison=2:3.8.2+dfsg-1ubuntu0.24.04.1"
@@ -200,21 +208,32 @@ jobs:
           )
           for attempt in 1 2 3; do
             echo "apt-get install attempt $attempt..."
-            if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            if sudo DEBIAN_FRONTEND=noninteractive apt-get \
+              -o Dir::Etc::sourcelist="$SNAP_SOURCES" \
+              -o Dir::Etc::sourceparts=- \
+              install -y --no-install-recommends --allow-downgrades \
+              -o APT::Get::Always-Include-Phased-Updates=true \
               -o APT::Immediate-Configure=false \
               -o Dpkg::Pre-Install-Pkgs='echo "Skipping pre-install"' \
               "${pkgs[@]}"; then
               break
             fi
             if [ "$attempt" -lt 3 ]; then
-              sudo DEBIAN_FRONTEND=noninteractive apt-get install -fy --fix-broken || true
-              sudo apt-get update -y || true
+              sudo DEBIAN_FRONTEND=noninteractive apt-get \
+                -o Dir::Etc::sourcelist="$SNAP_SOURCES" \
+                -o Dir::Etc::sourceparts=- \
+                install -fy --fix-broken --allow-downgrades || true
+              sudo apt-get -o Dir::Etc::sourcelist="$SNAP_SOURCES" -o Dir::Etc::sourceparts=- update -y || true
               sleep $((attempt * 10))
             else
               echo "Failed to install ISO build dependencies after 3 attempts" >&2
               exit 1
             fi
           done
+          rm -f "$SNAP_SOURCES"
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo mkdir -p /var/lib/apt/lists/partial
 
           # Download and install live-build directly. HTTPS + a pinned
           # SHA-256 (cross-checked against the hash published for
@@ -471,18 +490,9 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          # Track C (docs bundle signing): the docs tarball is now built
-          # in axonwall/docs CI and consumed here as the prebuilt
-          # `axonwall-docs-bundle` artifact -- the monorepo no longer
-          # builds it. The release signature must attest a checksum the
-          # monorepo itself computed from the artifact it holds, never
-          # a checksum file shipped in from another repo, so drop any
-          # .sha256 the artifact carried and recompute each docs
-          # checksum from its tarball here. The Stage step below
-          # re-verifies (sha256sum -c) and the Sign step signs every
-          # release-assets/*.tar.gz.sha256, so the docs tarball is
-          # signed and published exactly like every other release
-          # asset. Fails closed if the artifact carries no tarball.
+          # Track C (docs bundle signing): normalize the docs checksum from
+          # the staged tarball before signing so the release signature always
+          # attests the exact tarball checksum. Fails closed if missing.
           rm -f packaging/docs/output/*.tar.gz.sha256
           found=0
           for tar in packaging/docs/output/axonwall-docs-*.tar.gz; do
@@ -591,13 +601,34 @@ jobs:
           umask 077
           key_file="$(mktemp)"
           pub_file="$(mktemp)"
-          trap 'rm -f "$key_file" "$pub_file"' EXIT
+          keyring_dir="$(mktemp -d)"
+          trap 'rm -rf "$key_file" "$pub_file" "$keyring_dir"' EXIT
           printf '%s' "$AXONWALL_RELEASE_SIGNING_KEY" > "$key_file"
-          # Audit C3: derive the public key from the signing key so every
-          # signature below is actually verified, not just checked for
-          # non-emptiness. (Trust in the key itself comes from the
-          # AXONWALL_RELEASE_SIGNING_KEY secret, held in `environment: release`.)
           openssl pkey -in "$key_file" -pubout -out "$pub_file"
+          secret_fp="$(openssl pkey -pubin -in "$pub_file" -outform DER | sha256sum | awk '{print $1}')"
+
+          # Audit #199: verify the signing secret matches the release-signing
+          # public key shipped inside the packaged .deb.
+          main_deb="$(find release-assets -maxdepth 1 -name 'axonwall_*.deb' | head -n 1)"
+          if [ -z "$main_deb" ]; then
+            echo "::error::Could not locate axonwall_*.deb in release-assets/ to verify shipped release-signing.pub."
+            exit 1
+          fi
+          dpkg-deb --fsys-tarfile "$main_deb" | tar -C "$keyring_dir" -xf - \
+            --wildcards './etc/axonwall/release-signing.pub' './etc/axonwall/release-signing.d/*.pub' 2>/dev/null || true
+          matched_pub=""
+          for ship_pub in "$keyring_dir"/etc/axonwall/release-signing.pub "$keyring_dir"/etc/axonwall/release-signing.d/*.pub; do
+            [ -s "$ship_pub" ] || continue
+            ship_fp="$(openssl pkey -pubin -in "$ship_pub" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+            if [ "$ship_fp" = "$secret_fp" ]; then
+              matched_pub="$ship_pub"
+              break
+            fi
+          done
+          if [ -z "$matched_pub" ]; then
+            echo "::error::AXONWALL_RELEASE_SIGNING_KEY does not match /etc/axonwall/release-signing.pub shipped in $main_deb; appliances would reject signatures fail-closed."
+            exit 1
+          fi
 
           signed_count=0
           for sha in \
@@ -642,7 +673,7 @@ jobs:
           verified_count=0
           for sha in release-assets/*.sha256; do
             test -s "${sha}.sig" || { echo "::error::Unsigned checksum file in release-assets/: $sha"; exit 1; }
-            openssl dgst -sha256 -verify "$pub_file" -signature "${sha}.sig" "$sha" || { echo "::error::Signature verification failed for $sha"; exit 1; }
+            openssl dgst -sha256 -verify "$matched_pub" -signature "${sha}.sig" "$sha" || { echo "::error::Signature verification failed for $sha against shipped keyring $matched_pub"; exit 1; }
             verified_count=$((verified_count + 1))
           done
           echo "Verified $verified_count release checksum signatures."
@@ -706,18 +737,9 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          # Track C (docs bundle signing): the docs tarball is now built
-          # in axonwall/docs CI and consumed here as the prebuilt
-          # `axonwall-docs-bundle` artifact -- the monorepo no longer
-          # builds it. The release signature must attest a checksum the
-          # monorepo itself computed from the artifact it holds, never
-          # a checksum file shipped in from another repo, so drop any
-          # .sha256 the artifact carried and recompute each docs
-          # checksum from its tarball here. The Stage step below
-          # re-verifies (sha256sum -c) and the Sign step signs every
-          # release-assets/*.tar.gz.sha256, so the docs tarball is
-          # signed and published exactly like every other release
-          # asset. Fails closed if the artifact carries no tarball.
+          # Track C (docs bundle signing): normalize the docs checksum from
+          # the staged tarball before signing so the release signature always
+          # attests the exact tarball checksum. Fails closed if missing.
           rm -f packaging/docs/output/*.tar.gz.sha256
           found=0
           for tar in packaging/docs/output/axonwall-docs-*.tar.gz; do
@@ -823,9 +845,32 @@ jobs:
           umask 077
           key_file="$(mktemp)"
           pub_file="$(mktemp)"
-          trap 'rm -f "$key_file" "$pub_file"' EXIT
+          keyring_dir="$(mktemp -d)"
+          trap 'rm -rf "$key_file" "$pub_file" "$keyring_dir"' EXIT
           printf '%s' "$AXONWALL_RELEASE_SIGNING_KEY" > "$key_file"
           openssl pkey -in "$key_file" -pubout -out "$pub_file"
+          secret_fp="$(openssl pkey -pubin -in "$pub_file" -outform DER | sha256sum | awk '{print $1}')"
+
+          main_deb="$(find release-assets -maxdepth 1 -name 'axonwall_*.deb' | head -n 1)"
+          if [ -z "$main_deb" ]; then
+            echo "::error::Could not locate axonwall_*.deb in release-assets/ to verify shipped release-signing.pub."
+            exit 1
+          fi
+          dpkg-deb --fsys-tarfile "$main_deb" | tar -C "$keyring_dir" -xf - \
+            --wildcards './etc/axonwall/release-signing.pub' './etc/axonwall/release-signing.d/*.pub' 2>/dev/null || true
+          matched_pub=""
+          for ship_pub in "$keyring_dir"/etc/axonwall/release-signing.pub "$keyring_dir"/etc/axonwall/release-signing.d/*.pub; do
+            [ -s "$ship_pub" ] || continue
+            ship_fp="$(openssl pkey -pubin -in "$ship_pub" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+            if [ "$ship_fp" = "$secret_fp" ]; then
+              matched_pub="$ship_pub"
+              break
+            fi
+          done
+          if [ -z "$matched_pub" ]; then
+            echo "::error::AXONWALL_RELEASE_SIGNING_KEY does not match /etc/axonwall/release-signing.pub shipped in $main_deb; appliances would reject signatures fail-closed."
+            exit 1
+          fi
           signed_count=0
           for sha in release-assets/*.sha256; do
             openssl dgst -sha256 -sign "$key_file" -out "${sha}.sig" "$sha"
@@ -837,7 +882,7 @@ jobs:
           fi
           verified_count=0
           for sha in release-assets/*.sha256; do
-            openssl dgst -sha256 -verify "$pub_file" -signature "${sha}.sig" "$sha" || { echo "::error::Signature verification failed for $sha"; exit 1; }
+            openssl dgst -sha256 -verify "$matched_pub" -signature "${sha}.sig" "$sha" || { echo "::error::Signature verification failed for $sha against shipped keyring $matched_pub"; exit 1; }
             verified_count=$((verified_count + 1))
           done
           echo "Signed and verified $verified_count rolling checksum signatures."

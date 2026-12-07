@@ -33,6 +33,7 @@ import { getMcpServerStatus, saveMcpSettings, validateVirtWorkloadSafety, type S
 import { importFirewallConfig, mergeFirewallConfigs, type FirewallVendor } from '@axonwall/lib/import';
 import { isValidDevice } from '@axonwall/lib/util';
 import { acquireMcpLockFile, desiredStateLockPath } from './mcp/lockfile.js';
+import { reanchorLegacySha256AuditLog } from './mcp/audit.js';
 import { writeCanonicalConfig, writeFileAtomicSync } from './atomic-config.js';
 import {
   applyCloudInitStarterPacks,
@@ -1966,7 +1967,22 @@ async function cmdCloudInit(userArgs: string[]) {
             : ''
         ).replace(/[\r\n]/g, '');
         const cleanControllerUrl = (axon.auth.ztp.controller_url || '').replace(/[\r\n]/g, '');
-        const content = `AXONWALL_ZTP_TOKEN=${tokenVal}\nAXONWALL_CONTROLLER_URL=${cleanControllerUrl}\n`;
+        const existingLines = fs.existsSync(ctrlEnvPath)
+          ? fs
+              .readFileSync(ctrlEnvPath, 'utf8')
+              .split(/\r?\n/)
+              .filter(
+                (line) =>
+                  line.trim() !== '' &&
+                  !/^AXONWALL_ZTP_TOKEN=/.test(line) &&
+                  !/^AXONWALL_CONTROLLER_URL=/.test(line)
+              )
+          : [];
+        const content = `${[
+          ...existingLines,
+          `AXONWALL_ZTP_TOKEN=${tokenVal}`,
+          `AXONWALL_CONTROLLER_URL=${cleanControllerUrl}`,
+        ].join('\n')}\n`;
         fs.writeFileSync(ctrlEnvPath, content, { mode: 0o640 });
         try { fs.chmodSync(ctrlEnvPath, 0o640); } catch {}
         try {
@@ -3388,9 +3404,28 @@ async function cmdMcp(args: string[]) {
       }
       break;
     }
+    case 'reanchor-audit': {
+      console.log(`[+] Re-anchoring legacy unkeyed-SHA-256 MCP audit log to HMAC-SHA256...`);
+      try {
+        const res = reanchorLegacySha256AuditLog(args[1]);
+        if (!res.reanchored) {
+          console.log(`${cYellow}[i]${cReset} ${res.reason || 'Nothing to re-anchor.'} (${res.auditPath})`);
+          break;
+        }
+        console.log(`${cGreen}[✓] Re-anchored ${res.legacyEntryCount} legacy entries.${cReset}`);
+        console.log(`    Archived legacy log : ${res.archivedTo}`);
+        console.log(`    Legacy chain valid  : ${res.legacyChainValid ? 'yes' : 'no (broken links detected offline)'}`);
+        console.log(`    Legacy head hash    : ${res.legacyHeadHash}`);
+        console.log(`    New checkpoint hash : ${res.checkpointEntryHash}`);
+      } catch (err: any) {
+        console.error(`${cRed}[✗] Failed to re-anchor MCP audit log: ${err?.message || err}${cReset}`);
+        process.exit(1);
+      }
+      break;
+    }
     default:
       console.error(`${cRed}Unknown mcp subcommand: ${subcmd}${cReset}`);
-      console.log(`Usage: axonwallctl mcp <status|enable|disable|flush>`);
+      console.log(`Usage: axonwallctl mcp <status|enable|disable|flush|reanchor-audit>`);
       process.exit(1);
   }
 }
@@ -4852,7 +4887,7 @@ ${cBold}COMMANDS:${cReset}
   k3s <cmd> [args]    Inspect K3s HA cluster status & manage embedded etcd disaster-recovery snapshots
   import <file>       Import & audit OPNsense, pfSense, Proxmox VE 8.x, TrueNAS SCALE, VyOS, MikroTik, Cisco, iptables or firewalld configs
   kubeconfig [args]   Synchronize K3s cluster credentials into ~/.kube/config (local or remote)
-  mcp <cmd>           Manage MCP server (status, enable, disable, flush) — disabled by default
+  mcp <cmd>           Manage MCP server (status, enable, disable, flush, reanchor-audit) — disabled by default
   cloudinit [path] [--apply]  Reconcile cloud-init (#cloud-config) user-data into /etc/axonwall config and state (no auto-apply by default; --apply to apply)
   cloudinit export    Export running appliance into #cloud-config YAML or bootable NoCloud cidata.iso
                       Options: [-o <file.yaml>] [--iso <cidata.iso>] [--template] [--no-redact] [--hostname <name>]

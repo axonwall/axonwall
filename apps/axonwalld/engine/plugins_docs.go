@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -137,11 +139,17 @@ func verifyDetachedReleaseSignature(messageBytes, sigBytes []byte, pubkeyPaths [
 	return fmt.Errorf("release signature verification failed against %d keyring key(s): %w", len(pubkeyPaths), lastErr)
 }
 
-func parseSHA256FileBytes(data []byte) (string, error) {
+func parseSHA256FileBytes(data []byte, expectedFilename string) (string, error) {
+	var parsedHash string
+	var lineCount int
 	for _, rawLine := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
+		}
+		lineCount++
+		if lineCount > 1 {
+			return "", fmt.Errorf("sha256 manifest must contain exactly one entry")
 		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
@@ -151,9 +159,21 @@ func parseSHA256FileBytes(data []byte) (string, error) {
 		if !sha256HexPattern.MatchString(hash) {
 			return "", fmt.Errorf("invalid sha256 checksum token %q", hash)
 		}
-		return strings.ToLower(hash), nil
+		if expectedFilename != "" {
+			if len(fields) < 2 {
+				return "", fmt.Errorf("sha256 manifest missing target filename (expected %q)", expectedFilename)
+			}
+			manifestName := filepath.Base(strings.TrimPrefix(strings.TrimSpace(fields[1]), "*"))
+			if manifestName != expectedFilename {
+				return "", fmt.Errorf("sha256 manifest filename %q does not match expected %q", manifestName, expectedFilename)
+			}
+		}
+		parsedHash = strings.ToLower(hash)
 	}
-	return "", fmt.Errorf("empty sha256 file")
+	if parsedHash == "" {
+		return "", fmt.Errorf("empty sha256 file")
+	}
+	return parsedHash, nil
 }
 
 func fetchSmallURL(rawURL string) ([]byte, int, error) {
@@ -226,21 +246,28 @@ func (pm *PluginManager) acquireVerifiedDocsArchive(tmpDir string, logOut *strin
 			return "", "", fmt.Errorf("local docs bundle %s: %w", localPath, err)
 		}
 		wantHash := strings.ToLower(strings.TrimSpace(os.Getenv("AXONWALL_DOCS_BUNDLE_SHA256")))
+		if wantHash != "" && !sha256HexPattern.MatchString(wantHash) {
+			return "", "", fmt.Errorf("AXONWALL_DOCS_BUNDLE_SHA256 is not a valid 64-hex sha256 digest")
+		}
 		var shaBytes []byte
-		if wantHash != "" {
-			if !sha256HexPattern.MatchString(wantHash) {
-				return "", "", fmt.Errorf("AXONWALL_DOCS_BUNDLE_SHA256 is not a valid 64-hex sha256 digest")
-			}
-		} else {
-			shaFile := localPath + ".sha256"
+		shaFile := localPath + ".sha256"
+		expectedName := filepath.Base(localPath)
+		if wantHash == "" || len(pubkeys) > 0 {
 			data, readErr := os.ReadFile(shaFile)
 			if readErr == nil {
 				shaBytes = data
-				wantHash, err = parseSHA256FileBytes(data)
-				if err != nil {
-					return "", "", fmt.Errorf("parse %s: %w", shaFile, err)
+				fileHash, parseErr := parseSHA256FileBytes(data, expectedName)
+				if parseErr != nil {
+					return "", "", fmt.Errorf("parse %s: %w", shaFile, parseErr)
 				}
-			} else if requiredLocalSHA {
+				if wantHash == "" {
+					wantHash = fileHash
+				} else if fileHash != wantHash {
+					return "", "", fmt.Errorf("checksum file %s (%s) does not match AXONWALL_DOCS_BUNDLE_SHA256 (%s)", shaFile, fileHash, wantHash)
+				}
+			} else if len(pubkeys) > 0 {
+				return "", "", fmt.Errorf("release signing key configured but checksum file %s is unavailable; refusing to install a hash-only local docs bundle", shaFile)
+			} else if requiredLocalSHA && wantHash == "" {
 				return "", "", fmt.Errorf("missing required checksum file %s alongside %s", shaFile, localPath)
 			}
 		}
@@ -275,17 +302,10 @@ func (pm *PluginManager) acquireVerifiedDocsArchive(tmpDir string, logOut *strin
 	}
 
 	// Path B: Download from configured base URL or official GitHub Releases.
-	// Audit D6: signature verification used to be inert unless a
-	// release signing key happened to be provisioned — and none is
-	// shipped — so downloaded bundles were trusted on a bare SHA-256.
-	// With no keys configured, refuse the download unless the
-	// operator explicitly opts into unsigned downloads
-	// (AXONWALL_DOCS_ALLOW_UNSIGNED=1, loudly logged). A local
-	// bundle (Path A above) is operator-supplied and is not gated
-	// by this check — it still always requires a checksum, and a
-	// valid signature whenever keys are configured. A real release
-	// signing key still has to be provisioned by the maintainer;
-	// see packaging/debian/release-signing.pub.placeholder.
+	// Audit D6 / #199: signature verification is mandatory whenever the
+	// shipped RSA-4096 release-signing keyring (/etc/axonwall/release-signing.pub)
+	// is present. With no keys configured, fail closed unless the operator
+	// explicitly sets AXONWALL_DOCS_ALLOW_UNSIGNED=1.
 	if len(pubkeys) == 0 && strings.TrimSpace(os.Getenv("AXONWALL_DOCS_ALLOW_UNSIGNED")) != "1" {
 		return "", "", fmt.Errorf("no release signing key is configured; refusing to install an unsigned docs bundle (provision /etc/axonwall/release-signing.pub, or set AXONWALL_DOCS_ALLOW_UNSIGNED=1 to explicitly allow unsigned downloads)")
 	}
@@ -306,7 +326,11 @@ func (pm *PluginManager) acquireVerifiedDocsArchive(tmpDir string, logOut *strin
 			}
 			return "", "", fmt.Errorf("could not fetch docs bundle checksum: %w", err)
 		}
-		wantSHA, err := parseSHA256FileBytes(shaBytes)
+		expectedTarName := ""
+		if parsedTarURL, uErr := url.Parse(tarURL); uErr == nil {
+			expectedTarName = path.Base(parsedTarURL.Path)
+		}
+		wantSHA, err := parseSHA256FileBytes(shaBytes, expectedTarName)
 		if err != nil {
 			return "", "", fmt.Errorf("invalid checksum at %s: %w", shaURL, err)
 		}

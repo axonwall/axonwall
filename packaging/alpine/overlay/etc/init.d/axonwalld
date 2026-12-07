@@ -68,6 +68,54 @@ start_pre() {
             sed -i '/^AXONWALL_ZTP_TOKEN=/d' /etc/axonwall/axonwall.env
         fi
     fi
+    # Audit #173 upgrade migration (idempotent): ensure AXONWALL_FLEET_ADMIN_TOKEN
+    # is provisioned in /etc/axonwall/controller.env and mirrored to
+    # /etc/axonwall/fleet-admin.token across Alpine rootfs upgrades.
+    if [ -f /etc/axonwall/controller.env ] || [ -f /etc/axonwall/fleet-admin.token ]; then
+        _fleet_tok=""
+        if [ -f /etc/axonwall/controller.env ]; then
+            _fleet_tok="$(sed -n 's/^AXONWALL_FLEET_ADMIN_TOKEN=//p' /etc/axonwall/controller.env 2>/dev/null | tail -n 1 | tr -d '\r')"
+        fi
+        if [ -z "${_fleet_tok}" ] && [ -s /etc/axonwall/fleet-admin.token ]; then
+            _fleet_tok="$(tr -d ' \t\r\n' < /etc/axonwall/fleet-admin.token 2>/dev/null || true)"
+        fi
+        if [ -z "${_fleet_tok}" ] && command -v openssl >/dev/null 2>&1; then
+            _fleet_tok="$(openssl rand -hex 32 2>/dev/null || true)"
+        fi
+        if [ -n "${_fleet_tok}" ]; then
+            if [ ! -f /etc/axonwall/controller.env ] || ! grep -q '^AXONWALL_FLEET_ADMIN_TOKEN=' /etc/axonwall/controller.env; then
+                printf 'AXONWALL_FLEET_ADMIN_TOKEN=%s\n' "${_fleet_tok}" >> /etc/axonwall/controller.env
+                chown root:axonwall-controller /etc/axonwall/controller.env 2>/dev/null || true
+                chmod 0640 /etc/axonwall/controller.env 2>/dev/null || true
+            fi
+            if [ ! -s /etc/axonwall/fleet-admin.token ]; then
+                printf '%s\n' "${_fleet_tok}" > /etc/axonwall/fleet-admin.token
+                chown root:axonwall-api /etc/axonwall/fleet-admin.token 2>/dev/null || chown root:axonwall /etc/axonwall/fleet-admin.token 2>/dev/null || true
+                chmod 0640 /etc/axonwall/fleet-admin.token 2>/dev/null || true
+            fi
+        fi
+    fi
+    # Audit #205 upgrade migration (idempotent): provision 0600 controller-owned
+    # MCP audit HMAC-SHA256 key and fix mcp-audit.jsonl UID ownership if needed.
+    if id -u axonwall-controller >/dev/null 2>&1; then
+        if [ ! -s /etc/axonwall/mcp-audit-hmac.key ] && command -v openssl >/dev/null 2>&1; then
+            (
+                umask 077
+                _tmp_hmac="$(mktemp /etc/axonwall/.mcp-audit-hmac.key.XXXXXX)" || exit 1
+                openssl rand -hex 32 > "${_tmp_hmac}"
+                chown axonwall-controller:axonwall-controller "${_tmp_hmac}" 2>/dev/null || true
+                chmod 0600 "${_tmp_hmac}" 2>/dev/null || true
+                mv -f "${_tmp_hmac}" /etc/axonwall/mcp-audit-hmac.key
+            ) 2>/dev/null || true
+        elif [ -f /etc/axonwall/mcp-audit-hmac.key ]; then
+            chown axonwall-controller:axonwall-controller /etc/axonwall/mcp-audit-hmac.key 2>/dev/null || true
+            chmod 0600 /etc/axonwall/mcp-audit-hmac.key 2>/dev/null || true
+        fi
+        if [ -e /var/lib/axonwall/mcp-audit.jsonl ]; then
+            chown axonwall-controller:axonwall-api /var/lib/axonwall/mcp-audit.jsonl 2>/dev/null || true
+            chmod 0660 /var/lib/axonwall/mcp-audit.jsonl 2>/dev/null || true
+        fi
+    fi
     if [ -f /etc/axonwall/certs/hub.key ]; then
         chown axonwall-controller:axonwall-controller /etc/axonwall/certs/hub.key 2>/dev/null || true
         chmod 0600 /etc/axonwall/certs/hub.key 2>/dev/null || true

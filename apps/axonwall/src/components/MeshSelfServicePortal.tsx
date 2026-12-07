@@ -285,8 +285,8 @@ export function MeshSelfServicePortal() {
       setPasswordStatus({ type: 'err', text: 'New password and confirmation do not match.' });
       return;
     }
-    if (newPassword.length < 8) {
-      setPasswordStatus({ type: 'err', text: 'Password must be at least 8 characters long.' });
+    if (newPassword.length < 12) {
+      setPasswordStatus({ type: 'err', text: 'Password must be at least 12 characters long.' });
       return;
     }
 
@@ -829,7 +829,7 @@ export function MeshSelfServicePortal() {
                   <input
                     type={showPasswords ? 'text' : 'password'}
                     required
-                    minLength={8}
+                    minLength={12}
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -842,7 +842,7 @@ export function MeshSelfServicePortal() {
                   <input
                     type={showPasswords ? 'text' : 'password'}
                     required
-                    minLength={8}
+                    minLength={12}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"

@@ -1,4 +1,7 @@
 import crypto from 'crypto';
+import path from 'node:path';
+import util from 'node:util';
+import { z } from 'zod';
 import { DesiredStateSchema, type DesiredState } from '@axonwall/lib/schemas';
 import { getSession } from './auth';
 import { assertActionPermitted, assertInteractiveSession } from './auth-guard';
@@ -8,6 +11,23 @@ const BACKUP_MAGIC = Buffer.from('AXB1'); // Axonwall Encrypted Backup Version 1
 const BACKUP_MAGIC_V2 = Buffer.from('AXB2'); // Version 2 (PBKDF2 600k, current OWASP guidance)
 const PBKDF2_ITERATIONS_V1 = 100000;
 const PBKDF2_ITERATIONS = 600000;
+const pbkdf2Async = util.promisify(crypto.pbkdf2);
+
+export function sanitizeBackupId(rawId: unknown): string {
+  const base = typeof rawId === 'string' ? path.posix.basename(rawId.replace(/\\/g, '/')).trim() : '';
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  return cleaned || 'axonwall-backup';
+}
+
+export const BackupMetadataSchema = z.object({
+  id: z.string().min(1).transform(sanitizeBackupId).default('axonwall-backup'),
+  timestamp: z.string().default(''),
+  version: z.number().int().default(1),
+  hostname: z.string().default('axonwall'),
+  rulesCount: z.number().int().nonnegative().default(0),
+  interfacesCount: z.number().int().nonnegative().default(0),
+  encrypted: z.boolean().default(true),
+});
 
 export interface BackupMetadata {
   id: string;
@@ -51,7 +71,7 @@ export async function createEncryptedBackup(
   // iterations (audit B-16; version 1 backups used 100,000, see the
   // magic-based dispatch in restoreEncryptedBackup).
   const salt = crypto.randomBytes(16);
-  const key = crypto.pbkdf2Sync(passphrase, salt, PBKDF2_ITERATIONS, 32, 'sha256');
+  const key = await pbkdf2Async(passphrase, salt, PBKDF2_ITERATIONS, 32, 'sha256');
   const iv = crypto.randomBytes(12);
 
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -70,7 +90,14 @@ export async function createEncryptedBackup(
 export async function restoreEncryptedBackup(
   buffer: Buffer,
   passphrase: string
-): Promise<{ metadata: BackupMetadata; state: DesiredState; wasV1?: boolean; reencryptedBuffer?: Buffer }> {
+): Promise<{
+  metadata: BackupMetadata;
+  state: DesiredState;
+  wasV1?: boolean;
+  reencryptedBuffer?: Buffer;
+  reencryptedBackupId?: string;
+  reencryptionSkippedReason?: string;
+}> {
   const session = await getSession();
   assertInteractiveSession(session);
   assertActionPermitted(session, 'admin');
@@ -83,10 +110,11 @@ export async function restoreEncryptedBackup(
   }
 
   const magic = buffer.subarray(0, 4);
+  const isV1 = magic.equals(BACKUP_MAGIC);
   let iterations: number;
   if (magic.equals(BACKUP_MAGIC_V2)) {
     iterations = PBKDF2_ITERATIONS;
-  } else if (magic.equals(BACKUP_MAGIC)) {
+  } else if (isV1) {
     iterations = PBKDF2_ITERATIONS_V1;
   } else {
     throw new Error('Invalid backup header: unrecognized magic bytes. Expected AXB1 or AXB2.');
@@ -97,44 +125,67 @@ export async function restoreEncryptedBackup(
   const tag = buffer.subarray(32, 48);
   const ciphertext = buffer.subarray(48);
 
-  const key = crypto.pbkdf2Sync(passphrase, salt, iterations, 32, 'sha256');
+  const key = await pbkdf2Async(passphrase, salt, iterations, 32, 'sha256');
 
+  let validatedState: DesiredState;
+  let safeMetadata: BackupMetadata;
   try {
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     const parsed = JSON.parse(decrypted.toString('utf8'));
-    const validatedState = DesiredStateSchema.parse(parsed.state);
-    if (magic.equals(BACKUP_MAGIC)) {
-      // Audit A8: v1 archives still derive their key with only 100k
-      // PBKDF2 iterations (v2 uses 600k) and must not be re-planted
-      // silently. The restore still succeeds (removing v1 support
-      // outright would strand existing backups), but the caller is
-      // told — and handed a fresh v2 archive of the same state and
-      // passphrase, so it can overwrite the v1 file immediately.
-      // TODO(follow-up): drop v1 support after a migration window.
-      console.warn(
-        '[backup] Restoring a v1 (AXB1) backup — 100k PBKDF2 iterations are deprecated; ' +
-          're-encrypting as v2 (600k). Replace the stored backup file with the returned reencryptedBuffer.'
-      );
-      const reencryptedBuffer = (await createEncryptedBackup(validatedState, passphrase)).buffer;
-      return {
-        metadata: parsed.metadata,
-        state: validatedState,
-        wasV1: true,
-        reencryptedBuffer,
-      };
-    }
-    return {
-      metadata: parsed.metadata,
-      state: validatedState,
-    };
+    validatedState = DesiredStateSchema.parse(parsed.state);
+    const parsedMeta = BackupMetadataSchema.safeParse(
+      parsed && typeof parsed.metadata === 'object' && parsed.metadata !== null ? parsed.metadata : {}
+    );
+    safeMetadata = parsedMeta.success
+      ? parsedMeta.data
+      : {
+          id: 'axonwall-backup',
+          timestamp: new Date().toISOString(),
+          version: validatedState.version,
+          hostname: validatedState.system.hostname,
+          rulesCount: validatedState.rules.length,
+          interfacesCount: validatedState.interfaces.length,
+          encrypted: true,
+        };
   } catch (err: any) {
     if (err?.name === 'ZodError') {
       throw new Error(`Corrupted backup archive: state failed schema validation (${err.message})`);
     }
     throw new Error('Decryption failed: incorrect passphrase or corrupted backup archive');
   }
+
+  if (isV1) {
+    // Audit A8 (#196): v1 archives still derive their key with only 100k
+    // PBKDF2 iterations (v2 uses 600k). Re-encrypt outside the decryption
+    // try/catch so a <8-char legacy passphrase never reports as "Decryption failed".
+    console.warn(
+      '[backup] Restoring a v1 (AXB1) backup — 100k PBKDF2 iterations are deprecated.'
+    );
+    if (passphrase.length >= 8) {
+      const reencrypted = await createEncryptedBackup(validatedState, passphrase);
+      return {
+        metadata: safeMetadata,
+        state: validatedState,
+        wasV1: true,
+        reencryptedBuffer: reencrypted.buffer,
+        reencryptedBackupId: sanitizeBackupId(reencrypted.id),
+      };
+    }
+    return {
+      metadata: safeMetadata,
+      state: validatedState,
+      wasV1: true,
+      reencryptionSkippedReason:
+        'Legacy backup passphrase is shorter than 8 characters; export a new v2 backup with a stronger passphrase.',
+    };
+  }
+
+  return {
+    metadata: safeMetadata,
+    state: validatedState,
+  };
 }
 
 /**

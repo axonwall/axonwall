@@ -17,6 +17,11 @@ import {
   resolveHeadscaleNetworkInfo,
 } from '@/server/headscale-network';
 import { checkPluginApiGuard } from '@/server/plugin-guard';
+import {
+  checkPasswordHistory,
+  recordPasswordHistoryPassword,
+  validateStrongPassword,
+} from '@/server/auth-internal';
 import { bumpUserSessionEpoch, stampSessionEpoch } from '@/server/session-revocation';
 
 export async function POST(req: NextRequest) {
@@ -119,6 +124,18 @@ export async function POST(req: NextRequest) {
             (err as any).statusCode = 403;
             throw err;
           }
+          const policyErr = validateStrongPassword(password);
+          if (policyErr) {
+            const err = new Error(policyErr);
+            (err as any).statusCode = 400;
+            throw err;
+          }
+          const histErr = await checkPasswordHistory(password, inv.username, 'local');
+          if (histErr) {
+            const err = new Error(histErr);
+            (err as any).statusCode = 400;
+            throw err;
+          }
           const updRes = await callAgentApiResponse<{ success?: boolean; message?: string; error?: string }>(
             `/v1/system/users/${encodeURIComponent(inv.username)}`,
             'PUT',
@@ -127,6 +144,7 @@ export async function POST(req: NextRequest) {
           if (!updRes || !updRes.success) {
             throw new Error(updRes?.error || updRes?.message || 'Failed to update account password');
           }
+          await recordPasswordHistoryPassword(inv.username, 'local', password);
           bumpUserSessionEpoch(inv.username);
         } else {
           if (inv.mode === 'reset') {

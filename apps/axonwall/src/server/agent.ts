@@ -56,6 +56,7 @@ import { execSync, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { getSession } from './auth';
 import { assertActionPermitted, assertInteractiveSession, isPasswordChangeEnforced } from './auth-guard';
+import { fetchControllerMcpAudit } from './fleet';
 import { assertPluginEnabled } from './plugin-guard';
 import {
   assertSafeOutboundUrl,
@@ -5570,9 +5571,9 @@ function writeStoredMcpKeys(keys: McpApiKey[]): void {
   }
 }
 
-function readAndVerifyMcpAuditLog(limit = 100): {
+function readMcpAuditEntriesFallback(limit = 100): {
   entries: McpAuditLogEntry[];
-  integrity: { valid: boolean; totalEntries: number; brokenAtIndex?: number; headHash: string };
+  integrity: { valid: boolean; totalEntries: number; brokenAtIndex?: number; keyError?: string; headHash: string };
 } {
   const auditPath = getMcpAuditStoragePath();
   if (!fs.existsSync(auditPath)) {
@@ -5590,59 +5591,30 @@ function readAndVerifyMcpAuditLog(limit = 100): {
   }
 
   const lines = raw.split('\n').filter((l) => l.trim().length > 0);
-  let expectedPrev = MCP_GENESIS_HASH;
-  let valid = true;
-  let brokenAtIndex: number | undefined;
-
-  for (let i = 0; i < lines.length; i++) {
-    try {
-      const entry = JSON.parse(lines[i]!) as McpAuditLogEntry;
-      const canonical = JSON.stringify({
-        id: entry.id,
-        timestamp: entry.timestamp,
-        keyId: entry.keyId,
-        keyName: entry.keyName,
-        agentType: entry.agentType,
-        clientIp: entry.clientIp,
-        toolName: entry.toolName,
-        requiredScope: entry.requiredScope,
-        decision: entry.decision,
-        denialReason: entry.denialReason ?? null,
-        paramsSummary: entry.paramsSummary,
-        auditMetadata: entry.auditMetadata ?? null,
-        leaseId: entry.leaseId ?? null,
-        prevHash: entry.prevHash,
-      });
-      const recomputed = crypto.createHash('sha256').update(canonical).digest('hex');
-      if (entry.prevHash !== expectedPrev || recomputed !== entry.entryHash) {
-        valid = false;
-        brokenAtIndex = i;
-        break;
-      }
-      expectedPrev = entry.entryHash;
-    } catch {
-      valid = false;
-      brokenAtIndex = i;
-      break;
-    }
-  }
-
   const entries: McpAuditLogEntry[] = [];
   for (const line of lines.slice(Math.max(0, lines.length - limit)).reverse()) {
     try {
-      entries.push(JSON.parse(line) as McpAuditLogEntry);
+      const parsed = JSON.parse(line) as McpAuditLogEntry;
+      if (parsed.toolName !== 'audit:checkpoint') {
+        entries.push(parsed);
+      }
     } catch {
-      // skip
+      // skip malformed line
     }
   }
+  let lastHeadHash = '';
+  try {
+    const tail = JSON.parse(lines[lines.length - 1]!) as McpAuditLogEntry;
+    if (typeof tail?.entryHash === 'string') lastHeadHash = tail.entryHash;
+  } catch {}
 
   return {
     entries,
     integrity: {
-      valid,
+      valid: false,
       totalEntries: lines.length,
-      brokenAtIndex,
-      headHash: expectedPrev,
+      keyError: 'axonwall-controller unavailable for HMAC-SHA256 audit verification',
+      headHash: lastHeadHash,
     },
   };
 }
@@ -5675,7 +5647,26 @@ export async function getMcpDashboardData(): Promise<McpDashboardData> {
   await assertPluginEnabled('mcp-ai-control');
 
   const keys = readStoredMcpKeys().map(({ secretHashSha256: _omit, ...pub }) => pub);
-  const { entries, integrity } = readAndVerifyMcpAuditLog(100);
+  let entries: McpAuditLogEntry[] = [];
+  let integrity: {
+    valid: boolean;
+    totalEntries: number;
+    brokenAtIndex?: number;
+    brokenEntryId?: string;
+    keyError?: string;
+    headHash: string;
+  };
+  const remoteAudit = await fetchControllerMcpAudit(100).catch(() => null);
+  if (remoteAudit?.reachable && remoteAudit.status === 200 && remoteAudit.data?.integrity) {
+    entries = Array.isArray(remoteAudit.data.entries)
+      ? (remoteAudit.data.entries as unknown as McpAuditLogEntry[])
+      : [];
+    integrity = remoteAudit.data.integrity;
+  } else {
+    const fallback = readMcpAuditEntriesFallback(100);
+    entries = fallback.entries;
+    integrity = fallback.integrity;
+  }
 
   let leases: McpTacticalLease[] = [];
   // C-M7: no invented posture. When the daemon does not answer, the

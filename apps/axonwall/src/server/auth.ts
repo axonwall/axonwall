@@ -20,6 +20,7 @@ import {
 import { SESSION_COOKIE, getJwtSecret } from './auth-constants';
 import { assertActionPermitted, isVpnPortalOnlyUser, passwordChangeRequiredNow } from './auth-guard';
 import {
+  checkPasswordChangeThrottle,
   checkPasswordHistory,
   extractClientIpFromHeaders,
   hashPasswordScrypt,
@@ -281,6 +282,15 @@ export async function changeAdminPasswordAction(formData: FormData) {
   const newPassword = formData.get('newPassword') as string;
   const confirmPassword = formData.get('confirmPassword') as string;
 
+  let clientIp = '127.0.0.1';
+  try {
+    clientIp = extractClientIpFromHeaders(await headers()) || '127.0.0.1';
+  } catch {}
+  const throttleError = checkPasswordChangeThrottle(session.username, clientIp);
+  if (throttleError) {
+    return { error: throttleError };
+  }
+
   if (!currentPassword || !newPassword || !confirmPassword) {
     return { error: 'All fields are required' };
   }
@@ -336,7 +346,7 @@ export async function changeAdminPasswordAction(formData: FormData) {
   // current password has verified — so history membership cannot be
   // probed without knowing the current password. The 12-char /
   // complexity / current-password checks above are unchanged.
-  const historyError = checkPasswordHistory(newPassword, session.username, 'local_admin');
+  const historyError = await checkPasswordHistory(newPassword, session.username, 'local_admin');
   if (historyError) {
     return { error: historyError };
   }
@@ -344,7 +354,7 @@ export async function changeAdminPasswordAction(formData: FormData) {
   // Hash new password with the shared scrypt helper (N=16384, r=8, p=1,
   // keyLen=64, `scrypt$<salt hex>$<hash hex>`) — the same format the
   // password-history store uses, so history entries stay comparable.
-  const hashedSecret = hashPasswordScrypt(newPassword);
+  const hashedSecret = await hashPasswordScrypt(newPassword);
 
   try {
     const envContent = `LOCAL_ADMIN_USER=${localAdminUser}\nLOCAL_ADMIN_PASSWORD=${hashedSecret}\n`;
@@ -403,9 +413,9 @@ export async function changeAdminPasswordAction(formData: FormData) {
     // holds the pre-change value here (only process.env was reassigned).
     try {
       if (isScryptPasswordHash(localAdminPass)) {
-        recordPasswordHistoryHash(session.username, 'local_admin', localAdminPass);
+        await recordPasswordHistoryHash(session.username, 'local_admin', localAdminPass);
       } else {
-        recordPasswordHistoryPassword(session.username, 'local_admin', currentPassword);
+        await recordPasswordHistoryPassword(session.username, 'local_admin', currentPassword);
       }
     } catch {}
 

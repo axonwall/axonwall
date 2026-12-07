@@ -20,6 +20,8 @@ var (
 	subordinateCaCertPath        = "/etc/axonwall/certs/ca.crt"
 	subordinateClientCertPath    = "/var/lib/axonwall/edge/client.crt"
 	subordinateClientKeyPath     = "/var/lib/axonwall/edge/client.key"
+	subordinateUiClientCertPath  = "/etc/axonwall/certs/ui-client.crt"
+	subordinateUiClientKeyPath   = "/etc/axonwall/certs/ui-client.key"
 )
 
 // SubordinateActionResult captures the response from axonwall-controller when diagnosing,
@@ -101,6 +103,8 @@ func buildSubordinateControllerHTTPClient(timeout time.Duration) *http.Client {
 		}
 	}
 	if cert, err := tls.LoadX509KeyPair(subordinateClientCertPath, subordinateClientKeyPath); err == nil {
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	} else if cert, err := tls.LoadX509KeyPair(subordinateUiClientCertPath, subordinateUiClientKeyPath); err == nil {
 		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
 	return &http.Client{

@@ -229,6 +229,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "axonwall-analytics.secretName" . }}
                   key: ztp-token
+            - name: AXONWALL_FLEET_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "axonwall-analytics.secretName" . }}
+                  key: fleet-admin-token
             - name: AXONWALL_OBSERVABILITY_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -320,6 +325,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "axonwall-analytics.secretName" . }}
                   key: ztp-token
+            - name: AXONWALL_FLEET_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "axonwall-analytics.secretName" . }}
+                  key: fleet-admin-token
             - name: AXONWALL_AGENT_TOKEN
               valueFrom:
                 secretKeyRef:

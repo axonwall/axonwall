@@ -2,6 +2,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
+import * as util from 'node:util';
 
 import {
   authenticateLdap,
@@ -330,18 +331,31 @@ const SCRYPT_P = 1;
 const SCRYPT_KEYLEN = 64;
 const SCRYPT_SALT_BYTES = 16;
 
-function scryptHash(password: string, saltHex: string): string {
-  // Options passed explicitly (never rely on scryptSync defaults):
+const scryptPromise = util.promisify(
+  (
+    password: crypto.BinaryLike,
+    salt: crypto.BinaryLike,
+    keylen: number,
+    options: crypto.ScryptOptions,
+    cb: (err: Error | null, derivedKey: Buffer) => void
+  ) => crypto.scrypt(password, salt, keylen, options, cb)
+);
+
+async function scryptHashAsync(password: string, saltHex: string): Promise<string> {
+  // Options passed explicitly (never rely on scrypt defaults):
   // N=16384, r=8, p=1, keyLen=64 — the parameters auth.ts has used
-  // for admin.env since PR #241.
-  return crypto
-    .scryptSync(password, saltHex, SCRYPT_KEYLEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P })
-    .toString('hex');
+  // for admin.env since PR #241. Avoids blocking the Node event loop.
+  const buf = await scryptPromise(password, saltHex, SCRYPT_KEYLEN, {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+  });
+  return buf.toString('hex');
 }
 
-export function hashPasswordScrypt(password: string): string {
+export async function hashPasswordScrypt(password: string): Promise<string> {
   const salt = crypto.randomBytes(SCRYPT_SALT_BYTES).toString('hex');
-  return `scrypt$${salt}$${scryptHash(password, salt)}`;
+  return `scrypt$${salt}$${await scryptHashAsync(password, salt)}`;
 }
 
 export function isScryptPasswordHash(value: string): boolean {
@@ -357,12 +371,15 @@ export function isScryptPasswordHash(value: string): boolean {
   );
 }
 
-export function verifyPasswordAgainstScryptHash(password: string, storedHash: string): boolean {
+export async function verifyPasswordAgainstScryptHash(
+  password: string,
+  storedHash: string
+): Promise<boolean> {
   if (!isScryptPasswordHash(storedHash)) return false;
   const [, saltHex, expectedHex] = storedHash.split('$');
   let actual: Buffer;
   try {
-    actual = Buffer.from(scryptHash(password, saltHex), 'hex');
+    actual = Buffer.from(await scryptHashAsync(password, saltHex), 'hex');
   } catch {
     return false;
   }
@@ -387,31 +404,60 @@ function getPasswordHistoryPaths(): string[] {
   );
 }
 
-type PasswordHistoryFile = { version?: number; users?: Record<string, string[]> };
+type PasswordHistoryFile = {
+  version?: number;
+  updatedAt?: number;
+  users?: Record<string, string[]>;
+};
+
+let passwordHistoryChain: Promise<void> = Promise.resolve();
+function withPasswordHistoryLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const run = passwordHistoryChain.then(fn, fn);
+  passwordHistoryChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
 
 function loadPasswordHistory(): Map<string, string[]> {
-  const history = new Map<string, string[]>();
+  const candidates: Array<{ updatedAt: number; users: Record<string, string[]> }> = [];
   for (const p of getPasswordHistoryPaths()) {
     try {
       if (!fs.existsSync(p)) continue;
+      const st = fs.statSync(p);
       const parsed = JSON.parse(fs.readFileSync(p, 'utf-8')) as PasswordHistoryFile;
-      if (!parsed || typeof parsed !== 'object' || typeof parsed.users !== 'object') continue;
-      for (const [key, entries] of Object.entries(parsed.users)) {
-        if (!Array.isArray(entries)) continue;
-        const clean = entries.filter((e) => isScryptPasswordHash(e));
-        if (clean.length === 0) continue;
-        const existing = history.get(key) ?? [];
-        for (const entry of clean) {
-          if (!existing.includes(entry)) existing.push(entry);
-        }
-        history.set(key, existing.slice(0, PASSWORD_HISTORY_LENGTH));
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.users !== 'object' || !parsed.users) {
+        continue;
       }
+      const updatedAt =
+        typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+          ? parsed.updatedAt
+          : st.mtimeMs;
+      candidates.push({ updatedAt, users: parsed.users });
     } catch {}
+  }
+  // Merge newest file first so a stale mirror after a partial write failure
+  // never truncates newer entries written to the surviving location.
+  candidates.sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const history = new Map<string, string[]>();
+  for (const c of candidates) {
+    for (const [key, entries] of Object.entries(c.users)) {
+      if (!Array.isArray(entries)) continue;
+      const clean = entries.filter((e) => isScryptPasswordHash(e));
+      if (clean.length === 0) continue;
+      const existing = history.get(key) ?? [];
+      for (const entry of clean) {
+        if (!existing.includes(entry)) existing.push(entry);
+      }
+      history.set(key, existing.slice(0, PASSWORD_HISTORY_LENGTH));
+    }
   }
   return history;
 }
 
-function persistPasswordHistory(history: Map<string, string[]>): void {
+function persistPasswordHistory(history: Map<string, string[]>): boolean {
   // Evict the least-recently-touched users first (Map keeps insertion
   // order; callers re-set the touched key so it sorts last).
   while (history.size > PASSWORD_HISTORY_MAX_USERS) {
@@ -420,14 +466,25 @@ function persistPasswordHistory(history: Map<string, string[]>): void {
     history.delete(oldest);
   }
   const payload =
-    JSON.stringify({ version: 1, users: Object.fromEntries(history) }, null, 2) + '\n';
+    JSON.stringify(
+      { version: 1, updatedAt: Date.now(), users: Object.fromEntries(history) },
+      null,
+      2
+    ) + '\n';
+  let written = 0;
   for (const p of getPasswordHistoryPaths()) {
     try {
       writeAuthFileSafe(p, payload, 0o600);
+      written++;
     } catch (err) {
       console.error(`Failed to persist password history to ${p}: ${err}`);
     }
   }
+  if (written === 0) {
+    console.error('[auth-internal] CRITICAL: Failed to persist password history to any configured path');
+    return false;
+  }
+  return true;
 }
 
 export function getPasswordHistory(username: string, source: string): string[] {
@@ -436,20 +493,24 @@ export function getPasswordHistory(username: string, source: string): string[] {
   return [...(loadPasswordHistory().get(key) ?? [])];
 }
 
-export function isPasswordInHistory(password: string, username: string, source: string): boolean {
+export async function isPasswordInHistory(
+  password: string,
+  username: string,
+  source: string
+): Promise<boolean> {
   if (typeof password !== 'string' || !password) return false;
   for (const entry of getPasswordHistory(username, source)) {
-    if (verifyPasswordAgainstScryptHash(password, entry)) return true;
+    if (await verifyPasswordAgainstScryptHash(password, entry)) return true;
   }
   return false;
 }
 
-export function checkPasswordHistory(
+export async function checkPasswordHistory(
   password: string,
   username: string,
   source: string
-): string | null {
-  if (isPasswordInHistory(password, username, source)) {
+): Promise<string | null> {
+  if (await isPasswordInHistory(password, username, source)) {
     return `New password must not match any of your last ${PASSWORD_HISTORY_LENGTH} passwords`;
   }
   return null;
@@ -461,35 +522,85 @@ export function checkPasswordHistory(
 // format. Never throws: a history-write failure is logged by
 // persistPasswordHistory and must not fail a password change that
 // already succeeded.
-export function recordPasswordHistoryHash(
+export async function recordPasswordHistoryHash(
   username: string,
   source: string,
   previousHash: string
-): void {
+): Promise<void> {
   if (!isScryptPasswordHash(previousHash)) return;
   const key = passwordHistoryKey(username, source);
   if (!key) return;
-  try {
-    const history = loadPasswordHistory();
-    const entries = (history.get(key) ?? []).filter((e) => e !== previousHash);
-    entries.unshift(previousHash);
-    history.delete(key);
-    history.set(key, entries.slice(0, PASSWORD_HISTORY_LENGTH));
-    persistPasswordHistory(history);
-  } catch {}
+  await withPasswordHistoryLock(() => {
+    try {
+      const history = loadPasswordHistory();
+      const entries = (history.get(key) ?? []).filter((e) => e !== previousHash);
+      entries.unshift(previousHash);
+      history.delete(key);
+      history.set(key, entries.slice(0, PASSWORD_HISTORY_LENGTH));
+      persistPasswordHistory(history);
+    } catch {}
+  });
 }
 
 // Same rotation, for callers that do not hold the previous stored hash
 // (e.g. directory users whose password lives in the daemon/LDAP, not
 // in admin.env): the just-verified current plaintext is hashed first
 // with the same parameters/format, then recorded.
-export function recordPasswordHistoryPassword(
+export async function recordPasswordHistoryPassword(
   username: string,
   source: string,
   previousPlaintext: string
-): void {
+): Promise<void> {
   if (typeof previousPlaintext !== 'string' || !previousPlaintext) return;
-  recordPasswordHistoryHash(username, source, hashPasswordScrypt(previousPlaintext));
+  const hashed = await hashPasswordScrypt(previousPlaintext);
+  await recordPasswordHistoryHash(username, source, hashed);
+}
+
+export async function clearPasswordHistory(username: string, source: string): Promise<void> {
+  const key = passwordHistoryKey(username, source);
+  if (!key) return;
+  await withPasswordHistoryLock(() => {
+    try {
+      const history = loadPasswordHistory();
+      if (!history.delete(key)) return;
+      persistPasswordHistory(history);
+    } catch {}
+  });
+}
+
+const PASSWORD_CHANGE_MAX_ATTEMPTS = 10;
+const PASSWORD_CHANGE_WINDOW_MS = 5 * 60 * 1000;
+const passwordChangeAttempts = new Map<string, { count: number; resetAt: number }>();
+
+export function resetPasswordChangeRateLimitsForTests(): void {
+  passwordChangeAttempts.clear();
+}
+
+export function checkPasswordChangeThrottle(username: string, clientIp?: string): string | null {
+  const now = Date.now();
+  for (const [k, rec] of passwordChangeAttempts.entries()) {
+    if (rec.resetAt <= now) passwordChangeAttempts.delete(k);
+  }
+  const keys = [
+    username ? `user:${username.trim().toLowerCase()}` : '',
+    clientIp ? `ip:${clientIp.trim().toLowerCase()}` : '',
+  ].filter(Boolean);
+
+  for (const k of keys) {
+    const rec = passwordChangeAttempts.get(k);
+    if (rec && rec.resetAt > now && rec.count >= PASSWORD_CHANGE_MAX_ATTEMPTS) {
+      return 'Too many password change attempts; please try again later';
+    }
+  }
+  for (const k of keys) {
+    const rec = passwordChangeAttempts.get(k);
+    if (!rec || rec.resetAt <= now) {
+      passwordChangeAttempts.set(k, { count: 1, resetAt: now + PASSWORD_CHANGE_WINDOW_MS });
+    } else {
+      rec.count++;
+    }
+  }
+  return null;
 }
 
 const LOGIN_MAX_FAILURES = 5;

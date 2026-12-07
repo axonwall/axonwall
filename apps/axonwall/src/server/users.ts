@@ -3,6 +3,7 @@
 import { getSession } from './auth';
 import { assertActionPermitted, assertInteractiveSession } from './auth-guard';
 import { callAgentApi, callAgentApiResponse } from './agent-client';
+import { clearPasswordHistory } from './auth-internal';
 import { assertPluginEnabled } from './plugin-guard';
 import { bumpUserSessionEpoch } from './session-revocation';
 import type {
@@ -105,6 +106,8 @@ export async function deleteLocalUser(
   }
   // Audit A1: revoke both local and LDAP sessions for this user.
   bumpUserSessionEpoch(username);
+  // Audit #192: purge stored password history on user deletion.
+  await clearPasswordHistory(username, 'local');
   return { success: true, message: res.message || 'User deleted successfully' };
 }
 

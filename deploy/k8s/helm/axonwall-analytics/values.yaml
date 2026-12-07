@@ -164,6 +164,7 @@ auth:
   agentToken: ""
   jwtSecret: ""
   ztpToken: ""
+  fleetAdminToken: ""
   localAdminUser: "admin"
   localAdminPassword: ""
   observabilityIngestToken: ""

@@ -1029,6 +1029,29 @@ func libvirtDefineAndStart(spec CompiledVmSpec, defaultPool string, logger func(
 	if out, err := virshRunner("define", tmpPath); err != nil {
 		return fmt.Errorf("virsh define failed: %s (%w)", strings.TrimSpace(string(out)), err)
 	}
+	for idx, nic := range spec.Nics {
+		bridge := strings.TrimSpace(nic.Bridge)
+		if bridge == "" && spec.Bridges != nil && nic.TapName != "" {
+			bridge = strings.TrimSpace(spec.Bridges[nic.TapName])
+		}
+		if bridge == "br-wan" || strings.Contains(nic.TapName, "wan") {
+			if bridge == "" {
+				bridge = "br-wan"
+			}
+			argMac, _ := extractNicMetaFromArgs(spec.Args, idx, nic.TapName)
+			mac := strings.TrimSpace(nic.ResolvedMac)
+			if mac == "" {
+				mac = strings.TrimSpace(nic.Mac)
+			}
+			if mac == "" {
+				mac = argMac
+			}
+			if mac == "" {
+				mac = deterministicMacForVMNic(spec.VMID, idx)
+			}
+			ensureUniqueDelegatedBridgeMemberMac(bridge, nic.TapName, mac, logger)
+		}
+	}
 	domName := libvirtDomainName(spec.VMID)
 	if out, err := virshRunner("start", domName); err != nil {
 		return fmt.Errorf("virsh start failed: %s (%w)", strings.TrimSpace(string(out)), err)

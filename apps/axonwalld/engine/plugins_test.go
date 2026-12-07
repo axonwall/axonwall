@@ -545,6 +545,7 @@ func TestDocsPortalPluginLifecycleAndVerification(t *testing.T) {
 }
 
 func TestDocsPortalRejectsTamperedHashSignatureAndTarSlip(t *testing.T) {
+	withLoopbackDownloadClient(t)
 	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("rsa.GenerateKey: %v", err)
@@ -585,6 +586,8 @@ func TestDocsPortalRejectsTamperedHashSignatureAndTarSlip(t *testing.T) {
 
 		if res := pm.InstallPlugin("docs-portal"); res.Success {
 			t.Fatalf("expected InstallPlugin to fail on sha256 mismatch")
+		} else if !strings.Contains(strings.ToLower(res.Message), "sha256 mismatch") {
+			t.Fatalf("expected sha256 mismatch error, got: %s", res.Message)
 		}
 		if pm.isDocsBundleInstalled() {
 			t.Fatalf("docs bundle must not be marked installed after sha256 failure")
@@ -619,6 +622,8 @@ func TestDocsPortalRejectsTamperedHashSignatureAndTarSlip(t *testing.T) {
 
 		if res := pm.InstallPlugin("docs-portal"); res.Success {
 			t.Fatalf("expected InstallPlugin to fail on invalid signature")
+		} else if !strings.Contains(strings.ToLower(res.Message), "signature verification failed") {
+			t.Fatalf("expected signature verification error, got: %s", res.Message)
 		}
 		if pm.isDocsBundleInstalled() {
 			t.Fatalf("docs bundle must not be installed on invalid signature")
@@ -657,9 +662,76 @@ func TestDocsPortalRejectsTamperedHashSignatureAndTarSlip(t *testing.T) {
 
 		if res := pm.InstallPlugin("docs-portal"); res.Success {
 			t.Fatalf("expected InstallPlugin to reject tar-slip archive")
+		} else if !strings.Contains(strings.ToLower(res.Message), "refusing unsafe member") {
+			t.Fatalf("expected tar-slip rejection error, got: %s", res.Message)
 		}
 		if _, err := os.Stat(filepath.Join(tmpDir, "plugins", "docs-portal", "escape.html")); !os.IsNotExist(err) {
 			t.Fatalf("tar-slip file escaped staging directory")
+		}
+	})
+
+	t.Run("rejects_mismatched_sha256_filename", func(t *testing.T) {
+		sum := sha256.Sum256(validTar)
+		wrongNameSHA := []byte(fmt.Sprintf("%s  axonwall-docs-0.0.1-evil.tar.gz\n", hex.EncodeToString(sum[:])))
+		d := sha256.Sum256(wrongNameSHA)
+		sig, _ := rsa.SignPKCS1v15(rand.Reader, privKey, crypto.SHA256, d[:])
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/axonwall-docs-latest.tar.gz":
+				_, _ = w.Write(validTar)
+			case "/axonwall-docs-latest.tar.gz.sha256":
+				_, _ = w.Write(wrongNameSHA)
+			case "/axonwall-docs-latest.tar.gz.sha256.sig":
+				_, _ = w.Write(sig)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tmpDir := t.TempDir()
+		pubPath := writeTestRSAPubkeyPEM(t, tmpDir, privKey)
+		pm := NewPluginManager(filepath.Join(tmpDir, "plugins"))
+		pm.docsBundleBaseURL = srv.URL
+		pm.releaseKeyPaths = []string{pubPath}
+
+		res := pm.InstallPlugin("docs-portal")
+		if res.Success {
+			t.Fatalf("expected InstallPlugin to reject mismatched filename in .sha256")
+		}
+		if !strings.Contains(res.Message, "does not match expected") {
+			t.Fatalf("expected filename mismatch error, got: %s", res.Message)
+		}
+	})
+
+	t.Run("local_path_with_sha256_env_and_shipped_key_succeeds", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		bundlePath := filepath.Join(tmpDir, "axonwall-docs-latest.tar.gz")
+		if err := os.WriteFile(bundlePath, validTar, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(validTar)
+		sumHex := hex.EncodeToString(sum[:])
+		shaBytes := []byte(fmt.Sprintf("%s  axonwall-docs-latest.tar.gz\n", sumHex))
+		if err := os.WriteFile(bundlePath+".sha256", shaBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d := sha256.Sum256(shaBytes)
+		sig, _ := rsa.SignPKCS1v15(rand.Reader, privKey, crypto.SHA256, d[:])
+		if err := os.WriteFile(bundlePath+".sha256.sig", sig, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		pubPath := writeTestRSAPubkeyPEM(t, tmpDir, privKey)
+		pm := NewPluginManager(filepath.Join(tmpDir, "plugins"))
+		pm.releaseKeyPaths = []string{pubPath}
+
+		t.Setenv("AXONWALL_DOCS_BUNDLE_PATH", bundlePath)
+		t.Setenv("AXONWALL_DOCS_BUNDLE_SHA256", sumHex)
+		res := pm.InstallPlugin("docs-portal")
+		if !res.Success {
+			t.Fatalf("expected local bundle with AXONWALL_DOCS_BUNDLE_SHA256 + valid sig to succeed, got: %s", res.Message)
 		}
 	})
 }

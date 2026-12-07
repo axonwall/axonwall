@@ -244,7 +244,7 @@ func snapshotLkgConfig(bundleDir string) {
 			if !isSnapshotEligibleName(base) {
 				return nil
 			}
-			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "fleet-admin.token" || base == "ztp.token" || base == "mfa.env" || base == "slapd.seed" {
+			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "fleet-admin.token" || base == "ztp.token" || base == "mfa.env" || base == "slapd.seed" || base == "password-history.json" || base == "login-failures.json" {
 				return nil
 			}
 			rel, err := filepath.Rel(srcDir, path)
@@ -408,7 +408,7 @@ func restoreLkgConfig(bundleDir string) bool {
 			return nil
 		}
 		name := d.Name()
-		if name == "admin.env" || name == "axonwall.env" || name == "agent.token" || name == "controller.env" || name == "fleet-admin.token" || name == "ztp.token" || name == "mfa.env" || name == "slapd.seed" {
+		if name == "admin.env" || name == "axonwall.env" || name == "agent.token" || name == "controller.env" || name == "fleet-admin.token" || name == "ztp.token" || name == "mfa.env" || name == "slapd.seed" || name == "password-history.json" || name == "login-failures.json" {
 			return nil
 		}
 		rel, err := filepath.Rel(lkgConfigDir, srcPath)
@@ -475,7 +475,7 @@ func restoreLkgConfig(bundleDir string) bool {
 			if rel == "state.json" || !isSnapshotEligibleName(base) || snapshotRels[rel] {
 				return nil
 			}
-			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "fleet-admin.token" || base == "ztp.token" || base == "mfa.env" || base == "slapd.seed" {
+			if base == "admin.env" || base == "axonwall.env" || base == "agent.token" || base == "controller.env" || base == "fleet-admin.token" || base == "ztp.token" || base == "mfa.env" || base == "slapd.seed" || base == "password-history.json" || base == "login-failures.json" {
 				return nil
 			}
 			if err := os.Remove(p); err == nil {
@@ -803,6 +803,8 @@ func validateBundleFiles(files []*pb.BundleFile) ([]validatedBundleFile, error) 
 			cleanPath == "/etc/axonwall/fleet-admin.token" ||
 			cleanPath == "/etc/axonwall/mfa.env" ||
 			cleanPath == "/etc/axonwall/slapd.seed" ||
+			cleanPath == "/etc/axonwall/password-history.json" ||
+			cleanPath == "/etc/axonwall/login-failures.json" ||
 			cleanPath == "/etc/axonwall/pki" ||
 			strings.HasPrefix(cleanPath, "/etc/axonwall/pki/") {
 			return nil, status.Errorf(codes.PermissionDenied, "protected credential or PKI file cannot be overwritten via bundle: %s", cleanPath)

@@ -6,7 +6,9 @@ import { getJwtSecret, SESSION_COOKIE } from '@/server/auth-constants';
 import { assertMeshSelfServicePermitted } from '@/server/auth-guard';
 import { callAgentApiResponse } from '@/server/agent-client';
 import {
+  checkPasswordChangeThrottle,
   checkPasswordHistory,
+  extractClientIpFromHeaders,
   recordPasswordHistoryPassword,
   validateStrongPassword,
 } from '@/server/auth-internal';
@@ -33,6 +35,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const clientIp = extractClientIpFromHeaders(req.headers);
+    const throttleError = checkPasswordChangeThrottle(session.username, clientIp);
+    if (throttleError) {
+      return NextResponse.json({ status: 'error', error: throttleError }, { status: 429 });
+    }
+
     const body = await req.json().catch(() => ({}));
     const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : '';
     const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
@@ -50,28 +58,46 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+    if (/[\r\n\x00]/.test(currentPassword) || /[\r\n\x00]/.test(newPassword)) {
+      return NextResponse.json(
+        { status: 'error', error: 'Password contains invalid control characters' },
+        { status: 400 }
+      );
+    }
     // Audit A7: same 12+ char / 3-of-4-classes / no-reuse policy as
     // the break-glass admin password (auth-internal.ts).
     const policyError = validateStrongPassword(newPassword, currentPassword);
     if (policyError) {
       return NextResponse.json({ status: 'error', error: policyError }, { status: 400 });
     }
-    // Audit A7: reject reuse of any of the last 5 passwords (history
-    // store in auth-internal.ts). Checked here, alongside the policy
-    // check, before the daemon call — the same point at which
-    // validateStrongPassword already rejects the current password, so
-    // this adds no new oracle class: the daemon is the only place the
-    // current password is verified, and verification and change are a
-    // single daemon call with no verify-only endpoint.
-    const historyError = checkPasswordHistory(newPassword, session.username, session.source);
+
+    // Audit A7 / #192: verify currentPassword via /v1/system/users/auth BEFORE
+    // checking password history so a hijacked session without currentPassword
+    // cannot probe historical password hashes (oracle prevention).
+    const authRes = await callAgentApiResponse<{ success?: boolean; message?: string; error?: string }>(
+      '/v1/system/users/auth',
+      'POST',
+      {
+        username: session.username,
+        password: currentPassword,
+      }
+    );
+    if (!authRes) {
+      return NextResponse.json(
+        { status: 'error', error: 'Daemon unavailable: could not verify current password' },
+        { status: 503 }
+      );
+    }
+    if (!authRes.success) {
+      return NextResponse.json(
+        { status: 'error', error: authRes.error || authRes.message || 'Current password is incorrect' },
+        { status: 401 }
+      );
+    }
+
+    const historyError = await checkPasswordHistory(newPassword, session.username, session.source);
     if (historyError) {
       return NextResponse.json({ status: 'error', error: historyError }, { status: 400 });
-    }
-    if (/[\r\n\x00]/.test(currentPassword)) {
-      return NextResponse.json(
-        { status: 'error', error: 'Password contains invalid control characters' },
-        { status: 400 }
-      );
     }
 
     const daemonRes = await callAgentApiResponse<{ success?: boolean; message?: string; error?: string }>(
@@ -101,9 +127,7 @@ export async function POST(req: NextRequest) {
 
     // Audit A7: record the outgoing password in history now that the
     // daemon change has succeeded, so reuse is rejected next time.
-    // Rotation is best-effort (logged server-side on failure) and never
-    // fails a change that already succeeded.
-    recordPasswordHistoryPassword(session.username, session.source, currentPassword);
+    await recordPasswordHistoryPassword(session.username, session.source, currentPassword);
 
     // Audit A1: this route only serves 'local' sessions, so pass the
     // session's source to revoke the right epoch key.

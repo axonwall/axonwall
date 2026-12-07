@@ -53,7 +53,14 @@ export default function BackupPage() {
   const [restorePassphrase, setRestorePassphrase] = useState('');
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [isRestoring, setIsRestoring] = useState(false);
-  const [restoreStatus, setRestoreStatus] = useState<{ success?: boolean; message?: string } | null>(null);
+  const [restoreStatus, setRestoreStatus] = useState<{
+    success?: boolean;
+    message?: string;
+    wasV1?: boolean;
+    reencryptedBackupBase64?: string;
+    reencryptedBackupFilename?: string;
+    reencryptionSkippedReason?: string;
+  } | null>(null);
 
   // Cloud S3 states
   const [s3Enabled, setS3Enabled] = useState(false);
@@ -257,6 +264,13 @@ export default function BackupPage() {
         setRestoreStatus({
           success: true,
           message: data.message,
+          wasV1: data.wasV1 === true,
+          reencryptedBackupBase64:
+            typeof data.reencryptedBackupBase64 === 'string' ? data.reencryptedBackupBase64 : undefined,
+          reencryptedBackupFilename:
+            typeof data.reencryptedBackupFilename === 'string' ? data.reencryptedBackupFilename : undefined,
+          reencryptionSkippedReason:
+            typeof data.reencryptionSkippedReason === 'string' ? data.reencryptionSkippedReason : undefined,
         });
       } else {
         setRestoreStatus({
@@ -272,6 +286,26 @@ export default function BackupPage() {
     } finally {
       setIsRestoring(false);
     }
+  }
+
+  function handleDownloadReencryptedV2() {
+    if (!restoreStatus?.reencryptedBackupBase64) return;
+    const raw = window.atob(restoreStatus.reencryptedBackupBase64);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      bytes[i] = raw.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const rawName = restoreStatus.reencryptedBackupFilename || 'axonwall-backup-v2.axb';
+    const safeName = rawName.split(/[\\/]/).pop()?.replace(/[^a-zA-Z0-9._-]/g, '_') || 'axonwall-backup-v2.axb';
+    link.href = url;
+    link.setAttribute('download', safeName);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
   }
 
   return (
@@ -677,19 +711,48 @@ export default function BackupPage() {
           </form>
 
           {restoreStatus && (
-            <div
-              className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
-                restoreStatus.success
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-              }`}
-            >
-              {restoreStatus.success ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
-              ) : (
-                <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+            <div className="space-y-3">
+              <div
+                className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
+                  restoreStatus.success
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                }`}
+              >
+                {restoreStatus.success ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                )}
+                <span>{restoreStatus.message}</span>
+              </div>
+
+              {restoreStatus.success && restoreStatus.wasV1 && (
+                <div className="p-3 rounded-lg border bg-amber-500/10 border-amber-500/30 text-amber-200 text-xs space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                    <p>
+                      {restoreStatus.reencryptedBackupBase64
+                        ? 'Deprecated v1 backup upgraded to v2 (600k PBKDF2). Download the new archive below and remove the legacy v1 file.'
+                        : restoreStatus.reencryptionSkippedReason ||
+                          'Deprecated v1 backup restored. Export a new v2 backup with at least an 8-character passphrase.'}
+                    </p>
+                  </div>
+                  {restoreStatus.reencryptedBackupBase64 && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadReencryptedV2}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-medium transition cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>
+                        Download Re-encrypted v2 Backup (
+                        {restoreStatus.reencryptedBackupFilename || 'axonwall-backup-v2.axb'})
+                      </span>
+                    </button>
+                  )}
+                </div>
               )}
-              <span>{restoreStatus.message}</span>
             </div>
           )}
         </div>

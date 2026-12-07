@@ -41,6 +41,8 @@ set -u
 CERT_DIR="${AXONWALL_CERT_DIR:-/etc/axonwall/certs}"
 CRT="$CERT_DIR/hub.crt"
 KEY="$CERT_DIR/hub.key"
+UI_CRT="$CERT_DIR/ui-client.crt"
+UI_KEY="$CERT_DIR/ui-client.key"
 CA_CRT="$CERT_DIR/ca.crt"
 CA_KEY="$CERT_DIR/ca.key"
 CA_SRL="$CERT_DIR/ca.srl"
@@ -226,6 +228,70 @@ EOF
     echo "new hub certificate (CA-issued, $1 days) expires: $(openssl x509 -in "$CRT" -noout -enddate | cut -d= -f2-)"
 }
 
+fix_ui_client_ownership() {
+    if getent group axonwall-api >/dev/null 2>&1; then
+        chown root:axonwall-api "$UI_KEY" "$UI_CRT" 2>/dev/null || true
+    elif getent group axonwall >/dev/null 2>&1; then
+        chown root:axonwall "$UI_KEY" "$UI_CRT" 2>/dev/null || true
+    else
+        chown root:root "$UI_KEY" "$UI_CRT" 2>/dev/null || true
+    fi
+    chmod 0640 "$UI_KEY" 2>/dev/null || true
+    chmod 0644 "$UI_CRT" 2>/dev/null || true
+}
+
+issue_ui_client_leaf() {
+    # Issue ui-client.crt/ui-client.key from the on-box CA so axonwall-ui and
+    # axonwalld subordinate_client can present a CA-verified mTLS client cert to
+    # axonwall-controller on /api/v1/fleet/* when ca.crt is active (Audit B1/B9).
+    [ -s "$CA_CRT" ] && [ -s "$CA_KEY" ] || return 0
+    _tmpd="$(mktemp -d)"
+    cat > "$_tmpd/ui-client.ext" <<EOF
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=clientAuth
+authorityKeyIdentifier=keyid,issuer
+subjectKeyIdentifier=hash
+subjectAltName=DNS:axonwall-ui,DNS:localhost,IP:127.0.0.1
+EOF
+    openssl req -new -newkey rsa:2048 -nodes \
+        -keyout "$_tmpd/ui-client.key" -out "$_tmpd/ui-client.csr" \
+        -subj "/O=Axonwall/OU=Appliance/CN=axonwall-ui" >/dev/null 2>&1
+    openssl x509 -req -in "$_tmpd/ui-client.csr" \
+        -CA "$CA_CRT" -CAkey "$CA_KEY" -CAserial "$CA_SRL" -CAcreateserial \
+        -out "$_tmpd/ui-client.crt" -days "${1:-825}" -sha256 \
+        -extfile "$_tmpd/ui-client.ext" >/dev/null 2>&1
+    if ! pair_matches "$_tmpd/ui-client.crt" "$_tmpd/ui-client.key" \
+        || ! openssl verify -CAfile "$CA_CRT" "$_tmpd/ui-client.crt" >/dev/null 2>&1; then
+        rm -rf "$_tmpd"
+        echo "ui-client leaf issuance failed (existing pair left untouched)" >&2
+        return 1
+    fi
+    mv "$_tmpd/ui-client.key" "$UI_KEY"
+    mv "$_tmpd/ui-client.crt" "$UI_CRT"
+    rm -rf "$_tmpd"
+    touch "$CA_SRL" && chown root:root "$CA_SRL" 2>/dev/null || true
+    chmod 0600 "$CA_SRL" 2>/dev/null || true
+    fix_ui_client_ownership
+}
+
+ensure_ui_client_leaf() {
+    [ -s "$CA_CRT" ] || return 0
+    if [ ! -s "$CA_KEY" ]; then
+        if [ ! -s "$UI_CRT" ] || [ ! -s "$UI_KEY" ]; then
+            echo "note: $CA_CRT present without its key (operator CA); install an operator-issued ui-client.crt/ui-client.key into $CERT_DIR for Web UI fleet mTLS" >&2
+        fi
+        return 0
+    fi
+    if [ -s "$UI_CRT" ] && [ -s "$UI_KEY" ] \
+        && openssl verify -CAfile "$CA_CRT" "$UI_CRT" >/dev/null 2>&1 \
+        && openssl x509 -in "$UI_CRT" -noout -checkend 7776000 >/dev/null 2>&1; then
+        fix_ui_client_ownership
+        return 0
+    fi
+    issue_ui_client_leaf "${1:-825}" || return 1
+}
+
 issue_selfsigned() {
     # Legacy path (no CA): regenerate a self-signed pair. $1 = days.
     _tmpd="$(mktemp -d)"
@@ -288,10 +354,12 @@ ensure)
         # current hostname/IPs (operator-CA installs still never
         # re-issue: the CA_KEY branch below is skipped for them).
         if [ -s "$CRT" ] && [ -s "$KEY" ] && leaf_covers_san; then
+            ensure_ui_client_leaf "${DAYS:-825}" || true
             exit 0
         fi
         if [ -s "$CA_KEY" ]; then
             issue_leaf "${DAYS:-825}" || exit 2
+            ensure_ui_client_leaf "${DAYS:-825}" || true
         else
             echo "note: $CA_CRT present without its key (operator CA); the hub certificate must come from that operator CA -- install the operator-issued hub.crt/hub.key into $CERT_DIR" >&2
         fi
@@ -304,6 +372,7 @@ ensure)
     # Fresh install, or migration of a legacy self-signed install.
     ensure_ca || exit 2
     issue_leaf "${DAYS:-825}" || exit 2
+    ensure_ui_client_leaf "${DAYS:-825}" || true
     exit 0
     ;;
 ifneeded)
@@ -312,6 +381,7 @@ ifneeded)
     # chains to the on-box CA. Every other state is a no-op here;
     # --check remains the alerting path for those.
     [ -s "$CA_CRT" ] && [ -s "$CA_KEY" ] && [ -s "$CRT" ] || exit 0
+    ensure_ui_client_leaf "${DAYS:-825}" || true
     openssl verify -CAfile "$CA_CRT" "$CRT" >/dev/null 2>&1 || exit 0
     # D-M10: expiry is not the only reissue trigger -- a leaf whose
     # SAN no longer covers the current hostname/IPs is renewed too.
@@ -320,6 +390,7 @@ ifneeded)
     fi
     echo "hub certificate expires within 90 days or no longer covers the current hostname/IPs; renewing from the appliance CA"
     issue_leaf "${DAYS:-825}" || exit 2
+    ensure_ui_client_leaf "${DAYS:-825}" || true
     restart_controller
     exit 0
     ;;
@@ -356,6 +427,7 @@ fi
 
 if [ -s "$CA_CRT" ] && [ -s "$CA_KEY" ]; then
     issue_leaf "${DAYS:-825}" || exit 2
+    ensure_ui_client_leaf "${DAYS:-825}" || true
     restart_controller
     echo "Done. The leaf chains to the same appliance CA, so satellites provisioned with ca.crt and the controller's client-certificate checks are unaffected."
 else

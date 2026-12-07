@@ -40,6 +40,22 @@ type EnvelopeMessage struct {
 	Type      string          `json:"type"`
 	Payload   json.RawMessage `json:"payload"`
 	CommandID string          `json:"commandId,omitempty"`
+	Seq       uint64          `json:"seq,omitempty"`
+	Revision  uint64          `json:"revision,omitempty"`
+}
+
+// checkMonotonicCommandSeq enforces strictly increasing per-connection command
+// sequence numbers when the hub includes a positive seq (Audit #218 / B18).
+// A legacy hub omitting seq (seq == 0) remains accepted for backward compatibility.
+func checkMonotonicCommandSeq(lastSeq *uint64, seq uint64) error {
+	if seq == 0 || lastSeq == nil {
+		return nil
+	}
+	if seq <= *lastSeq {
+		return fmt.Errorf("stale or replayed command seq %d <= last accepted seq %d", seq, *lastSeq)
+	}
+	*lastSeq = seq
+	return nil
 }
 
 // CommandAckPayload is the per-command acknowledgement the satellite
@@ -484,6 +500,7 @@ func main() {
 		// Incoming message processing loop
 		go func() {
 			defer close(done)
+			var lastCommandSeq uint64
 			for {
 				_, rawMsg, err := c.ReadMessage()
 				if err != nil {
@@ -499,6 +516,11 @@ func main() {
 				var env EnvelopeMessage
 				if err := json.Unmarshal(rawMsg, &env); err != nil {
 					slog.Error("Malformed envelope received", "error", err)
+					continue
+				}
+				if seqErr := checkMonotonicCommandSeq(&lastCommandSeq, env.Seq); seqErr != nil {
+					slog.Warn("Rejected out-of-order hub command", "type", env.Type, "commandId", env.CommandID, "error", seqErr)
+					sendAck(env.Type, env.CommandID, seqErr)
 					continue
 				}
 

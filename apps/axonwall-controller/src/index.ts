@@ -53,7 +53,7 @@ import * as https from 'node:https';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
-import { readAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions, validateAgentTokenStat } from './dev-paths.js';
+import { readAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions, validateAgentTokenStat, validateEnvPath } from './dev-paths.js';
 export { readAgentToken, resolveControllerDirs, resolveHostedEdgeCompileOptions, validateAgentTokenStat };
 import { readCanonicalConfig, writeCanonicalConfig } from './atomic-config.js';
 import { verifyToken } from '@axonwall/lib/ldap';
@@ -73,7 +73,7 @@ import { listUsers, createUser, createPreAuthKey } from './headscale.js';
 import { authenticateMcpToken, createMcpApiKeyRecord, listMcpApiKeys, revokeMcpApiKeyRecord } from './mcp/authz.js';
 import { processMcpJsonRpcMessage, MCP_RESOURCES_CATALOG, MCP_TOOLS_CATALOG, newMcpApplyJobId, insertMcpRuleIntoState, desiredStateLockPath, type JsonRpcRequest } from './mcp/server.js';
 import { acquireMcpLockFile } from './mcp/lockfile.js';
-import { recordMcpAuditEntry, verifyMcpAuditChain, queryMcpAuditEntries } from './mcp/audit.js';
+import { recordMcpAuditEntry, verifyMcpAuditChain, queryMcpAuditEntries, reanchorLegacySha256AuditLog } from './mcp/audit.js';
 import { isMcpServerEnabled, getMcpServerStatus, saveMcpSettings } from '@axonwall/lib/mcp';
 // R4-B-M1: canonical-config helpers, exported for tests (the
 // DesiredState / keys / settings loads all go through them).
@@ -473,6 +473,7 @@ export {
   recordMcpAuditEntry,
   verifyMcpAuditChain,
   queryMcpAuditEntries,
+  reanchorLegacySha256AuditLog,
   isMcpServerEnabled,
   getMcpServerStatus,
   saveMcpSettings,
@@ -1078,10 +1079,15 @@ export function persistSyncedRoutes(routes: PersistedSyncedRoutes): boolean {
 export type PersistedSyncRevisions = Record<string, number>;
 
 function syncRevisionPaths(): string[] {
-  if (process.env.AXONWALL_FLEET_SYNC_REVISIONS_PATH) {
-    return [process.env.AXONWALL_FLEET_SYNC_REVISIONS_PATH];
-  }
   const dirs = resolveControllerDirs();
+  const envOverride = validateEnvPath(
+    'AXONWALL_FLEET_SYNC_REVISIONS_PATH',
+    process.env.AXONWALL_FLEET_SYNC_REVISIONS_PATH,
+    'file'
+  );
+  if (envOverride) {
+    return [envOverride];
+  }
   return [
     path.join(dirs.varDir, 'fleet-sync-revisions.json'),
     path.join(dirs.etcDir, 'fleet-sync-revisions.json'),
@@ -1193,8 +1199,20 @@ export interface SatelliteCommandAck {
   data?: unknown;
 }
 
-export function buildSatelliteCommandEnvelope(type: string, payload: unknown, commandId: string): string {
-  return JSON.stringify({ type, commandId, payload });
+export function buildSatelliteCommandEnvelope(
+  type: string,
+  payload: unknown,
+  commandId: string,
+  seq?: number,
+  revision?: number
+): string {
+  return JSON.stringify({
+    type,
+    commandId,
+    ...(typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0 ? { seq } : {}),
+    ...(typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0 ? { revision } : {}),
+    payload,
+  });
 }
 
 export function isPendingCommandStale(sentAtMs: number, nowMs: number, staleMs: number = PENDING_COMMAND_STALE_MS): boolean {
@@ -1896,6 +1914,8 @@ export async function startControllerServer(opts?: {
     ws?: WebSocket;
     headscaleEnrolled?: boolean;
     tailscaleUnsupported?: boolean;
+    nextCommandSeq?: number;
+    latestNftCommandId?: string;
     lastDiagnostics?: Record<string, unknown>;
     // B2-M1: the last hub-command failure this satellite reported,
     // via COMMAND_ACK or the telemetry lastApplyError fallback.
@@ -1934,7 +1954,7 @@ export async function startControllerServer(opts?: {
   // COMMAND_ACK, keyed by commandId. Acks correlate sends to
   // results; entries that never ack are swept by the heartbeat
   // timer instead of leaking forever.
-  const pendingCommands = new Map<string, { satId: string; command: string; sentAt: number }>();
+  const pendingCommands = new Map<string, { satId: string; command: string; sentAt: number; revision?: number }>();
   const pendingCommandWaiters = new Map<
     string,
     {
@@ -1943,11 +1963,26 @@ export async function startControllerServer(opts?: {
       timer: NodeJS.Timeout;
     }
   >();
-  const sendToSatellite = (sat: SatelliteState, type: string, payload: unknown): string | null => {
+  const sendToSatellite = (
+    sat: SatelliteState,
+    type: string,
+    payload: unknown,
+    opts?: { revision?: number }
+  ): string | null => {
     if (!sat.ws || sat.ws.readyState !== WebSocket.OPEN) return null;
     const commandId = `cmd_${crypto.randomUUID()}`;
-    pendingCommands.set(commandId, { satId: sat.id, command: type, sentAt: Date.now() });
-    sat.ws.send(buildSatelliteCommandEnvelope(type, payload, commandId));
+    const seq = sat.nextCommandSeq && sat.nextCommandSeq > 0 ? sat.nextCommandSeq : 1;
+    sat.nextCommandSeq = seq + 1;
+    if (type === 'SYNC_NFTABLES') {
+      sat.latestNftCommandId = commandId;
+    }
+    pendingCommands.set(commandId, {
+      satId: sat.id,
+      command: type,
+      sentAt: Date.now(),
+      ...(opts?.revision !== undefined ? { revision: opts.revision } : {}),
+    });
+    sat.ws.send(buildSatelliteCommandEnvelope(type, payload, commandId, seq, opts?.revision));
     return commandId;
   };
   const sendAndAwaitSatelliteAck = (
@@ -2099,7 +2134,11 @@ export async function startControllerServer(opts?: {
     return undefined;
   };
 
-  function syncSatelliteDesiredState(sat: SatelliteState, desiredState?: DesiredState | null): boolean {
+  function syncSatelliteDesiredState(
+    sat: SatelliteState,
+    desiredState?: DesiredState | null,
+    revision?: number
+  ): boolean {
     if (!sat.ws || sat.ws.readyState !== WebSocket.OPEN) return false;
 
     const localState = desiredState !== undefined && desiredState !== null ? desiredState : loadLocalDesiredState();
@@ -2145,9 +2184,10 @@ export async function startControllerServer(opts?: {
     };
 
     const { nftScript } = compileSatelliteNftables(mergedNode);
-    // B2-M1: every outbound command carries a commandId so the
-    // satellite's COMMAND_ACK correlates to this send.
-    const nftSent = sendToSatellite(sat, 'SYNC_NFTABLES', { script: nftScript }) !== null;
+    // B2-M1 / #218: every outbound command carries a monotonic seq + commandId
+    // (and optional revision) so the satellite's COMMAND_ACK correlates to this send.
+    const nftSent =
+      sendToSatellite(sat, 'SYNC_NFTABLES', { script: nftScript }, { revision }) !== null;
 
     if (isEdge && localState === null) {
       console.warn(`[fleet] No DesiredState on disk for satellite ${sat.id}; skipping SYNC_INTERFACES/SYNC_ROUTES (nftables sync still sent)`);
@@ -3039,40 +3079,40 @@ const fleetAuthFailureLimiter = createMcpAuthFailureLimiter();
         let synced = 0;
         let rejectedStale = 0;
         for (const sat of activeSatellites.values()) {
-          // Audit B18: reject a sync whose revision is not newer
-          // than the last-applied revision for this satellite — a
-          // stale/replayed DesiredState must not overwrite newer
-          // state on that satellite.
+          // Audit B18 (#218):
+          // - Explicit-revision sync: reject when revision <= applied.
+          // - Empty-body disk re-sync (revision === undefined): do NOT silently
+          //   overwrite a satellite that already applied an explicit higher revision.
+          const applied = lastAppliedSyncRevision.get(sat.id);
           if (revision !== undefined) {
-            const applied = lastAppliedSyncRevision.get(sat.id);
             if (applied !== undefined && revision <= applied) {
               rejectedStale++;
               continue;
             }
+          } else if (applied !== undefined) {
+            rejectedStale++;
+            continue;
           }
-          // B-M2 (round 3): count only satellites the sync was
-          // actually dispatched to. syncSatelliteDesiredState
-          // returns false when the socket is not OPEN (its
-          // SYNC_NFTABLES send never went out); the old code
-          // counted every OPEN socket as synced on readyState alone.
-          if (syncSatelliteDesiredState(sat, desired)) {
+          if (syncSatelliteDesiredState(sat, desired, revision)) {
             synced++;
-            // Record the revision only once the sync was actually
-            // dispatched; a failed dispatch must stay retryable at
-            // the same revision.
-            if (revision !== undefined) lastAppliedSyncRevision.set(sat.id, revision);
           }
         }
-        if (revision !== undefined && synced > 0 && !persistSyncRevisions(Object.fromEntries(lastAppliedSyncRevision))) {
-          console.error(`[Fleet Manager] Sync revision ${revision} was applied in memory but the revision record was NOT persisted to disk; after a controller restart a replayed sync at this revision could be accepted once.`);
-        }
-        if (revision !== undefined && synced === 0 && rejectedStale > 0) {
+        if (synced === 0 && rejectedStale > 0) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: false, error: `Stale fleet sync revision ${revision}: every connected satellite has already applied revision ${revision} or newer`, rejectedStaleSatellites: rejectedStale }));
+          res.end(
+            JSON.stringify({
+              success: false,
+              error:
+                revision !== undefined
+                  ? `Stale fleet sync revision ${revision}: every connected satellite has already applied revision ${revision} or newer`
+                  : 'Refusing unversioned disk re-sync over satellites that already applied a versioned DesiredState revision',
+              rejectedStaleSatellites: rejectedStale,
+            })
+          );
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, syncedSatellites: synced, ...(revision !== undefined ? { revision, rejectedStaleSatellites: rejectedStale } : {}) }));
+        res.end(JSON.stringify({ success: true, syncedSatellites: synced, ...(revision !== undefined ? { revision, rejectedStaleSatellites: rejectedStale } : { rejectedStaleSatellites: rejectedStale }) }));
       });
       return;
     }
@@ -3242,6 +3282,21 @@ const fleetAuthFailureLimiter = createMcpAuthFailureLimiter();
 
       res.writeHead(405, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+      return;
+    }
+
+    // Audit #205 (B11): authoritative HMAC-SHA256 audit log query endpoint
+    // so axonwall-ui (which runs as `axonwall`, not `axonwall-controller`,
+    // and therefore cannot read 0600 `/etc/axonwall/mcp-audit-hmac.key`)
+    // displays controller-verified entries and rotation checkpoints.
+    if (pathname === '/api/v1/mcp/audit' && req.method === 'GET') {
+      if (!verifyFleetAuth(req, res)) return;
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const limitParam = Number(reqUrl.searchParams.get('limit') || '100');
+      const limit = Number.isFinite(limitParam) ? Math.min(1000, Math.max(1, Math.floor(limitParam))) : 100;
+      const result = queryMcpAuditEntries(limit);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(result));
       return;
     }
 
@@ -3738,6 +3793,18 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
+      } else {
+        // Audit #173: even in non-mTLS bootstrap mode, never allow a new
+        // ZTP claimant to terminate an already-OPEN satellite socket for the
+        // same satId (live WS identity hijack). Only dead/stale sockets can
+        // be replaced by a new connection.
+        const existingNonMtls = activeSatellites.get(satId);
+        if (existingNonMtls?.ws && existingNonMtls.ws.readyState === WebSocket.OPEN) {
+          console.log(`[Fleet Manager] Rejected connection: satellite ID ${satId} already has an active open connection`);
+          socket.write('HTTP/1.1 409 Conflict\r\n\r\n');
+          socket.destroy();
+          return;
+        }
       }
 
       // B-M1: fleet-cap eviction runs ONLY for authenticated
@@ -4060,6 +4127,7 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
       tunnelIp,
       wireguard: { tunnelIp },
       ws: ws,
+      nextCommandSeq: 1,
       headscaleEnrolled: existing?.headscaleEnrolled || false,
       tailscaleUnsupported: existing?.tailscaleUnsupported || false,
       lastDiagnostics: existing?.lastDiagnostics,
@@ -4179,12 +4247,30 @@ p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1.5rem 0; 
                 }
               }
               if (command === 'SYNC_NFTABLES' && success) {
-                sendToSatellite(state, 'CONFIRM_NFTABLES', {});
-                if (state.role === 'edge-ngfw') {
-                  sendToSatellite(state, 'DIAGNOSE_EDGE', {
-                    wanDevice: state.wanInterface || 'eth0',
-                    lanDevice: state.lanInterface || 'eth1',
-                  });
+                // Audit #218: only latch and persist the sync revision once the
+                // satellite confirms apply success via COMMAND_ACK, so failed
+                // applies remain retryable at the same revision. Also ensure
+                // a delayed ack from an older superseded SYNC_NFTABLES never
+                // confirms a newer unverified ruleset.
+                if (pending.revision !== undefined) {
+                  const prevRev = lastAppliedSyncRevision.get(satId);
+                  if (prevRev === undefined || pending.revision > prevRev) {
+                    lastAppliedSyncRevision.set(satId, pending.revision);
+                    if (!persistSyncRevisions(Object.fromEntries(lastAppliedSyncRevision))) {
+                      console.error(
+                        `[Fleet Manager] Sync revision ${pending.revision} acked by ${satId} in memory but NOT persisted to disk`
+                      );
+                    }
+                  }
+                }
+                if (!state.latestNftCommandId || commandId === state.latestNftCommandId) {
+                  sendToSatellite(state, 'CONFIRM_NFTABLES', {});
+                  if (state.role === 'edge-ngfw') {
+                    sendToSatellite(state, 'DIAGNOSE_EDGE', {
+                      wanDevice: state.wanInterface || 'eth0',
+                      lanDevice: state.lanInterface || 'eth1',
+                    });
+                  }
                 }
               }
               const waiter = commandId ? pendingCommandWaiters.get(commandId) : undefined;

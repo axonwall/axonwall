@@ -99,14 +99,16 @@ export function assertAuditFileIsRegularOwned(filePath: string): void {
 // 64 hex chars (32 bytes) or at least 32 raw bytes. It is loaded
 // once per process and cached; rotate it by replacing the file and
 // restarting the controller.
-// MIGRATION (B11): existing unkeyed-SHA-256 chains will NOT verify
+// MIGRATION (B11 / #205): existing unkeyed-SHA-256 chains will NOT verify
 // under HMAC — verification of an old entry recomputes a different
 // hash and reports the chain broken at index 0. Do NOT silently
-// accept old hashes as valid. A one-time re-anchor is required:
-// archive the old log, start a fresh HMAC chain from GENESIS_HASH,
-// and record a checkpoint entry anchoring the old chain's head
-// hash (see rotateAuditLogIfNeeded), or re-verify the old log with
-// the legacy unkeyed hash offline before archiving it.
+// accept old hashes as valid, and do NOT move the legacy unkeyed log
+// to `${auditPath}.1` (verifyAndCollectAuditEntries HMAC-verifies all
+// `.1..N` archives!). Instead run `reanchorLegacySha256AuditLog()`
+// (or `axonwallctl mcp reanchor-audit`), which verifies the legacy log
+// offline under unkeyed SHA-256, moves it to
+// `mcp-audit.legacy-sha256.<ts>.jsonl`, and anchors its head hash in
+// an HMAC-signed checkpoint.
 const AUDIT_HMAC_KEY_PATH = '/etc/axonwall/mcp-audit-hmac.key';
 const AUDIT_HMAC_KEY_FILE_NAME = 'mcp-audit-hmac.key';
 
@@ -723,6 +725,7 @@ export interface AuditChainVerification {
   totalEntries: number;
   brokenAtIndex?: number;
   brokenEntryId?: string;
+  keyError?: string;
   headHash: string;
 }
 
@@ -830,10 +833,29 @@ function verifyAndCollectAuditEntries(collectLimit: number): {
 
   const cpState = readCheckpointMetaSafe(auditPath);
   const activeExists = fs.existsSync(auditPath);
+  let keyLoadError: string | undefined;
+  try {
+    loadAuditHmacKey();
+  } catch (err: any) {
+    keyLoadError = err?.message || String(err);
+  }
   if (!activeExists && archiveFiles.length === 0 && !cpState.present) {
+    if (keyLoadError) {
+      return {
+        entries: [],
+        integrity: { valid: false, totalEntries: 0, keyError: keyLoadError, headHash: GENESIS_HASH },
+      };
+    }
     return {
       entries: [],
       integrity: { valid: true, totalEntries: 0, headHash: GENESIS_HASH },
+    };
+  }
+
+  if (keyLoadError) {
+    return {
+      entries: [],
+      integrity: { valid: false, totalEntries: 0, brokenAtIndex: 0, keyError: keyLoadError, headHash: '' },
     };
   }
 
@@ -1001,4 +1023,163 @@ export function queryMcpAuditEntries(limit = 100): {
 } {
   const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 100;
   return verifyAndCollectAuditEntries(safeLimit);
+}
+
+function computeLegacySha256EntryHash(entryWithoutHash: Omit<McpAuditLogEntry, 'entryHash'>): string {
+  const canonical = JSON.stringify({
+    id: entryWithoutHash.id,
+    timestamp: entryWithoutHash.timestamp,
+    keyId: entryWithoutHash.keyId,
+    keyName: entryWithoutHash.keyName,
+    agentType: entryWithoutHash.agentType,
+    clientIp: entryWithoutHash.clientIp,
+    toolName: entryWithoutHash.toolName,
+    requiredScope: entryWithoutHash.requiredScope,
+    decision: entryWithoutHash.decision,
+    denialReason: entryWithoutHash.denialReason ?? null,
+    paramsSummary: entryWithoutHash.paramsSummary,
+    auditMetadata: entryWithoutHash.auditMetadata ?? null,
+    leaseId: entryWithoutHash.leaseId ?? null,
+    prevHash: entryWithoutHash.prevHash,
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+export interface LegacyReanchorResult {
+  reanchored: boolean;
+  auditPath: string;
+  archivedTo?: string;
+  legacyEntryCount: number;
+  legacyChainValid: boolean;
+  legacyHeadHash: string;
+  checkpointEntryHash?: string;
+  reason?: string;
+}
+
+/**
+ * Audit #205 (B11): one-time migration helper for upgrades carrying an old
+ * unkeyed-SHA-256 mcp-audit.jsonl. Verifies the legacy log offline using
+ * unkeyed SHA-256, moves it outside the `.1..N` HMAC archive glob to
+ * `mcp-audit.legacy-sha256.<stamp>.jsonl`, and anchors its final hash into a
+ * fresh HMAC-SHA256 chain starting with an `audit:checkpoint` entry.
+ */
+export function reanchorLegacySha256AuditLog(auditPathOverride?: string): LegacyReanchorResult {
+  loadAuditHmacKey();
+  const auditPath = auditPathOverride ? path.resolve(auditPathOverride) : resolveMcpAuditPath();
+  if (!fs.existsSync(auditPath)) {
+    return {
+      reanchored: false,
+      auditPath,
+      legacyEntryCount: 0,
+      legacyChainValid: true,
+      legacyHeadHash: GENESIS_HASH,
+      reason: 'No audit log exists yet; fresh HMAC chain will start automatically.',
+    };
+  }
+  assertAuditFileIsRegularOwned(auditPath);
+
+  const rawLines = fs
+    .readFileSync(auditPath, 'utf8')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (rawLines.length === 0) {
+    return {
+      reanchored: false,
+      auditPath,
+      legacyEntryCount: 0,
+      legacyChainValid: true,
+      legacyHeadHash: GENESIS_HASH,
+      reason: 'Audit log is empty.',
+    };
+  }
+
+  let firstEntry: McpAuditLogEntry;
+  try {
+    firstEntry = JSON.parse(rawLines[0]!) as McpAuditLogEntry;
+  } catch {
+    throw new Error(`Cannot re-anchor ${auditPath}: line 1 is not valid JSON`);
+  }
+  if (computeEntryHash(firstEntry) === firstEntry.entryHash) {
+    return {
+      reanchored: false,
+      auditPath,
+      legacyEntryCount: rawLines.length,
+      legacyChainValid: true,
+      legacyHeadHash: GENESIS_HASH,
+      reason: 'Audit log already uses the configured HMAC-SHA256 key.',
+    };
+  }
+
+  let expectedPrev = GENESIS_HASH;
+  let legacyValid = true;
+  let lastValidHash = GENESIS_HASH;
+  for (const line of rawLines) {
+    try {
+      const parsed = JSON.parse(line) as McpAuditLogEntry;
+      if (parsed.prevHash !== expectedPrev || computeLegacySha256EntryHash(parsed) !== parsed.entryHash) {
+        legacyValid = false;
+      }
+      if (typeof parsed.entryHash === 'string' && /^[a-f0-9]{64}$/.test(parsed.entryHash)) {
+        lastValidHash = parsed.entryHash;
+        expectedPrev = parsed.entryHash;
+      }
+    } catch {
+      legacyValid = false;
+    }
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const archivedTo = path.join(path.dirname(auditPath), `mcp-audit.legacy-sha256.${stamp}.jsonl`);
+  const release = acquireMcpLockFile(`${auditPath}.lock`);
+  try {
+    fs.renameSync(auditPath, archivedTo);
+    try {
+      fs.chmodSync(archivedTo, 0o600);
+    } catch {}
+
+    const rotatedAt = new Date().toISOString();
+    const checkpointEntry = buildAuditEntry(
+      {
+        keyId: 'system',
+        keyName: 'legacy-sha256-reanchor',
+        agentType: 'system',
+        clientIp: '127.0.0.1',
+        toolName: 'audit:checkpoint',
+        requiredScope: 'mcp:audit',
+        decision: 'allowed',
+        paramsSummary: {
+          _checkpoint: true,
+          anchorPrevHash: lastValidHash,
+          legacySha256Reanchored: true,
+          legacyChainValid: legacyValid,
+          legacyEntryCount: rawLines.length,
+          rotatedTo: path.basename(archivedTo),
+          rotatedAt,
+        },
+      },
+      lastValidHash
+    );
+    writeFileAtomicSync(auditPath, JSON.stringify(checkpointEntry) + '\n', 0o660);
+    const meta: AuditCheckpointMeta = {
+      version: 1,
+      anchorHash: lastValidHash,
+      checkpointEntryHash: checkpointEntry.entryHash,
+      rotatedTo: path.basename(archivedTo),
+      rotatedAt,
+    };
+    writeFileAtomicSync(checkpointFilePath(auditPath), JSON.stringify(meta, null, 2), 0o660);
+
+    return {
+      reanchored: true,
+      auditPath,
+      archivedTo,
+      legacyEntryCount: rawLines.length,
+      legacyChainValid: legacyValid,
+      legacyHeadHash: lastValidHash,
+      checkpointEntryHash: checkpointEntry.entryHash,
+    };
+  } finally {
+    release();
+  }
 }

@@ -3396,6 +3396,11 @@ func alternateLocallyAdministeredMac(macStr string) (string, bool) {
 
 func ensureUniqueDelegatedBridgeMemberMacs(bridgeName, tapDev string, qemuArgs []string, logger func(string, ...any)) {
 	vmMac := extractMacForTapFromArgs(qemuArgs, tapDev)
+	ensureUniqueDelegatedBridgeMemberMac(bridgeName, tapDev, vmMac, logger)
+}
+
+func ensureUniqueDelegatedBridgeMemberMac(bridgeName, tapDev, vmMac string, logger func(string, ...any)) {
+	vmMac = strings.ToLower(strings.TrimSpace(vmMac))
 	if vmMac == "" {
 		return
 	}

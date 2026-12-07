@@ -1,18 +1,9 @@
 # Security Policy
 
-> **Maintainer action required before merging:** replace the placeholder
-> contact below with a real security contact address (or enable GitHub's
-> private vulnerability reporting for this repository and link it here).
-> Until that is filled in, this file documents the intended process but
-> reporters have no working channel — that is the gap audit finding D11
-> reported. Do not ship a security appliance with a placeholder contact.
-
 ## Reporting a vulnerability
 
-- **Contact (PLACEHOLDER — maintainer to fill in):**
-  `security@[MAINTAINER: fill in the real security contact address]`
-  or use GitHub's private vulnerability reporting on this repository
-  once it is enabled.
+- **Contact:** email `security@axonwall.com` or submit a confidential report
+  via [GitHub Private Vulnerability Reporting](https://github.com/axonwall/axonwall/security/advisories/new).
 - **Do not open a public issue** for a suspected vulnerability. Public
   issues are for ordinary bugs; a security report in a public issue
   discloses the flaw to everyone before a fix exists.
@@ -20,6 +11,13 @@
   steps to reproduce (or a minimal proof of concept), the impact you
   believe it has, and any suggested fix. Logs, screenshots and packet
   captures are welcome — please redact credentials and private keys first.
+
+## Supported versions
+
+| Version | Supported |
+| --- | --- |
+| Latest release on `main` | Yes |
+| Older releases | Upgrade to latest |
 
 ## What happens next
 

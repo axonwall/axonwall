@@ -86,6 +86,47 @@ function isLoopbackHost(hostname: string): boolean {
   return clean === '127.0.0.1' || clean === 'localhost' || clean === '::1';
 }
 
+function readFirstExistingFile(candidates: Array<string | undefined>): Buffer | undefined {
+  for (const candidate of candidates) {
+    const filePath = candidate?.trim();
+    if (!filePath) continue;
+    try {
+      if (fs.existsSync(filePath)) {
+        const data = fs.readFileSync(filePath);
+        if (data.length > 0) return data;
+      }
+    } catch {}
+  }
+  return undefined;
+}
+
+function loadFleetMtlsOptions(): { cert?: Buffer; key?: Buffer; ca?: Buffer } {
+  const etcCerts = path.join(getEtcConfigDir(), 'certs');
+  const stateEtcCerts = path.join(getStateDir(), 'etc-axonwall', 'certs');
+  const cert = readFirstExistingFile([
+    process.env.AXONWALL_FLEET_CLIENT_CERT,
+    path.join(etcCerts, 'ui-client.crt'),
+    path.join(stateEtcCerts, 'ui-client.crt'),
+    '/etc/axonwall/certs/ui-client.crt',
+  ]);
+  const key = readFirstExistingFile([
+    process.env.AXONWALL_FLEET_CLIENT_KEY,
+    path.join(etcCerts, 'ui-client.key'),
+    path.join(stateEtcCerts, 'ui-client.key'),
+    '/etc/axonwall/certs/ui-client.key',
+  ]);
+  const ca = readFirstExistingFile([
+    process.env.AXONWALL_FLEET_CA_CERT,
+    path.join(etcCerts, 'ca.crt'),
+    path.join(stateEtcCerts, 'ca.crt'),
+    '/etc/axonwall/certs/ca.crt',
+  ]);
+  return {
+    ...(cert && key ? { cert, key } : {}),
+    ...(ca ? { ca } : {}),
+  };
+}
+
 async function requestControllerJson<T>(
   baseUrl: string,
   token: string,
@@ -128,6 +169,7 @@ async function requestControllerJson<T>(
     };
 
     const transport = isHttps ? https : http;
+    const mtlsOpts = isHttps ? loadFleetMtlsOptions() : {};
     const req = transport.request(
       {
         hostname: parsed.hostname,
@@ -137,7 +179,10 @@ async function requestControllerJson<T>(
         headers,
         timeout: timeoutMs,
         lookup: createPinnedLookup(addresses),
-        ...(isHttps && isLoopbackHost(parsed.hostname) ? { rejectUnauthorized: false } : {}),
+        ...(isHttps ? mtlsOpts : {}),
+        ...(isHttps && isLoopbackHost(parsed.hostname) && !mtlsOpts.ca
+          ? { rejectUnauthorized: false }
+          : {}),
       },
       (res) => {
         const status = res.statusCode ?? 500;
@@ -296,5 +341,30 @@ export async function unblockFleetTargetAction(
     'POST',
     '/api/v1/fleet/unblock',
     { target: cleanTarget, ...(isMac ? { isMac: true } : {}), reason }
+  );
+}
+
+export async function fetchControllerMcpAudit(limit = 100): Promise<
+  FleetApiEnvelope<{
+    entries: Array<Record<string, unknown>>;
+    integrity: {
+      valid: boolean;
+      totalEntries: number;
+      brokenAtIndex?: number;
+      brokenEntryId?: string;
+      keyError?: string;
+      headHash: string;
+    };
+  }>
+> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  const safeLimit = Number.isFinite(limit) ? Math.min(1000, Math.max(1, Math.floor(limit))) : 100;
+  const { baseUrl, token } = await resolveControllerConnection();
+  return await requestControllerJson(
+    baseUrl,
+    token,
+    'GET',
+    `/api/v1/mcp/audit?limit=${safeLimit}`
   );
 }
