@@ -54,23 +54,27 @@ if [[ ! -d "${SITE_DIR}/node_modules" ]]; then
   pnpm --dir "${SITE_DIR}" install --frozen-lockfile
 fi
 
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d "${SITE_DIR}/.bundle-work.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 
 cp -a "${SITE_DIR}/package.json" "${SITE_DIR}/postcss.config.mjs" "${SITE_DIR}/tsconfig.json" "${WORK}/"
 cp -a "${SITE_DIR}/src" "${WORK}/src"
+if [[ -d "${SITE_DIR}/docs" ]]; then
+  cp -a "${SITE_DIR}/docs" "${WORK}/docs"
+fi
 mkdir -p "${WORK}/public"
 for asset in favicon.svg logo-icon.svg; do
   if [[ -f "${SITE_DIR}/public/${asset}" ]]; then
     cp -a "${SITE_DIR}/public/${asset}" "${WORK}/public/${asset}"
   fi
 done
-ln -s "${SITE_DIR}/node_modules" "${WORK}/node_modules"
 
 # Strip marketing-only pages so only /docs/* and shared app shell are built.
 rm -rf "${WORK}/src/app/architecture" "${WORK}/src/app/demo" "${WORK}/src/app/releases"
 
 cat > "${WORK}/next.config.mjs" <<'EOF'
+import createMDX from '@next/mdx';
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: 'export',
@@ -79,9 +83,12 @@ const nextConfig = {
   images: {
     unoptimized: true,
   },
+  pageExtensions: ['js', 'jsx', 'md', 'mdx', 'ts', 'tsx'],
 };
 
-export default nextConfig;
+const withMDX = createMDX({});
+
+export default withMDX(nextConfig);
 EOF
 
 cat > "${WORK}/src/app/page.tsx" <<'EOF'
@@ -142,7 +149,10 @@ const __axonwallSandboxStorage = {
   fs.writeFileSync(themesLibPath, themesLib);
 }
 
-const docsLayoutPath = path.join(work, "src/app/docs/layout.tsx");
+const docsShellPath = path.join(work, "src/app/docs/components/DocsLayoutShell.tsx");
+const docsLayoutPath = fs.existsSync(docsShellPath)
+  ? docsShellPath
+  : path.join(work, "src/app/docs/layout.tsx");
 if (fs.existsSync(docsLayoutPath)) {
   let layout = fs.readFileSync(docsLayoutPath, "utf8");
   const brandRe = /<Link\b([^>]*?)\bhref="\/"([^>]*)>(\s*<Logo\b)/;
@@ -212,7 +222,7 @@ stripTopTargets(path.join(work, "src"));
 echo "[docs-bundle] Exporting static offline documentation bundle (v${VERSION})..."
 (
   cd "${WORK}"
-  NEXT_TELEMETRY_DISABLED=1 ./node_modules/.bin/next build >/dev/null
+  NEXT_TELEMETRY_DISABLED=1 "${SITE_DIR}/node_modules/.bin/next" build >/dev/null
 )
 
 if [[ ! -f "${WORK}/out/docs/index.html" ]]; then
