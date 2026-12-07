@@ -54,6 +54,13 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Batch 1 completion: the `plugins` submodule (SHA-256 repo in a
+          # SHA-1 parent; the gitlink stores the first 40 chars) must be
+          # checked out recursively — `submodules: false` left the
+          # submodule empty and the D-M9 job failed with TS2307 in
+          # plugin-hooks.ts. This PR's CI proves the checkout works.
+          submodules: recursive
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -232,6 +239,10 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Batch 1 completion: same recursive-submodule fix as the
+          # first job — see the comment there.
+          submodules: recursive
 
       # The exact-count grep is deliberate: the script exits non-zero on
       # any FAIL, but only the count proves no check silently stopped

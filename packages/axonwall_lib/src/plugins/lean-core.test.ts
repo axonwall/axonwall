@@ -171,18 +171,82 @@ describe('Lean Router/NGFW Core & Plugin Migration', () => {
       });
     }
 
-    const sorted = (arr?: string[]) => [...(arr || [])].sort();
-    for (const plugin of BUILTIN_PLUGINS) {
-      if (CORE_ROLE_PLUGIN_IDS.has(plugin.id) || plugin.id.startsWith('cli-emacs')) continue;
-      const g = goMap.get(plugin.id);
-      expect(g, `Go extension definition missing for ${plugin.id}`).toBeDefined();
-      expect(Boolean(plugin.defaultEnabled), `defaultEnabled mismatch on ${plugin.id}`).toBe(g!.defaultEnabled);
-      expect(sorted(plugin.dependencies), `dependencies mismatch on ${plugin.id}`).toEqual(sorted(g!.dependencies));
-      expect(sorted(plugin.systemdUnits), `systemdUnits mismatch on ${plugin.id}`).toEqual(sorted(g!.systemdUnits));
-      expect(sorted(plugin.packages?.debian), `debian packages mismatch on ${plugin.id}`).toEqual(sorted(g!.debian));
-      expect(sorted(plugin.packages?.alpine), `alpine packages mismatch on ${plugin.id}`).toEqual(sorted(g!.alpine));
-      expect(sorted(plugin.packages?.arch), `arch packages mismatch on ${plugin.id}`).toEqual(sorted(g!.arch));
-    }
+  // Batch 1 completion: the four moved plugins have no Go literal
+  // anymore — their Go definition is the canonical plugin.json
+  // embedded in plugin_manifests_generated.go (go generate) and
+  // parsed by the manifest reader at startup. Parity for them is
+  // asserted against plugin.json itself, plus the generated file
+  // embedding the same bytes; the remaining literals still compare
+  // against plugins.go.
+  const MOVED_PLUGIN_IDS = ['mail-gateway', 'caching-proxy', 'netboot-pxe', 'reverse-proxy-waf'] as const;
+  const sorted = (arr?: string[]) => [...(arr || [])].sort();
+  for (const plugin of BUILTIN_PLUGINS) {
+    if (CORE_ROLE_PLUGIN_IDS.has(plugin.id) || plugin.id.startsWith('cli-emacs')) continue;
+    if ((MOVED_PLUGIN_IDS as readonly string[]).includes(plugin.id)) continue;
+    const g = goMap.get(plugin.id);
+    expect(g, `Go extension definition missing for ${plugin.id}`).toBeDefined();
+    expect(Boolean(plugin.defaultEnabled), `defaultEnabled mismatch on ${plugin.id}`).toBe(g!.defaultEnabled);
+    expect(sorted(plugin.dependencies), `dependencies mismatch on ${plugin.id}`).toEqual(sorted(g!.dependencies));
+    expect(sorted(plugin.systemdUnits), `systemdUnits mismatch on ${plugin.id}`).toEqual(sorted(g!.systemdUnits));
+    expect(sorted(plugin.packages?.debian), `debian packages mismatch on ${plugin.id}`).toEqual(sorted(g!.debian));
+    expect(sorted(plugin.packages?.alpine), `alpine packages mismatch on ${plugin.id}`).toEqual(sorted(g!.alpine));
+    expect(sorted(plugin.packages?.arch), `arch packages mismatch on ${plugin.id}`).toEqual(sorted(g!.arch));
+  }
+
+  const generatedGoPath = path.resolve(
+    import.meta.dirname,
+    '../../../../apps/axonwalld/engine/plugin_manifests_generated.go',
+  );
+  const generatedGoSrc = fs.readFileSync(generatedGoPath, 'utf8');
+  for (const id of MOVED_PLUGIN_IDS) {
+    const pluginJsonPath = path.resolve(import.meta.dirname, `../../../../plugins/plugins/${id}/plugin.json`);
+    const rawJson = fs.readFileSync(pluginJsonPath, 'utf8').trim();
+    const pj = JSON.parse(rawJson) as {
+      id: string;
+      version: string;
+      defaultEnabled?: boolean;
+      dependencies?: string[];
+      systemdUnits?: string[];
+      packages?: { debian?: string[]; alpine?: string[]; arch?: string[] };
+      cliBinaries?: string[];
+      source?: { repo?: string; official?: boolean };
+    };
+    const plugin = BUILTIN_PLUGINS.find((p) => p.id === id);
+    expect(plugin, `TS manifest missing for moved plugin ${id}`).toBeDefined();
+    expect(pj.id).toBe(id);
+    expect(plugin!.version, `version mismatch on ${id} (TS vs plugin.json)`).toBe(pj.version);
+    expect(Boolean(plugin!.defaultEnabled), `defaultEnabled mismatch on ${id} (TS vs plugin.json)`).toBe(
+      Boolean(pj.defaultEnabled),
+    );
+    expect(sorted(plugin!.dependencies), `dependencies mismatch on ${id} (TS vs plugin.json)`).toEqual(
+      sorted(pj.dependencies),
+    );
+    expect(sorted(plugin!.systemdUnits), `systemdUnits mismatch on ${id} (TS vs plugin.json)`).toEqual(
+      sorted(pj.systemdUnits),
+    );
+    expect(sorted(plugin!.packages?.debian), `debian packages mismatch on ${id} (TS vs plugin.json)`).toEqual(
+      sorted(pj.packages?.debian),
+    );
+    expect(sorted(plugin!.packages?.alpine), `alpine packages mismatch on ${id} (TS vs plugin.json)`).toEqual(
+      sorted(pj.packages?.alpine),
+    );
+    expect(sorted(plugin!.packages?.arch), `arch packages mismatch on ${id} (TS vs plugin.json)`).toEqual(
+      sorted(pj.packages?.arch),
+    );
+    expect(sorted((plugin as { cliBinaries?: string[] }).cliBinaries), `cliBinaries mismatch on ${id}`).toEqual(
+      sorted(pj.cliBinaries),
+    );
+    // Provenance: the moved manifests carry source = official.
+    expect(plugin!.source?.repo, `source.repo mismatch on ${id}`).toBe('axonwall/plugins');
+    expect(plugin!.source?.official, `source.official mismatch on ${id}`).toBe(true);
+    expect(pj.source?.repo, `plugin.json source.repo mismatch on ${id}`).toBe('axonwall/plugins');
+    expect(pj.source?.official, `plugin.json source.official mismatch on ${id}`).toBe(true);
+    // The Go side embeds this exact plugin.json verbatim.
+    expect(
+      generatedGoSrc.includes(rawJson),
+      `plugin_manifests_generated.go does not embed the canonical plugin.json for ${id} — regenerate with go generate ./engine/`,
+    ).toBe(true);
+  }
 
     const ldapPlugin = findPluginById('directory-ldap');
     expect(ldapPlugin?.packages?.alpine).toEqual([
