@@ -474,7 +474,12 @@ func GetCorePluginDefinitions() []PluginDefinition {
 			Category:         "core_role",
 			Description:      "Lightweight multi-node Kubernetes control plane with automatic HA second-node cluster join, OpenEBS ZFS-LocalPV, and synchronous 2-node Replicated Persistent Volumes.",
 			Author:           "CNCF / OpenEBS / Axonwall Core",
-			DefaultEnabled:   true,
+			// DefaultEnabled: false — k3s is opt-in. Matches the TS
+			// manifest (defaultEnabled: false), the DesiredState schema
+			// default (k3sEnabled defaults to false), and
+			// isPluginEnabled('core-k3s') on a fresh state. Was `true`
+			// (the outlier); check-sync.mjs caught the drift.
+			DefaultEnabled:   false,
 			SystemdUnits:     []string{"k3s.service"},
 			Privileges:       []string{"k3s.cluster", "storage.openebs"},
 			DebianPackages:   []string{"curl", "iptables", "open-iscsi"},
