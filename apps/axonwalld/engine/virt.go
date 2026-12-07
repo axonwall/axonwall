@@ -189,6 +189,7 @@ type CompiledVmSpec struct {
 	Iso            string                  `json:"iso,omitempty"`
 	KernelPath     string                  `json:"kernelPath,omitempty"`
 	InitrdPath     string                  `json:"initrdPath,omitempty"`
+	KernelArgs     string                  `json:"kernelArgs,omitempty"`
 	PciPassthrough []string                `json:"pciPassthrough,omitempty"`
 	UsbPassthrough []string                `json:"usbPassthrough,omitempty"`
 	IsTemplate     bool                    `json:"isTemplate,omitempty"`
@@ -1060,9 +1061,6 @@ func validateSafeQemuArgsForVM(args []string, vmid int) error {
 }
 
 func validateAndNormalizeVMSpec(spec CompiledVmSpec) (CompiledVmSpec, error) {
-	if spec.VMID == 100 && spec.Runtime == "libvirt" {
-		return CompiledVmSpec{}, fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
-	}
 	switch spec.Binary {
 	case "", "qemu-system-x86_64", "/usr/bin/qemu-system-x86_64":
 		spec.Binary = "/usr/bin/qemu-system-x86_64"
@@ -1754,10 +1752,6 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 	}
 
 	if spec.Runtime == "libvirt" {
-		if vmid == 100 {
-			clearStarting()
-			return "", fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
-		}
 		if !m.isLibvirtPluginEnabled() {
 			clearStarting()
 			return "", fmt.Errorf("libvirt plugin is not enabled; enable the 'libvirt' plugin first")
@@ -2084,9 +2078,6 @@ func (m *VirtManager) StopVM(vmid int, force bool, user string) (string, error) 
 	spec, specExists := m.vmSpecs[vmid]
 	m.mu.RUnlock()
 	if specExists && spec.Runtime == "libvirt" {
-		if vmid == 100 {
-			return "", fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
-		}
 		if !libvirtAvailable() {
 			return "", fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
 		}
@@ -2195,9 +2186,6 @@ func (m *VirtManager) ResetVM(vmid int) error {
 	spec, specExists := m.vmSpecs[vmid]
 	m.mu.RUnlock()
 	if specExists && spec.Runtime == "libvirt" {
-		if vmid == 100 {
-			return fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
-		}
 		if !libvirtAvailable() {
 			return fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
 		}
@@ -2212,10 +2200,33 @@ func (m *VirtManager) ResetVM(vmid int) error {
 // reloads updated fw_cfg user-data, mTLS client certificates, and /usr/lib/axonwall/edge/init-overlay.
 func (m *VirtManager) RestartHostedEdgeVM() error {
 	m.mu.RLock()
-	_, exists := m.vmSpecs[100]
+	spec, exists := m.vmSpecs[100]
 	m.mu.RUnlock()
 	if !exists {
 		return fmt.Errorf("hosted edge VM 100 is not registered")
+	}
+
+	if spec.Runtime == "libvirt" {
+		if st, _ := libvirtState(100); st == "running" || st == "paused" {
+			if stopUpid, err := m.StopVM(100, true, "system-self-heal"); err == nil {
+				_ = m.waitTaskCompletion(stopUpid, 10*time.Second)
+			}
+		}
+		startUpid, err := m.StartVM(100, "system-self-heal")
+		if err != nil {
+			return err
+		}
+		if err := m.waitTaskCompletion(startUpid, 15*time.Second); err != nil {
+			return err
+		}
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			if st, _ := libvirtState(100); st == "running" {
+				return nil
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		return fmt.Errorf("hosted edge VM 100 (libvirt) did not reach running state within 8s")
 	}
 
 	pidFile := filepath.Join(virtPidDir, "vm-100.pid")
@@ -2254,9 +2265,6 @@ func (m *VirtManager) PauseVM(vmid int) error {
 	spec, specExists := m.vmSpecs[vmid]
 	m.mu.RUnlock()
 	if specExists && spec.Runtime == "libvirt" {
-		if vmid == 100 {
-			return fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
-		}
 		if !libvirtAvailable() {
 			return fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
 		}
@@ -2273,9 +2281,6 @@ func (m *VirtManager) ResumeVM(vmid int) error {
 	spec, specExists := m.vmSpecs[vmid]
 	m.mu.RUnlock()
 	if specExists && spec.Runtime == "libvirt" {
-		if vmid == 100 {
-			return fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
-		}
 		if !libvirtAvailable() {
 			return fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
 		}

@@ -59,6 +59,14 @@ func libvirtNvramPath(vmid int) string {
 	return filepath.Join(libvirtNvramDir, fmt.Sprintf("axonwall-vm-%d_VARS.fd", vmid))
 }
 
+func libvirtStageDir(vmid int) string {
+	return filepath.Join(libvirtPidDir, fmt.Sprintf("axonwall-edge-%d", vmid))
+}
+
+func stagedLibvirtBootPath(vmid int, srcPath string) string {
+	return filepath.Join(libvirtStageDir(vmid), filepath.Base(srcPath))
+}
+
 func libvirtAvailable() bool {
 	if _, err := virshLookPath("virsh"); err != nil {
 		return false
@@ -119,9 +127,6 @@ func argsContainFlagOrToken(args []string, substr string) bool {
 // validateLibvirtSupportedSpec fails closed when a libvirt-runtime spec uses
 // features that BuildLibvirtDomainXML does not yet translate into libvirt XML.
 func validateLibvirtSupportedSpec(spec CompiledVmSpec) error {
-	if spec.VMID == 100 {
-		return fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
-	}
 	if len(spec.VirtioFsShares) > 0 || argsContainFlagOrToken(spec.Args, "vhost-user-fs-pci") {
 		return fmt.Errorf("feature virtiofs not yet supported on libvirt runtime")
 	}
@@ -131,14 +136,8 @@ func validateLibvirtSupportedSpec(spec CompiledVmSpec) error {
 	if len(spec.UsbPassthrough) > 0 || argsContainFlagOrToken(spec.Args, "usb-host") {
 		return fmt.Errorf("feature USB passthrough not yet supported on libvirt runtime")
 	}
-	if len(spec.FwCfg) > 0 || len(spec.FwCfgFiles) > 0 || argsContainFlagOrToken(spec.Args, "-fw_cfg") {
-		return fmt.Errorf("feature fw_cfg not yet supported on libvirt runtime")
-	}
 	if spec.CloudInit != nil || argsContainFlagOrToken(spec.Args, "-cidata.iso") {
 		return fmt.Errorf("feature cloud-init ISO not yet supported on libvirt runtime")
-	}
-	if strings.TrimSpace(spec.KernelPath) != "" {
-		return fmt.Errorf("feature direct kernel boot not yet supported on libvirt runtime")
 	}
 	return nil
 }
@@ -152,10 +151,21 @@ type xmlLibvirtDomain struct {
 	Metadata *xmlLibvirtMeta    `xml:"metadata,omitempty"`
 	Memory   xmlLibvirtMemory   `xml:"memory"`
 	VCPU     xmlLibvirtVCPU     `xml:"vcpu"`
+	Sysinfo  *xmlLibvirtSysinfo `xml:"sysinfo,omitempty"`
 	OS       xmlLibvirtOS       `xml:"os"`
 	Features *xmlLibvirtFeats   `xml:"features,omitempty"`
 	CPU      xmlLibvirtCPU      `xml:"cpu"`
 	Devices  xmlLibvirtDevices  `xml:"devices"`
+}
+
+type xmlLibvirtSysinfo struct {
+	Type    string                   `xml:"type,attr"`
+	Entries []xmlLibvirtSysinfoEntry `xml:"entry,omitempty"`
+}
+
+type xmlLibvirtSysinfoEntry struct {
+	Name string `xml:"name,attr"`
+	File string `xml:"file,attr"`
 }
 
 type xmlLibvirtMeta struct {
@@ -179,9 +189,12 @@ type xmlLibvirtVCPU struct {
 }
 
 type xmlLibvirtOS struct {
-	Type   xmlLibvirtOSType  `xml:"type"`
-	Loader *xmlLibvirtLoader `xml:"loader,omitempty"`
-	Nvram  *xmlLibvirtNvram  `xml:"nvram,omitempty"`
+	Type    xmlLibvirtOSType  `xml:"type"`
+	Kernel  string            `xml:"kernel,omitempty"`
+	Initrd  string            `xml:"initrd,omitempty"`
+	Cmdline string            `xml:"cmdline,omitempty"`
+	Loader  *xmlLibvirtLoader `xml:"loader,omitempty"`
+	Nvram   *xmlLibvirtNvram  `xml:"nvram,omitempty"`
 }
 
 type xmlLibvirtOSType struct {
@@ -263,11 +276,17 @@ type xmlLibvirtDiskTarget struct {
 }
 
 type xmlLibvirtIface struct {
-	Type   string                `xml:"type,attr"`
-	MAC    *xmlLibvirtMac        `xml:"mac,omitempty"`
-	Source xmlLibvirtBridgeSrc   `xml:"source"`
-	Vlan   *xmlLibvirtVlan       `xml:"vlan,omitempty"`
-	Model  *xmlLibvirtModel      `xml:"model,omitempty"`
+	Type   string                 `xml:"type,attr"`
+	MAC    *xmlLibvirtMac         `xml:"mac,omitempty"`
+	Source xmlLibvirtBridgeSrc    `xml:"source"`
+	Vlan   *xmlLibvirtVlan        `xml:"vlan,omitempty"`
+	Model  *xmlLibvirtModel       `xml:"model,omitempty"`
+	Driver *xmlLibvirtIfaceDriver `xml:"driver,omitempty"`
+}
+
+type xmlLibvirtIfaceDriver struct {
+	Name   string `xml:"name,attr"`
+	Queues int    `xml:"queues,attr,omitempty"`
 }
 
 type xmlLibvirtMac struct {
@@ -420,6 +439,216 @@ func normalizeDiskZvolDevPath(vmid, idx int, d VmDisk, defaultPool string) strin
 	return "/dev/zvol/" + strings.TrimPrefix(zvol, "/")
 }
 
+type fwCfgPair struct {
+	Name string
+	File string
+}
+
+func inferKernelInitrd(spec CompiledVmSpec) (kernel, initrd, cmdline string) {
+	kernel = strings.TrimSpace(spec.KernelPath)
+	initrd = strings.TrimSpace(spec.InitrdPath)
+	cmdline = strings.TrimSpace(spec.KernelArgs)
+	for i := 0; i < len(spec.Args)-1; i++ {
+		switch spec.Args[i] {
+		case "-kernel":
+			if kernel == "" {
+				kernel = strings.TrimSpace(spec.Args[i+1])
+			}
+		case "-initrd":
+			if initrd == "" {
+				initrd = strings.TrimSpace(spec.Args[i+1])
+			}
+		case "-append":
+			if cmdline == "" {
+				cmdline = strings.TrimSpace(spec.Args[i+1])
+			}
+		}
+	}
+	if kernel != "" && initrd == "" && spec.VMID == 100 {
+		if _, err := os.Stat("/run/axonwall/edge/devnodes.cpio"); err == nil {
+			initrd = "/run/axonwall/edge/devnodes.cpio"
+		}
+	}
+	return kernel, initrd, cmdline
+}
+
+func extractFwCfgEntries(spec CompiledVmSpec) []fwCfgPair {
+	var out []fwCfgPair
+	seen := make(map[string]bool)
+	for i := 0; i < len(spec.Args)-1; i++ {
+		if spec.Args[i] != "-fw_cfg" {
+			continue
+		}
+		var name, file string
+		for _, part := range strings.Split(spec.Args[i+1], ",") {
+			if strings.HasPrefix(part, "name=") {
+				name = strings.TrimSpace(strings.TrimPrefix(part, "name="))
+			} else if strings.HasPrefix(part, "file=") {
+				file = strings.TrimSpace(strings.TrimPrefix(part, "file="))
+			}
+		}
+		if name != "" && file != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, fwCfgPair{Name: name, File: file})
+		}
+	}
+	return out
+}
+
+func chownPathLibvirtQemu(path string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	u, err := user.Lookup("libvirt-qemu")
+	if err != nil {
+		return
+	}
+	uid, _ := strconv.Atoi(u.Uid)
+	gid, _ := strconv.Atoi(u.Gid)
+	if uid > 0 && gid > 0 {
+		_ = os.Chown(path, uid, gid)
+	}
+}
+
+func copyFileAtomicPrivate(src, dst string, mode os.FileMode, chownLibvirt bool) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return fmt.Errorf("failed reading %s: %w", src, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return fmt.Errorf("failed creating staging dir %s: %w", filepath.Dir(dst), err)
+	}
+	if chownLibvirt {
+		chownPathLibvirtQemu(filepath.Dir(dst))
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".stage-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if chownLibvirt {
+		chownPathLibvirtQemu(tmpPath)
+	}
+	return os.Rename(tmpPath, dst)
+}
+
+func extractNicMetaFromArgs(args []string, idx int, tapName string) (mac string, queues int) {
+	netdevID := fmt.Sprintf("net%d", idx)
+	if tapName != "" {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] != "-netdev" {
+				continue
+			}
+			val := args[i+1]
+			if strings.Contains(val, "ifname="+tapName) {
+				for _, part := range strings.Split(val, ",") {
+					if strings.HasPrefix(part, "id=") {
+						netdevID = strings.TrimSpace(strings.TrimPrefix(part, "id="))
+					} else if strings.HasPrefix(part, "queues=") {
+						if q, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(part, "queues="))); err == nil && q > 0 {
+							queues = q
+						}
+					}
+				}
+				break
+			}
+		}
+	}
+	if queues == 0 {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] != "-netdev" {
+				continue
+			}
+			val := args[i+1]
+			if strings.Contains(val, "id="+netdevID+",") || strings.HasSuffix(val, "id="+netdevID) {
+				for _, part := range strings.Split(val, ",") {
+					if strings.HasPrefix(part, "queues=") {
+						if q, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(part, "queues="))); err == nil && q > 0 {
+							queues = q
+						}
+					}
+				}
+				break
+			}
+		}
+	}
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] != "-device" {
+			continue
+		}
+		val := args[i+1]
+		if strings.Contains(val, "netdev="+netdevID+",") || strings.HasSuffix(val, "netdev="+netdevID) {
+			for _, part := range strings.Split(val, ",") {
+				if strings.HasPrefix(part, "mac=") {
+					mac = strings.TrimSpace(strings.TrimPrefix(part, "mac="))
+				}
+			}
+			break
+		}
+	}
+	return mac, queues
+}
+
+func stageLibvirtBootAssets(spec CompiledVmSpec, logger func(format string, args ...any)) error {
+	mergedFwCfg := make(map[string]string, len(spec.FwCfg)+len(spec.FwCfgFiles))
+	for k, v := range spec.FwCfg {
+		mergedFwCfg[k] = v
+	}
+	for _, f := range spec.FwCfgFiles {
+		if strings.TrimSpace(f.Path) != "" {
+			mergedFwCfg[f.Path] = f.Content
+		}
+	}
+	if len(mergedFwCfg) > 0 {
+		if err := writeFwCfgFiles(mergedFwCfg); err != nil {
+			return err
+		}
+	}
+	if spec.VMID == 100 {
+		_ = ensureHostedEdgeDevNodesInitrd(spec.Args, "/run/axonwall/edge/devnodes.cpio", logger)
+	}
+	kernel, initrd, _ := inferKernelInitrd(spec)
+	fwEntries := extractFwCfgEntries(spec)
+	if kernel == "" && initrd == "" && len(fwEntries) == 0 {
+		return nil
+	}
+
+	stageDir := libvirtStageDir(spec.VMID)
+	if err := os.MkdirAll(stageDir, 0700); err != nil {
+		return fmt.Errorf("failed creating libvirt boot staging dir %s: %w", stageDir, err)
+	}
+	chownPathLibvirtQemu(stageDir)
+
+	if kernel != "" {
+		if err := copyFileAtomicPrivate(kernel, stagedLibvirtBootPath(spec.VMID, kernel), 0444, true); err != nil {
+			return fmt.Errorf("failed staging kernel %s: %w", kernel, err)
+		}
+	}
+	if initrd != "" {
+		if err := copyFileAtomicPrivate(initrd, stagedLibvirtBootPath(spec.VMID, initrd), 0444, true); err != nil {
+			return fmt.Errorf("failed staging initrd %s: %w", initrd, err)
+		}
+	}
+	for _, entry := range fwEntries {
+		if err := copyFileAtomicPrivate(entry.File, stagedLibvirtBootPath(spec.VMID, entry.File), 0400, true); err != nil {
+			return fmt.Errorf("failed staging fw_cfg %s (%s): %w", entry.Name, entry.File, err)
+		}
+	}
+	return nil
+}
+
 // BuildLibvirtDomainXML renders an escaped libvirt <domain type='kvm'> XML definition
 // directly from CompiledVmSpec using encoding/xml structs.
 func BuildLibvirtDomainXML(spec CompiledVmSpec, defaultPool string) (string, error) {
@@ -454,6 +683,9 @@ func BuildLibvirtDomainXML(spec CompiledVmSpec, defaultPool string) (string, err
 	}
 
 	bios := inferSpecBios(spec)
+	kernelPath, initrdPath, kernelCmdline := inferKernelInitrd(spec)
+	fwEntries := extractFwCfgEntries(spec)
+
 	osCfg := xmlLibvirtOS{
 		Type: xmlLibvirtOSType{
 			Arch:    "x86_64",
@@ -461,11 +693,20 @@ func BuildLibvirtDomainXML(spec CompiledVmSpec, defaultPool string) (string, err
 			Value:   "hvm",
 		},
 	}
+	if kernelPath != "" {
+		osCfg.Kernel = stagedLibvirtBootPath(spec.VMID, kernelPath)
+		if initrdPath != "" {
+			osCfg.Initrd = stagedLibvirtBootPath(spec.VMID, initrdPath)
+		}
+		if kernelCmdline != "" {
+			osCfg.Cmdline = kernelCmdline
+		}
+	}
 	feats := &xmlLibvirtFeats{
 		ACPI: &struct{}{},
 		APIC: &struct{}{},
 	}
-	if bios == "ovmf" && spec.KernelPath == "" {
+	if bios == "ovmf" && kernelPath == "" {
 		codePath, varsTemplate := resolveOvmfPaths(spec.SecureBoot)
 		secAttr := "no"
 		if spec.SecureBoot {
@@ -563,9 +804,13 @@ func BuildLibvirtDomainXML(spec CompiledVmSpec, defaultPool string) (string, err
 		if bridge == "" {
 			bridge = "br0"
 		}
+		argMac, argQueues := extractNicMetaFromArgs(spec.Args, idx, nic.TapName)
 		mac := strings.TrimSpace(nic.ResolvedMac)
 		if mac == "" {
 			mac = strings.TrimSpace(nic.Mac)
+		}
+		if mac == "" {
+			mac = argMac
 		}
 		if mac == "" {
 			mac = deterministicMacForVMNic(spec.VMID, idx)
@@ -582,6 +827,13 @@ func BuildLibvirtDomainXML(spec CompiledVmSpec, defaultPool string) (string, err
 		}
 		if nic.VlanTag > 0 {
 			iface.Vlan = &xmlLibvirtVlan{Tag: xmlLibvirtVlanTag{ID: nic.VlanTag}}
+		}
+		queues := nic.Queues
+		if queues <= 1 && argQueues > 1 {
+			queues = argQueues
+		}
+		if queues > 1 {
+			iface.Driver = &xmlLibvirtIfaceDriver{Name: "vhost", Queues: queues}
 		}
 		ifaces = append(ifaces, iface)
 	}
@@ -641,6 +893,21 @@ func BuildLibvirtDomainXML(spec CompiledVmSpec, defaultPool string) (string, err
 		cpuMode = "maximum"
 	}
 
+	var sysinfo *xmlLibvirtSysinfo
+	if len(fwEntries) > 0 {
+		entries := make([]xmlLibvirtSysinfoEntry, 0, len(fwEntries))
+		for _, e := range fwEntries {
+			entries = append(entries, xmlLibvirtSysinfoEntry{
+				Name: e.Name,
+				File: stagedLibvirtBootPath(spec.VMID, e.File),
+			})
+		}
+		sysinfo = &xmlLibvirtSysinfo{
+			Type:    "fwcfg",
+			Entries: entries,
+		}
+	}
+
 	dom := xmlLibvirtDomain{
 		Type:  domainType,
 		Name:  libvirtDomainName(spec.VMID),
@@ -651,9 +918,10 @@ func BuildLibvirtDomainXML(spec CompiledVmSpec, defaultPool string) (string, err
 				VMID: spec.VMID,
 			},
 		},
-		Memory: xmlLibvirtMemory{Unit: "KiB", Value: memKiB},
-		VCPU:   xmlLibvirtVCPU{Placement: "static", Value: totalVcpus},
-		OS:     osCfg,
+		Memory:  xmlLibvirtMemory{Unit: "KiB", Value: memKiB},
+		VCPU:    xmlLibvirtVCPU{Placement: "static", Value: totalVcpus},
+		Sysinfo: sysinfo,
+		OS:      osCfg,
 		Features: feats,
 		CPU: xmlLibvirtCPU{
 			Mode: cpuMode,
@@ -726,6 +994,9 @@ func libvirtDefineAndStart(spec CompiledVmSpec, defaultPool string, logger func(
 		return err
 	}
 	if err := provisionLibvirtZvols(spec, defaultPool, logger); err != nil {
+		return err
+	}
+	if err := stageLibvirtBootAssets(spec, logger); err != nil {
 		return err
 	}
 	if st, _ := libvirtState(spec.VMID); st == "stopped" {
@@ -942,6 +1213,9 @@ func libvirtDefineOnly(spec CompiledVmSpec, defaultPool string) error {
 	if err := validateLibvirtSupportedSpec(spec); err != nil {
 		return err
 	}
+	if err := stageLibvirtBootAssets(spec, nil); err != nil {
+		return err
+	}
 	xmlStr, err := BuildLibvirtDomainXML(spec, defaultPool)
 	if err != nil {
 		return err
@@ -991,9 +1265,6 @@ func (m *VirtManager) MigrateVMRuntime(vmid int, targetRuntime string, restartIf
 	target := strings.ToLower(strings.TrimSpace(targetRuntime))
 	if target != "libvirt" && target != "native" {
 		return MigrateRuntimeResult{}, fmt.Errorf("invalid targetRuntime %q (expected 'libvirt' or 'native')", targetRuntime)
-	}
-	if vmid == 100 {
-		return MigrateRuntimeResult{}, fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
 	}
 
 	m.mu.RLock()

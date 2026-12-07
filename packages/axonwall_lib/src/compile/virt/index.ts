@@ -39,8 +39,9 @@ export function checkLibvirtMigrationEligibility(
   const warnings: string[] = [];
 
   if (vm.vmid === HOSTED_EDGE_VMID) {
-    blockers.push('Hosted Edge VM 100 must remain on the native QEMU runtime in this phase.');
-    return { eligible: false, blockers, warnings };
+    warnings.push(
+      'Migrating Hosted Edge VM 100 will briefly restart the edge gateway; ensure out-of-band or cellular access is available.',
+    );
   }
 
   if (target === 'native') {
@@ -64,17 +65,11 @@ export function checkLibvirtMigrationEligibility(
   if ((vm.usbPassthrough?.length ?? 0) > 0) {
     blockers.push('feature USB passthrough not yet supported on libvirt runtime');
   }
-  if ((vm.fwCfg?.length ?? 0) > 0) {
-    blockers.push('feature fw_cfg not yet supported on libvirt runtime');
-  }
   if (vm.cloudInit) {
     blockers.push('feature cloud-init ISO not yet supported on libvirt runtime');
   }
-  if (vm.kernelPath) {
-    blockers.push('feature direct kernel boot not yet supported on libvirt runtime');
-  }
 
-  if (vm.bios === 'ovmf') {
+  if (vm.bios === 'ovmf' && !vm.kernelPath) {
     warnings.push(
       `OVMF NVRAM (/var/lib/axonwall/nvram/vm-${vm.vmid}.fd) will be copied to /var/lib/libvirt/qemu/nvram/axonwall-vm-${vm.vmid}_VARS.fd.`,
     );
@@ -316,9 +311,6 @@ export interface VirtCompileOptions {
 }
 
 export function compileVmProcess(vm: VirtualMachine, opts?: VirtCompileOptions): CompiledVmProcess {
-  if (vm.vmid === HOSTED_EDGE_VMID && vm.runtime === 'libvirt') {
-    throw new Error('Hosted Edge VM 100 must remain on the native QEMU runtime in this phase.');
-  }
   const qemuBinary = 'qemu-system-x86_64';
   const qmpSocket = `/run/axonwall/qmp/vm-${vm.vmid}.sock`;
   const vncSocket = `/run/axonwall/vnc/vm-${vm.vmid}.sock`;
@@ -1325,7 +1317,7 @@ export function compileHostedEdge(
   const edgeVm: VirtualMachine = {
     id: HOSTED_EDGE_VM_ID,
     vmid: HOSTED_EDGE_VMID,
-    runtime: 'native',
+    runtime: edgeCfg.runtime || 'native',
     name: HOSTED_EDGE_VM_NAME,
     description: 'Hosted Super-Slim Edge NGFW (UKI PID 1)',
     osType: 'linux',

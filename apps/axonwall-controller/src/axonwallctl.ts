@@ -4155,31 +4155,38 @@ async function cmdVirt(args: string[]) {
         process.exit(1);
       }
       const targetRuntime = toRaw as 'libvirt' | 'native';
-      if (vmid === HOSTED_EDGE_VMID) {
-        console.error(`${cRed}Hosted Edge VM 100 must remain on native runtime in this phase.${cReset}`);
-        process.exit(1);
-      }
-
       const dryRun = parseBoolFlag(flags['dry-run']);
       const restart = !parseBoolFlag(flags['no-restart']);
       const state = cmdValidate(true);
+      const isHostedEdge = vmid === HOSTED_EDGE_VMID && Boolean(state.hostedEdge?.enabled);
       const vm = (state.virt?.vms ?? []).find((v) => v.vmid === vmid);
-      if (!vm) {
+      if (!vm && !isHostedEdge) {
         console.error(`${cRed}VM ${vmid} not found in /etc/axonwall/virt.yaml.${cReset}`);
         process.exit(1);
       }
 
-      const eligibility = checkLibvirtMigrationEligibility(vm, {
-        targetRuntime,
-        libvirtPluginEnabled: isPluginEnabled('libvirt', state),
-      });
+      const eligibility = vm
+        ? checkLibvirtMigrationEligibility(vm, {
+            targetRuntime,
+            libvirtPluginEnabled: isPluginEnabled('libvirt', state),
+          })
+        : {
+            eligible: targetRuntime === 'native' || isPluginEnabled('libvirt', state),
+            blockers:
+              targetRuntime === 'libvirt' && !isPluginEnabled('libvirt', state)
+                ? ["Extension plugin 'libvirt' is not enabled."]
+                : [],
+            warnings: [
+              'Migrating Hosted Edge VM 100 will briefly restart the edge gateway; ensure out-of-band or cellular access is available.',
+            ],
+          };
       if (dryRun) {
         console.log(
           JSON.stringify(
             {
               dryRun: true,
               vmid,
-              from: vm.runtime || 'native',
+              from: vm ? vm.runtime || 'native' : state.hostedEdge?.runtime || 'native',
               to: targetRuntime,
               ...eligibility,
             },
@@ -4206,7 +4213,10 @@ async function cmdVirt(args: string[]) {
       try {
         releaseLock = acquireMcpLockFile(desiredStateLockPath());
         const latest = cmdValidate(true);
-        if (latest.virt?.vms) {
+        if (isHostedEdge && latest.hostedEdge) {
+          latest.hostedEdge = { ...latest.hostedEdge, runtime: targetRuntime };
+          persistDesiredStateAtomic(latest);
+        } else if (latest.virt?.vms) {
           latest.virt.vms = latest.virt.vms.map((v) =>
             v.vmid === vmid ? { ...v, runtime: targetRuntime } : v,
           );

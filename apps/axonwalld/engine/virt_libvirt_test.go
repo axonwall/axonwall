@@ -187,13 +187,6 @@ func TestLibvirtUnsupportedFeaturesFailClosed(t *testing.T) {
 			want: "USB",
 		},
 		{
-			name: "fw_cfg",
-			mod: func(s *CompiledVmSpec) {
-				s.FwCfg = map[string]string{"/run/axonwall/fwcfg/a": "x"}
-			},
-			want: "fw_cfg",
-		},
-		{
 			name: "cloudinit",
 			mod: func(s *CompiledVmSpec) {
 				s.CloudInit = &CloudInitSpec{User: "axonadmin"}
@@ -278,15 +271,17 @@ func TestLibvirtDispatchAndStubbedVirsh(t *testing.T) {
 	nasMgr := &NasManager{}
 	vmMgr := NewVirtManager(taskMgr, nasMgr)
 
-	// Refuse vmid 100 on libvirt runtime
+	// Phase 4 allows Hosted Edge VM 100 on libvirt runtime
 	if err := vmMgr.RegisterVMSpec(CompiledVmSpec{
-		VMID:    100,
-		Name:    "axonwall-edge-ngfw",
-		Runtime: "libvirt",
-		Binary:  "/usr/bin/qemu-system-x86_64",
-	}); err == nil {
-		t.Fatalf("expected RegisterVMSpec to refuse vmid 100 on libvirt runtime")
+		VMID:     100,
+		Name:     "axonwall-edge-ngfw",
+		Runtime:  "libvirt",
+		Binary:   "/usr/bin/qemu-system-x86_64",
+		Diskless: true,
+	}); err != nil {
+		t.Fatalf("expected RegisterVMSpec to accept vmid 100 on libvirt runtime in Phase 4, got %v", err)
 	}
+	vmMgr.UnregisterVMSpec(100)
 
 	spec250 := CompiledVmSpec{
 		VMID:     250,
@@ -463,9 +458,24 @@ func TestMigrateVMRuntimeAndNvramPreservation(t *testing.T) {
 		t.Fatalf("RegisterVMSpec failed: %v", err)
 	}
 
-	// Refuse VM 100
-	if _, err := vmMgr.MigrateVMRuntime(100, "libvirt", false, "admin"); err == nil {
-		t.Fatalf("expected MigrateVMRuntime to reject VM 100")
+	// Phase 4 allows VM 100 migration once registered
+	if err := vmMgr.RegisterVMSpec(CompiledVmSpec{
+		VMID:     100,
+		Name:     "axonwall-edge-ngfw",
+		Runtime:  "native",
+		Binary:   "/usr/bin/qemu-system-x86_64",
+		Cores:    1,
+		MemoryMb: 1024,
+		Diskless: true,
+	}); err != nil {
+		t.Fatalf("RegisterVMSpec(100) failed: %v", err)
+	}
+	edgeMig, err := vmMgr.MigrateVMRuntime(100, "libvirt", false, "admin")
+	if err != nil || !edgeMig.Success || edgeMig.ToRuntime != "libvirt" {
+		t.Fatalf("expected VM 100 native->libvirt migration to succeed in Phase 4, res=%+v err=%v", edgeMig, err)
+	}
+	if _, err := vmMgr.MigrateVMRuntime(100, "native", false, "admin"); err != nil {
+		t.Fatalf("expected VM 100 libvirt->native rollback to succeed, got %v", err)
 	}
 
 	// Refuse unsupported virtiofs VM 261
@@ -516,5 +526,114 @@ func TestMigrateVMRuntimeAndNvramPreservation(t *testing.T) {
 	}
 	if !slices.Contains(verbs, "undefine") {
 		t.Fatalf("expected virsh undefine during libvirt->native rollback, verbs=%v", verbs)
+	}
+}
+
+func TestBuildLibvirtDomainXMLHostedEdgeUKI(t *testing.T) {
+	origKvm := kvmAvailable
+	origPidDir := libvirtPidDir
+	defer func() {
+		kvmAvailable = origKvm
+		libvirtPidDir = origPidDir
+	}()
+
+	kvmAvailable = func() bool { return true }
+	tmpDir := t.TempDir()
+	libvirtPidDir = filepath.Join(tmpDir, "run-libvirt")
+	srcDir := filepath.Join(tmpDir, "src")
+	_ = os.MkdirAll(srcDir, 0755)
+
+	kernelSrc := filepath.Join(srcDir, "axonwall-edge-sku-vm-virtio.efi")
+	initrdSrc := filepath.Join(srcDir, "devnodes.cpio")
+	userDataSrc := filepath.Join(srcDir, "user-data")
+	metaDataSrc := filepath.Join(srcDir, "meta-data")
+	_ = os.WriteFile(kernelSrc, []byte("FAKE-UKI-KERNEL"), 0644)
+	_ = os.WriteFile(initrdSrc, []byte("FAKE-CPIO"), 0644)
+	_ = os.WriteFile(userDataSrc, []byte("hostname: zeus\n"), 0600)
+	_ = os.WriteFile(metaDataSrc, []byte("instance-id: edge-100\n"), 0600)
+
+	spec := CompiledVmSpec{
+		VMID:       100,
+		Name:       "axonwall-edge-ngfw",
+		Runtime:    "libvirt",
+		Binary:     "/usr/bin/qemu-system-x86_64",
+		Sockets:    1,
+		Cores:      1,
+		MemoryMb:   1024,
+		Bios:       "ovmf",
+		Diskless:   true,
+		KernelPath: kernelSrc,
+		InitrdPath: initrdSrc,
+		KernelArgs: "console=ttyS0,115200",
+		Watchdog:   "i6300esb",
+		Args: []string{
+			"-kernel", kernelSrc,
+			"-initrd", initrdSrc,
+			"-fw_cfg", "name=opt/org.axonwall/user-data,file=" + userDataSrc,
+			"-fw_cfg", "name=opt/org.axonwall/meta-data,file=" + metaDataSrc,
+			"-netdev", "tap,id=net0,ifname=tap-edge-wan,script=no,downscript=no,vhost=on",
+			"-device", "virtio-net-pci,netdev=net0,mac=60:be:b4:08:9c:34,id=nic0,addr=0x3",
+			"-netdev", "tap,id=net1,ifname=tap-edge-lan,script=no,downscript=no,vhost=on,queues=2",
+			"-device", "virtio-net-pci,netdev=net1,mac=bc:24:11:00:64:01,id=nic1,mq=on,vectors=6,addr=0x4",
+		},
+		Nics: []CompiledVmNicSpec{
+			{Bridge: "br-wan", TapName: "tap-edge-wan"},
+			{Bridge: "br-lan", TapName: "tap-edge-lan"},
+		},
+	}
+
+	if err := stageLibvirtBootAssets(spec, nil); err != nil {
+		t.Fatalf("stageLibvirtBootAssets failed: %v", err)
+	}
+	for _, wantName := range []string{"axonwall-edge-sku-vm-virtio.efi", "devnodes.cpio", "user-data", "meta-data"} {
+		p := filepath.Join(libvirtStageDir(100), wantName)
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected staged boot asset %s to exist: %v", p, err)
+		}
+	}
+
+	xmlStr, err := BuildLibvirtDomainXML(spec, "tank")
+	if err != nil {
+		t.Fatalf("BuildLibvirtDomainXML(100) failed: %v", err)
+	}
+
+	var parsed xmlLibvirtDomain
+	if err := xml.Unmarshal([]byte(xmlStr), &parsed); err != nil {
+		t.Fatalf("Hosted Edge XML failed encoding/xml round-trip: %v\n%s", err, xmlStr)
+	}
+	if parsed.Name != "axonwall-vm-100" {
+		t.Fatalf("expected domain axonwall-vm-100, got %q", parsed.Name)
+	}
+	if parsed.OS.Kernel != stagedLibvirtBootPath(100, kernelSrc) {
+		t.Fatalf("expected staged kernel path, got %q", parsed.OS.Kernel)
+	}
+	if parsed.OS.Initrd != stagedLibvirtBootPath(100, initrdSrc) {
+		t.Fatalf("expected staged initrd path, got %q", parsed.OS.Initrd)
+	}
+	if parsed.OS.Cmdline != "console=ttyS0,115200" {
+		t.Fatalf("expected cmdline preserved, got %q", parsed.OS.Cmdline)
+	}
+	if parsed.OS.Loader != nil || parsed.OS.Nvram != nil {
+		t.Fatalf("expected no OVMF pflash loader/nvram for direct-kernel UKI boot, got loader=%+v nvram=%+v", parsed.OS.Loader, parsed.OS.Nvram)
+	}
+	if parsed.Sysinfo == nil || parsed.Sysinfo.Type != "fwcfg" || len(parsed.Sysinfo.Entries) != 2 {
+		t.Fatalf("expected <sysinfo type='fwcfg'> with 2 entries, got %+v", parsed.Sysinfo)
+	}
+	if parsed.Sysinfo.Entries[0].Name != "opt/org.axonwall/user-data" ||
+		parsed.Sysinfo.Entries[0].File != stagedLibvirtBootPath(100, userDataSrc) {
+		t.Fatalf("unexpected first fw_cfg entry: %+v", parsed.Sysinfo.Entries[0])
+	}
+	if len(parsed.Devices.Interfaces) != 2 {
+		t.Fatalf("expected 2 interfaces, got %d", len(parsed.Devices.Interfaces))
+	}
+	if parsed.Devices.Interfaces[0].MAC == nil || parsed.Devices.Interfaces[0].MAC.Address != "60:be:b4:08:9c:34" {
+		t.Fatalf("expected nic0 MAC 60:be:b4:08:9c:34 recovered from args, got %+v", parsed.Devices.Interfaces[0])
+	}
+	if parsed.Devices.Interfaces[1].MAC == nil || parsed.Devices.Interfaces[1].MAC.Address != "bc:24:11:00:64:01" ||
+		parsed.Devices.Interfaces[1].Driver == nil || parsed.Devices.Interfaces[1].Driver.Name != "vhost" || parsed.Devices.Interfaces[1].Driver.Queues != 2 {
+		t.Fatalf("expected nic1 MAC bc:24:11:00:64:01 + vhost queues=2 recovered from args, got %+v", parsed.Devices.Interfaces[1])
+	}
+	if parsed.Devices.Watchdog == nil || parsed.Devices.Watchdog.Model != "i6300esb" {
+		t.Fatalf("expected i6300esb watchdog, got %+v", parsed.Devices.Watchdog)
 	}
 }

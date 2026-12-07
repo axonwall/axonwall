@@ -2450,14 +2450,6 @@ export const VirtualMachineSchema = z.object({
   haManaged: z.boolean().default(false),
   agent: z.boolean().default(true),
   enabled: z.boolean().default(true),
-}).superRefine((vm, ctx) => {
-  if (vm.vmid === 100 && vm.runtime === 'libvirt') {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['runtime'],
-      message: 'Hosted Edge VM 100 must use native runtime in this phase.',
-    });
-  }
 });
 export type VirtualMachine = z.infer<typeof VirtualMachineSchema>;
 
@@ -3731,6 +3723,7 @@ export type NetFlowConfig = z.infer<typeof NetFlowConfigSchema>;
 
 export const HostedEdgeConfigSchema = z.object({
   enabled: z.boolean().default(false),
+  runtime: z.enum(['native', 'libvirt']).default('native'),
   hostname: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/).optional(),
   placement: z.enum(['hosted', 'dedicated']).default('hosted'),
   ukiSlot: z.enum(['A', 'B']).default('A'),
