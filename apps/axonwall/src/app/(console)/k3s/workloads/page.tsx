@@ -24,7 +24,7 @@ export default function K3sWorkloadsPage() {
   const [serviceType, setServiceType] = useState<NonNullable<K3sWorkloadSpec['serviceType']>>('ClusterIP');
   const [ingressHostname, setIngressHostname] = useState('');
   const [exposeViaHaproxy, setExposeViaHaproxy] = useState(true);
-  const [storageClass, setStorageClass] = useState<'axonwall-replicated-ha' | 'axonwall-zfs-local' | 'none'>('axonwall-replicated-ha');
+  const [storageClass, setStorageClass] = useState<'axonwall-replicated-ha' | 'axonwall-zfs-local' | 'none'>('axonwall-zfs-local');
   const [storageSizeGb, setStorageSizeGb] = useState(50);
 
   const loadLive = async () => {

@@ -204,8 +204,8 @@ export function compileVigilanteK3sManifests(state: DesiredState): string {
     const ns = mod.namespace || 'vigilante-soc';
     const sc = mod.storageClass || 'axonwall-zfs-local';
 
-    // PVC for stateful modules
-    if (['opensearch', 'wazuh', 'bloodhound', 'vigil-soc', 'openvas'].includes(mod.id)) {
+    // PVC for stateful modules that consume a pre-created -data-pvc (never pre-create orphan vigil-soc-data-pvc)
+    if (['opensearch', 'wazuh', 'bloodhound', 'openvas'].includes(mod.id)) {
       docs.push(
         stringifyYaml({
           apiVersion: 'v1',
@@ -231,7 +231,16 @@ export function compileVigilanteK3sManifests(state: DesiredState): string {
       );
     }
 
-    // K3s HelmChart CRD
+    // K3s HelmChart CRD using reachable OCI/upstream repositories (never unresolved charts.vigilante.local)
+    const chartRepos: Record<string, { repo: string; chart: string }> = {
+      opensearch: { repo: 'https://opensearch-project.github.io/helm-charts/', chart: 'opensearch' },
+      falco: { repo: 'https://falcosecurity.github.io/charts', chart: 'falco' },
+      'vigil-soc': { repo: 'oci://ghcr.io/axonwall/charts', chart: 'vigil' },
+    };
+    const resolvedChart = chartRepos[mod.id] || {
+      repo: 'oci://ghcr.io/axonwall/charts',
+      chart: mod.id,
+    };
     docs.push(
       stringifyYaml({
         apiVersion: 'helm.cattle.io/v1',
@@ -241,8 +250,8 @@ export function compileVigilanteK3sManifests(state: DesiredState): string {
           namespace: 'kube-system',
         },
         spec: {
-          chart: mod.id,
-          repo: 'https://charts.vigilante.local',
+          chart: resolvedChart.chart,
+          repo: resolvedChart.repo,
           targetNamespace: ns,
           valuesContent: mod.customValuesYaml || '',
         },
@@ -300,9 +309,10 @@ export function compileVigilanteConfigYaml(state: DesiredState): string {
   const lanIp = resolveApplianceLanIp(state);
   const podLdapUri = rewritePodLdapUrl('ldaps://127.0.0.1:636', lanIp);
   const ldapTlsCaFile = state.ha?.enabled ? '/var/lib/axonwall/secrets/ha-pki/ca.crt' : '/var/lib/axonwall/ldap/tls/ca.crt';
-  const defaultStorageClass = state.k3s?.openEbs?.replicatedStorageEnabled
-    ? 'axonwall-replicated-ha'
-    : 'axonwall-zfs-local';
+  const defaultStorageClass =
+    state.k3s?.openEbs?.replicatedStorageEnabled && state.k3s?.openEbs?.mayastorReady
+      ? 'axonwall-replicated-ha'
+      : 'axonwall-zfs-local';
   const config = {
     theme: {
       name: 'cyberpunk',

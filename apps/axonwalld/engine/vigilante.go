@@ -1,8 +1,12 @@
 package engine
 
 import (
+	"archive/tar"
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +24,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 type VigilanteCompiledBundle struct {
@@ -713,9 +719,10 @@ func (vm *VigilanteManager) ApplyConfig(rawJSON []byte) error {
 			if err := os.MkdirAll(k3sServerManifestDir, 0755); err != nil {
 				return fmt.Errorf("failed to create k3s manifest dir %q: %w", k3sServerManifestDir, err)
 			}
+			resolvedManifests := embedLocalVigilanteHelmCharts(bundle.CompiledBundle.K3sManifests)
 			writes = append(writes, atomicFileWrite{
 				path:    manifestPath,
-				content: bundle.CompiledBundle.K3sManifests,
+				content: resolvedManifests,
 				perm:    0644,
 			})
 		}
@@ -733,6 +740,136 @@ func (vm *VigilanteManager) ApplyConfig(rawJSON []byte) error {
 
 	log.Printf("[VigilanteManager] Reconciled Vigilante runtime configuration and in-house K3s manifests")
 	return nil
+}
+
+var vigilanteLocalChartsDirs = []string{
+	"/usr/share/axonwall/vigilante/charts",
+	"/opt/axonwall/packages/vigilante_lib/src/modules",
+}
+
+func packageChartDirToBase64Tgz(chartDir, chartName string) (string, error) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	err := filepath.Walk(chartDir, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(chartDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		tarPath := filepath.ToSlash(filepath.Join(chartName, rel))
+		hdr, err := tar.FileInfoHeader(info, "")
+		if err != nil {
+			return err
+		}
+		hdr.Name = tarPath
+		if info.IsDir() && !strings.HasSuffix(hdr.Name, "/") {
+			hdr.Name += "/"
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(tw, f)
+			_ = f.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		_ = tw.Close()
+		_ = gz.Close()
+		return "", err
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return "", err
+	}
+	if err := gz.Close(); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+}
+
+// embedLocalVigilanteHelmCharts checks whether bundled Vigilante chart directories
+// exist locally on disk and, when found, embeds them via trusted daemon-side
+// spec.chartContent so air-gapped K3s clusters never depend on remote chart URLs.
+func embedLocalVigilanteHelmCharts(manifestsYaml string) string {
+	rawDocs := strings.Split(manifestsYaml, "\n---\n")
+	outDocs := make([]string, 0, len(rawDocs))
+	for _, rawDoc := range rawDocs {
+		trimmed := strings.TrimSpace(rawDoc)
+		if trimmed == "" {
+			continue
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(trimmed), &doc); err != nil || doc == nil {
+			outDocs = append(outDocs, trimmed)
+			continue
+		}
+		kind, _ := doc["kind"].(string)
+		if kind != "HelmChart" {
+			outDocs = append(outDocs, trimmed)
+			continue
+		}
+		specMap, _ := doc["spec"].(map[string]any)
+		chartName, _ := specMap["chart"].(string)
+		chartName = strings.TrimSpace(chartName)
+		if chartName == "" || strings.Contains(chartName, "/") || strings.Contains(chartName, "..") {
+			outDocs = append(outDocs, trimmed)
+			continue
+		}
+		var foundDir string
+		for _, baseDir := range vigilanteLocalChartsDirs {
+			cand := filepath.Join(baseDir, chartName)
+			if st, err := os.Stat(filepath.Join(cand, "Chart.yaml")); err == nil && !st.IsDir() {
+				foundDir = cand
+				break
+			}
+			modName := chartName
+			if chartName == "vigil" {
+				modName = "vigil-soc"
+			}
+			cand2 := filepath.Join(baseDir, modName, "charts", chartName)
+			if st, err := os.Stat(filepath.Join(cand2, "Chart.yaml")); err == nil && !st.IsDir() {
+				foundDir = cand2
+				break
+			}
+		}
+		if foundDir == "" {
+			outDocs = append(outDocs, trimmed)
+			continue
+		}
+		b64, err := packageChartDirToBase64Tgz(foundDir, chartName)
+		if err != nil {
+			outDocs = append(outDocs, trimmed)
+			continue
+		}
+		delete(specMap, "repo")
+		specMap["chartContent"] = b64
+		doc["spec"] = specMap
+		encoded, err := yaml.Marshal(doc)
+		if err != nil {
+			outDocs = append(outDocs, trimmed)
+			continue
+		}
+		outDocs = append(outDocs, strings.TrimSpace(string(encoded)))
+	}
+	return strings.Join(outDocs, "\n---\n") + "\n"
 }
 
 // StreamLiveTelemetry handles SSE streaming of live security alerts

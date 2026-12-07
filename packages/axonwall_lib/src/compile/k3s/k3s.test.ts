@@ -30,23 +30,22 @@ describe('compileK3s (standard & barebones-storage profiles, server & agent role
     expect(compiled.k3sConfigYaml).toContain('flannel-iface: "eth1"');
     expect(compiled.k3sConfigYaml).toContain('node-ip: "10.0.10.1"');
     expect(compiled.k3sConfigYaml).toContain('cluster-init: true');
-    expect(compiled.k3sConfigYaml).not.toContain('disable:');
+    expect(compiled.k3sConfigYaml).toContain('disable:\n  - local-storage');
+    expect(compiled.k3sConfigYaml).toContain('svccontroller.k3s.cattle.io/enablelb=true');
     expect(compiled.k3sConfigYaml).toContain('feature-gates=UserNamespacesSupport=true');
-    expect(compiled.k3sConfigYaml).not.toContain('eviction-hard=');
+    expect(compiled.k3sConfigYaml).toContain('eviction-hard=memory.available<200Mi,nodefs.available<5%,imagefs.available<10%');
+    expect(compiled.k3sConfigYaml).toContain('image-gc-high-threshold=85');
 
     expect(compiled.openEbsManifestYaml).toContain('name: axonwall-zfs-local');
     expect(compiled.openEbsManifestYaml).toContain('poolname: "tank"');
-    expect(compiled.openEbsManifestYaml).toContain('name: axonwall-replicated-ha');
-    expect(compiled.openEbsManifestYaml).toContain('provisioner: io.openebs.csi-mayastor');
+    expect(compiled.openEbsManifestYaml).not.toContain('name: axonwall-replicated-ha');
 
     const docs = compiled.openEbsManifestYaml
       .split(/^---$/m)
       .map((d) => parseYaml(d))
       .filter(Boolean);
     const zfsSc = docs.find((d: any) => d.metadata?.name === 'axonwall-zfs-local');
-    const repSc = docs.find((d: any) => d.metadata?.name === 'axonwall-replicated-ha');
-    expect(zfsSc.metadata.annotations['storageclass.kubernetes.io/is-default-class']).toBe('false');
-    expect(repSc.metadata.annotations['storageclass.kubernetes.io/is-default-class']).toBe('true');
+    expect(zfsSc.metadata.annotations['storageclass.kubernetes.io/is-default-class']).toBe('true');
   });
 
   it('compiles barebones-storage standalone server profile (SQLite, disabled heavy addons, eviction-hard, ZFS-LocalPV default SC)', () => {
@@ -75,11 +74,13 @@ describe('compileK3s (standard & barebones-storage profiles, server & agent role
     expect(compiled.k3sConfigYaml).not.toContain('cluster-init');
     expect(cfg['cluster-init']).toBeUndefined();
 
-    // Disables all 4 heavy bundled addons in deterministic order
-    expect(cfg.disable).toEqual(['traefik', 'servicelb', 'local-storage', 'metrics-server']);
+    // Control-plane --disable flags stay consistent across profiles (local-storage disabled for OpenEBS ZFS-LocalPV)
+    expect(cfg.disable).toEqual(['local-storage']);
+    expect(cfg['node-label']).toContain('svccontroller.k3s.cattle.io/enablelb=false');
 
-    // Emits barebones kubelet eviction thresholds alongside userns support
-    expect(cfg['kubelet-arg']).toContain('eviction-hard=memory.available<200Mi,nodefs.available<5%');
+    // Emits consistent kubelet eviction/GC thresholds alongside userns support
+    expect(cfg['kubelet-arg']).toContain('eviction-hard=memory.available<200Mi,nodefs.available<5%,imagefs.available<10%');
+    expect(cfg['kubelet-arg']).toContain('image-gc-high-threshold=85');
     expect(cfg['kubelet-arg']).toContain('feature-gates=UserNamespacesSupport=true');
 
     // OpenEBS StorageClasses: axonwall-zfs-local is default with pool tank/k8s, Mayastor omitted
@@ -144,7 +145,7 @@ describe('compileK3s (standard & barebones-storage profiles, server & agent role
     expect(cfgFile['token-file']).toBe('/var/lib/axonwall/k3s-join.token');
     expect(cfgFile['flannel-iface']).toBe('eth0');
     expect(cfgFile['node-ip']).toBe('192.168.50.11');
-    expect(cfgFile['kubelet-arg']).toContain('eviction-hard=memory.available<200Mi,nodefs.available<5%');
+    expect(cfgFile['kubelet-arg']).toContain('eviction-hard=memory.available<200Mi,nodefs.available<5%,imagefs.available<10%');
 
     // Must NOT contain server-only keys
     for (const forbidden of [

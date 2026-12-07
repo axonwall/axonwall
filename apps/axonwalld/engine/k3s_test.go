@@ -243,3 +243,48 @@ spec:
 		t.Fatalf("expected %s removed when VOW disabled, stat err=%v", opPath, err)
 	}
 }
+
+func TestWorkstreamsUpstreamRemediationHelpers(t *testing.T) {
+	// 1. VOW CRD detection
+	crds := requiredVowCrds("apiVersion: argoproj.io/v1alpha1\n---\napiVersion: helm.toolkit.fluxcd.io/v2\n")
+	if len(crds) != 3 {
+		t.Fatalf("expected 3 VOW CRDs, got %v", crds)
+	}
+
+	// 2. Node scheduling sets svccontroller.k3s.cattle.io/enablelb=true on edge role
+	patchBytes, err := buildNodeSchedulingMergePatch(map[string]string{}, nil, K3sNodeUpdateRequest{
+		NodeName: "klaxon",
+		Roles:    []string{"edge"},
+	})
+	if err != nil {
+		t.Fatalf("buildNodeSchedulingMergePatch edge failed: %v", err)
+	}
+	if !strings.Contains(string(patchBytes), `"svccontroller.k3s.cattle.io/enablelb":"true"`) {
+		t.Fatalf("expected edge role to set svccontroller.k3s.cattle.io/enablelb=true, got %s", string(patchBytes))
+	}
+
+	// 3. ProbeK3sBpfRuntimeHealth returns structured health without panicking
+	bpfHealth := ProbeK3sBpfRuntimeHealth()
+	if bpfHealth == nil {
+		t.Fatal("expected non-nil ProbeK3sBpfRuntimeHealth")
+	}
+
+	// 4. Vigilante local chart embedding replaces unresolved repo with chartContent when local chart dir exists
+	tmpCharts := t.TempDir()
+	vigilChart := filepath.Join(tmpCharts, "vigil")
+	if err := os.MkdirAll(filepath.Join(vigilChart, "templates"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vigilChart, "Chart.yaml"), []byte("apiVersion: v2\nname: vigil\nversion: 0.1.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	origDirs := vigilanteLocalChartsDirs
+	vigilanteLocalChartsDirs = []string{tmpCharts}
+	t.Cleanup(func() { vigilanteLocalChartsDirs = origDirs })
+
+	manifestIn := "apiVersion: helm.cattle.io/v1\nkind: HelmChart\nmetadata:\n  name: vigilante-vigil-soc\n  namespace: kube-system\nspec:\n  chart: vigil\n  repo: oci://ghcr.io/axonwall/charts\n  targetNamespace: vigilante-soc\n"
+	embedded := embedLocalVigilanteHelmCharts(manifestIn)
+	if !strings.Contains(embedded, "chartContent:") || strings.Contains(embedded, "repo:") {
+		t.Fatalf("expected local chartContent embedded and repo cleared, got:\n%s", embedded)
+	}
+}

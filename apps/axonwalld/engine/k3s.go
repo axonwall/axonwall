@@ -101,9 +101,10 @@ type K3sClusterStatus struct {
 	OpenEbsReady    bool                `json:"openEbsReady"`
 	OpenEbsHealthy  bool                `json:"openEbsHealthy"`
 	ZfsLocalPvPool  string              `json:"zfsLocalPvPool"`
-	Nodes           []K3sNodeInfo       `json:"nodes"`
-	Volumes         []OpenEbsVolumeInfo `json:"volumes"`
-	LastSyncMessage string              `json:"lastSyncMessage"`
+	Nodes            []K3sNodeInfo         `json:"nodes"`
+	Volumes          []OpenEbsVolumeInfo   `json:"volumes"`
+	LastSyncMessage  string                `json:"lastSyncMessage"`
+	BpfRuntimeHealth *K3sBpfRuntimeHealth  `json:"bpfRuntimeHealth,omitempty"`
 }
 
 type K3sManager struct {
@@ -464,7 +465,12 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 		if k3sServiceUnit == "k3s" {
 			ensureK3sServiceUnit()
 		}
+		ensureK3sLimitsDropIn()
+		ensureK3sBpfSysctl()
 		ensureOpenEbsZfsDataset(bundle.ReplicatedPool)
+		if k3sServiceUnit == "k3s" && bundle.OpenEbsManifestYaml != "" && isSystemdServiceActive("k3s") {
+			reconcileOpenEbsStorageClasses(bundle.OpenEbsManifestYaml)
+		}
 	}
 
 	// Ensure IP forwarding and loose reverse-path filtering (rp_filter=2) are active for K3s CNI overlay pod traffic
@@ -580,9 +586,9 @@ func (m *K3sManager) ApplyConfig(rawJSON []byte) error {
 	}
 	if lsmMgr := GetDefaultLsmGuardManager(); lsmMgr != nil {
 		lsmMgr.RefreshAllowlist()
-		if k3sServiceUnit == "k3s" {
+		if k3sServiceUnit == "k3s" || k3sServiceUnit == "k3s-agent" {
 			go func() {
-				for attempt := 0; attempt < 15; attempt++ {
+				for attempt := 0; attempt < 20; attempt++ {
 					time.Sleep(1 * time.Second)
 					if _, statErr := os.Stat("/var/lib/rancher/k3s/data/current/bin/runc"); statErr == nil {
 						lsmMgr.RefreshAllowlist()
@@ -820,6 +826,7 @@ func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
 
 	manifestPath := filepath.Join(k3sServerManifestDir, "axonwall-vow.yaml")
 	operatorsPath := filepath.Join(k3sServerManifestDir, "01-axonwall-vow-operators.yaml")
+	stagedCrPath := filepath.Join(vowEtcDir, "staged-vow-manifests.yaml")
 	if !bundle.Enabled || !bundle.K3sDependencyMet {
 		if err := removeFileIfExists(manifestPath); err != nil {
 			return fmt.Errorf("failed to remove stale VOW manifest %q: %w", manifestPath, err)
@@ -827,6 +834,7 @@ func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
 		if err := removeFileIfExists(operatorsPath); err != nil {
 			return fmt.Errorf("failed to remove stale VOW operators manifest %q: %w", operatorsPath, err)
 		}
+		_ = removeFileIfExists(stagedCrPath)
 		return nil
 	}
 
@@ -849,6 +857,7 @@ func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
 		if err := removeFileIfExists(operatorsPath); err != nil {
 			return fmt.Errorf("failed to remove stale VOW operators manifest %q: %w", operatorsPath, err)
 		}
+		_ = removeFileIfExists(stagedCrPath)
 	} else if err := validateK3sManifest(bundle.CombinedK3sManifestsYaml); err != nil {
 		return fmt.Errorf("vow bundle rejected: %w", err)
 	}
@@ -871,6 +880,7 @@ func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
 		})
 	}
 	opYaml := ""
+	deferVowCrs := false
 	if bundle.CombinedK3sManifestsYaml != "" {
 		opYaml = buildTrustedVowOperatorsBootstrapManifest(bundle.CombinedK3sManifestsYaml)
 		if opYaml != "" {
@@ -879,18 +889,36 @@ func (m *K3sManager) ApplyVowConfig(rawJSON []byte) error {
 				content: opYaml,
 				perm:    0600,
 			})
+			if shouldDeferVowCrManifests(bundle.CombinedK3sManifestsYaml) {
+				deferVowCrs = true
+			}
 		} else {
 			_ = removeFileIfExists(operatorsPath)
 		}
-		writes = append(writes, atomicFileWrite{
-			path:    manifestPath,
-			content: bundle.CombinedK3sManifestsYaml,
-			perm:    0644,
-		})
+		if deferVowCrs {
+			writes = append(writes, atomicFileWrite{
+				path:    stagedCrPath,
+				content: bundle.CombinedK3sManifestsYaml,
+				perm:    0644,
+			})
+		} else {
+			writes = append(writes, atomicFileWrite{
+				path:    manifestPath,
+				content: bundle.CombinedK3sManifestsYaml,
+				perm:    0644,
+			})
+		}
 	}
 	if err := writeFilesAtomic(writes); err != nil {
 		return err
 	}
+	if deferVowCrs {
+		_ = removeFileIfExists(manifestPath)
+		go waitForVowCrdsAndPromote(bundle.CombinedK3sManifestsYaml, stagedCrPath, manifestPath)
+		slog.Info("Staged VOW operator HelmCharts first; holding VOW CRs until operator CRDs register in K3s")
+		return nil
+	}
+	_ = removeFileIfExists(stagedCrPath)
 
 	slog.Info("Reconciled Vigilant Octo Waffle manifests onto in-house K3s cluster")
 	return nil
@@ -1017,7 +1045,9 @@ func (m *K3sManager) GetStatus() K3sClusterStatus {
 	running := false
 	openEbsReady := false
 	openEbsHealthy := false
+	var bpfHealth *K3sBpfRuntimeHealth
 	if serviceActive {
+		bpfHealth = ProbeK3sBpfRuntimeHealth()
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		if probed, err := probeK3sNodes(ctx); err == nil {
@@ -1075,9 +1105,10 @@ func (m *K3sManager) GetStatus() K3sClusterStatus {
 		OpenEbsReady:    openEbsReady,
 		OpenEbsHealthy:  openEbsHealthy,
 		ZfsLocalPvPool:  zfsPool,
-		Nodes:           nodes,
-		Volumes:         volumes,
-		LastSyncMessage: lastMsg,
+		Nodes:            nodes,
+		Volumes:          volumes,
+		LastSyncMessage:  lastMsg,
+		BpfRuntimeHealth: bpfHealth,
 	}
 }
 
@@ -1228,6 +1259,206 @@ func ensureK3sServiceUnit() {
 	}
 	_ = exec.Command("systemctl", "--no-ask-password", "daemon-reload").Run()
 	_ = exec.Command("systemctl", "--no-ask-password", "enable", "k3s.service").Run()
+}
+
+func ensureK3sLimitsDropIn() {
+	dropIn := "[Service]\nDelegate=yes\nLimitMEMLOCK=infinity\nLimitNOFILE=1048576\nLimitNPROC=infinity\nTasksMax=infinity\nNoNewPrivileges=no\nMemoryDenyWriteExecute=no\nLockPersonality=no\n"
+	changed := false
+	for _, unit := range []string{"k3s.service", "k3s-agent.service"} {
+		dir := filepath.Join("/etc/systemd/system", unit+".d")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			continue
+		}
+		target := filepath.Join(dir, "10-axonwall-memlock.conf")
+		if existing, err := os.ReadFile(target); err == nil && string(existing) == dropIn {
+			continue
+		}
+		if err := os.WriteFile(target, []byte(dropIn), 0644); err == nil {
+			changed = true
+		}
+	}
+	if changed {
+		_ = exec.Command("systemctl", "--no-ask-password", "daemon-reload").Run()
+	}
+}
+
+func ensureK3sBpfSysctl() {
+	const confPath = "/etc/sysctl.d/90-axonwall-k3s-bpf.conf"
+	content := "# Axonwall K3s eBPF JIT budget & cgroupv2 BPF compatibility\n-net.core.bpf_jit_limit = 528482304\n-kernel.unprivileged_bpf_disabled = 1\n"
+	if existing, err := os.ReadFile(confPath); err != nil || string(existing) != content {
+		_ = os.MkdirAll(filepath.Dir(confPath), 0755)
+		_ = os.WriteFile(confPath, []byte(content), 0644)
+	}
+	_ = exec.Command("sysctl", "-w", "net.core.bpf_jit_limit=528482304").Run()
+}
+
+func requiredVowCrds(combinedYaml string) []string {
+	var crds []string
+	if strings.Contains(combinedYaml, "argoproj.io/") {
+		crds = append(crds, "applications.argoproj.io")
+	}
+	if strings.Contains(combinedYaml, "toolkit.fluxcd.io/") {
+		crds = append(crds, "gitrepositories.source.toolkit.fluxcd.io", "helmreleases.helm.toolkit.fluxcd.io")
+	}
+	return crds
+}
+
+func vowCrdsReady(ctx context.Context, crds []string) bool {
+	if len(crds) == 0 {
+		return true
+	}
+	for _, crd := range crds {
+		if _, err := runKubectlJSON(ctx, "crd", crd); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func shouldDeferVowCrManifests(combinedYaml string) bool {
+	crds := requiredVowCrds(combinedYaml)
+	if len(crds) == 0 {
+		return false
+	}
+	kubeconfigPath := filepath.Join(k3sEtcDir, "k3s.yaml")
+	if _, err := os.Stat(kubeconfigPath); err != nil {
+		return false
+	}
+	if !isSystemdServiceActive("k3s") {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return !vowCrdsReady(ctx, crds)
+}
+
+func waitForVowCrdsAndPromote(combinedYaml, stagedPath, manifestPath string) {
+	crds := requiredVowCrds(combinedYaml)
+	for attempt := 0; attempt < 120; attempt++ {
+		time.Sleep(5 * time.Second)
+		if _, err := os.Stat(stagedPath); err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ready := vowCrdsReady(ctx, crds)
+		cancel()
+		if ready {
+			data, err := os.ReadFile(stagedPath)
+			if err != nil {
+				return
+			}
+			if err := writeFilesAtomic([]atomicFileWrite{{path: manifestPath, content: string(data), perm: 0644}}); err == nil {
+				_ = removeFileIfExists(stagedPath)
+				slog.Info("VOW operator CRDs registered; promoted staged VOW CR manifests to K3s")
+			}
+			return
+		}
+	}
+	slog.Warn("Timed out waiting for VOW operator CRDs; staged manifests remain queued", "stagedPath", stagedPath)
+}
+
+func reconcileOpenEbsStorageClasses(openEbsYaml string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	scOut, err := runKubectlJSON(ctx, "storageclass")
+	if err != nil {
+		return
+	}
+	var liveList struct {
+		Items []struct {
+			Metadata struct {
+				Name        string            `json:"name"`
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+			Provisioner       string            `json:"provisioner"`
+			VolumeBindingMode string            `json:"volumeBindingMode"`
+			Parameters        map[string]string `json:"parameters"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(scOut, &liveList); err != nil {
+		return
+	}
+	liveByName := make(map[string]int, len(liveList.Items))
+	for idx, item := range liveList.Items {
+		liveByName[item.Metadata.Name] = idx
+	}
+
+	zfsLocalIsDefault := false
+	for _, rawDoc := range strings.Split(openEbsYaml, "\n---\n") {
+		var doc struct {
+			Kind     string `yaml:"kind"`
+			Metadata struct {
+				Name        string            `yaml:"name"`
+				Annotations map[string]string `yaml:"annotations"`
+			} `yaml:"metadata"`
+			Provisioner       string            `yaml:"provisioner"`
+			VolumeBindingMode string            `yaml:"volumeBindingMode"`
+			Parameters        map[string]string `yaml:"parameters"`
+		}
+		if err := yaml.Unmarshal([]byte(rawDoc), &doc); err != nil || doc.Kind != "StorageClass" || doc.Metadata.Name == "" {
+			continue
+		}
+		if doc.Metadata.Name == "axonwall-zfs-local" && doc.Metadata.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" {
+			zfsLocalIsDefault = true
+		}
+		idx, exists := liveByName[doc.Metadata.Name]
+		if !exists {
+			continue
+		}
+		live := liveList.Items[idx]
+		immutableMismatch := live.Provisioner != doc.Provisioner ||
+			(doc.VolumeBindingMode != "" && live.VolumeBindingMode != doc.VolumeBindingMode) ||
+			!mapsEqualString(live.Parameters, doc.Parameters)
+		if immutableMismatch {
+			slog.Warn("Replacing StorageClass whose immutable fields changed before K3s addon apply", "storageClass", doc.Metadata.Name)
+			_ = runKubectlArgs(ctx, "delete", "storageclass", doc.Metadata.Name, "--ignore-not-found")
+		}
+	}
+
+	if zfsLocalIsDefault {
+		if idx, exists := liveByName["local-path"]; exists {
+			if liveList.Items[idx].Metadata.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" {
+				_ = runKubectlArgs(ctx, "annotate", "storageclass", "local-path", "storageclass.kubernetes.io/is-default-class=false", "--overwrite")
+			}
+		}
+	}
+}
+
+func mapsEqualString(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func runKubectlArgs(ctx context.Context, args ...string) error {
+	kubeconfigPath := filepath.Join(k3sEtcDir, "k3s.yaml")
+	if kubectlBin, err := resolveCoreK3sKubectl(); err == nil {
+		cmd := exec.CommandContext(ctx, kubectlBin, args...)
+		if _, statErr := os.Stat(kubeconfigPath); statErr == nil {
+			cmd.Env = append(os.Environ(), "KUBECONFIG="+kubeconfigPath)
+		}
+		if cmd.Run() == nil {
+			return nil
+		}
+	}
+	if k3sBin, err := resolveK3sBinary(); err == nil {
+		cmd := exec.CommandContext(ctx, k3sBin, append([]string{"kubectl"}, args...)...)
+		if _, statErr := os.Stat(kubeconfigPath); statErr == nil {
+			cmd.Env = append(os.Environ(), "KUBECONFIG="+kubeconfigPath)
+		}
+		return cmd.Run()
+	}
+	cmd := exec.CommandContext(ctx, "k3s", append([]string{"kubectl"}, args...)...)
+	if _, statErr := os.Stat(kubeconfigPath); statErr == nil {
+		cmd.Env = append(os.Environ(), "KUBECONFIG="+kubeconfigPath)
+	}
+	return cmd.Run()
 }
 
 func ensureOpenEbsZfsDataset(replicatedPool string) {
@@ -1573,10 +1804,14 @@ func buildNodeSchedulingMergePatch(existingLabels map[string]string, existingTai
 	if selectedRoles["edge"] {
 		labelsPatch["node-role.kubernetes.io/edge"] = "true"
 		labelsPatch["axonwall.io/role"] = "edge"
+		labelsPatch["svccontroller.k3s.cattle.io/enablelb"] = "true"
 	} else {
 		labelsPatch["node-role.kubernetes.io/edge"] = nil
 		if existingLabels["axonwall.io/role"] == "edge" && !selectedRoles["storage"] {
 			labelsPatch["axonwall.io/role"] = nil
+		}
+		if existingLabels["svccontroller.k3s.cattle.io/enablelb"] == "true" && selectedRoles["storage"] {
+			labelsPatch["svccontroller.k3s.cattle.io/enablelb"] = "false"
 		}
 	}
 
@@ -1880,7 +2115,7 @@ func probeOpenEBSHealth(ctx context.Context) (ready, healthy bool) {
 			hasReplicated = true
 		}
 	}
-	if hasZfsLocal && hasReplicated {
+	if hasZfsLocal || hasReplicated {
 		return true, true
 	}
 	return false, false

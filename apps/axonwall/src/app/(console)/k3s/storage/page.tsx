@@ -130,7 +130,7 @@ export default function OpenEbsStoragePage() {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
           <div className="flex items-center justify-between">
-            <span className="font-mono text-sm font-bold text-white">axonwall-zfs-local</span>
+            <span className="font-mono text-sm font-bold text-white">axonwall-zfs-local (Default)</span>
             <span className="px-2.5 py-1 rounded bg-emerald-500/15 text-emerald-400 text-xs font-mono">
               zfs.csi.openebs.io
             </span>
@@ -151,7 +151,7 @@ export default function OpenEbsStoragePage() {
 
         <div className="p-6 rounded-2xl bg-slate-900 border border-emerald-500/30 space-y-3">
           <div className="flex items-center justify-between">
-            <span className="font-mono text-sm font-bold text-white">axonwall-replicated-ha (Default)</span>
+            <span className="font-mono text-sm font-bold text-white">axonwall-replicated-ha</span>
             <span className="px-2.5 py-1 rounded bg-sky-500/15 text-sky-400 text-xs font-mono">
               io.openebs.csi-mayastor
             </span>

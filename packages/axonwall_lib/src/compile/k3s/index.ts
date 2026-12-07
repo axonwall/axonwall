@@ -34,7 +34,9 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
       enabled: true,
       zfsLocalPvEnabled: true,
       zfsLocalPvPool: 'tank',
-      replicatedStorageEnabled: true,
+      zfsCompression: 'lz4',
+      replicatedStorageEnabled: false,
+      mayastorReady: false,
       defaultReplicaCount: 2,
       replicatedBackingPool: 'tank/openebs-replicated',
     },
@@ -68,10 +70,16 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
   const sanitizeK8sToken = (v: string): string =>
     v.replace(/[^a-z0-9-.]/gi, '-').toLowerCase() || 'default';
 
-  const formattedPeer = effectivePeer
-    ? effectivePeer.includes(':') && !effectivePeer.startsWith('[')
-      ? `[${effectivePeer}]`
-      : effectivePeer
+  const firstVrrpVip =
+    state.ha?.vrrpInstances?.flatMap((vi) => vi.virtualIps ?? []).find((v) => Boolean(v && v.trim())) ||
+    state.virtualIps?.[0]?.ip ||
+    '';
+  const cleanHaVip = firstVrrpVip.split('/')[0]?.trim() || '';
+  const haJoinHost = cleanHaVip || effectivePeer;
+  const formattedPeer = haJoinHost
+    ? haJoinHost.includes(':') && !haJoinHost.startsWith('[')
+      ? `[${haJoinHost}]`
+      : haJoinHost
     : '';
   const haPeerUrl = formattedPeer ? `https://${formattedPeer.replace(/[\r\n\0"\\]/g, '')}:6443` : '';
   const safeServerUrl = k3s.serverUrl ? String(k3s.serverUrl).replace(/[\r\n\0]/g, '').trim() : '';
@@ -100,13 +108,27 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
     kubeletArgs.push('feature-gates=UserNamespacesSupport=true');
   }
   const effectiveEvictionHard =
-    k3s.kubeletEvictionHard ?? (isBarebones ? 'memory.available<200Mi,nodefs.available<5%' : undefined);
+    k3s.kubeletEvictionHard ?? 'memory.available<200Mi,nodefs.available<5%,imagefs.available<10%';
   if (effectiveEvictionHard) {
     const safeEviction = String(effectiveEvictionHard).replace(/[\r\n"]/g, '').trim();
     if (safeEviction) {
       kubeletArgs.push(`eviction-hard=${safeEviction}`);
     }
   }
+  kubeletArgs.push('image-gc-high-threshold=85');
+  kubeletArgs.push('image-gc-low-threshold=75');
+
+  const nodeLabels: string[] = isBarebones
+    ? [
+        'axonwall.io/role=k3s-storage',
+        'node-role.kubernetes.io/storage=storage',
+        'svccontroller.k3s.cattle.io/enablelb=false',
+      ]
+    : [
+        'axonwall.io/role=edge',
+        'node-role.kubernetes.io/edge=true',
+        'svccontroller.k3s.cattle.io/enablelb=true',
+      ];
 
   if (nodeRole === 'agent') {
     const agentLines: string[] = ['# Axonwall Auto-Generated K3s Agent Configuration'];
@@ -126,6 +148,10 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
       if (primaryNodeIp) {
         agentLines.push(`node-ip: ${yamlStr(primaryNodeIp)}`);
       }
+    }
+    agentLines.push('node-label:');
+    for (const lbl of nodeLabels) {
+      agentLines.push(`  - ${yamlStr(lbl)}`);
     }
     if (kubeletArgs.length > 0) {
       agentLines.push('kubelet-arg:');
@@ -200,17 +226,27 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
     configLines.push('cluster-init: true');
   }
 
+  const defaultZfsPool = isBarebones ? 'tank/k8s' : 'tank';
+  const zfsPool = k3s.openEbs?.zfsLocalPvPool || defaultZfsPool;
+  const zfsCompression = k3s.openEbs?.zfsCompression || 'lz4';
+  const zfsLocalPvEnabled = k3s.openEbs?.zfsLocalPvEnabled ?? true;
+  const replicatedStorageEnabled = k3s.openEbs?.replicatedStorageEnabled ?? false;
+  const replicaCount = state.ha?.enabled ? (k3s.openEbs?.defaultReplicaCount ?? 2) : 1;
+  const mayastorDefault = Boolean(replicatedStorageEnabled && k3s.openEbs?.mayastorReady && replicaCount >= 2);
+
+  // Enforce identical cluster-wide --disable flags across all control-plane server nodes;
+  // use svccontroller.k3s.cattle.io/enablelb node labels for ServiceLB placement instead of per-node --disable servicelb.
   const disabledAddons: string[] = [];
-  if (k3s.disableTraefik || isBarebones) {
+  if (k3s.disableTraefik) {
     disabledAddons.push('traefik');
   }
-  if (k3s.disableServiceLb || isBarebones || (k3s.serviceLbPools ?? []).length > 0 || useCilium) {
+  if (k3s.disableServiceLb || (k3s.serviceLbPools ?? []).length > 0 || useCilium) {
     disabledAddons.push('servicelb');
   }
-  if (k3s.disableLocalStorage || isBarebones) {
+  if (k3s.disableLocalStorage || zfsLocalPvEnabled) {
     disabledAddons.push('local-storage');
   }
-  if (k3s.disableMetricsServer || isBarebones) {
+  if (k3s.disableMetricsServer) {
     disabledAddons.push('metrics-server');
   }
   if (disabledAddons.length > 0) {
@@ -218,6 +254,10 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
     for (const comp of disabledAddons) {
       configLines.push(`  - ${comp}`);
     }
+  }
+  configLines.push('node-label:');
+  for (const lbl of nodeLabels) {
+    configLines.push(`  - ${yamlStr(lbl)}`);
   }
 
   if (k3s.etcdSnapshots?.enabled && haTopology === 'embedded-etcd' && datastore === 'etcd') {
@@ -250,12 +290,6 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
   }
   configLines.push('');
 
-  const defaultZfsPool = isBarebones ? 'tank/k8s' : 'tank';
-  const zfsPool = k3s.openEbs?.zfsLocalPvPool || defaultZfsPool;
-  const zfsLocalPvEnabled = k3s.openEbs?.zfsLocalPvEnabled ?? true;
-  const replicatedStorageEnabled = k3s.openEbs?.replicatedStorageEnabled ?? (isBarebones ? false : true);
-  const replicaCount = state.ha?.enabled ? (k3s.openEbs?.defaultReplicaCount ?? 2) : 1;
-
   const openEbsDocs: string[] = [
     [
       replicatedStorageEnabled
@@ -276,12 +310,12 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
         'metadata:',
         '  name: axonwall-zfs-local',
         '  annotations:',
-        `    storageclass.kubernetes.io/is-default-class: "${replicatedStorageEnabled ? 'false' : 'true'}"`,
+        `    storageclass.kubernetes.io/is-default-class: "${mayastorDefault ? 'false' : 'true'}"`,
         'provisioner: zfs.csi.openebs.io',
         'allowVolumeExpansion: true',
         'parameters:',
         '  fstype: "zfs"',
-        '  compression: "lz4"',
+        `  compression: ${yamlStr(zfsCompression)}`,
         '  dedup: "off"',
         '  recordsize: "128k"',
         `  poolname: ${yamlStr(zfsPool)}`,
@@ -299,7 +333,7 @@ export function compileK3s(state: DesiredState, joinToken?: string): CompiledK3s
         'metadata:',
         '  name: axonwall-replicated-ha',
         '  annotations:',
-        `    storageclass.kubernetes.io/is-default-class: "true"`,
+        `    storageclass.kubernetes.io/is-default-class: "${mayastorDefault ? 'true' : 'false'}"`,
         'provisioner: io.openebs.csi-mayastor',
         'allowVolumeExpansion: true',
         'parameters:',

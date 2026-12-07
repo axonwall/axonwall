@@ -247,7 +247,7 @@ export default function PluginManagerPage() {
             enabled: true,
             zfsLocalPvEnabled: true,
             zfsLocalPvPool: 'tank',
-            replicatedStorageEnabled: true,
+            replicatedStorageEnabled: false,
             defaultReplicaCount: 2,
             replicatedBackingPool: 'tank/openebs-replicated',
           },

@@ -185,9 +185,16 @@ case "$1" in
         chmod 0750 /var/cache/axonwall-ui
         chown -R axonwall:axonwall-api /var/lib/axonwall/bundles /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups
         chmod 3770 /var/lib/axonwall/etc-axonwall /var/lib/axonwall/gitops /var/lib/axonwall/captures /var/lib/axonwall/backups 2>/dev/null || true
-        for f in /var/lib/axonwall/state.json /var/lib/axonwall/slot_versions.json /var/lib/axonwall/session-epoch /var/lib/axonwall/revoked-jtis /var/lib/axonwall/.password_changed /var/lib/axonwall/mcp-keys.json /var/lib/axonwall/mcp-settings.json /var/lib/axonwall/mcp-audit.jsonl; do
+        for f in /var/lib/axonwall/state.json /var/lib/axonwall/slot_versions.json /var/lib/axonwall/session-epoch /var/lib/axonwall/revoked-jtis /var/lib/axonwall/.password_changed /var/lib/axonwall/mcp-keys.json /var/lib/axonwall/mcp-settings.json; do
             if [ -e "$f" ]; then
                 chown axonwall:axonwall-api "$f" 2>/dev/null || true
+                chmod 0660 "$f" 2>/dev/null || true
+            fi
+        done
+        # Audit #205 / B8: mcp-audit.jsonl and its rotation checkpoints must be owned by axonwall-controller (not axonwall).
+        for f in /var/lib/axonwall/mcp-audit.jsonl /var/lib/axonwall/mcp-audit.jsonl.checkpoint.json /var/lib/axonwall/mcp-audit.jsonl.lock /var/lib/axonwall/mcp-audit.jsonl.[0-9]*; do
+            if [ -e "$f" ]; then
+                chown axonwall-controller:axonwall-api "$f" 2>/dev/null || true
                 chmod 0660 "$f" 2>/dev/null || true
             fi
         done
@@ -517,6 +524,28 @@ ENV_EOF
             chown root:axonwall-api /etc/axonwall/agent.token 2>/dev/null || true
             chmod 0640 /etc/axonwall/agent.token 2>/dev/null || true
         fi
+
+        # 4d. Audit #205 / B11: provision 0600 controller-owned HMAC-SHA256 key
+        # for the MCP audit hash chain (idempotent, never overwrites existing key).
+        if [ ! -s /etc/axonwall/mcp-audit-hmac.key ]; then
+            _mcp_hmac_key="$(openssl rand -hex 32 2>/dev/null || od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+            if [ "${#_mcp_hmac_key}" -lt 64 ]; then
+                echo "Error: CSPRNG failed to generate /etc/axonwall/mcp-audit-hmac.key" >&2
+                exit 1
+            fi
+            (
+                umask 077
+                _tmp_hmkey="$(mktemp /etc/axonwall/.mcp-audit-hmac.key.XXXXXX)" || exit 1
+                printf '%s\n' "${_mcp_hmac_key}" > "${_tmp_hmkey}"
+                chown axonwall-controller:axonwall-controller "${_tmp_hmkey}" 2>/dev/null || true
+                chmod 0600 "${_tmp_hmkey}" 2>/dev/null || true
+                mv -f "${_tmp_hmkey}" /etc/axonwall/mcp-audit-hmac.key
+            )
+        fi
+        if [ -f /etc/axonwall/mcp-audit-hmac.key ]; then
+            chown axonwall-controller:axonwall-controller /etc/axonwall/mcp-audit-hmac.key 2>/dev/null || true
+            chmod 0600 /etc/axonwall/mcp-audit-hmac.key 2>/dev/null || true
+        fi
         fi # AXONWALL_EDITION == axonwall: end of NGFW secrets
 
         # 5. Snapshot /etc if etckeeper-audit was already initialized on upgrade
@@ -631,14 +660,26 @@ ENV_EOF
             fi
         done
 
-        # 5c-bis. Apply kernel hardening sysctl profile (SEC-M31) cleanly on live hosts
-        if [ -f /etc/sysctl.d/95-axonwall-kernel-hardening.conf ]; then
-            if [ -x /usr/lib/systemd/systemd-sysctl ]; then
-                /usr/lib/systemd/systemd-sysctl /etc/sysctl.d/95-axonwall-kernel-hardening.conf >/dev/null 2>&1 || true
-            elif [ -x /lib/systemd/systemd-sysctl ]; then
-                /lib/systemd/systemd-sysctl /etc/sysctl.d/95-axonwall-kernel-hardening.conf >/dev/null 2>&1 || true
-            elif command -v sysctl >/dev/null 2>&1; then
-                sysctl -p /etc/sysctl.d/95-axonwall-kernel-hardening.conf >/dev/null 2>&1 || true
+        # 5c-bis. Apply kernel hardening & K3s BPF sysctl profiles cleanly on live hosts
+        for _sysctl_f in /etc/sysctl.d/95-axonwall-kernel-hardening.conf /etc/sysctl.d/90-axonwall-k3s-bpf.conf /etc/sysctl.d/90-k3s-storage.conf; do
+            if [ -f "$_sysctl_f" ]; then
+                if [ -x /usr/lib/systemd/systemd-sysctl ]; then
+                    /usr/lib/systemd/systemd-sysctl "$_sysctl_f" >/dev/null 2>&1 || true
+                elif [ -x /lib/systemd/systemd-sysctl ]; then
+                    /lib/systemd/systemd-sysctl "$_sysctl_f" >/dev/null 2>&1 || true
+                elif command -v sysctl >/dev/null 2>&1; then
+                    sysctl -p "$_sysctl_f" >/dev/null 2>&1 || true
+                fi
+            fi
+        done
+
+        # 5c-ter. Disable Debian 13 socket-activated SSSD responder units that conflict
+        # with sssd.conf `services = nss, pam, ssh` and log boot failures.
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable sssd-nss.socket sssd-pam.socket sssd-ssh.socket sssd-sudo.socket sssd-autofs.socket sssd-pac.socket sssd-kcm.socket >/dev/null 2>&1 || true
+            if [ -d /run/systemd/system ]; then
+                systemctl stop sssd-nss.socket sssd-pam.socket sssd-ssh.socket sssd-sudo.socket sssd-autofs.socket sssd-pac.socket sssd-kcm.socket >/dev/null 2>&1 || true
+                systemctl reset-failed sssd-nss.socket sssd-pam.socket sssd-ssh.socket sssd-sudo.socket sssd-autofs.socket sssd-pac.socket sssd-kcm.socket >/dev/null 2>&1 || true
             fi
         fi
 

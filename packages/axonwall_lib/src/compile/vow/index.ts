@@ -971,7 +971,7 @@ export const VOW_WAFFLE_BLUEPRINTS: VowWaffleBlueprint[] = [
       'Zero-Trust enterprise identity and secret management with Keycloak OIDC, OpenBao KMS/Vault, OpenLDAP, Cert-Manager mkcert, and Harbor registry.',
     tags: ['zero-trust', 'keycloak', 'openbao', 'harbor', 'mkcert'],
     defaultNamespace: 'zero-trust',
-    defaultStorageClass: 'axonwall-replicated-ha',
+    defaultStorageClass: 'axonwall-zfs-local',
     apps: ['certmanager', 'kubegres', 'keycloak', 'bao', 'openldap', 'goharbor'],
     stages: [
       {

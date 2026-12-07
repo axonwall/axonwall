@@ -766,6 +766,15 @@ if [[ -f "${SCRIPT_DIR}/../edge-uki/output/axonwall-edge-sku-vm-virtio.efi" ]]; 
   cp "${SCRIPT_DIR}/../edge-uki/output/axonwall-edge-sku-vm-virtio.efi" config/includes.chroot/usr/lib/axonwall/edge/slot-A/axonwall-edge-sku-vm-virtio.efi
   chmod 0644 config/includes.chroot/usr/lib/axonwall/edge/slot-A/axonwall-edge-sku-vm-virtio.efi
 fi
+# Stage bundled Vigilante Helm charts locally so K3s HelmChart deployments never rely on external charts.vigilante.local DNS
+rm -rf config/includes.chroot/usr/share/axonwall/vigilante/charts
+for _vchart in "${SCRIPT_DIR}"/../../packages/vigilante_lib/src/modules/*/charts/*; do
+  if [[ -d "${_vchart}" ]]; then
+    _cname="$(basename "${_vchart}")"
+    mkdir -p "config/includes.chroot/usr/share/axonwall/vigilante/charts/${_cname}"
+    cp -r "${_vchart}/." "config/includes.chroot/usr/share/axonwall/vigilante/charts/${_cname}/"
+  fi
+done
 fi
 
 if [[ "${FLAVOR}" == "axonwall" || "${FLAVOR}" == "minimal" ]]; then
@@ -832,8 +841,11 @@ chmod +x config/includes.installer/usr/lib/axonwall/* 2>/dev/null || true
 # bootloader .debs actually landed before continuing.
 echo "[+] Pre-caching offline bootloader packages for BIOS & UEFI..."
 mkdir -p config/includes.chroot/var/cache/apt/archives/
+TMP_GRUB_CACHE="$(mktemp -d)"
+mkdir -p "${TMP_GRUB_CACHE}/partial"
+trap 'rm -rf "${TMP_GRUB_CACHE}"' EXIT
 apt-get update -qq || { echo "[!] ERROR: apt-get update failed; cannot pre-cache offline bootloader packages." >&2; exit 1; }
-apt-get install -d --reinstall -y --no-install-recommends \
+apt-get -o Dir::Cache::Archives="${TMP_GRUB_CACHE}" install -d --reinstall -y --no-install-recommends \
   grub-pc \
   grub-pc-bin \
   grub2-common \
@@ -852,8 +864,9 @@ for _opt_uefi_pkg in shim-helpers-amd64-signed shim-unsigned; do
     _uefi_pkgs+=("${_opt_uefi_pkg}")
   fi
 done
-apt-get install -d --reinstall -y --no-install-recommends "${_uefi_pkgs[@]}" || { echo "[!] ERROR: failed to download UEFI bootloader packages (grub-efi-amd64 set) for the offline pre-cache." >&2; exit 1; }
-cp /var/cache/apt/archives/*.deb config/includes.chroot/var/cache/apt/archives/ || { echo "[!] ERROR: failed to copy downloaded bootloader .debs into config/includes.chroot/var/cache/apt/archives/." >&2; exit 1; }
+apt-get -o Dir::Cache::Archives="${TMP_GRUB_CACHE}" install -d --reinstall -y --no-install-recommends "${_uefi_pkgs[@]}" || { echo "[!] ERROR: failed to download UEFI bootloader packages (grub-efi-amd64 set) for the offline pre-cache." >&2; exit 1; }
+cp "${TMP_GRUB_CACHE}"/*.deb config/includes.chroot/var/cache/apt/archives/ || { echo "[!] ERROR: failed to copy downloaded bootloader .debs into config/includes.chroot/var/cache/apt/archives/." >&2; exit 1; }
+rm -rf "${TMP_GRUB_CACHE}"
 for _req_boot_deb in "grub-pc_" "grub-efi-amd64_"; do
   if ! compgen -G "config/includes.chroot/var/cache/apt/archives/${_req_boot_deb}*.deb" >/dev/null; then
     echo "[!] ERROR: expected bootloader package '${_req_boot_deb}*.deb' is missing from config/includes.chroot/var/cache/apt/archives/ -- offline d-i installs would have no GRUB cached." >&2
@@ -861,9 +874,19 @@ for _req_boot_deb in "grub-pc_" "grub-efi-amd64_"; do
   fi
 done
 
+mkdir -p config/preseed
+cat << 'CONSOLE_PRESEED_EOF' > config/preseed/console-setup.cfg.chroot
+keyboard-configuration keyboard-configuration/layoutcode string us
+keyboard-configuration keyboard-configuration/variantcode string
+keyboard-configuration keyboard-configuration/modelcode string pc105
+console-setup console-setup/charmap47 select UTF-8
+console-setup console-setup/codeset47 select # Latin1 and Latin5 - western Europe and Turkic languages
+console-setup console-setup/fontface47 select Fixed
+console-setup console-setup/fontsize-fb47 select 8x16
+CONSOLE_PRESEED_EOF
+
 if [[ "${FLAVOR}" == "axonwall" || "${FLAVOR}" == "minimal" ]]; then
 # Preseed slapd in live-build chroot so package installation does not prompt or create unconfigured DB
-mkdir -p config/preseed
 cat << 'PRESEED_EOF' > config/preseed/slapd.cfg.chroot
 slapd slapd/no_configuration boolean true
 PRESEED_EOF
@@ -894,6 +917,7 @@ intel-microcode
 amd64-microcode
 systemd
 systemd-sysv
+console-setup
 plymouth
 plymouth-label
 fontconfig
@@ -1013,6 +1037,7 @@ intel-microcode
 amd64-microcode
 systemd
 systemd-sysv
+console-setup
 plymouth
 plymouth-label
 fontconfig
@@ -1137,6 +1162,7 @@ intel-microcode
 amd64-microcode
 systemd
 systemd-sysv
+console-setup
 plymouth
 plymouth-label
 fontconfig
@@ -1222,6 +1248,7 @@ intel-microcode
 amd64-microcode
 systemd
 systemd-sysv
+console-setup
 plymouth
 plymouth-label
 fontconfig

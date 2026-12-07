@@ -1197,8 +1197,31 @@ var allowedHelmCharts = map[string]map[string]bool{
 	"https://helm.cilium.io/": {
 		"cilium": true,
 	},
+	"https://opensearch-project.github.io/helm-charts/": {
+		"opensearch": true,
+	},
+	"https://falcosecurity.github.io/charts": {
+		"falco": true,
+	},
+	"oci://ghcr.io/axonwall/charts": {
+		"vigilante-soc": true,
+		"vigil":         true,
+		"vigil-soc":     true,
+		"vigil-local":   true,
+		"opensearch":    true,
+		"wazuh":         true,
+		"bloodhound":    true,
+		"falco":         true,
+		"suricata":      true,
+		"zeek":          true,
+		"zap":           true,
+		"flamingo":      true,
+		"kctf":          true,
+		"openvas":       true,
+	},
 	"https://charts.vigilante.local": {
 		"vigilante-soc": true,
+		"vigil":         true,
 		"vigil-soc":     true,
 		"vigil-local":   true,
 		"opensearch":    true,
@@ -1356,7 +1379,7 @@ func validateAllowedHelmChartSpec(specMap map[string]any) error {
 	if !repoOK || !allowedCharts[chart] {
 		return fmt.Errorf("k3s manifest: untrusted HelmChart (%s / %s) is not permitted in a bundle", repo, chart)
 	}
-	if repo == "https://charts.vigilante.local" && !vigilanteChartNameRe.MatchString(chart) {
+	if (repo == "https://charts.vigilante.local" || repo == "oci://ghcr.io/axonwall/charts") && !vigilanteChartNameRe.MatchString(chart) {
 		return fmt.Errorf("k3s manifest: invalid Vigilante HelmChart name %q", chart)
 	}
 	isCilium := repo == "https://helm.cilium.io/" && chart == "cilium"

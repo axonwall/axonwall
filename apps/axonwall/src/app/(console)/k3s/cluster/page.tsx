@@ -62,6 +62,7 @@ const MANAGED_ROLE_LABEL_KEYS = new Set([
   'node-role.kubernetes.io/worker',
   'node-role.kubernetes.io/storage',
   'axonwall.io/role',
+  'svccontroller.k3s.cattle.io/enablelb',
   'svclb.k3s.cattle.io/enablelb',
 ]);
 
@@ -111,7 +112,7 @@ export default function K3sClusterPage() {
       .map((r) => r.trim().toLowerCase())
       .filter((r) => r === 'edge' || r === 'worker' || r === 'storage');
     const labels = node.labels || {};
-    const lbVal = labels['svclb.k3s.cattle.io/enablelb'];
+    const lbVal = labels['svccontroller.k3s.cattle.io/enablelb'] ?? labels['svclb.k3s.cattle.io/enablelb'];
     const custom: Record<string, string> = {};
     for (const [k, v] of Object.entries(labels)) {
       if (isEditableCustomLabelKey(k)) {
@@ -173,8 +174,11 @@ export default function K3sClusterPage() {
         (k) => !(k in editCustomLabels)
       );
       if (editEnableLb === 'true' || editEnableLb === 'false') {
-        customLabels['svclb.k3s.cattle.io/enablelb'] = editEnableLb;
-      } else if (editingNode.labels && 'svclb.k3s.cattle.io/enablelb' in editingNode.labels) {
+        customLabels['svccontroller.k3s.cattle.io/enablelb'] = editEnableLb;
+      } else if (editingNode.labels && 'svccontroller.k3s.cattle.io/enablelb' in editingNode.labels) {
+        removeLabels.push('svccontroller.k3s.cattle.io/enablelb');
+      }
+      if (editingNode.labels && 'svclb.k3s.cattle.io/enablelb' in editingNode.labels) {
         removeLabels.push('svclb.k3s.cattle.io/enablelb');
       }
 
@@ -1032,7 +1036,7 @@ export default function K3sClusterPage() {
                       onChange={(e) => setEditEnableLb(e.target.value as 'auto' | 'true' | 'false')}
                       className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono"
                     >
-                      <option value="auto">ServiceLB: Auto (svclb.k3s.cattle.io/enablelb unset)</option>
+                      <option value="auto">ServiceLB: Auto (svccontroller.k3s.cattle.io/enablelb unset)</option>
                       <option value="true">ServiceLB: Pin Enabled (true)</option>
                       <option value="false">ServiceLB: Exclude (false)</option>
                     </select>

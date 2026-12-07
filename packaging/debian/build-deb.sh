@@ -538,6 +538,11 @@ if [[ -f "${CHROOT_SRC}/etc/sysctl.d/99-axonwall.conf" ]]; then
   cp "${CHROOT_SRC}/etc/sysctl.d/99-axonwall.conf" "${WORK_DIR}/etc/sysctl.d/99-axonwall.conf"
   chmod 0644 "${WORK_DIR}/etc/sysctl.d/99-axonwall.conf"
 fi
+if [[ -f "${CHROOT_SRC}/etc/sysctl.d/90-axonwall-k3s-bpf.conf" ]]; then
+  mkdir -p "${WORK_DIR}/etc/sysctl.d"
+  cp "${CHROOT_SRC}/etc/sysctl.d/90-axonwall-k3s-bpf.conf" "${WORK_DIR}/etc/sysctl.d/90-axonwall-k3s-bpf.conf"
+  chmod 0644 "${WORK_DIR}/etc/sysctl.d/90-axonwall-k3s-bpf.conf"
+fi
 if [[ -f "${CHROOT_SRC}/etc/systemd/system.conf.d/20-axonwall-no-coredump.conf" ]]; then
   mkdir -p "${WORK_DIR}/etc/systemd/system.conf.d"
   cp "${CHROOT_SRC}/etc/systemd/system.conf.d/20-axonwall-no-coredump.conf" "${WORK_DIR}/etc/systemd/system.conf.d/20-axonwall-no-coredump.conf"
@@ -803,6 +808,16 @@ if [[ -f "${ROOT_DIR}/apps/axonwall-controller/dist/axonwall-mcp.js" ]]; then
 fi
 if [[ -f "${ROOT_DIR}/apps/axonwall-controller/dist/axonwall-tui.js" ]]; then
   cp "${ROOT_DIR}/apps/axonwall-controller/dist/axonwall-tui.js" "${WORK_DIR}/opt/axonwall/apps/axonwall-controller/dist/"
+fi
+# Stage bundled Vigilante Helm charts locally so K3s HelmChart deployments never rely on external charts.vigilante.local DNS
+if [[ "${EDITION}" == "axonwall" ]]; then
+  for _vchart in "${ROOT_DIR}"/packages/vigilante_lib/src/modules/*/charts/*; do
+    if [[ -d "${_vchart}" ]]; then
+      _cname="$(basename "${_vchart}")"
+      mkdir -p "${WORK_DIR}/usr/share/axonwall/vigilante/charts/${_cname}"
+      cp -r "${_vchart}/." "${WORK_DIR}/usr/share/axonwall/vigilante/charts/${_cname}/"
+    fi
+  done
 fi
 fi # EDITION == axonwall|minimal: end of Next.js + controller bundle
 

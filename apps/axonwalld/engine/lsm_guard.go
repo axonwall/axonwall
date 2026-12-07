@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -117,6 +119,8 @@ func DefaultLsmGuardPolicyConfig() LsmGuardPolicyConfig {
 			"/usr/lib/systemd/systemd",
 			"/lib/systemd/systemd",
 			"/var/lib/rancher/k3s/data/current/bin/runc",
+			"/var/lib/rancher/k3s/data/current/bin/containerd",
+			"/var/lib/rancher/k3s/data/current/bin/containerd-shim-runc-v2",
 			"/var/lib/axonwall/core-k3s/bin/k3s",
 			"/usr/local/bin/k3s",
 			"/usr/bin/runc",
@@ -251,6 +255,7 @@ type LsmGuardManager struct {
 	degradedEventLogged bool
 	stopOnce            sync.Once
 	doneChan            chan struct{}
+	watchStopCh         chan struct{}
 }
 
 var (
@@ -596,8 +601,10 @@ func (m *LsmGuardManager) Start(cfg LsmGuardPolicyConfig) error {
 		return rbErr
 	}
 	doneCh := make(chan struct{})
+	watchStopCh := make(chan struct{})
 	m.rbReader = rb
 	m.doneChan = doneCh
+	m.watchStopCh = watchStopCh
 	m.objsMu.Unlock()
 
 	m.mu.Lock()
@@ -620,6 +627,7 @@ func (m *LsmGuardManager) Start(cfg LsmGuardPolicyConfig) error {
 		len(attachedHooks), attachedHooks, len(allowEntries))
 
 	go m.pollEvents(rb, doneCh)
+	go m.watchK3sRuncAllowlist(watchStopCh)
 	return nil
 }
 
@@ -638,6 +646,7 @@ func (m *LsmGuardManager) SetBpfTokenPolicy(allowDelegated bool, auditDelegated 
 }
 
 const defaultK3sRuncDataGlob = "/var/lib/rancher/k3s/data/*/bin/runc"
+const defaultK3sContainerdDataGlob = "/var/lib/rancher/k3s/data/*/bin/containerd"
 
 func discoverDynamicBpfLoaderPaths(basePaths []string, k3sDataGlob string) []string {
 	seen := make(map[string]struct{}, len(basePaths)+4)
@@ -656,10 +665,12 @@ func discoverDynamicBpfLoaderPaths(basePaths []string, k3sDataGlob string) []str
 	for _, p := range basePaths {
 		appendUnique(p)
 	}
-	if strings.TrimSpace(k3sDataGlob) != "" {
-		if matches, err := filepath.Glob(k3sDataGlob); err == nil {
-			for _, match := range matches {
-				appendUnique(match)
+	for _, globPat := range []string{k3sDataGlob, defaultK3sContainerdDataGlob} {
+		if strings.TrimSpace(globPat) != "" {
+			if matches, err := filepath.Glob(globPat); err == nil {
+				for _, match := range matches {
+					appendUnique(match)
+				}
 			}
 		}
 	}
@@ -800,8 +811,13 @@ func (m *LsmGuardManager) Stop() {
 		m.objsMu.Lock()
 		rb := m.rbReader
 		doneCh := m.doneChan
+		watchStopCh := m.watchStopCh
 		m.rbReader = nil
 		m.doneChan = nil
+		m.watchStopCh = nil
+		if watchStopCh != nil {
+			close(watchStopCh)
+		}
 		if rb != nil {
 			_ = rb.Close()
 			if doneCh != nil {
@@ -820,4 +836,118 @@ func (m *LsmGuardManager) Stop() {
 		m.attachedHooks = nil
 		m.mu.Unlock()
 	})
+}
+
+func (m *LsmGuardManager) watchK3sRuncAllowlist(stopCh <-chan struct{}) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			runcID, err := ResolveExecutableID("/var/lib/rancher/k3s/data/current/bin/runc")
+			if err != nil {
+				continue
+			}
+			m.mu.RLock()
+			alreadyAllowlisted := false
+			for _, e := range m.allowlisted {
+				if e.Dev == runcID.Dev && e.Ino == runcID.Ino {
+					alreadyAllowlisted = true
+					break
+				}
+			}
+			m.mu.RUnlock()
+			if !alreadyAllowlisted {
+				if count := m.RefreshAllowlist(); count > 0 {
+					log.Printf("[BPF-LSM] Dynamically allowlisted newly unpacked K3s runc binary (dev=%d ino=%d, total=%d)", runcID.Dev, runcID.Ino, count)
+				}
+			}
+		}
+	}
+}
+
+type K3sBpfRuntimeHealth struct {
+	K3sPid              int      `json:"k3sPid,omitempty"`
+	K3sMemlockUnlimited bool     `json:"k3sMemlockUnlimited"`
+	K3sMemlockLimit     string   `json:"k3sMemlockLimit,omitempty"`
+	BpfJitLimitBytes    uint64   `json:"bpfJitLimitBytes"`
+	BpfJitLimitHealthy  bool     `json:"bpfJitLimitHealthy"`
+	LoadedBpfProgCount  int      `json:"loadedBpfProgCount"`
+	RuncAllowlisted     bool     `json:"runcAllowlisted"`
+	Warnings            []string `json:"warnings,omitempty"`
+}
+
+// ProbeK3sBpfRuntimeHealth inspects K3s MEMLOCK rlimits, sysctl bpf_jit_limit,
+// loaded eBPF program count, and BPF-LSM allowlist coverage for K3s runc.
+func ProbeK3sBpfRuntimeHealth() *K3sBpfRuntimeHealth {
+	h := &K3sBpfRuntimeHealth{
+		RuncAllowlisted: true,
+	}
+
+	if jitStr := readSysctlFileTrimmed("/proc/sys/net/core/bpf_jit_limit", ""); jitStr != "" {
+		if v, err := strconv.ParseUint(jitStr, 10, 64); err == nil {
+			h.BpfJitLimitBytes = v
+			h.BpfJitLimitHealthy = v >= 528482304
+			if !h.BpfJitLimitHealthy {
+				h.Warnings = append(h.Warnings, fmt.Sprintf("net.core.bpf_jit_limit is %d bytes (< 528482304)", v))
+			}
+		}
+	}
+
+	for _, procName := range []string{"k3s-server", "k3s-agent", "containerd"} {
+		out, err := exec.Command("pgrep", "-o", "-x", procName).Output()
+		if err != nil {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil || pid <= 0 {
+			continue
+		}
+		h.K3sPid = pid
+		if rawLimits, rErr := os.ReadFile(fmt.Sprintf("/proc/%d/limits", pid)); rErr == nil {
+			for _, line := range strings.Split(string(rawLimits), "\n") {
+				if strings.HasPrefix(line, "Max locked memory") {
+					fields := strings.Fields(strings.TrimPrefix(line, "Max locked memory"))
+					if len(fields) >= 2 {
+						h.K3sMemlockLimit = fields[0]
+						h.K3sMemlockUnlimited = strings.EqualFold(fields[0], "unlimited")
+					}
+					break
+				}
+			}
+		}
+		if !h.K3sMemlockUnlimited {
+			h.Warnings = append(h.Warnings, fmt.Sprintf("%s (pid %d) Max locked memory is %q (expected unlimited)", procName, pid, h.K3sMemlockLimit))
+		}
+		break
+	}
+
+	if bpftoolPath, err := exec.LookPath("bpftool"); err == nil {
+		if out, err := exec.Command(bpftoolPath, "-j", "prog", "show").Output(); err == nil {
+			var progs []json.RawMessage
+			if json.Unmarshal(out, &progs) == nil {
+				h.LoadedBpfProgCount = len(progs)
+			}
+		}
+	}
+
+	if mgr := GetDefaultLsmGuardManager(); mgr != nil {
+		attached, _, allowlist, _ := mgr.Snapshot()
+		if attached {
+			foundRunc := false
+			for _, e := range allowlist {
+				if strings.HasSuffix(e.Path, "/runc") {
+					foundRunc = true
+					break
+				}
+			}
+			h.RuncAllowlisted = foundRunc
+			if !foundRunc {
+				h.Warnings = append(h.Warnings, "BPF-LSM is enforcing but K3s runc binary is not allowlisted")
+			}
+		}
+	}
+	return h
 }

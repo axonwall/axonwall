@@ -664,6 +664,10 @@ else
   echo "[!] ERROR: packaging/iso/config/includes.chroot/etc/sysctl.d/95-axonwall-kernel-hardening.conf is missing; refusing to build Alpine ISO without kernel hardening sysctl profile." >&2
   exit 1
 fi
+if [[ -f "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sysctl.d/90-axonwall-k3s-bpf.conf" ]]; then
+  cp "${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/sysctl.d/90-axonwall-k3s-bpf.conf" "${OVL}/etc/sysctl.d/90-axonwall-k3s-bpf.conf"
+  chmod 0644 "${OVL}/etc/sysctl.d/90-axonwall-k3s-bpf.conf"
+fi
 
 if [[ "${EDITION}" == "vault" ]]; then
   # Same ruleset as the Debian vault edition (one source:

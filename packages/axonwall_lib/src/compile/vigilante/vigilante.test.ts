@@ -120,6 +120,29 @@ describe('Vigilante Subsystem Compilers', () => {
     expect(manifests).toContain('kind: HelmChart');
     expect(manifests).toContain('name: vigilante-opensearch');
     expect(manifests).toContain('name: vigilante-falco');
+    expect(manifests).not.toContain('charts.vigilante.local');
+  });
+
+  it('omits orphan vigil-soc-data-pvc when vigil-soc module is listed without consumer PVC usage', () => {
+    const withVigilSoc = DesiredStateSchema.parse({
+      ...baseState,
+      vigilante: {
+        ...baseState.vigilante!,
+        modules: [
+          {
+            id: 'vigil-soc',
+            enabled: true,
+            namespace: 'vigilante-soc',
+            storageClass: 'axonwall-zfs-local',
+            storageSizeGb: 20,
+          },
+        ],
+      },
+    });
+    const manifests = compileVigilanteK3sManifests(withVigilSoc);
+    expect(manifests).not.toContain('vigil-soc-data-pvc');
+    expect(manifests).toContain('repo: oci://ghcr.io/axonwall/charts');
+    expect(manifests).toContain('chart: vigil');
   });
 
   it('compiles Vigilante runtime config.yaml', () => {
