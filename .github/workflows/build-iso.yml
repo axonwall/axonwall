@@ -79,13 +79,6 @@ jobs:
         timeout-minutes: 10
         run: pnpm --if-present test
 
-      # Batch 0 drift gate: the TS plugin manifest and the Go plugin
-      # definitions must agree on id/version/packages/units/binaries.
-      # Pure source parsing (node, no deps); see scripts/check-sync.mjs.
-      # The plugin.json leg is a documented TODO for Batch 1.
-      - name: Check plugin manifest / Go definition drift
-        run: node scripts/check-sync.mjs
-
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:

@@ -1,15 +1,24 @@
-// Plugin manifest reader (Batch 0).
+//go:generate go run ../cmd/generate-plugin-manifests -manifests ../../../plugins/plugins -ref 909a58193b64c8622af8a33c2e4ee0eb0749d4ea3d589f80f84c06cfecd1e38d -out plugin_manifests_generated.go
+
+// Plugin manifest reader (Batch 0, wired in Batch 1).
 //
 // This file builds PluginDefinition values from plugin.json
 // manifest files — the catalog format the TS PluginManifestSchema
 // defines (packages/axonwall_lib/src/schemas/index.ts) — instead
 // of the compiled-in literals in plugins.go.
 //
-// The literals stay until the Batch 1 completion PR deletes them:
-// this reader is not wired into listExtensionPluginDefinitions
-// yet, so loading a manifest changes no runtime behaviour today.
-// Batch 1 (or a go:generate step built on ReadPluginManifest)
-// wires the merged set in behind that var seam.
+// Wiring (Batch 1 completion): the daemon binary ships without a
+// repo checkout, so it cannot read the submodule at runtime. The
+// four moved plugins are therefore carried as embedded copies of
+// their plugin.json in plugin_manifests_generated.go (produced by
+// the go:generate step above, which loads them through
+// LoadPluginManifests), and officialPluginManifestDefinitions()
+// parses them here at startup with parsePluginManifest — the same
+// validation ReadPluginManifest applies to files on disk.
+// GetExtensionPluginDefinitions appends those four to the remaining
+// literals, and listExtensionPluginDefinitions stays the seam
+// tests override. Regenerate after advancing the submodule pin
+// (and update the -ref in the directive above to the new pin).
 //
 // Multi-source contract (custom plugin repos design §8.3, §4):
 // LoadPluginManifests takes an ORDERED list of manifest roots —
@@ -134,6 +143,16 @@ func ReadPluginManifest(path string, source *PluginSource) (PluginDefinition, er
 	if err != nil {
 		return PluginDefinition{}, fmt.Errorf("read plugin manifest %s: %w", path, err)
 	}
+	return parsePluginManifest(data, path, source)
+}
+
+// parsePluginManifest is ReadPluginManifest's validation core over
+// bytes already in memory: the generated manifest file
+// (plugin_manifests_generated.go) embeds the canonical plugin.json
+// of each moved plugin and parses it here at startup, so the
+// embedded copy goes through exactly the same fail-closed
+// validation as a file on disk.
+func parsePluginManifest(data []byte, path string, source *PluginSource) (PluginDefinition, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var m pluginManifest

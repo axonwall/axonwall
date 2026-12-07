@@ -41,6 +41,18 @@ import {
   findStarterPackById,
   type PluginStarterPack,
 } from './starter-packs.js';
+// Batch 1 completion: the nft-four manifests are loaded from the
+// canonical `plugin.json` in the `axonwall/plugins` submodule —
+// `catalog/<id>.json` is a symlink to `plugins/plugins/<id>/plugin.json`
+// (same pattern as the `src/compile/<id>/` symlinks: the import stays
+// under the lib's rootDir so tsc resolves it; see tsconfig
+// `preserveSymlinks`). The hand-written literals they replace are
+// deleted below; `plugin.json` is now the single source of truth for
+// these four. NodeNext requires the import attribute for JSON modules.
+import cachingProxyManifest from './catalog/caching-proxy.json' with { type: 'json' };
+import mailGatewayManifest from './catalog/mail-gateway.json' with { type: 'json' };
+import netbootPxeManifest from './catalog/netboot-pxe.json' with { type: 'json' };
+import reverseProxyWafManifest from './catalog/reverse-proxy-waf.json' with { type: 'json' };
 export type { PluginManifest, PluginStarterPack };
 export { PLUGIN_STARTER_PACKS, findStarterPackById };
 
@@ -1623,114 +1635,16 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
       icon: 'Binary',
     },
   },
-  // Batch 1 M4: canonical manifest is plugins/plugins/mail-gateway/plugin.json
-  // in the `axonwall/plugins` submodule (submodule path plugins/mail-gateway/
-  // plugin.json). This literal stays until the Batch-1 completion PR deletes it;
-  // scripts/check-sync.mjs asserts it matches the canonical manifest.
-  {
-    id: 'mail-gateway',
-    name: 'Postfix + Rspamd Mail Gateway',
-    version: '1.0.0',
-    category: 'extension',
-    defaultEnabled: false,
-    description:
-      'Enterprise SMTP relay and anti-spam filtering gateway powered by Postfix, Rspamd, and Redis.',
-    author: 'Axonwall Core',
-    systemdUnits: ['postfix', 'rspamd', 'redis-server'],
-    privileges: ['services.mail', 'firewall.rules'],
-    packages: {
-      debian: ['postfix', 'rspamd', 'redis-server'],
-      alpine: ['postfix', 'rspamd', 'redis'],
-      arch: ['postfix', 'rspamd', 'redis'],
-    },
-    cliBinaries: ['postconf', 'rspamadm'],
-    menuEntry: {
-      title: 'Mail Gateway',
-      path: '/services/mail-gateway',
-      icon: 'Mail',
-    },
-  },
-  // Batch 1 M2: canonical manifest is plugins/plugins/caching-proxy/plugin.json
-  // in the `axonwall/plugins` submodule (submodule path plugins/caching-proxy/
-  // plugin.json). This literal stays until the Batch-1 completion PR deletes it;
-  // scripts/check-sync.mjs asserts it matches the canonical manifest.
-  {
-    id: 'caching-proxy',
-    name: 'Squid Caching & Filtering Proxy',
-    version: '1.0.0',
-    category: 'extension',
-    defaultEnabled: false,
-    description:
-      'Forward and transparent HTTP/HTTPS caching proxy with ACL filtering powered by Squid.',
-    author: 'Axonwall Core',
-    systemdUnits: ['squid'],
-    privileges: ['services.proxy', 'firewall.rules'],
-    packages: {
-      debian: ['squid'],
-      alpine: ['squid'],
-      arch: ['squid'],
-    },
-    cliBinaries: ['squid'],
-    menuEntry: {
-      title: 'Caching Proxy',
-      path: '/services/caching-proxy',
-      icon: 'Globe',
-    },
-  },
-  // Batch 1 M3: canonical manifest is plugins/plugins/netboot-pxe/plugin.json
-  // in the `axonwall/plugins` submodule (submodule path plugins/netboot-pxe/
-  // plugin.json). This literal stays until the Batch-1 completion PR deletes it;
-  // scripts/check-sync.mjs asserts it matches the canonical manifest.
-  {
-    id: 'netboot-pxe',
-    name: 'PXE / TFTP Netboot Server',
-    version: '1.0.0',
-    category: 'extension',
-    defaultEnabled: false,
-    description:
-      'TFTP and HTTP network boot server for PXE/iPXE OS provisioning on LAN segments.',
-    author: 'Axonwall Core',
-    systemdUnits: ['tftpd-hpa'],
-    privileges: ['services.netboot', 'firewall.rules'],
-    packages: {
-      debian: ['tftpd-hpa'],
-      alpine: ['tftp-hpa'],
-      arch: ['tftp-hpa'],
-    },
-    cliBinaries: ['in.tftpd'],
-    menuEntry: {
-      title: 'Netboot / PXE',
-      path: '/services/netboot-pxe',
-      icon: 'HardDriveDownload',
-    },
-  },
-  // Batch 1 M1: canonical manifest is plugins/plugins/reverse-proxy-waf/plugin.json
-  // in the `axonwall/plugins` submodule (submodule path plugins/reverse-proxy-waf/
-  // plugin.json). This literal stays until the Batch-1 completion PR deletes it;
-  // scripts/check-sync.mjs asserts it matches the canonical manifest.
-  {
-    id: 'reverse-proxy-waf',
-    name: 'Nginx Reverse Proxy & WAF',
-    version: '1.0.0',
-    category: 'extension',
-    defaultEnabled: false,
-    description:
-      'High-performance Nginx reverse proxy with ModSecurity/NAXSI-style WAF and TLS termination.',
-    author: 'Axonwall Core',
-    systemdUnits: ['nginx'],
-    privileges: ['services.waf', 'firewall.rules'],
-    packages: {
-      debian: ['nginx'],
-      alpine: ['nginx'],
-      arch: ['nginx'],
-    },
-    cliBinaries: ['nginx'],
-    menuEntry: {
-      title: 'Reverse Proxy & WAF',
-      path: '/services/reverse-proxy-waf',
-      icon: 'ShieldCheck',
-    },
-  },
+  // Batch 1 completion: the nft four are loaded from their canonical
+  // `plugin.json` in the `axonwall/plugins` submodule (see the
+  // `catalog/*.json` imports above). The literals are deleted; the
+  // manifests are validated against PluginManifestSchema at module load
+  // so a malformed `plugin.json` fails loudly instead of silently
+  // dropping a plugin from the catalog.
+  validatePluginManifest(mailGatewayManifest),
+  validatePluginManifest(cachingProxyManifest),
+  validatePluginManifest(netbootPxeManifest),
+  validatePluginManifest(reverseProxyWafManifest),
 ];
 
 export function resolveCapabilities(state?: Partial<DesiredState>): CoreCapabilities {
