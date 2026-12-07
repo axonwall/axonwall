@@ -19,6 +19,10 @@
       "types": "./dist/compile/nft/index.d.ts",
       "default": "./dist/compile/nft/index.js"
     },
+    "./compile/nft/plugin-hooks": {
+      "types": "./dist/compile/nft/plugin-hooks.d.ts",
+      "default": "./dist/compile/nft/plugin-hooks.js"
+    },
     "./compile/kea": {
       "types": "./dist/compile/kea/index.d.ts",
       "default": "./dist/compile/kea/index.js"

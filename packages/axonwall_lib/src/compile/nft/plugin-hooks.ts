@@ -1,0 +1,1036 @@
+/**
+ * Batch 0 plugin hook registry for the nft compiler.
+ *
+ * `compile/nft/index.ts` used to statically import every plugin compiler
+ * (~24 of its 35 imports). A plugin could not move out of the monorepo
+ * without that file changing. The compiler now goes through this registry
+ * instead: each plugin contributes a hook
+ * `{ pluginId, source, compileNftRules(state), compileFiles(state) }` and
+ * the nft compiler calls the hooks, never the plugin modules directly.
+ *
+ * This file is the composition root: it is the ONLY place that statically
+ * imports the built-in plugin compilers. A plugin that moves to
+ * `axonwall/plugins` (Batch 1) registers its hook from the submodule path
+ * instead, and this file stops importing it. A custom plugin repo
+ * (design doc §8) registers its hooks against its own source root.
+ *
+ * Multi-source rules (custom plugin repos design §8):
+ * - Hooks are keyed by plugin id and carry a `source` provenance record
+ *   (`PluginSource` from the manifest schema: repo, URL, pinned ref,
+ *   official flag, plus reserved verification fields). No hook is
+ *   trust-free: the verification fields reserve the per-repo catalog
+ *   signature (same mechanism as the docs bundle); the trust model (D2)
+ *   is decided later and nothing verifies them yet.
+ * - The registry is built from an ordered list of sources (roots):
+ *   official first, then customs in registration order. Registration is
+ *   first-wins per id — a later hook for the same id is recorded as
+ *   shadowed, never silently replacing the registered one (design §4:
+ *   official wins by default, first-registered wins among customs).
+ * - A hook's functions take the whole DesiredState (plus an optional
+ *   context for call-site values: interface map, listener scope, the
+ *   merged HAProxy config, hosted-edge options). They do not assume a
+ *   single manifest root or a single repo.
+ *
+ * The consumption model is unchanged: built-in hooks compile into
+ * `@axonwall/lib` exactly as before (submodule, build-time, compiled in).
+ * No plugin moves in Batch 0.
+ */
+import {
+  type CaptivePortalZone,
+  type DesiredState,
+  type HaProxyPluginConfig,
+  type PluginSource,
+  inferInterfaceRole,
+} from '../../schemas/index.js';
+import { isValidDevice, isValidIPv4, isValidIPv6, sanitizeIdentifier } from '../../util/index.js';
+import { isPluginEnabled, resolveCapabilities } from '../../plugins/index.js';
+import { compileSuricata } from '../suricata/index.js';
+import { compileCrowdSec } from '../crowdsec/index.js';
+import { compileFrr } from '../frr/index.js';
+import { compileRosenpass } from '../rosenpass/index.js';
+import { compileVigilanteBundle } from '../vigilante/index.js';
+import { compileVowBundle } from '../vow/index.js';
+import { withHostedEdgeVrrpTracking } from '../ha/index.js';
+import { compileNetBoxBundle } from '../netbox/index.js';
+import { compileLibreNmsBundle } from '../librenms/index.js';
+import { compileTopologyBundle } from '../topology/index.js';
+import { compileNetFlowBundle, resolveNetFlowConfig } from '../netflow/index.js';
+import { compileObservabilityBundle } from '../observability/index.js';
+import { compileHaProxy } from '../haproxy/index.js';
+import { compileFreeRadiusClients } from '../freeradius/index.js';
+import { compileSnmpd, compileSnmpdPersistentUsers } from '../snmp/index.js';
+import { compileNutUps } from '../nut/index.js';
+import { compileIpsec, type CompiledIpsec } from '../ipsec/index.js';
+import { compileOpenVpn } from '../openvpn/index.js';
+import { compileMailGateway } from '../mail-gateway/index.js';
+import { compileCachingProxy } from '../caching-proxy/index.js';
+import { compileNetbootPxe } from '../netboot-pxe/index.js';
+import { compileReverseProxyWaf } from '../reverse-proxy-waf/index.js';
+import {
+  compileHostedEdge,
+  compileVirtBundle,
+  HOSTED_EDGE_VMID,
+  type CompiledHostedEdge,
+  type CompiledVirtBundle,
+} from '../virt/index.js';
+import { compileCaptivePortal } from '../../captive/index.js';
+
+// Shared pure helpers that live in plugin compile modules but are used by
+// core orchestration outside the owning plugin's hook (HAProxy hostname
+// sanitising for the Headscale WAN-invite settings, WAF cert stems for the
+// ACME managed config). Re-exported here so `compile/nft/index.ts` has no
+// direct import of any plugin compile module.
+export { sanitizeHaProxyHostname } from '../haproxy/index.js';
+export { resolveWafSslCertStem } from '../reverse-proxy-waf/index.js';
+
+/**
+ * The source of the built-in hooks: the monorepo itself. The official
+ * plugins still live here in Batch 0; when Batch 1 moves them to the
+ * `axonwall/plugins` submodule this becomes that repo
+ * (`repo: 'axonwall/plugins'`, `ref` = the submodule pin).
+ */
+export const BUILTIN_PLUGIN_SOURCE: PluginSource = {
+  repo: 'axonwall/axonwall',
+  url: 'https://github.com/axonwall/axonwall',
+  official: true,
+};
+
+/** One file emitted into the compiled output, as in `CompileResult`. */
+export interface CompileFile {
+  path: string;
+  content: string;
+  fileMode: number;
+}
+
+/** A listener port a plugin needs allowed on an interface (captive portal). */
+export interface NftAllowPort {
+  dev: string;
+  port: number;
+  safeZoneName: string;
+}
+
+/**
+ * What a plugin contributes to the nftables script. `sets` are `set`
+ * definition lines for the table's sets section; `rules` are rule lines
+ * for the filter chains (input/forward/prerouting — the caller decides
+ * placement); `allowPorts` are listener ports resolved alongside the
+ * rules. All lines are bare (no leading indentation); the caller indents.
+ */
+export interface NftRulesContribution {
+  sets: string[];
+  rules: string[];
+  allowPorts?: NftAllowPort[];
+}
+
+const EMPTY_NFT: NftRulesContribution = { sets: [], rules: [] };
+
+/** What a plugin contributes as files, plus reloads and warnings. */
+export interface NftHookFiles {
+  files: CompileFile[];
+  reloadServices?: string[];
+  warnings?: string[];
+}
+
+const EMPTY_FILES: NftHookFiles = { files: [] };
+
+/**
+ * Call-site context for a hook. Everything here is computed by
+ * `compileNftables` itself (or derived from its options); hooks never
+ * reach back into the nft compiler.
+ */
+export interface NftHookContext {
+  /** Shared warnings sink (e.g. captive-portal zones skipped). */
+  warnings?: string[];
+  /** Options passed to `compileNftables` (hosted-edge ZTP token / CA cert). */
+  options?: { hostedEdgeZtpToken?: string; hostedEdgeCaCertPem?: string };
+  /** Interface-name → OS device map built by `compileNftables`. */
+  ifDeviceMap?: Map<string, string>;
+  /**
+   * Optional `iifname` expression scoping listener rules to trusted
+   * interfaces (netflow / observability). Absent in host mode.
+   */
+  lanExpr?: string;
+  /**
+   * The effective HAProxy config after the core compiler merges the
+   * plugin config with k3s workloads, the Headscale WAN invite and the
+   * ACME HTTP-01 injection. That merge is cross-plugin orchestration
+   * owned by the core compiler, so it stays there and the hook only
+   * compiles the merged result.
+   */
+  haproxyConfig?: HaProxyPluginConfig;
+}
+
+/**
+ * One plugin's contribution to the nft compiler. `compileBundle` is the
+ * escape hatch for the two plugins whose compiled output also feeds
+ * core-shared files (ipsec xfrm commands and virt vxlan commands in
+ * `netdev_config.json`); every other plugin needs only the two hooks.
+ */
+export interface NftPluginHook<TBundle = unknown> {
+  pluginId: string;
+  source: PluginSource;
+  compileNftRules?: (state: DesiredState, ctx?: NftHookContext) => NftRulesContribution;
+  compileFiles?: (state: DesiredState, ctx?: NftHookContext) => NftHookFiles;
+  compileBundle?: (state: DesiredState, ctx?: NftHookContext) => TBundle;
+}
+
+/** The compiled virt bundle plus the Hosted Edge VM it was merged with. */
+export interface VirtBundleContribution {
+  bundle: CompiledVirtBundle;
+  hostedEdge?: CompiledHostedEdge;
+}
+
+/**
+ * Ordered, multi-source hook registry. `roots` is the ordered list of
+ * plugin sources (official first, then customs in registration order);
+ * the merge/conflict policy lives here, not at each call site
+ * (design §8.3/§8.6). First registration wins per id; a later hook for
+ * the same id is kept as shadowed so the console can show it instead of
+ * silently dropping it.
+ */
+export class NftPluginHookRegistry {
+  readonly sources: PluginSource[];
+  private readonly hooks = new Map<string, NftPluginHook<unknown>>();
+  private readonly shadowedHooks = new Map<string, Array<NftPluginHook<unknown>>>();
+
+  constructor(roots: PluginSource[]) {
+    this.sources = [...roots];
+  }
+
+  register(hook: NftPluginHook<unknown>): void {
+    if (!this.hooks.has(hook.pluginId)) {
+      this.hooks.set(hook.pluginId, hook);
+      return;
+    }
+    const list = this.shadowedHooks.get(hook.pluginId) ?? [];
+    list.push(hook);
+    this.shadowedHooks.set(hook.pluginId, list);
+  }
+
+  get(pluginId: string): NftPluginHook<unknown> | undefined {
+    return this.hooks.get(pluginId);
+  }
+
+  require(pluginId: string): NftPluginHook<unknown> {
+    const hook = this.hooks.get(pluginId);
+    if (!hook) throw new Error(`No nft plugin hook registered for '${pluginId}'`);
+    return hook;
+  }
+
+  list(): Array<NftPluginHook<unknown>> {
+    return [...this.hooks.values()];
+  }
+
+  /** Hooks shadowed by an earlier registration for the same id. */
+  shadowed(pluginId: string): Array<NftPluginHook<unknown>> {
+    return [...(this.shadowedHooks.get(pluginId) ?? [])];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Adapters: one per built-in plugin compiler. Each adapter reproduces
+// exactly what `compile/nft/index.ts` did with the direct import — same
+// gating, same file paths/modes, same reload services — so the refactor
+// is behaviour-preserving. Adapters own their enabled-gating (from state)
+// except where the call site must keep it (HAProxy's merged config).
+// ---------------------------------------------------------------------------
+
+const suricataHook: NftPluginHook = {
+  pluginId: 'suricata-ids',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileNftRules(state, ctx) {
+    const config =
+      isPluginEnabled('suricata-ids', state) && state.suricata
+        ? {
+            ...state.suricata,
+            interfaces: state.suricata.interfaces
+              .map((i) => ctx?.ifDeviceMap?.get(i) || i)
+              .filter(isValidDevice),
+          }
+        : undefined;
+    return { sets: [], rules: compileSuricata(config).nftRules };
+  },
+  compileFiles(state, ctx) {
+    if (!(isPluginEnabled('suricata-ids', state) && state.suricata?.enabled)) return EMPTY_FILES;
+    const config = {
+      ...state.suricata,
+      interfaces: state.suricata.interfaces
+        .map((i) => ctx?.ifDeviceMap?.get(i) || i)
+        .filter(isValidDevice),
+    };
+    return {
+      files: [
+        {
+          path: '/etc/suricata/suricata.yaml',
+          content: compileSuricata(config).suricataYaml,
+          fileMode: 0o644,
+        },
+      ],
+      reloadServices: ['suricata'],
+    };
+  },
+};
+
+const crowdsecHook: NftPluginHook = {
+  pluginId: 'crowdsec-bouncer',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileNftRules(state) {
+    const enabled = isPluginEnabled('crowdsec-bouncer', state) && Boolean(state.crowdsec?.enabled);
+    if (!enabled) return EMPTY_NFT;
+    const compiled = compileCrowdSec(state.crowdsec);
+    return {
+      sets: compiled.nftSetDefinition ? compiled.nftSetDefinition.split('\n') : [],
+      rules: compiled.nftRule
+        ? compiled.nftRule.split('\n').map((l) => l.trim()).filter(Boolean)
+        : [],
+    };
+  },
+  compileFiles(state) {
+    const enabled = isPluginEnabled('crowdsec-bouncer', state) && Boolean(state.crowdsec?.enabled);
+    if (!enabled) return EMPTY_FILES;
+    return {
+      files: [
+        {
+          path: '/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml',
+          content: compileCrowdSec(state.crowdsec).bouncerYaml,
+          fileMode: 0o644,
+        },
+      ],
+      reloadServices: ['crowdsec-firewall-bouncer'],
+    };
+  },
+};
+
+const frrHook: NftPluginHook = {
+  pluginId: 'frr-routing',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    const capabilities = resolveCapabilities(state);
+    if (!(capabilities.firewallEnabled && isPluginEnabled('frr-routing', state) && state.frr?.enabled)) {
+      return EMPTY_FILES;
+    }
+    // Automatically integrate K3s Bare-Metal ServiceLB BGP pools when BGP is active.
+    let effectiveFrr = state.frr;
+    const bgpLbPools = (state.k3s?.serviceLbPools ?? []).filter(
+      (p) => p.mode === 'bgp' || p.mode === 'both',
+    );
+    if (effectiveFrr.bgp?.enabled && bgpLbPools.length > 0) {
+      const mergedNetworks = [...effectiveFrr.bgp.networks];
+      for (const pool of bgpLbPools) {
+        if (pool.cidr && !mergedNetworks.includes(pool.cidr)) {
+          mergedNetworks.push(pool.cidr);
+        }
+      }
+      const mergedNeighbors = [...effectiveFrr.bgp.neighbors];
+      if (!mergedNeighbors.some((n) => n.peerIp === '127.0.0.1')) {
+        mergedNeighbors.push({
+          peerIp: '127.0.0.1',
+          remoteAs: effectiveFrr.bgp.asNumber,
+          description: 'Axonwall K3s Cilium BGP Speaker',
+          bfd: false,
+          nextHopSelf: true,
+          softReconfiguration: true,
+        });
+      }
+      effectiveFrr = {
+        ...effectiveFrr,
+        bgp: {
+          ...effectiveFrr.bgp,
+          networks: mergedNetworks,
+          neighbors: mergedNeighbors,
+        },
+      };
+    }
+    const frr = compileFrr(effectiveFrr, state.interfaces);
+    return {
+      files: [
+        { path: '/etc/frr/frr.conf', content: frr.frrConf, fileMode: 0o640 },
+        { path: '/etc/frr/daemons', content: frr.daemonsConf, fileMode: 0o640 },
+      ],
+      reloadServices: ['frr'],
+    };
+  },
+};
+
+const rosenpassHook: NftPluginHook = {
+  pluginId: 'rosenpass',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileNftRules(state) {
+    if (!state.rosenpass?.enabled) return EMPTY_NFT;
+    const rpPort =
+      typeof state.rosenpass.listenPort === 'number' &&
+      Number.isInteger(state.rosenpass.listenPort) &&
+      state.rosenpass.listenPort >= 1 &&
+      state.rosenpass.listenPort <= 65535
+        ? state.rosenpass.listenPort
+        : 9999;
+    return { sets: [], rules: [`udp dport ${rpPort} accept comment "rosenpass-pq-kem"`] };
+  },
+  compileFiles(state) {
+    if (!state.rosenpass?.enabled) return EMPTY_FILES;
+    return {
+      files: [
+        {
+          path: '/etc/rosenpass/config.toml',
+          content: compileRosenpass(state.rosenpass).configToml,
+          fileMode: 0o600,
+        },
+      ],
+      reloadServices: ['rosenpass'],
+    };
+  },
+};
+
+const vigilanteHook: NftPluginHook = {
+  pluginId: 'core-vigilante',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    const capabilities = resolveCapabilities(state);
+    if (!(state.vigilante || capabilities.vigilanteEnabled)) return EMPTY_FILES;
+    const compiled = compileVigilanteBundle(state);
+    const files: CompileFile[] = [
+      {
+        path: '/etc/axonwall/managed/vigilante_config.json',
+        content: JSON.stringify(
+          {
+            ...(state.vigilante ?? { enabled: capabilities.vigilanteEnabled }),
+            k3sEnabled: capabilities.k3sEnabled,
+            compiledBundle: compiled,
+          },
+          null,
+          2,
+        ),
+        fileMode: 0o600,
+      },
+    ];
+    if (capabilities.firewallEnabled && state.dns?.enabled && state.vigilante?.enabled) {
+      files.push({
+        path: '/etc/unbound/unbound.conf.d/vigilante.conf',
+        content: compiled.unboundOverrides,
+        fileMode: 0o644,
+      });
+    }
+    return { files };
+  },
+};
+
+const vowHook: NftPluginHook = {
+  pluginId: 'vigilant-octo-waffle',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    const requested =
+      state.vow?.enabled !== undefined
+        ? state.vow.enabled
+        : Boolean(state.plugins?.some((p) => p.id === 'vigilant-octo-waffle' && p.enabled));
+    if (!requested) return EMPTY_FILES;
+    const compiled = compileVowBundle(state);
+    const files: CompileFile[] = [
+      {
+        path: '/etc/axonwall/managed/vow_config.json',
+        content: JSON.stringify(compiled, null, 2),
+        fileMode: 0o600,
+      },
+    ];
+    const capabilities = resolveCapabilities(state);
+    if (
+      capabilities.firewallEnabled &&
+      state.dns?.enabled &&
+      compiled.enabled &&
+      state.vow?.syncUnboundDns !== false
+    ) {
+      files.push({
+        path: '/etc/unbound/unbound.conf.d/vow.conf',
+        content: compiled.unboundOverrides,
+        fileMode: 0o644,
+      });
+    }
+    return { files };
+  },
+};
+
+const haHook: NftPluginHook = {
+  pluginId: 'high-availability',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    if (!state.ha) return EMPTY_FILES;
+    return {
+      files: [
+        {
+          path: '/etc/axonwall/managed/ha_config.json',
+          content: JSON.stringify(withHostedEdgeVrrpTracking(state.ha, state.hostedEdge), null, 2),
+          fileMode: 0o600,
+        },
+      ],
+    };
+  },
+};
+
+const netboxHook: NftPluginHook = {
+  pluginId: 'netbox',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    const requested =
+      state.netbox?.enabled !== undefined
+        ? state.netbox.enabled
+        : Boolean(state.plugins?.some((p) => p.id === 'netbox' && p.enabled));
+    if (!(state.netbox || requested)) return EMPTY_FILES;
+    const compiled = compileNetBoxBundle(state);
+    const files: CompileFile[] = [
+      {
+        path: '/etc/axonwall/managed/netbox_config.json',
+        content: JSON.stringify(
+          {
+            ...compiled,
+            apiToken: state.netbox?.apiToken,
+            superuserPassword: state.netbox?.superuserPassword,
+          },
+          null,
+          2,
+        ),
+        fileMode: 0o600,
+      },
+    ];
+    const capabilities = resolveCapabilities(state);
+    if (
+      capabilities.firewallEnabled &&
+      state.dns?.enabled &&
+      compiled.enabled &&
+      state.netbox?.syncUnboundDns !== false &&
+      compiled.unboundOverrides
+    ) {
+      files.push({
+        path: '/etc/unbound/unbound.conf.d/netbox.conf',
+        content: compiled.unboundOverrides,
+        fileMode: 0o644,
+      });
+    }
+    return { files };
+  },
+};
+
+const librenmsHook: NftPluginHook = {
+  pluginId: 'librenms',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    const requested =
+      state.librenms?.enabled !== undefined
+        ? state.librenms.enabled
+        : Boolean(state.plugins?.some((p) => p.id === 'librenms' && p.enabled));
+    if (!(state.librenms || requested)) return EMPTY_FILES;
+    const compiled = compileLibreNmsBundle(state);
+    const files: CompileFile[] = [
+      {
+        path: '/etc/axonwall/managed/librenms_config.json',
+        content: JSON.stringify(
+          {
+            ...compiled,
+            apiToken: state.librenms?.apiToken,
+            webhookSecret: state.librenms?.webhookSecret,
+            adminPassword: state.librenms?.adminPassword,
+            snmpV3AuthPass: state.librenms?.snmpDefaults?.v3AuthPass,
+            snmpV3CryptoPass: state.librenms?.snmpDefaults?.v3CryptoPass,
+            snmpCommunity: state.librenms?.snmpDefaults?.community,
+          },
+          null,
+          2,
+        ),
+        fileMode: 0o600,
+      },
+    ];
+    const capabilities = resolveCapabilities(state);
+    if (
+      capabilities.firewallEnabled &&
+      state.dns?.enabled &&
+      compiled.enabled &&
+      compiled.mode === 'k3s' &&
+      state.librenms?.unboundAutoDns !== false &&
+      compiled.unboundOverrides
+    ) {
+      files.push({
+        path: '/etc/unbound/unbound.conf.d/librenms.conf',
+        content: compiled.unboundOverrides,
+        fileMode: 0o644,
+      });
+    }
+    return { files };
+  },
+};
+
+const topologyHook: NftPluginHook = {
+  pluginId: 'topology-studio',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    const requested =
+      state.topology?.enabled !== undefined
+        ? state.topology.enabled
+        : Boolean(state.plugins?.some((p) => p.id === 'topology-studio' && p.enabled));
+    if (!(state.topology || requested)) return EMPTY_FILES;
+    return {
+      files: [
+        {
+          path: '/etc/axonwall/managed/topology_config.json',
+          content: JSON.stringify(compileTopologyBundle(state), null, 2),
+          fileMode: 0o600,
+        },
+      ],
+    };
+  },
+};
+
+const netflowHook: NftPluginHook = {
+  pluginId: 'netflow-collector',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileNftRules(state, ctx) {
+    const resolved = resolveNetFlowConfig(state);
+    if (!resolved.enabled || resolved.mode === 'exporter') return EMPTY_NFT;
+    const lanExpr = ctx?.lanExpr;
+    const out: string[] = [];
+    for (const l of resolved.listeners ?? []) {
+      if (!l.enabled) continue;
+      const bind = (l.bindAddress || '').trim();
+      if (bind === '127.0.0.1' || bind === '::1') continue;
+      const proto = l.transport === 'udp' ? 'udp' : 'tcp';
+      if (l.transport === 'tls') {
+        out.push(`${proto} dport ${l.port} accept comment "netflow-tls-${sanitizeIdentifier(l.id)}"`);
+      } else if (!lanExpr) {
+        out.push(`${proto} dport ${l.port} accept comment "netflow-${sanitizeIdentifier(l.id)}"`);
+      } else {
+        out.push(
+          `iifname ${lanExpr} ${proto} dport ${l.port} accept comment "netflow-${sanitizeIdentifier(l.id)}"`,
+        );
+      }
+    }
+    return { sets: [], rules: out };
+  },
+  compileFiles(state) {
+    const requested =
+      state.netflow?.enabled !== undefined
+        ? state.netflow.enabled
+        : Boolean(state.plugins?.some((p) => p.id === 'netflow-collector' && p.enabled));
+    if (
+      !(
+        state.netflow ||
+        requested ||
+        state.observability?.flowExport?.enabled ||
+        state.observability?.offload?.enabled
+      )
+    ) {
+      return EMPTY_FILES;
+    }
+    return {
+      files: [
+        {
+          path: '/etc/axonwall/managed/netflow_config.json',
+          content: JSON.stringify(compileNetFlowBundle(state), null, 2),
+          fileMode: 0o600,
+        },
+      ],
+    };
+  },
+};
+
+const observabilityHook: NftPluginHook = {
+  pluginId: 'observability',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileNftRules(state, ctx) {
+    const metricsCfg = state.observability?.offload?.metrics;
+    if (!metricsCfg?.exposeScrape) return EMPTY_NFT;
+    const bind = (metricsCfg.scrapeBind || '127.0.0.1').trim();
+    if (bind === '127.0.0.1' || bind === '::1') return EMPTY_NFT;
+    const port = Number.isInteger(metricsCfg.scrapePort) ? metricsCfg.scrapePort : 9100;
+    const trustExpr = ctx?.lanExpr;
+    if (!trustExpr) {
+      return { sets: [], rules: [`tcp dport ${port} accept comment "observability-metrics-scrape"`] };
+    }
+    return {
+      sets: [],
+      rules: [`iifname ${trustExpr} tcp dport ${port} accept comment "observability-metrics-scrape"`],
+    };
+  },
+  compileFiles(state) {
+    return {
+      files: [
+        {
+          path: '/etc/axonwall/managed/observability_config.json',
+          content: JSON.stringify(compileObservabilityBundle(state), null, 2),
+          fileMode: 0o600,
+        },
+      ],
+    };
+  },
+};
+
+const haproxyHook: NftPluginHook = {
+  pluginId: 'haproxy',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(_state, ctx) {
+    if (!ctx?.haproxyConfig) return EMPTY_FILES;
+    return {
+      files: [
+        {
+          path: '/etc/haproxy/haproxy.cfg',
+          content: compileHaProxy(ctx.haproxyConfig),
+          fileMode: 0o640,
+        },
+      ],
+      reloadServices: ['haproxy'],
+    };
+  },
+};
+
+const freeradiusHook: NftPluginHook = {
+  pluginId: 'freeradius',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    if (!state.freeradius?.enabled) return EMPTY_FILES;
+    return {
+      files: [
+        {
+          path: '/etc/freeradius/3.0/clients.conf',
+          content: compileFreeRadiusClients(state.freeradius),
+          fileMode: 0o640,
+        },
+      ],
+      reloadServices: ['freeradius'],
+    };
+  },
+};
+
+const snmpHook: NftPluginHook = {
+  pluginId: 'snmp',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    if (!state.snmp?.enabled) return EMPTY_FILES;
+    const lanAddrs = state.interfaces
+      .filter((i) => i.enabled && inferInterfaceRole(i) === 'lan' && i.ipv4Address)
+      .map((i) => i.ipv4Address!.split('/')[0]!.trim())
+      .filter((ip) => isValidIPv4(ip) || isValidIPv6(ip));
+    const defaultBind = Array.from(new Set(['127.0.0.1', ...lanAddrs]));
+    const files: CompileFile[] = [
+      {
+        path: '/etc/snmp/snmpd.conf',
+        content: compileSnmpd(state.snmp, defaultBind),
+        fileMode: 0o640,
+      },
+    ];
+    const persistentUsersConf = compileSnmpdPersistentUsers(state.snmp);
+    if (persistentUsersConf) {
+      files.push({
+        path: '/var/lib/snmp/snmpd.conf',
+        content: persistentUsersConf,
+        fileMode: 0o600,
+      });
+    }
+    return { files, reloadServices: ['snmpd'] };
+  },
+};
+
+const nutHook: NftPluginHook = {
+  pluginId: 'nut-ups',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    if (!state.ups?.enabled) return EMPTY_FILES;
+    const compiled = compileNutUps(state.ups);
+    return {
+      files: [
+        { path: '/etc/nut/ups.conf', content: compiled.upsConf, fileMode: 0o640 },
+        { path: '/etc/nut/nut.conf', content: compiled.nutConf, fileMode: 0o640 },
+        { path: '/etc/nut/upsd.users', content: compiled.upsdUsers, fileMode: 0o640 },
+        { path: '/etc/nut/upsmon.conf', content: compiled.upsmonConf, fileMode: 0o640 },
+      ],
+      reloadServices: ['nut-server', 'nut-client'],
+    };
+  },
+};
+
+const ipsecHook: NftPluginHook<CompiledIpsec | undefined> = {
+  pluginId: 'ipsec-strongswan',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileBundle(state) {
+    return isPluginEnabled('ipsec-strongswan', state) && state.ipsec?.enabled
+      ? compileIpsec(state.ipsec)
+      : undefined;
+  },
+  compileFiles(state) {
+    const compiled =
+      isPluginEnabled('ipsec-strongswan', state) && state.ipsec?.enabled
+        ? compileIpsec(state.ipsec)
+        : undefined;
+    if (!compiled) return EMPTY_FILES;
+    return {
+      files: [
+        {
+          path: '/etc/swanctl/conf.d/axonwall.conf',
+          content: compiled.swanctlConf,
+          fileMode: 0o600,
+        },
+      ],
+      reloadServices: ['strongswan'],
+    };
+  },
+};
+
+const openvpnHook: NftPluginHook = {
+  pluginId: 'openvpn',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    if (!(isPluginEnabled('openvpn', state) && state.openvpn?.enabled)) return EMPTY_FILES;
+    const compiled = compileOpenVpn(state.openvpn);
+    const files: CompileFile[] = [];
+    const reloadServices: string[] = [];
+    for (const srv of compiled.servers) {
+      const safeSrv = srv.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+      files.push({
+        path: `/etc/openvpn/server/${safeSrv}.conf`,
+        content: srv.serverConf,
+        fileMode: 0o600,
+      });
+      files.push({
+        path: `/etc/openvpn/ccd/${safeSrv}/.keep`,
+        content: '# Managed by Axonwall\n',
+        fileMode: 0o600,
+      });
+      for (const [cn, ccdContent] of Object.entries(srv.ccdFiles)) {
+        const safeCn = cn.replace(/[^a-zA-Z0-9_.-]/g, '_');
+        if (!safeCn || safeCn.includes('..') || safeCn.startsWith('.')) continue;
+        files.push({
+          path: `/etc/openvpn/ccd/${safeSrv}/${safeCn}`,
+          content: ccdContent,
+          fileMode: 0o600,
+        });
+      }
+      for (const [pkiName, pkiContent] of Object.entries(srv.pkiFiles ?? {})) {
+        const safePki = pkiName.replace(/[^a-zA-Z0-9_.-]/g, '_');
+        if (!safePki || safePki.includes('..') || safePki.startsWith('.')) continue;
+        files.push({
+          path: `/var/lib/axonwall/openvpn/${safeSrv}/${safePki}`,
+          content: pkiContent,
+          fileMode: 0o600,
+        });
+      }
+      reloadServices.push(`openvpn-server@${safeSrv}`);
+    }
+    return { files, reloadServices };
+  },
+};
+
+const mailGatewayHook: NftPluginHook = {
+  pluginId: 'mail-gateway',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    if (!(isPluginEnabled('mail-gateway', state) && state.mailGateway?.enabled)) return EMPTY_FILES;
+    const compiled = compileMailGateway(state.mailGateway);
+    if (!compiled) return EMPTY_FILES;
+    const reloadServices = ['postfix'];
+    if (compiled.rspamdEnabled) reloadServices.push('rspamd');
+    return {
+      files: [{ path: '/etc/postfix/main.cf', content: compiled.mainCf, fileMode: 0o644 }],
+      reloadServices,
+    };
+  },
+};
+
+const cachingProxyHook: NftPluginHook = {
+  pluginId: 'caching-proxy',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    if (!(isPluginEnabled('caching-proxy', state) && state.cachingProxy?.enabled)) return EMPTY_FILES;
+    const squidConf = compileCachingProxy(state.cachingProxy);
+    if (!squidConf) return EMPTY_FILES;
+    return {
+      files: [{ path: '/etc/squid/squid.conf', content: squidConf, fileMode: 0o644 }],
+      reloadServices: ['squid'],
+    };
+  },
+};
+
+const netbootPxeHook: NftPluginHook = {
+  pluginId: 'netboot-pxe',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    if (!(isPluginEnabled('netboot-pxe', state) && state.netbootPxe?.enabled)) return EMPTY_FILES;
+    const tftpConf = compileNetbootPxe(state.netbootPxe);
+    if (!tftpConf) return EMPTY_FILES;
+    return {
+      files: [{ path: '/etc/default/tftpd-hpa', content: tftpConf, fileMode: 0o644 }],
+      reloadServices: ['tftpd-hpa'],
+    };
+  },
+};
+
+const reverseProxyWafHook: NftPluginHook = {
+  pluginId: 'reverse-proxy-waf',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileFiles(state) {
+    if (!(isPluginEnabled('reverse-proxy-waf', state) && state.reverseProxyWaf?.enabled)) {
+      return EMPTY_FILES;
+    }
+    const nginxConf = compileReverseProxyWaf(state.reverseProxyWaf);
+    if (!nginxConf) return EMPTY_FILES;
+    return {
+      files: [{ path: '/etc/nginx/conf.d/axonwall-waf.conf', content: nginxConf, fileMode: 0o644 }],
+      reloadServices: ['nginx'],
+    };
+  },
+};
+
+const virtHook: NftPluginHook<VirtBundleContribution | undefined> = {
+  pluginId: 'core-virt',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileBundle(state, ctx) {
+    // Hosted Edge VM 100 compiles only with an explicit ZTP token
+    // (compileHostedEdge throws without one); the missing-token warning
+    // stays in compileNftables, which owns the options.
+    let hostedEdge: CompiledHostedEdge | undefined;
+    if (state.hostedEdge?.enabled) {
+      const ztpToken = ctx?.options?.hostedEdgeZtpToken?.trim() || state.hostedEdge.ztpToken?.trim() || '';
+      if (ztpToken) {
+        hostedEdge = compileHostedEdge(state, {
+          ztpToken,
+          caCertPem: ctx?.options?.hostedEdgeCaCertPem,
+        });
+      }
+    }
+    const capabilities = resolveCapabilities(state);
+    if (!(state.virt || capabilities.virtEnabled || hostedEdge)) return undefined;
+    let bundle = compileVirtBundle(state);
+    if (hostedEdge) {
+      const mergedVms = bundle.vms.filter((v) => v.vmid !== HOSTED_EDGE_VMID);
+      mergedVms.unshift(hostedEdge.vmSpec);
+      bundle = { ...bundle, vms: mergedVms };
+      if (hostedEdge.vmSpec.libvirtXml) {
+        bundle.libvirtDomainsXml[HOSTED_EDGE_VMID] = hostedEdge.vmSpec.libvirtXml;
+      }
+    }
+    return { bundle, hostedEdge };
+  },
+  compileFiles(state, ctx) {
+    const compiled = virtHook.compileBundle!(state, ctx);
+    if (!compiled) return EMPTY_FILES;
+    const capabilities = resolveCapabilities(state);
+    return {
+      files: [
+        {
+          path: '/etc/axonwall/managed/virt_config.json',
+          content: JSON.stringify(
+            {
+              enabled: capabilities.virtEnabled || Boolean(compiled.hostedEdge),
+              defaultPool: state.virt?.defaultPool ?? 'tank',
+              isoPool: state.virt?.isoPool ?? 'tank',
+              backupJobs: state.virt?.backupJobs ?? [],
+              securityGroups: state.virt?.securityGroups ?? [],
+              ...compiled.bundle,
+            },
+            null,
+            2,
+          ),
+          fileMode: 0o600,
+        },
+      ],
+    };
+  },
+};
+
+const captiveHook: NftPluginHook = {
+  pluginId: 'captive-portal',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileNftRules(state, ctx) {
+    if (
+      !(
+        isPluginEnabled('captive-portal', state) &&
+        state.captivePortal?.enabled &&
+        (state.captivePortal.zones?.length ?? 0) > 0
+      )
+    ) {
+      return EMPTY_NFT;
+    }
+    // Hosted Edge L2 transit bridges must never carry a captive zone.
+    const hostedEdgeWanBridge =
+      state.hostedEdge?.enabled && isValidDevice(state.hostedEdge.wan?.bridgeName || 'br-wan')
+        ? state.hostedEdge.wan?.bridgeName || 'br-wan'
+        : null;
+    const hostedEdgeLanBridge =
+      state.hostedEdge?.enabled && isValidDevice(state.hostedEdge.lan?.bridgeName || 'br-lan')
+        ? state.hostedEdge.lan?.bridgeName || 'br-lan'
+        : null;
+    const resolvedZones: CaptivePortalZone[] = [];
+    const allowPorts: NftAllowPort[] = [];
+    for (const z of state.captivePortal.zones) {
+      if (!z.enabled) continue;
+      const dev = ctx?.ifDeviceMap?.get(z.interface) || z.interface;
+      if (!isValidDevice(dev)) {
+        ctx?.warnings?.push(`Skipped captive portal zone "${z.name}" with invalid interface "${z.interface}".`);
+        continue;
+      }
+      if (dev === hostedEdgeLanBridge || dev === hostedEdgeWanBridge) {
+        ctx?.warnings?.push(
+          `Skipped captive portal zone "${z.name}" on Hosted Edge L2 transit bridge "${dev}" to prevent hijacking bridged LAN/WAN traffic.`,
+        );
+        continue;
+      }
+      const port = Math.max(1, Math.min(65535, Math.trunc(Number(z.listenPort) || 8999)));
+      const safeZoneName = sanitizeIdentifier(z.name || 'portal');
+      resolvedZones.push({ ...z, interface: dev });
+      allowPorts.push({ dev, port, safeZoneName });
+    }
+    if (resolvedZones.length === 0) return EMPTY_NFT;
+    return {
+      sets: [],
+      rules: compileCaptivePortal({ ...state.captivePortal, zones: resolvedZones }).nftRules,
+      allowPorts,
+    };
+  },
+};
+
+/** Every built-in hook, in the order the nft compiler used to import them. */
+export const BUILTIN_NFT_PLUGIN_HOOKS: Array<NftPluginHook<unknown>> = [
+  suricataHook,
+  crowdsecHook,
+  frrHook,
+  rosenpassHook,
+  vigilanteHook,
+  vowHook,
+  haHook,
+  netboxHook,
+  librenmsHook,
+  topologyHook,
+  netflowHook,
+  observabilityHook,
+  haproxyHook,
+  freeradiusHook,
+  snmpHook,
+  nutHook,
+  ipsecHook,
+  openvpnHook,
+  mailGatewayHook,
+  cachingProxyHook,
+  netbootPxeHook,
+  reverseProxyWafHook,
+  virtHook,
+  captiveHook,
+];
+
+/**
+ * The default registry: the official source only. Custom repos register
+ * afterwards (official first, so first-wins keeps the official hook).
+ */
+export function createDefaultNftPluginHookRegistry(): NftPluginHookRegistry {
+  const registry = new NftPluginHookRegistry([BUILTIN_PLUGIN_SOURCE]);
+  for (const hook of BUILTIN_NFT_PLUGIN_HOOKS) registry.register(hook);
+  return registry;
+}
+
+export const defaultNftPluginHookRegistry: NftPluginHookRegistry =
+  createDefaultNftPluginHookRegistry();
+
+/**
+ * Typed accessor for one hook. The generic carries the hook's bundle type
+ * for the `compileBundle` escape hatch (ipsec, virt); hooks without a
+ * bundle use the default.
+ */
+export function getNftPluginHook<TBundle = unknown>(
+  pluginId: string,
+  registry: NftPluginHookRegistry = defaultNftPluginHookRegistry,
+): NftPluginHook<TBundle> | undefined {
+  return registry.get(pluginId) as NftPluginHook<TBundle> | undefined;
+}
