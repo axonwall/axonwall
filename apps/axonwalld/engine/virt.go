@@ -47,6 +47,7 @@ var (
 type VMStatus struct {
 	VMID          int    `json:"vmid"`
 	Name          string `json:"name"`
+	Runtime       string `json:"runtime,omitempty"`
 	Status        string `json:"status"` // "running", "stopped", "paused"
 	PID           int    `json:"pid"`
 	Cores         int    `json:"cores"`
@@ -121,6 +122,7 @@ type VirtManager struct {
 	swtpmPids map[int]int
 
 	allowedMigrationPeers []netip.Addr
+	pluginEnabledCheck    func(string) bool
 }
 
 // liveMigratePollInterval / liveMigrateTimeout bound how long
@@ -147,9 +149,16 @@ type QgaInterfaceInfo struct {
 }
 
 type CompiledVmNicSpec struct {
-	Bridge  string `json:"bridge"`
-	VlanTag int    `json:"vlanTag,omitempty"`
-	TapName string `json:"tapName"`
+	ID          string `json:"id,omitempty"`
+	Bridge      string `json:"bridge"`
+	VlanTag     int    `json:"vlanTag,omitempty"`
+	TapName     string `json:"tapName"`
+	Model       string `json:"model,omitempty"`
+	Mac         string `json:"mac,omitempty"`
+	ResolvedMac string `json:"resolvedMac,omitempty"`
+	AttachMode  string `json:"attachMode,omitempty"`
+	HostDevice  string `json:"hostDevice,omitempty"`
+	Queues      int    `json:"queues,omitempty"`
 }
 
 type CompiledFwCfgFileSpec struct {
@@ -160,6 +169,7 @@ type CompiledFwCfgFileSpec struct {
 type CompiledVmSpec struct {
 	VMID           int                     `json:"vmid"`
 	Name           string                  `json:"name"`
+	Runtime        string                  `json:"runtime,omitempty"`
 	Binary         string                  `json:"binary"`
 	QemuBinary     string                  `json:"qemuBinary,omitempty"`
 	Args           []string                `json:"args"`
@@ -167,8 +177,20 @@ type CompiledVmSpec struct {
 	Nics           []CompiledVmNicSpec     `json:"nics,omitempty"`
 	FwCfgFiles     []CompiledFwCfgFileSpec `json:"fwCfgFiles,omitempty"`
 	Cores          int                     `json:"cores"`
+	Sockets        int                     `json:"sockets,omitempty"`
+	CpuType        string                  `json:"cpuType,omitempty"`
 	MemoryMb       int                     `json:"memoryMb"`
+	Bios           string                  `json:"bios,omitempty"`
+	SecureBoot     bool                    `json:"secureBoot,omitempty"`
 	Tpm2           bool                    `json:"tpm2,omitempty"`
+	Agent          bool                    `json:"agent,omitempty"`
+	Watchdog       string                  `json:"watchdog,omitempty"`
+	Diskless       bool                    `json:"diskless,omitempty"`
+	Iso            string                  `json:"iso,omitempty"`
+	KernelPath     string                  `json:"kernelPath,omitempty"`
+	InitrdPath     string                  `json:"initrdPath,omitempty"`
+	PciPassthrough []string                `json:"pciPassthrough,omitempty"`
+	UsbPassthrough []string                `json:"usbPassthrough,omitempty"`
 	IsTemplate     bool                    `json:"isTemplate,omitempty"`
 	VirtioFsShares []VirtioFsShareSpec     `json:"virtioFsShares,omitempty"`
 	VlanTags       map[string]int          `json:"vlanTags,omitempty"`
@@ -187,6 +209,10 @@ type VmDisk struct {
 	ID           string `json:"id,omitempty"`
 	Pool         string `json:"pool"`
 	SizeGb       int    `json:"sizeGb"`
+	Bus          string `json:"bus,omitempty"`
+	Cache        string `json:"cache,omitempty"`
+	Discard      bool   `json:"discard,omitempty"`
+	ReadOnly     bool   `json:"readOnly,omitempty"`
 	Zvol         string `json:"zvol"`
 	ResolvedZvol string `json:"resolvedZvol,omitempty"`
 }
@@ -1034,6 +1060,9 @@ func validateSafeQemuArgsForVM(args []string, vmid int) error {
 }
 
 func validateAndNormalizeVMSpec(spec CompiledVmSpec) (CompiledVmSpec, error) {
+	if spec.VMID == 100 && spec.Runtime == "libvirt" {
+		return CompiledVmSpec{}, fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
+	}
 	switch spec.Binary {
 	case "", "qemu-system-x86_64", "/usr/bin/qemu-system-x86_64":
 		spec.Binary = "/usr/bin/qemu-system-x86_64"
@@ -1190,12 +1219,42 @@ func (m *VirtManager) RegisterVMSpec(spec CompiledVmSpec) error {
 	return nil
 }
 
+// SetPluginManager wires PluginManager so VirtManager checks extension plugin enablement.
+func (m *VirtManager) SetPluginManager(pm *PluginManager) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pm == nil {
+		m.pluginEnabledCheck = nil
+		return
+	}
+	m.pluginEnabledCheck = pm.IsPluginEnabled
+}
+
+// SetPluginEnabledChecker injects a custom plugin enablement predicate (primarily for tests).
+func (m *VirtManager) SetPluginEnabledChecker(fn func(string) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pluginEnabledCheck = fn
+}
+
+func (m *VirtManager) isLibvirtPluginEnabled() bool {
+	m.mu.RLock()
+	fn := m.pluginEnabledCheck
+	m.mu.RUnlock()
+	return fn != nil && fn("libvirt")
+}
+
 // UnregisterVMSpec removes a VM specification and updates persisted state.
 func (m *VirtManager) UnregisterVMSpec(vmid int) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	spec, existed := m.vmSpecs[vmid]
 	delete(m.vmSpecs, vmid)
 	m.savePersistedSpecsLocked()
+	m.mu.Unlock()
+
+	if existed && spec.Runtime == "libvirt" && libvirtAvailable() {
+		_ = libvirtUndefine(vmid)
+	}
 }
 
 func (m *VirtManager) isStartingVM(vmid int) bool {
@@ -1694,6 +1753,40 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 		return "", fmt.Errorf("VM %d has no registered spec; refusing to boot a generic fallback VM (register a spec first)", vmid)
 	}
 
+	if spec.Runtime == "libvirt" {
+		if vmid == 100 {
+			clearStarting()
+			return "", fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
+		}
+		if !m.isLibvirtPluginEnabled() {
+			clearStarting()
+			return "", fmt.Errorf("libvirt plugin is not enabled; enable the 'libvirt' plugin first")
+		}
+		if !libvirtAvailable() {
+			clearStarting()
+			return "", fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
+		}
+		if st, pid := libvirtState(vmid); st == "running" || st == "paused" {
+			clearStarting()
+			return "", fmt.Errorf("VM %d is already %s in libvirt (PID %d)", vmid, st, pid)
+		}
+		upid := m.taskMgr.StartTask("qmstart", strconv.Itoa(vmid), user, func(logger func(format string, args ...any)) error {
+			defer clearStarting()
+			logger("Starting VM %d (%s) via libvirt runtime...", vmid, spec.Name)
+			defaultPool := m.getDefaultPool()
+			if err := libvirtDefineAndStart(spec, defaultPool, logger); err != nil {
+				logger("Libvirt start failed for VM %d: %v", vmid, err)
+				return err
+			}
+			m.mu.Lock()
+			m.vmStartTimes[vmid] = time.Now().Unix()
+			m.mu.Unlock()
+			logger("VM %d started under libvirt domain %s.", vmid, libvirtDomainName(vmid))
+			return nil
+		})
+		return upid, nil
+	}
+
 	// R5-C-L4: verify the pidfile PID is really QEMU for this VM
 	// (cmdline check, like StopVM) instead of a bare kill(pid, 0) —
 	// a recycled PID made StartVM refuse to boot a VM that was not
@@ -1987,6 +2080,28 @@ func (m *VirtManager) StartVM(vmid int, user string) (string, error) {
 // dead, the task returns an error and the pidfile is left in place, so
 // StartVM cannot double-boot the same VMID on the same ZVOL.
 func (m *VirtManager) StopVM(vmid int, force bool, user string) (string, error) {
+	m.mu.RLock()
+	spec, specExists := m.vmSpecs[vmid]
+	m.mu.RUnlock()
+	if specExists && spec.Runtime == "libvirt" {
+		if vmid == 100 {
+			return "", fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
+		}
+		if !libvirtAvailable() {
+			return "", fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
+		}
+		upid := m.taskMgr.StartTask("qmstop", strconv.Itoa(vmid), user, func(logger func(format string, args ...any)) error {
+			logger("Stopping libvirt VM %d (force=%v)...", vmid, force)
+			if err := libvirtStop(vmid, force); err != nil {
+				logger("Libvirt stop failed for VM %d: %v", vmid, err)
+				return err
+			}
+			logger("Libvirt VM %d stopped.", vmid)
+			return nil
+		})
+		return upid, nil
+	}
+
 	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	pidFile := filepath.Join(virtPidDir, fmt.Sprintf("vm-%d.pid", vmid))
 	pid := readPidFile(pidFile)
@@ -2074,8 +2189,20 @@ func (m *VirtManager) StopVM(vmid int, force bool, user string) (string, error) 
 	return upid, nil
 }
 
-// ResetVM issues hardware reset via QMP
+// ResetVM issues hardware reset via QMP or libvirt
 func (m *VirtManager) ResetVM(vmid int) error {
+	m.mu.RLock()
+	spec, specExists := m.vmSpecs[vmid]
+	m.mu.RUnlock()
+	if specExists && spec.Runtime == "libvirt" {
+		if vmid == 100 {
+			return fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
+		}
+		if !libvirtAvailable() {
+			return fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
+		}
+		return libvirtReset(vmid)
+	}
 	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	_, err := SendQMPCommand(qmpSock, "system_reset", nil)
 	return err
@@ -2121,15 +2248,39 @@ func (m *VirtManager) RestartHostedEdgeVM() error {
 	return fmt.Errorf("hosted edge VM 100 did not start within 8s")
 }
 
-// PauseVM suspends VM execution via QMP
+// PauseVM suspends VM execution via QMP or libvirt
 func (m *VirtManager) PauseVM(vmid int) error {
+	m.mu.RLock()
+	spec, specExists := m.vmSpecs[vmid]
+	m.mu.RUnlock()
+	if specExists && spec.Runtime == "libvirt" {
+		if vmid == 100 {
+			return fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
+		}
+		if !libvirtAvailable() {
+			return fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
+		}
+		return libvirtSuspend(vmid)
+	}
 	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	_, err := SendQMPCommand(qmpSock, "stop", nil)
 	return err
 }
 
-// ResumeVM resumes suspended VM execution via QMP
+// ResumeVM resumes suspended VM execution via QMP or libvirt
 func (m *VirtManager) ResumeVM(vmid int) error {
+	m.mu.RLock()
+	spec, specExists := m.vmSpecs[vmid]
+	m.mu.RUnlock()
+	if specExists && spec.Runtime == "libvirt" {
+		if vmid == 100 {
+			return fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
+		}
+		if !libvirtAvailable() {
+			return fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
+		}
+		return libvirtResume(vmid)
+	}
 	qmpSock := filepath.Join(virtQmpSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
 	_, err := SendQMPCommand(qmpSock, "cont", nil)
 	return err
@@ -2143,31 +2294,46 @@ func (m *VirtManager) ListVMs() []VMStatus {
 	var result []VMStatus
 
 	for vmid, spec := range m.vmSpecs {
-		pidFile := filepath.Join(virtPidDir, fmt.Sprintf("vm-%d.pid", vmid))
-		pid := readPidFile(pidFile)
-		// R5-C-L4: verify the pidfile PID is really QEMU for this
-		// VM instead of a bare kill(pid, 0) — a recycled PID made
-		// ListVMs report a stopped VM as "running". Fall back to a
-		// /proc scan so a QEMU orphaned from its pidfile still
-		// shows as running, under its real PID.
-		runningPid := 0
-		if pid > 0 && isQemuProcessForVM(pid, vmid) {
-			runningPid = pid
-		} else if scanned := findQemuPidForVM(vmid); scanned > 0 {
-			runningPid = scanned
-		}
-		running := runningPid > 0
-		displayPid := pid
-		if running {
-			displayPid = runningPid
+		runtimeMode := strings.TrimSpace(spec.Runtime)
+		if runtimeMode == "" {
+			runtimeMode = "native"
 		}
 
 		status := "stopped"
 		uptime := int64(0)
-		if running {
-			status = "running"
-			if startTime, ok := m.vmStartTimes[vmid]; ok {
-				uptime = time.Now().Unix() - startTime
+		displayPid := 0
+
+		if runtimeMode == "libvirt" {
+			lvStatus, lvPid := libvirtState(vmid)
+			status = lvStatus
+			displayPid = lvPid
+			if status == "running" || status == "paused" {
+				if startTime, ok := m.vmStartTimes[vmid]; ok {
+					uptime = time.Now().Unix() - startTime
+				}
+			}
+		} else {
+			pidFile := filepath.Join(virtPidDir, fmt.Sprintf("vm-%d.pid", vmid))
+			pid := readPidFile(pidFile)
+			// R5-C-L4: verify the pidfile PID is really QEMU for this
+			// VM instead of a bare kill(pid, 0) — a recycled PID made
+			// ListVMs report a stopped VM as "running". Fall back to a
+			// /proc scan so a QEMU orphaned from its pidfile still
+			// shows as running, under its real PID.
+			runningPid := 0
+			if pid > 0 && isQemuProcessForVM(pid, vmid) {
+				runningPid = pid
+			} else if scanned := findQemuPidForVM(vmid); scanned > 0 {
+				runningPid = scanned
+			}
+			running := runningPid > 0
+			displayPid = pid
+			if running {
+				displayPid = runningPid
+				status = "running"
+				if startTime, ok := m.vmStartTimes[vmid]; ok {
+					uptime = time.Now().Unix() - startTime
+				}
 			}
 		}
 
@@ -2175,6 +2341,12 @@ func (m *VirtManager) ListVMs() []VMStatus {
 		vncSock := fmt.Sprintf("/run/axonwall/vnc/vm-%d.sock", vmid)
 		serialSock := fmt.Sprintf("/run/axonwall/serial/vm-%d.sock", vmid)
 		qgaSock := filepath.Join(virtQgaSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
+		if runtimeMode == "libvirt" {
+			qmpSock = ""
+			vncSock = libvirtVncSocketPath(vmid)
+			serialSock = libvirtSerialSocketPath(vmid)
+			qgaSock = libvirtQgaSocketPath(vmid)
+		}
 
 		agentRunning := false
 		if _, err := os.Stat(qgaSock); err == nil {
@@ -2184,6 +2356,7 @@ func (m *VirtManager) ListVMs() []VMStatus {
 		result = append(result, VMStatus{
 			VMID:          vmid,
 			Name:          spec.Name,
+			Runtime:       runtimeMode,
 			Status:        status,
 			PID:           displayPid,
 			Cores:         spec.Cores,
@@ -2753,6 +2926,12 @@ func IsQgaGuestError(err error) bool {
 // SendQGACommand executes a QEMU Guest Agent JSON-RPC command over /run/axonwall/qga/vm-<vmid>.sock.
 func SendQGACommand(vmid int, command string, args map[string]any) (map[string]any, error) {
 	sockPath := filepath.Join(virtQgaSocketDir, fmt.Sprintf("vm-%d.sock", vmid))
+	if _, statErr := os.Stat(sockPath); os.IsNotExist(statErr) {
+		alt := libvirtQgaSocketPath(vmid)
+		if _, altErr := os.Stat(alt); altErr == nil {
+			sockPath = alt
+		}
+	}
 	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("qga socket connect failed for VM %d: %w", vmid, err)
@@ -3731,34 +3910,7 @@ func (m *VirtManager) ExportLibvirtXML(vmid int) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("VM %d is not registered", vmid)
 	}
-	if strings.TrimSpace(spec.LibvirtXml) != "" {
-		return spec.LibvirtXml, nil
-	}
-	memKiB := spec.MemoryMb * 1024
-	if memKiB <= 0 {
-		memKiB = 2097152
-	}
-	cores := spec.Cores
-	if cores <= 0 {
-		cores = 2
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "<domain type='kvm'>\n  <name>%s</name>\n  <memory unit='KiB'>%d</memory>\n  <vcpu placement='static'>%d</vcpu>\n  <os>\n    <type arch='x86_64' machine='pc-q35-8.2'>hvm</type>\n  </os>\n  <cpu mode='host-passthrough'/>\n  <devices>\n    <emulator>%s</emulator>\n",
-		spec.Name, memKiB, cores, spec.Binary)
-	for idx, d := range spec.Disks {
-		pool := d.Pool
-		if pool == "" {
-			pool = defaultPool
-		}
-		zvol := d.Zvol
-		if zvol == "" {
-			zvol = fmt.Sprintf("%s/vms/vm-%d-disk-%d", pool, vmid, idx)
-		}
-		devLetter := string(rune('a' + (idx % 26)))
-		fmt.Fprintf(&b, "    <disk type='block' device='disk'>\n      <driver name='qemu' type='raw' cache='none'/>\n      <source dev='/dev/zvol/%s'/>\n      <target dev='vd%s' bus='virtio'/>\n    </disk>\n", zvol, devLetter)
-	}
-	fmt.Fprintf(&b, "    <graphics type='vnc' socket='/run/axonwall/vnc/vm-%d.sock'/>\n  </devices>\n</domain>\n", vmid)
-	return b.String(), nil
+	return BuildLibvirtDomainXML(spec, defaultPool)
 }
 
 func buildCpioNewcEntry(name string, mode uint32, rdevMaj, rdevMin uint32, data []byte) []byte {

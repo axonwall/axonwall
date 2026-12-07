@@ -28,6 +28,8 @@ export interface CompiledVmProcess {
   id?: string;
   vmid: number;
   name: string;
+  runtime?: 'native' | 'libvirt';
+  osType?: VirtualMachine['osType'];
   qemuBinary: string;
   args: string[];
   qmpSocket: string;
@@ -37,10 +39,20 @@ export interface CompiledVmProcess {
   pidFile: string;
   cores?: number;
   sockets?: number;
+  cpuType?: VirtualMachine['cpuType'];
   memoryMb?: number;
   bios?: 'ovmf' | 'seabios';
   secureBoot?: boolean;
   tpm2?: boolean;
+  agent?: boolean;
+  watchdog?: VirtualMachine['watchdog'];
+  diskless?: boolean;
+  iso?: string;
+  kernelPath?: string;
+  initrdPath?: string;
+  kernelArgs?: string;
+  pciPassthrough?: string[];
+  usbPassthrough?: string[];
   cpuPinning?: string;
   numaEnabled?: boolean;
   hugepages?: 'off' | '2M' | '1G';
@@ -238,6 +250,9 @@ export interface VirtCompileOptions {
 }
 
 export function compileVmProcess(vm: VirtualMachine, opts?: VirtCompileOptions): CompiledVmProcess {
+  if (vm.vmid === HOSTED_EDGE_VMID && vm.runtime === 'libvirt') {
+    throw new Error('Hosted Edge VM 100 must remain on the native QEMU runtime in this phase.');
+  }
   const qemuBinary = 'qemu-system-x86_64';
   const qmpSocket = `/run/axonwall/qmp/vm-${vm.vmid}.sock`;
   const vncSocket = `/run/axonwall/vnc/vm-${vm.vmid}.sock`;
@@ -538,6 +553,8 @@ export function compileVmProcess(vm: VirtualMachine, opts?: VirtCompileOptions):
     ...(vm.id ? { id: vm.id } : {}),
     vmid: vm.vmid,
     name: vm.name,
+    runtime: vm.runtime || 'native',
+    osType: vm.osType || 'linux',
     qemuBinary,
     args,
     qmpSocket,
@@ -547,10 +564,20 @@ export function compileVmProcess(vm: VirtualMachine, opts?: VirtCompileOptions):
     pidFile,
     cores: vm.cores || 2,
     sockets: vm.sockets || 1,
+    cpuType: vm.cpuType || 'host',
     memoryMb: vm.memoryMb || 2048,
     bios: vm.bios || 'ovmf',
     secureBoot: Boolean(vm.secureBoot),
     tpm2: Boolean(vm.tpm2),
+    agent: Boolean(vm.agent),
+    watchdog: vm.watchdog || 'none',
+    diskless: Boolean(vm.diskless),
+    ...(vm.iso ? { iso: vm.iso } : {}),
+    ...(vm.kernelPath ? { kernelPath: vm.kernelPath } : {}),
+    ...(vm.initrdPath ? { initrdPath: vm.initrdPath } : {}),
+    ...(vm.kernelArgs ? { kernelArgs: vm.kernelArgs } : {}),
+    pciPassthrough: vm.pciPassthrough ?? [],
+    usbPassthrough: vm.usbPassthrough ?? [],
     cpuPinning: vm.cpuPinning,
     numaEnabled: Boolean(vm.numaEnabled),
     hugepages: vm.hugepages || 'off',
@@ -1232,6 +1259,7 @@ export function compileHostedEdge(
   const edgeVm: VirtualMachine = {
     id: HOSTED_EDGE_VM_ID,
     vmid: HOSTED_EDGE_VMID,
+    runtime: 'native',
     name: HOSTED_EDGE_VM_NAME,
     description: 'Hosted Super-Slim Edge NGFW (UKI PID 1)',
     osType: 'linux',

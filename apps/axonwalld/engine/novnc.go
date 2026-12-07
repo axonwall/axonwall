@@ -144,8 +144,20 @@ func (p *ConsoleProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch targetType {
 	case "vnc":
 		socketPath = fmt.Sprintf("/run/axonwall/vnc/vm-%d.sock", id)
+		if _, statErr := os.Stat(socketPath); os.IsNotExist(statErr) {
+			alt := libvirtVncSocketPath(id)
+			if _, altErr := os.Stat(alt); altErr == nil {
+				socketPath = alt
+			}
+		}
 	case "serial":
 		socketPath = fmt.Sprintf("/run/axonwall/serial/vm-%d.sock", id)
+		if _, statErr := os.Stat(socketPath); os.IsNotExist(statErr) {
+			alt := libvirtSerialSocketPath(id)
+			if _, altErr := os.Stat(alt); altErr == nil {
+				socketPath = alt
+			}
+		}
 	case "lxc":
 		socketPath = fmt.Sprintf("/run/axonwall/lxc/ct-%d.sock", id)
 	default:

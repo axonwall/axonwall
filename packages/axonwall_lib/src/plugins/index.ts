@@ -84,6 +84,25 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     menuEntry: { title: 'VM Hardware Editor', path: '/compute/vms', icon: 'Cpu' },
   },
   {
+    id: 'libvirt',
+    name: 'Libvirt QEMU/KVM Runtime Backend',
+    version: '0.1.0',
+    category: 'extension',
+    defaultEnabled: false,
+    dependencies: ['core-virt'],
+    description:
+      'Opt-in per-VM libvirt (virtqemud / virsh) runtime backend driven declaratively from /etc/axonwall/virt.yaml alongside native QEMU VMs.',
+    author: 'Axonwall Core',
+    systemdUnits: ['libvirtd.socket', 'virtlogd.socket'],
+    privileges: ['virt.admin'],
+    packages: {
+      debian: ['libvirt-daemon-driver-qemu', 'libvirt-daemon-system', 'libvirt-clients'],
+      alpine: ['libvirt-daemon', 'libvirt-client'],
+      arch: ['libvirt'],
+    },
+    menuEntry: { title: 'Libvirt Runtime', path: '/compute/vms', icon: 'Cpu' },
+  },
+  {
     id: 'core-firewall',
     name: 'Axonwall Lean NGFW & Router Core',
     version: '0.3.1',

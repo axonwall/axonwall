@@ -1,0 +1,397 @@
+package engine
+
+import (
+	"encoding/xml"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func waitTaskForTest(t *testing.T, mgr *TaskManager, upid string) *TaskRecord {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		task, err := mgr.GetTask(upid)
+		if err == nil && task != nil && task.Status != "running" {
+			return task
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for task %s", upid)
+	return nil
+}
+
+func TestBuildLibvirtDomainXMLAndEscaping(t *testing.T) {
+	origKvmAvailable := kvmAvailable
+	kvmAvailable = func() bool { return true }
+	defer func() { kvmAvailable = origKvmAvailable }()
+
+	spec := CompiledVmSpec{
+		VMID:       205,
+		Name:       "edge<&'lab\"",
+		Runtime:    "libvirt",
+		Binary:     "/usr/bin/qemu-system-x86_64",
+		Sockets:    2,
+		Cores:      4,
+		MemoryMb:   4096,
+		Bios:       "ovmf",
+		SecureBoot: true,
+		Tpm2:       true,
+		Agent:      true,
+		Watchdog:   "i6300esb",
+		Disks: []VmDisk{
+			{
+				ID:      "virtio0",
+				Name:    "root",
+				Pool:    "tank",
+				SizeGb:  32,
+				Bus:     "virtio",
+				Cache:   "none",
+				Discard: true,
+			},
+		},
+		Nics: []CompiledVmNicSpec{
+			{
+				ID:      "net0",
+				Bridge:  "br-lan",
+				VlanTag: 20,
+				Model:   "virtio",
+				Mac:     "52:54:00:aa:bb:cc",
+			},
+		},
+	}
+
+	xmlStr, err := BuildLibvirtDomainXML(spec, "tank")
+	if err != nil {
+		t.Fatalf("BuildLibvirtDomainXML failed: %v", err)
+	}
+
+	var parsed xmlLibvirtDomain
+	if err := xml.Unmarshal([]byte(xmlStr), &parsed); err != nil {
+		t.Fatalf("generated XML failed encoding/xml round-trip: %v\n%s", err, xmlStr)
+	}
+
+	if parsed.Name != "axonwall-vm-205" {
+		t.Fatalf("expected domain name axonwall-vm-205, got %q", parsed.Name)
+	}
+	if parsed.Title != "edge<&'lab\"" {
+		t.Fatalf("expected unescaped title round-trip 'edge<&'lab\"', got %q", parsed.Title)
+	}
+	if !strings.Contains(xmlStr, "&lt;") || !strings.Contains(xmlStr, "&amp;") {
+		t.Fatalf("expected raw XML to escape special chars in title:\n%s", xmlStr)
+	}
+	if parsed.OS.Type.Machine != "q35" || parsed.OS.Loader == nil || parsed.OS.Nvram == nil || parsed.OS.Nvram.Value != "/var/lib/libvirt/qemu/nvram/axonwall-vm-205_VARS.fd" {
+		t.Fatalf("expected q35 + OVMF loader + NVRAM under /var/lib/libvirt/qemu/nvram, got %+v", parsed.OS)
+	}
+	if parsed.CPU.Mode != "host-passthrough" || parsed.CPU.Topology.Sockets != 2 || parsed.CPU.Topology.Cores != 4 || parsed.VCPU.Value != 8 {
+		t.Fatalf("unexpected CPU topology: vcpu=%+v cpu=%+v", parsed.VCPU, parsed.CPU)
+	}
+	if len(parsed.Devices.Disks) != 1 || parsed.Devices.Disks[0].Source.Dev != "/dev/zvol/tank/vms/vm-205-disk-0" {
+		t.Fatalf("unexpected disk XML: %+v", parsed.Devices.Disks)
+	}
+	if len(parsed.Devices.Interfaces) != 1 ||
+		parsed.Devices.Interfaces[0].Source.Bridge != "br-lan" ||
+		parsed.Devices.Interfaces[0].MAC == nil ||
+		parsed.Devices.Interfaces[0].MAC.Address != "52:54:00:aa:bb:cc" ||
+		parsed.Devices.Interfaces[0].Vlan == nil ||
+		parsed.Devices.Interfaces[0].Vlan.Tag.ID != 20 {
+		t.Fatalf("unexpected interface XML: %+v", parsed.Devices.Interfaces)
+	}
+	if parsed.Devices.Serial == nil || parsed.Devices.Serial.Source.Path != "/run/libvirt/qemu/axonwall-vm-205.serial.sock" {
+		t.Fatalf("unexpected serial socket in XML: %+v", parsed.Devices.Serial)
+	}
+	if parsed.Devices.Graphics == nil || parsed.Devices.Graphics.Socket != "/run/libvirt/qemu/axonwall-vm-205.vnc.sock" {
+		t.Fatalf("unexpected VNC socket in XML: %+v", parsed.Devices.Graphics)
+	}
+	if len(parsed.Devices.Channels) != 1 || parsed.Devices.Channels[0].Target.Name != "org.qemu.guest_agent.0" {
+		t.Fatalf("expected qemu-guest-agent channel in XML, got %+v", parsed.Devices.Channels)
+	}
+	if parsed.Devices.TPM == nil || parsed.Devices.TPM.Model != "tpm-crb" {
+		t.Fatalf("expected TPM crb in XML, got %+v", parsed.Devices.TPM)
+	}
+	if parsed.Devices.Watchdog == nil || parsed.Devices.Watchdog.Model != "i6300esb" {
+		t.Fatalf("expected watchdog i6300esb in XML, got %+v", parsed.Devices.Watchdog)
+	}
+}
+
+func TestBuildLibvirtDomainXMLTcgFallback(t *testing.T) {
+	origKvmAvailable := kvmAvailable
+	kvmAvailable = func() bool { return false }
+	defer func() { kvmAvailable = origKvmAvailable }()
+
+	spec := CompiledVmSpec{
+		VMID:     206,
+		Name:     "tcg-test",
+		Runtime:  "libvirt",
+		Binary:   "/usr/bin/qemu-system-x86_64",
+		Sockets:  2,
+		Cores:    4,
+		MemoryMb: 1024,
+		Bios:     "seabios",
+		Diskless: true,
+	}
+
+	xmlStr, err := BuildLibvirtDomainXML(spec, "tank")
+	if err != nil {
+		t.Fatalf("BuildLibvirtDomainXML failed in TCG mode: %v", err)
+	}
+	var parsed xmlLibvirtDomain
+	if err := xml.Unmarshal([]byte(xmlStr), &parsed); err != nil {
+		t.Fatalf("TCG XML failed encoding/xml round-trip: %v\n%s", err, xmlStr)
+	}
+	if parsed.Type != "qemu" {
+		t.Fatalf("expected domain type qemu when /dev/kvm missing, got %q", parsed.Type)
+	}
+	if parsed.CPU.Mode != "maximum" {
+		t.Fatalf("expected CPU mode maximum in TCG mode, got %q", parsed.CPU.Mode)
+	}
+	if parsed.CPU.Topology.Sockets != 2 || parsed.CPU.Topology.Cores != 4 || parsed.CPU.Topology.Threads != 1 || parsed.VCPU.Value != 8 {
+		t.Fatalf("expected CPU topology preserved in TCG mode, got vcpu=%+v cpu=%+v", parsed.VCPU, parsed.CPU)
+	}
+}
+
+func TestLibvirtUnsupportedFeaturesFailClosed(t *testing.T) {
+	base := CompiledVmSpec{VMID: 210, Name: "u-test", Runtime: "libvirt", Diskless: true}
+
+	cases := []struct {
+		name string
+		mod  func(*CompiledVmSpec)
+		want string
+	}{
+		{
+			name: "virtiofs",
+			mod: func(s *CompiledVmSpec) {
+				s.VirtioFsShares = []VirtioFsShareSpec{{Tag: "s0", HostPath: "/mnt/tank/s0"}}
+			},
+			want: "virtiofs",
+		},
+		{
+			name: "pci",
+			mod: func(s *CompiledVmSpec) {
+				s.PciPassthrough = []string{"0000:01:00.0"}
+			},
+			want: "PCI",
+		},
+		{
+			name: "usb",
+			mod: func(s *CompiledVmSpec) {
+				s.UsbPassthrough = []string{"1050:0407"}
+			},
+			want: "USB",
+		},
+		{
+			name: "fw_cfg",
+			mod: func(s *CompiledVmSpec) {
+				s.FwCfg = map[string]string{"/run/axonwall/fwcfg/a": "x"}
+			},
+			want: "fw_cfg",
+		},
+		{
+			name: "cloudinit",
+			mod: func(s *CompiledVmSpec) {
+				s.CloudInit = &CloudInitSpec{User: "axonadmin"}
+			},
+			want: "cloud-init",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := base
+			tc.mod(&sp)
+			err := validateLibvirtSupportedSpec(sp)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) || !strings.Contains(err.Error(), "not yet supported on libvirt runtime") {
+				t.Fatalf("expected fail-closed unsupported error for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestLibvirtDispatchAndStubbedVirsh(t *testing.T) {
+	origRunner := virshRunner
+	origLookPath := virshLookPath
+	origPidDir := libvirtPidDir
+	defer func() {
+		virshRunner = origRunner
+		virshLookPath = origLookPath
+		libvirtPidDir = origPidDir
+	}()
+
+	tmpSpecs := filepath.Join(t.TempDir(), "virt-specs.json")
+	origSpecsPath := VirtSpecsPath
+	VirtSpecsPath = tmpSpecs
+	defer func() { VirtSpecsPath = origSpecsPath }()
+
+	pidDir := t.TempDir()
+	libvirtPidDir = pidDir
+
+	var calls [][]string
+	domRunning := false
+	virshLookPath = func(file string) (string, error) {
+		if file == "virsh" {
+			return "/usr/bin/virsh", nil
+		}
+		return "", fmt.Errorf("not found")
+	}
+	virshRunner = func(args ...string) ([]byte, error) {
+		cp := slices.Clone(args)
+		calls = append(calls, cp)
+		if len(args) == 0 {
+			return nil, fmt.Errorf("missing args")
+		}
+		switch args[0] {
+		case "version":
+			return []byte("Compiled against library: libvirt 10.0.0"), nil
+		case "define":
+			if _, err := os.Stat(args[1]); err != nil {
+				return nil, fmt.Errorf("expected XML file %s to exist during define", args[1])
+			}
+			return []byte("Domain 'axonwall-vm-250' defined"), nil
+		case "start":
+			domRunning = true
+			_ = os.WriteFile(filepath.Join(pidDir, "axonwall-vm-250.pid"), []byte("42424\n"), 0644)
+			return []byte("Domain 'axonwall-vm-250' started"), nil
+		case "domstate":
+			if domRunning {
+				return []byte("running\n"), nil
+			}
+			return []byte("shut off\n"), nil
+		case "shutdown", "destroy":
+			domRunning = false
+			_ = os.Remove(filepath.Join(pidDir, "axonwall-vm-250.pid"))
+			return []byte("ok"), nil
+		case "undefine":
+			return []byte("Domain 'axonwall-vm-250' has been undefined"), nil
+		default:
+			return []byte("ok"), nil
+		}
+	}
+
+	taskMgr := NewTaskManager()
+	nasMgr := &NasManager{}
+	vmMgr := NewVirtManager(taskMgr, nasMgr)
+
+	// Refuse vmid 100 on libvirt runtime
+	if err := vmMgr.RegisterVMSpec(CompiledVmSpec{
+		VMID:    100,
+		Name:    "axonwall-edge-ngfw",
+		Runtime: "libvirt",
+		Binary:  "/usr/bin/qemu-system-x86_64",
+	}); err == nil {
+		t.Fatalf("expected RegisterVMSpec to refuse vmid 100 on libvirt runtime")
+	}
+
+	spec250 := CompiledVmSpec{
+		VMID:     250,
+		Name:     "lv-unit",
+		Runtime:  "libvirt",
+		Binary:   "/usr/bin/qemu-system-x86_64",
+		Cores:    1,
+		MemoryMb: 512,
+		Diskless: true,
+		Bios:     "seabios",
+	}
+	if err := vmMgr.RegisterVMSpec(spec250); err != nil {
+		t.Fatalf("RegisterVMSpec failed: %v", err)
+	}
+
+	// Plugin disabled -> StartVM refuses
+	vmMgr.SetPluginEnabledChecker(func(string) bool { return false })
+	if _, err := vmMgr.StartVM(250, "admin"); err == nil {
+		t.Fatalf("expected StartVM to fail when libvirt plugin is disabled")
+	}
+
+	// Plugin enabled -> StartVM dispatches define then start
+	vmMgr.SetPluginEnabledChecker(func(id string) bool { return id == "libvirt" })
+	upid, err := vmMgr.StartVM(250, "admin")
+	if err != nil {
+		t.Fatalf("StartVM failed: %v", err)
+	}
+	task := waitTaskForTest(t, taskMgr, upid)
+	if task == nil || task.Status != "stopped" || task.ExitStatus != "OK" {
+		t.Fatalf("expected StartVM task stopped with OK, got %+v", task)
+	}
+
+	var verbs []string
+	for _, c := range calls {
+		if len(c) > 0 {
+			verbs = append(verbs, c[0])
+		}
+	}
+	defIdx := slices.Index(verbs, "define")
+	startIdx := slices.Index(verbs, "start")
+	if defIdx < 0 || startIdx < 0 || startIdx <= defIdx {
+		t.Fatalf("expected virsh define followed by virsh start, got verbs %v", verbs)
+	}
+
+	vms := vmMgr.ListVMs()
+	wantSerial := filepath.Join(pidDir, "axonwall-vm-250.serial.sock")
+	wantVnc := filepath.Join(pidDir, "axonwall-vm-250.vnc.sock")
+	if len(vms) != 1 || vms[0].Status != "running" || vms[0].Runtime != "libvirt" || vms[0].PID != 42424 ||
+		vms[0].SerialSocket != wantSerial || vms[0].VncSocket != wantVnc {
+		t.Fatalf("unexpected ListVMs status: %+v (want serial=%s vnc=%s)", vms, wantSerial, wantVnc)
+	}
+
+	stopUpid, err := vmMgr.StopVM(250, false, "admin")
+	if err != nil {
+		t.Fatalf("StopVM failed: %v", err)
+	}
+	stopTask := waitTaskForTest(t, taskMgr, stopUpid)
+	if stopTask == nil || stopTask.Status != "stopped" || stopTask.ExitStatus != "OK" {
+		t.Fatalf("expected StopVM task stopped with OK, got %+v", stopTask)
+	}
+	vmsAfterStop := vmMgr.ListVMs()
+	if len(vmsAfterStop) != 1 || vmsAfterStop[0].Status != "stopped" {
+		t.Fatalf("expected stopped status after StopVM, got %+v", vmsAfterStop)
+	}
+
+	vmMgr.UnregisterVMSpec(250)
+	foundUndefine := false
+	for _, c := range calls {
+		if len(c) > 0 && c[0] == "undefine" {
+			foundUndefine = true
+			break
+		}
+	}
+	if !foundUndefine {
+		t.Fatalf("expected UnregisterVMSpec to invoke virsh undefine for libvirt VM, calls=%v", calls)
+	}
+}
+
+func TestParseLibvirtDomState(t *testing.T) {
+	if got := parseLibvirtDomState("running\n"); got != "running" {
+		t.Fatalf("expected running, got %q", got)
+	}
+	if got := parseLibvirtDomState("  paused "); got != "paused" {
+		t.Fatalf("expected paused, got %q", got)
+	}
+	if got := parseLibvirtDomState("shut off\n"); got != "stopped" {
+		t.Fatalf("expected stopped for shut off, got %q", got)
+	}
+	if got := parseLibvirtDomState("crashed"); got != "stopped" {
+		t.Fatalf("expected stopped for crashed, got %q", got)
+	}
+}
+
+func TestLibvirtExtensionPluginDefinition(t *testing.T) {
+	def, ok := findExtensionPluginDefinition("libvirt")
+	if !ok {
+		t.Fatalf("libvirt extension plugin definition missing from Go registry")
+	}
+	if def.Category != "extension" || def.DefaultEnabled {
+		t.Fatalf("unexpected category/defaultEnabled on libvirt plugin: %+v", def)
+	}
+	if !slices.Equal(def.Dependencies, []string{"core-virt"}) {
+		t.Fatalf("expected libvirt dependencies [core-virt], got %v", def.Dependencies)
+	}
+	if !slices.Equal(def.SystemdUnits, []string{"libvirtd.socket", "virtlogd.socket"}) {
+		t.Fatalf("expected libvirt systemdUnits [libvirtd.socket virtlogd.socket], got %v", def.SystemdUnits)
+	}
+	if !slices.Contains(def.DebianPackages, "libvirt-daemon-driver-qemu") {
+		t.Fatalf("expected Debian packages to include libvirt-daemon-driver-qemu, got %v", def.DebianPackages)
+	}
+}

@@ -48,6 +48,7 @@ async function assertFingerprintCurrent(options?: FingerprintOptions): Promise<v
 export interface VMStatusItem {
   vmid: number;
   name: string;
+  runtime?: string;
   status: 'running' | 'stopped' | 'paused';
   pid: number;
   cores: number;
@@ -334,11 +335,29 @@ async function registerVmSpecWithDaemon(vm: VirtualMachine): Promise<{ ok: boole
     spec: {
       vmid: vm.vmid,
       name: vm.name,
+      runtime: compiled.runtime || 'native',
       binary: compiled.qemuBinary,
+      qemuBinary: compiled.qemuBinary,
       args: compiled.args,
       cores: vm.cores,
+      sockets: vm.sockets,
+      cpuType: vm.cpuType,
       memoryMb: vm.memoryMb,
-      disks: vm.disks,
+      bios: vm.bios,
+      secureBoot: Boolean(vm.secureBoot),
+      tpm2: Boolean(vm.tpm2),
+      agent: Boolean(vm.agent),
+      watchdog: vm.watchdog || 'none',
+      diskless: Boolean(vm.diskless),
+      iso: vm.iso,
+      kernelPath: vm.kernelPath,
+      initrdPath: vm.initrdPath,
+      pciPassthrough: vm.pciPassthrough ?? [],
+      usbPassthrough: vm.usbPassthrough ?? [],
+      virtioFsShares: vm.virtioFsShares ?? [],
+      autostart: Boolean(vm.autostart),
+      disks: compiled.disks ?? vm.disks,
+      nics: compiled.nics ?? vm.nics,
       cloudInit: vm.cloudInit
         ? {
             user: vm.cloudInit.user,

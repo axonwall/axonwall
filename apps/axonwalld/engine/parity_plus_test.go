@@ -219,7 +219,8 @@ func TestVirtManagerCloneLibvirtXmlAndGfsPrune(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ExportLibvirtXML failed: %v", err)
 		}
-		if !strings.Contains(xmlStr, "<domain type='kvm'>") || !strings.Contains(xmlStr, "<name>win11-clone</name>") {
+		if (!strings.Contains(xmlStr, "<domain type=\"kvm\">") && !strings.Contains(xmlStr, "<domain type='kvm'>") && !strings.Contains(xmlStr, "<domain type=\"qemu\">") && !strings.Contains(xmlStr, "<domain type='qemu'>")) ||
+			(!strings.Contains(xmlStr, "<title>win11-clone</title>") && !strings.Contains(xmlStr, "<name>win11-clone</name>")) {
 			t.Fatalf("unexpected Libvirt XML: %s", xmlStr)
 		}
 	}

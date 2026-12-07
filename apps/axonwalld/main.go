@@ -4288,19 +4288,6 @@ func main() {
 	terminalMgr := engine.NewTerminalManager()
 	taskManager := engine.NewTaskManager()
 	virtManager := engine.NewVirtManager(taskManager, nasManager)
-	if runtimeMode != engine.ModeCollector {
-		go func() {
-			virtManager.AutostartAll()
-			if *bootApply && runtimeMode == engine.ModeAppliance {
-				if err := applyBootInterfaces(); err != nil {
-					log.Printf("[Agent] Post-autostart boot interface reconcile warning: %v", err)
-				}
-				if err := ReconcileStaticRoutes(); err != nil {
-					log.Printf("[Agent] Post-autostart static route reconcile warning: %v", err)
-				}
-			}
-		}()
-	}
 	vfioManager := engine.NewVFIOManager()
 	consoleProxy := engine.NewConsoleProxy()
 	watchdog := engine.NewWatchdogEngine()
@@ -4320,6 +4307,20 @@ func main() {
 	directoryManager.SetVigilSyncCoordinator(vigilSyncCoordinator)
 	pluginManager := engine.NewPluginManager(stateDir)
 	pluginManager.SetDirectoryManager(directoryManager)
+	virtManager.SetPluginManager(pluginManager)
+	if runtimeMode != engine.ModeCollector {
+		go func() {
+			virtManager.AutostartAll()
+			if *bootApply && runtimeMode == engine.ModeAppliance {
+				if err := applyBootInterfaces(); err != nil {
+					log.Printf("[Agent] Post-autostart boot interface reconcile warning: %v", err)
+				}
+				if err := ReconcileStaticRoutes(); err != nil {
+					log.Printf("[Agent] Post-autostart static route reconcile warning: %v", err)
+				}
+			}
+		}()
+	}
 	if runtimeMode == engine.ModeAppliance {
 		pluginManager.RunUpgradePreservation(etcDir)
 	}

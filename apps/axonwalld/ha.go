@@ -1152,7 +1152,7 @@ func (e *HAEngine) generateConntrackd(cfg HAConfig) error {
 	transportBlock := ""
 
 	switch {
-	case proto == "udp" || proto == "tcp" || (proto == "" && (mode == "unicast" || (mode != "multicast" && peerIp != ""))):
+	case proto == "udp" || proto == "tcp" || proto == "unicast" || (proto == "" && (mode == "unicast" || (mode != "multicast" && peerIp != ""))):
 		if peerIp == "" {
 			return fmt.Errorf("conntrackd unicast transport requires peer address")
 		}

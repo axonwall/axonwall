@@ -2373,6 +2373,7 @@ export type CloudInitConfig = z.infer<typeof CloudInitConfigSchema>;
 export const VirtualMachineSchema = z.object({
   id: z.string().optional(),
   vmid: z.number().int().min(100).max(99999),
+  runtime: z.enum(['native', 'libvirt']).default('native'),
   name: z.string().min(1).regex(/^[a-zA-Z0-9_.-]+$/),
   description: z.string().max(255).default(''),
   osType: z.enum(['linux', 'windows', 'freebsd', 'other']).default('linux'),
@@ -2449,6 +2450,14 @@ export const VirtualMachineSchema = z.object({
   haManaged: z.boolean().default(false),
   agent: z.boolean().default(true),
   enabled: z.boolean().default(true),
+}).superRefine((vm, ctx) => {
+  if (vm.vmid === 100 && vm.runtime === 'libvirt') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['runtime'],
+      message: 'Hosted Edge VM 100 must use native runtime in this phase.',
+    });
+  }
 });
 export type VirtualMachine = z.infer<typeof VirtualMachineSchema>;
 

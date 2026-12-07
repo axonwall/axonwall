@@ -33,6 +33,8 @@ import {
   exportVmLibvirtXmlAction,
   type VmDetailResult,
 } from '@/server/virt';
+import { getCurrentDesiredState } from '@/server/agent';
+import { isPluginEnabled } from '@axonwall/lib/plugins';
 import {
   VirtualMachineSchema,
   type CloudInitConfig,
@@ -98,6 +100,7 @@ export default function VmHardwareEditorPage() {
   const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [libvirtXml, setLibvirtXml] = useState<string>('');
   const [xmlLoading, setXmlLoading] = useState(false);
+  const [libvirtEnabled, setLibvirtEnabled] = useState(false);
 
   const loadData = useCallback(async () => {
     if (!Number.isInteger(vmidNum) || vmidNum < 100) {
@@ -106,8 +109,12 @@ export default function VmHardwareEditorPage() {
     }
     try {
       setLoading(true);
-      const res = await getVmDetailAction(vmidNum);
+      const [res, desiredState] = await Promise.all([
+        getVmDetailAction(vmidNum),
+        getCurrentDesiredState(),
+      ]);
       setDetail(res);
+      setLibvirtEnabled(isPluginEnabled('libvirt', desiredState));
       const loadedVm = res.vm ?? (res.managedBy === 'hostedEdge' ? makeReadOnlyEdgeVm(vmidNum, res) : null);
       setOriginalVm(loadedVm);
       setDraft(loadedVm ? structuredClone(loadedVm) : null);
@@ -683,6 +690,36 @@ export default function VmHardwareEditorPage() {
                     <option value="freebsd">FreeBSD</option>
                     <option value="other">Other</option>
                   </select>
+                </div>
+                <div>
+                  <label className={labelCls}>Runtime</label>
+                  <select
+                    disabled={readOnly || draft.vmid === 100 || !libvirtEnabled}
+                    value={draft.runtime ?? 'native'}
+                    onChange={(e) =>
+                      setDraft({ ...draft, runtime: e.target.value as VirtualMachine['runtime'] })
+                    }
+                    title={
+                      draft.vmid === 100
+                        ? 'Hosted Edge VM 100 must remain on native runtime in this phase.'
+                        : !libvirtEnabled
+                          ? "Enable the 'libvirt' plugin in System -> Plugins to select libvirt runtime."
+                          : 'Select hypervisor runtime backend for this VM'
+                    }
+                    className={inputCls}
+                  >
+                    <option value="native">native (Axonwall QEMU)</option>
+                    <option value="libvirt">libvirt (virtqemud / virsh)</option>
+                  </select>
+                  {draft.vmid === 100 ? (
+                    <p className="text-[11px] text-amber-300/80 mt-1">
+                      Hosted Edge VM 100 stays on native runtime.
+                    </p>
+                  ) : !libvirtEnabled ? (
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Enable the <code className="text-slate-300">libvirt</code> extension plugin to switch runtimes.
+                    </p>
+                  ) : null}
                 </div>
                 <div className="md:col-span-2">
                   <label className={labelCls}>Description</label>

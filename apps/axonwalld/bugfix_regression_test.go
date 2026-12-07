@@ -407,6 +407,18 @@ func TestBugfixGroup3_HAEngineNonLdapKeepalivedConntrackdAndFIFO(t *testing.T) {
 		t.Fatalf("unexpected UDP IPv4 conntrackd.conf:\n%s", string(cOut))
 	}
 
+	if err := e.generateConntrackd(HAConfig{
+		Enabled:       true,
+		SyncInterface: "lo",
+		ConntrackSync: ConntrackSyncConfig{Enabled: true, Protocol: "unicast", PeerAddress: "10.0.99.203"},
+	}); err != nil {
+		t.Fatalf("generateConntrackd unicast IPv4 failed: %v", err)
+	}
+	cOut, _ = os.ReadFile(conntrackdConfPath)
+	if !strings.Contains(string(cOut), "UDP {") || !strings.Contains(string(cOut), "IPv4_Destination_Address 10.0.99.203") {
+		t.Fatalf("unexpected unicast IPv4 conntrackd.conf:\n%s", string(cOut))
+	}
+
 	// FIFO worker sequential ordering via HA notify socket + lock-safe Stop().
 	e2 := NewHAEngine(nil)
 	e2.sockPath = filepath.Join(dir, "ha-fifo.sock")

@@ -275,6 +275,7 @@ function parseProxmoxVm(vmid: number, lines: string[], defaultPool: string, warn
 
   return {
     vmid: Math.max(100, Math.min(99999, vmid)),
+    runtime: 'native',
     name,
     description: `Imported from Proxmox VE (VMID ${vmid})`,
     osType,
