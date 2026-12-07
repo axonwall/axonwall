@@ -3,7 +3,14 @@
   "compilerOptions": {
     "rootDir": "src",
     "outDir": "dist",
-    "types": ["node"]
+    "types": ["node"],
+    // Batch 1 M1: `src/compile/reverse-proxy-waf/` is a symlink to the
+    // `axonwall/plugins` submodule's `plugins/reverse-proxy-waf/compile/`.
+    // Without this, tsc resolves the symlink to its real path outside
+    // rootDir (TS6059) and the compiler's `../../schemas/index.js` type
+    // import stops resolving to the lib's schemas (TS2307). Scoped to
+    // this package; no other tsconfig extends this one.
+    "preserveSymlinks": true
   },
   "include": ["src/**/*"],
   "exclude": ["src/**/*.test.ts", "src/**/__tests__/**", "dist"]

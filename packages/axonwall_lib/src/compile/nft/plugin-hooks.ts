@@ -11,8 +11,12 @@
  * This file is the composition root: it is the ONLY place that statically
  * imports the built-in plugin compilers. A plugin that moves to
  * `axonwall/plugins` (Batch 1) registers its hook from the submodule path
- * instead, and this file stops importing it. A custom plugin repo
- * (design doc §8) registers its hooks against its own source root.
+ * instead, and this file stops importing it. Batch 1 M1 is the first
+ * such move: reverse-proxy-waf resolves from the `plugins` submodule
+ * (`plugins/plugins/reverse-proxy-waf/compile/index.ts`); the other
+ * hooks still import their monorepo compilers until their own M PRs.
+ * A custom plugin repo (design doc §8) registers its hooks against its
+ * own source root.
  *
  * Multi-source rules (custom plugin repos design §8):
  * - Hooks are keyed by plugin id and carry a `source` provenance record
@@ -65,6 +69,14 @@ import { compileOpenVpn } from '../openvpn/index.js';
 import { compileMailGateway } from '../mail-gateway/index.js';
 import { compileCachingProxy } from '../caching-proxy/index.js';
 import { compileNetbootPxe } from '../netboot-pxe/index.js';
+// Batch 1 M1: reverse-proxy-waf moved to the official `axonwall/plugins`
+// submodule. `../reverse-proxy-waf/` is a symlink to the submodule's
+// `plugins/reverse-proxy-waf/compile/` (the compiler is byte-identical
+// to the monorepo copy it replaces); the import path is unchanged so the
+// file stays under the lib's rootDir and its `../../schemas/index.js`
+// type import keeps resolving to the lib's schemas (see tsconfig
+// `preserveSymlinks`). A direct import of the submodule path breaks
+// `tsc` (TS6059: outside rootDir; TS2307: schemas import unresolvable).
 import { compileReverseProxyWaf } from '../reverse-proxy-waf/index.js';
 import {
   compileHostedEdge,
@@ -81,6 +93,9 @@ import { compileCaptivePortal } from '../../captive/index.js';
 // ACME managed config). Re-exported here so `compile/nft/index.ts` has no
 // direct import of any plugin compile module.
 export { sanitizeHaProxyHostname } from '../haproxy/index.js';
+// Batch 1 M1: resolveWafSslCertStem moved with reverse-proxy-waf to the
+// `axonwall/plugins` submodule; re-exported via the `../reverse-proxy-waf/`
+// symlink (see the import comment above).
 export { resolveWafSslCertStem } from '../reverse-proxy-waf/index.js';
 
 /**
@@ -92,6 +107,20 @@ export { resolveWafSslCertStem } from '../reverse-proxy-waf/index.js';
 export const BUILTIN_PLUGIN_SOURCE: PluginSource = {
   repo: 'axonwall/axonwall',
   url: 'https://github.com/axonwall/axonwall',
+  official: true,
+};
+
+/**
+ * Batch 1: the source of hooks whose compiler moved to the official
+ * `axonwall/plugins` repo. `ref` is the `plugins` submodule pin — the
+ * exact commit this monorepo consumes — and must advance with the
+ * submodule gitlink. (It is not the `source.ref` recorded in the
+ * plugin's own `plugin.json`, which is the ref at authoring time.)
+ */
+export const OFFICIAL_PLUGINS_SOURCE: PluginSource = {
+  repo: 'axonwall/plugins',
+  url: 'https://github.com/axonwall/plugins',
+  ref: '909a58193b64c8622af8a33c2e4ee0eb0749d4ea3d589f80f84c06cfecd1e38d',
   official: true,
 };
 
@@ -860,7 +889,7 @@ const netbootPxeHook: NftPluginHook = {
 
 const reverseProxyWafHook: NftPluginHook = {
   pluginId: 'reverse-proxy-waf',
-  source: BUILTIN_PLUGIN_SOURCE,
+  source: OFFICIAL_PLUGINS_SOURCE,
   compileFiles(state) {
     if (!(isPluginEnabled('reverse-proxy-waf', state) && state.reverseProxyWaf?.enabled)) {
       return EMPTY_FILES;
@@ -1011,11 +1040,13 @@ export const BUILTIN_NFT_PLUGIN_HOOKS: Array<NftPluginHook<unknown>> = [
 ];
 
 /**
- * The default registry: the official source only. Custom repos register
+ * The default registry: the official sources only — the monorepo, then
+ * the official `axonwall/plugins` submodule (Batch 1 moves hooks there
+ * one by one; reverse-proxy-waf is the first). Custom repos register
  * afterwards (official first, so first-wins keeps the official hook).
  */
 export function createDefaultNftPluginHookRegistry(): NftPluginHookRegistry {
-  const registry = new NftPluginHookRegistry([BUILTIN_PLUGIN_SOURCE]);
+  const registry = new NftPluginHookRegistry([BUILTIN_PLUGIN_SOURCE, OFFICIAL_PLUGINS_SOURCE]);
   for (const hook of BUILTIN_NFT_PLUGIN_HOOKS) registry.register(hook);
   return registry;
 }

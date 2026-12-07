@@ -3,6 +3,7 @@ import { DesiredStateSchema } from '../../schemas/index.js';
 import {
   BUILTIN_NFT_PLUGIN_HOOKS,
   BUILTIN_PLUGIN_SOURCE,
+  OFFICIAL_PLUGINS_SOURCE,
   NftPluginHookRegistry,
   createDefaultNftPluginHookRegistry,
   defaultNftPluginHookRegistry,
@@ -38,15 +39,25 @@ const EXPECTED_PLUGIN_IDS = [
 ];
 
 describe('nft plugin hook registry (Batch 0)', () => {
-  it('registers one hook per built-in plugin compiler, all from the official source', () => {
+  it('registers one hook per built-in plugin compiler, all from an official source', () => {
     expect(BUILTIN_NFT_PLUGIN_HOOKS.map((h) => h.pluginId).sort()).toEqual(
       [...EXPECTED_PLUGIN_IDS].sort(),
     );
     for (const hook of BUILTIN_NFT_PLUGIN_HOOKS) {
-      expect(hook.source, `${hook.pluginId} must carry a source`).toEqual(BUILTIN_PLUGIN_SOURCE);
+      expect(hook.source, `${hook.pluginId} must carry a source`).toBeDefined();
       expect(hook.source.official, `${hook.pluginId} must be official`).toBe(true);
+      // Batch 1 M1: reverse-proxy-waf moved to the official plugins repo;
+      // the rest still live in the monorepo.
+      const expectedSource =
+        hook.pluginId === 'reverse-proxy-waf' ? OFFICIAL_PLUGINS_SOURCE : BUILTIN_PLUGIN_SOURCE;
+      expect(hook.source, `${hook.pluginId} must come from its owning repo`).toEqual(
+        expectedSource,
+      );
     }
-    expect(defaultNftPluginHookRegistry.sources).toEqual([BUILTIN_PLUGIN_SOURCE]);
+    expect(defaultNftPluginHookRegistry.sources).toEqual([
+      BUILTIN_PLUGIN_SOURCE,
+      OFFICIAL_PLUGINS_SOURCE,
+    ]);
     for (const id of EXPECTED_PLUGIN_IDS) {
       expect(getNftPluginHook(id)?.pluginId, `missing hook for ${id}`).toBe(id);
     }
