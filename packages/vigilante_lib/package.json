@@ -10,7 +10,7 @@
     "vigilante-vigil": "./src/cli/vigil.js"
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test --test-concurrency=1 test/*.test.js"
   },
   "exports": {
     ".": "./src/index.js",
