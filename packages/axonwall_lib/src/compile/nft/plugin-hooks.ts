@@ -17,7 +17,9 @@
  * is the second: caching-proxy resolves the same way
  * (`plugins/plugins/caching-proxy/compile/index.ts`); Batch 1 M3
  * is the third: netboot-pxe resolves the same way
- * (`plugins/plugins/netboot-pxe/compile/index.ts`); the other
+ * (`plugins/plugins/netboot-pxe/compile/index.ts`); Batch 1 M4
+ * is the fourth: mail-gateway resolves the same way
+ * (`plugins/plugins/mail-gateway/compile/index.ts`); the other
  * hooks still import their monorepo compilers until their own M PRs.
  * A custom plugin repo (design doc §8) registers its hooks against its
  * own source root.
@@ -70,6 +72,14 @@ import { compileSnmpd, compileSnmpdPersistentUsers } from '../snmp/index.js';
 import { compileNutUps } from '../nut/index.js';
 import { compileIpsec, type CompiledIpsec } from '../ipsec/index.js';
 import { compileOpenVpn } from '../openvpn/index.js';
+// Batch 1 M4: mail-gateway moved to the official `axonwall/plugins`
+// submodule. `../mail-gateway/` is a symlink to the submodule's
+// `plugins/mail-gateway/compile/` (the compiler is byte-identical
+// to the monorepo copy it replaces); the import path is unchanged so the
+// file stays under the lib's rootDir and its `../../schemas/index.js`
+// type import keeps resolving to the lib's schemas (see tsconfig
+// `preserveSymlinks`). A direct import of the submodule path breaks
+// `tsc` (TS6059: outside rootDir; TS2307: schemas import unresolvable).
 import { compileMailGateway } from '../mail-gateway/index.js';
 // Batch 1 M2: caching-proxy moved to the official `axonwall/plugins`
 // submodule. `../caching-proxy/` is a symlink to the submodule's
@@ -865,7 +875,7 @@ const openvpnHook: NftPluginHook = {
 
 const mailGatewayHook: NftPluginHook = {
   pluginId: 'mail-gateway',
-  source: BUILTIN_PLUGIN_SOURCE,
+  source: OFFICIAL_PLUGINS_SOURCE,
   compileFiles(state) {
     if (!(isPluginEnabled('mail-gateway', state) && state.mailGateway?.enabled)) return EMPTY_FILES;
     const compiled = compileMailGateway(state.mailGateway);
