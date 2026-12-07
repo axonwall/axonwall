@@ -11,7 +11,7 @@ import {
   VirtualMachineSchema,
   LxcContainerSchema,
 } from '@axonwall/lib/schemas';
-import { compileVmProcess, compileLxcContainer } from '@axonwall/lib';
+import { compileVmProcess, compileLxcContainer, HOSTED_EDGE_VMID } from '@axonwall/lib';
 import { getCurrentDesiredState, applyDesiredState, getDesiredStateFingerprint } from './agent';
 import { getDesiredStateInternal } from './desired-state-internal';
 import { callAgentApi, callAgentApiResponse } from './agent-client';
@@ -158,7 +158,7 @@ export async function getVmListAction(): Promise<VMStatusItem[]> {
     }
   }
 
-  return configuredVms.map((vm) => {
+  const merged: VMStatusItem[] = configuredVms.map((vm): VMStatusItem => {
     const live = liveMap.get(vm.vmid);
     if (live) {
       return {
@@ -182,6 +182,14 @@ export async function getVmListAction(): Promise<VMStatusItem[]> {
       agentRunning: false,
     };
   });
+
+  const configuredIds = new Set(configuredVms.map((vm) => vm.vmid));
+  for (const live of daemonResp.vms ?? []) {
+    if (!configuredIds.has(live.vmid)) {
+      merged.push(live);
+    }
+  }
+  return merged;
 }
 
 export async function vmPowerAction(
@@ -270,6 +278,208 @@ export async function vmPowerAction(
   };
 }
 
+export interface VmDetailResult {
+  vm: VirtualMachine | null;
+  live: VMStatusItem | null;
+  managedBy: 'virt' | 'hostedEdge' | 'unknown';
+  readOnly: boolean;
+  securityGroups: string[];
+}
+
+export async function getVmDetailAction(vmid: number): Promise<VmDetailResult> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  await assertPluginEnabled('virt-manager');
+
+  const state = await getCurrentDesiredState();
+  const configuredVm = (state.virt?.vms ?? []).find((v) => v.vmid === vmid) ?? null;
+  const securityGroups = (state.virt?.securityGroups ?? []).map((sg) => sg.name);
+
+  const daemonResp = await callAgentApi<{ vms?: VMStatusItem[] }>('/v1/virt/vms');
+  const live = daemonResp?.vms?.find((v) => v.vmid === vmid) ?? null;
+
+  if (configuredVm) {
+    return {
+      vm: configuredVm,
+      live,
+      managedBy: 'virt',
+      readOnly: false,
+      securityGroups,
+    };
+  }
+  if (vmid === HOSTED_EDGE_VMID && (state.hostedEdge?.enabled || live !== null)) {
+    return {
+      vm: null,
+      live,
+      managedBy: 'hostedEdge',
+      readOnly: true,
+      securityGroups,
+    };
+  }
+  return {
+    vm: null,
+    live,
+    managedBy: 'unknown',
+    readOnly: true,
+    securityGroups,
+  };
+}
+
+async function registerVmSpecWithDaemon(vm: VirtualMachine): Promise<{ ok: boolean }> {
+  const compiled = compileVmProcess(vm);
+  // D1: check registration outcome so callers warn when daemon spec registration fails.
+  const registerResp = await callAgentApiResponse<{ success: boolean; message?: string }>('/v1/virt/vms', 'POST', {
+    action: 'register',
+    vmid: vm.vmid,
+    spec: {
+      vmid: vm.vmid,
+      name: vm.name,
+      binary: compiled.qemuBinary,
+      args: compiled.args,
+      cores: vm.cores,
+      memoryMb: vm.memoryMb,
+      disks: vm.disks,
+      cloudInit: vm.cloudInit
+        ? {
+            user: vm.cloudInit.user,
+            password: vm.cloudInit.password || '',
+            sshKeys: vm.cloudInit.sshAuthorizedKeys || [],
+            ipConfig: vm.cloudInit.ipConfig,
+            gateway: vm.cloudInit.gateway || '',
+            nameservers: vm.cloudInit.nameservers || [],
+            customPayload: vm.cloudInit.customUserData || '',
+          }
+        : null,
+    },
+  });
+  return { ok: Boolean(registerResp && registerResp.success !== false) };
+}
+
+export async function updateVmAction(
+  vm: VirtualMachine,
+  options?: FingerprintOptions
+): Promise<{ success: boolean; message: string; restartRequired?: boolean }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('virt-manager');
+
+  const parsedVm = VirtualMachineSchema.safeParse(vm);
+  if (!parsedVm.success) {
+    throw new Error(
+      `Invalid VM: ${parsedVm.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`
+    );
+  }
+  vm = parsedVm.data;
+
+  const state = await getCurrentDesiredState();
+  const currentVirt = state.virt ?? {
+    enabled: true,
+    defaultPool: 'tank',
+    isoPool: 'tank',
+    vms: [],
+    containers: [],
+    isos: [],
+    pciDevices: [],
+    backupJobs: [],
+    vxlanZones: [],
+  };
+
+  if (vm.vmid === HOSTED_EDGE_VMID && (state.hostedEdge?.enabled || !currentVirt.vms.some((v) => v.vmid === HOSTED_EDGE_VMID))) {
+    throw new Error(
+      `VM ${vm.vmid} is managed by Hosted Edge and cannot be edited here. Use Hosted Edge settings instead.`
+    );
+  }
+
+  const existingIdx = currentVirt.vms.findIndex((v) => v.vmid === vm.vmid);
+  if (existingIdx < 0) {
+    throw new Error(`VM ${vm.vmid} does not exist in virt.yaml`);
+  }
+
+  const updatedVms = currentVirt.vms.map((v, i) => (i === existingIdx ? vm : v));
+  const updatedState = {
+    ...state,
+    capabilities: {
+      firewallEnabled: state.capabilities?.firewallEnabled !== false,
+      nasEnabled: Boolean(state.capabilities?.nasEnabled ?? state.nas?.enabled),
+      k3sEnabled: Boolean(state.capabilities?.k3sEnabled ?? state.k3s?.enabled),
+      virtEnabled: true,
+      vigilanteEnabled: Boolean(state.capabilities?.vigilanteEnabled ?? state.vigilante?.enabled),
+    },
+    virt: {
+      ...currentVirt,
+      enabled: true,
+      vms: updatedVms,
+    },
+  };
+
+  try {
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  } catch (err: any) {
+    if (
+      err?.message?.includes('axonwalld is unreachable') ||
+      err?.message?.includes('Configuration changed since it was loaded')
+    ) {
+      return { success: false, message: err.message };
+    }
+    throw err;
+  }
+
+  const { ok: regOk } = await registerVmSpecWithDaemon(vm);
+  const daemonResp = await callAgentApi<{ vms?: VMStatusItem[] }>('/v1/virt/vms');
+  const liveStatus = daemonResp?.vms?.find((v) => v.vmid === vm.vmid)?.status;
+  const restartRequired = liveStatus === 'running' || liveStatus === 'paused';
+
+  return {
+    success: true,
+    restartRequired,
+    message:
+      `VM ${vm.vmid} (${vm.name}) updated in /etc/axonwall/virt.yaml.` +
+      (!regOk
+        ? ' Warning: daemon spec registration failed (daemon unreachable or refused) — re-save once the daemon is back.'
+        : restartRequired
+          ? ' Restart the VM to apply hardware changes.'
+          : ''),
+  };
+}
+
+export async function restartVmAction(
+  vmid: number
+): Promise<{ success: boolean; message: string }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'operator');
+  await assertPluginEnabled('virt-manager');
+
+  if (vmid === HOSTED_EDGE_VMID) {
+    return {
+      success: false,
+      message: `VM ${vmid} is managed by Hosted Edge and cannot be restarted from Virt Manager Studio.`,
+    };
+  }
+
+  const stopRes = await vmPowerAction(vmid, 'stop', false);
+  if (!stopRes.success) {
+    return { success: false, message: stopRes.message || `Failed to stop VM ${vmid}` };
+  }
+
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const daemonResp = await callAgentApi<{ vms?: VMStatusItem[] }>('/v1/virt/vms');
+    const live = daemonResp?.vms?.find((v) => v.vmid === vmid);
+    if (!live || live.status === 'stopped') {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+
+  const startRes = await vmPowerAction(vmid, 'start', false);
+  return {
+    success: startRes.success,
+    message: startRes.success
+      ? `VM ${vmid} restarted with updated hardware configuration.`
+      : startRes.message || `VM ${vmid} stopped, but failed to start again.`,
+  };
+}
+
 export async function saveVmAction(
   vm: VirtualMachine,
   options?: FingerprintOptions
@@ -345,40 +555,13 @@ export async function saveVmAction(
   }
 
   // Register with daemon engine
-  const compiled = compileVmProcess(vm);
-  // D1: the register result used to be discarded. The config is saved, so
-  // the save still succeeds — but a failed registration must be visible,
-  // or the next start silently boots the daemon's generic fallback spec.
-  const registerResp = await callAgentApiResponse<{ success: boolean; message?: string }>('/v1/virt/vms', 'POST', {
-    action: 'register',
-    vmid: vm.vmid,
-    spec: {
-      vmid: vm.vmid,
-      name: vm.name,
-      binary: compiled.qemuBinary,
-      args: compiled.args,
-      cores: vm.cores,
-      memoryMb: vm.memoryMb,
-      disks: vm.disks,
-      cloudInit: vm.cloudInit
-        ? {
-            user: vm.cloudInit.user,
-            password: vm.cloudInit.password || '',
-            sshKeys: vm.cloudInit.sshAuthorizedKeys || [],
-            ipConfig: vm.cloudInit.ipConfig,
-            gateway: vm.cloudInit.gateway || '',
-            nameservers: vm.cloudInit.nameservers || [],
-            customPayload: vm.cloudInit.customUserData || '',
-          }
-        : null,
-    },
-  });
+  const { ok: regOk } = await registerVmSpecWithDaemon(vm);
 
   return {
     success: true,
     message:
       `VM ${vm.vmid} (${vm.name}) saved to /etc/axonwall/virt.yaml.` +
-      (!registerResp || registerResp.success === false
+      (!regOk
         ? ' Warning: daemon spec registration failed (daemon unreachable or refused) — re-save once the daemon is back, or the next start may boot a generic fallback VM.'
         : ''),
   };
@@ -943,12 +1126,12 @@ export async function getIsoListAction(pool?: string): Promise<IsoItem[]> {
   }
 
   const path = pool ? `/v1/virt/isos?pool=${encodeURIComponent(pool)}` : '/v1/virt/isos';
-  const daemonResp = await callAgentApi<{ isos: IsoItem[] }>(path);
+  const daemonResp = await callAgentApi<{ isos?: IsoItem[] | null }>(path);
   // C25: never render "No ISO images found" for a daemon outage.
-  if (!daemonResp?.isos) {
+  if (!daemonResp) {
     throw new Error('Daemon unavailable: could not load ISO images from axonwalld');
   }
-  return daemonResp.isos;
+  return Array.isArray(daemonResp.isos) ? daemonResp.isos : [];
 }
 
 export async function downloadIsoAction(
@@ -1217,13 +1400,13 @@ export async function exportVmLibvirtXmlAction(
   const session = await getSession();
   assertActionPermitted(session);
   await assertPluginEnabled('core-virt');
-  const daemonResp = await callAgentApi<{ success?: boolean; xml?: string; domainXml?: string; error?: string }>(
+  const daemonResp = await callAgentApi<{ success?: boolean; xml?: string; domainXml?: string; libvirtXml?: string; error?: string }>(
     `/v1/virt/libvirt-xml?vmid=${encodeURIComponent(String(vmid))}`
   );
   if (!daemonResp) {
     return { success: false, error: 'Daemon unavailable' };
   }
-  const xml = daemonResp.xml || daemonResp.domainXml;
+  const xml = daemonResp.xml || daemonResp.domainXml || daemonResp.libvirtXml;
   if (!xml) {
     return { success: false, error: daemonResp.error || `No libvirt domain XML returned for VM ${vmid}` };
   }

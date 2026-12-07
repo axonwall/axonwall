@@ -37,6 +37,8 @@ import {
   type VMStatusItem,
   type IsoItem,
 } from '@/server/virt';
+import { getCurrentDesiredState } from '@/server/agent';
+import { isPluginEnabled } from '@axonwall/lib/plugins';
 import type { VirtualMachine, VmDiskBus } from '@axonwall/lib/schemas';
 import { useDesiredStateApply } from '@/lib/use-desired-state-apply';
 
@@ -46,6 +48,8 @@ export default function VirtualMachinesPage() {
   // reverted by this page's apply.
   const [vms, setVms] = useState<VMStatusItem[]>([]);
   const [isos, setIsos] = useState<IsoItem[]>([]);
+  const [configuredVmIds, setConfiguredVmIds] = useState<Set<number>>(new Set());
+  const [virtManagerEnabled, setVirtManagerEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<number | null>(null);
   const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -89,13 +93,16 @@ export default function VirtualMachinesPage() {
   const loadData = React.useCallback(async () => {
     try {
       setLoading(true);
-      const [vmList, isoList, virtConf] = await Promise.all([
+      const [vmList, isoList, virtConf, desiredState] = await Promise.all([
         getVmListAction(),
         getIsoListAction(),
         getVirtConfigAction(),
+        getCurrentDesiredState(),
       ]);
       setVms(vmList);
       setIsos(isoList);
+      setConfiguredVmIds(new Set((virtConf.vms || []).map((v) => v.vmid)));
+      setVirtManagerEnabled(isPluginEnabled('virt-manager', desiredState));
 
       // Auto-assign next free VMID only when create modal is closed
       if (!showCreateModalRef.current) {
@@ -456,11 +463,28 @@ export default function VirtualMachinesPage() {
                   const isRunning = vm.status === 'running';
                   const isPaused = vm.status === 'paused';
                   const isBusy = actionLoading === vm.vmid;
+                  const isConfigured = configuredVmIds.has(vm.vmid);
 
                   return (
                     <tr key={vm.vmid} className="hover:bg-slate-800/30 transition-colors">
                       <td className="px-6 py-4 font-bold text-cyan-400">{vm.vmid}</td>
-                      <td className="px-6 py-4 font-sans font-medium text-slate-200">{vm.name}</td>
+                      <td className="px-6 py-4 font-sans font-medium text-slate-200">
+                        {virtManagerEnabled ? (
+                          <Link
+                            href={`/compute/vms/${vm.vmid}`}
+                            className="hover:text-cyan-400 transition-colors"
+                          >
+                            {vm.name}
+                          </Link>
+                        ) : (
+                          vm.name
+                        )}
+                        {!isConfigured && (
+                          <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/30">
+                            Hosted Edge
+                          </span>
+                        )}
+                      </td>
                       <td className="px-6 py-4">
                         <span
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${
@@ -507,7 +531,7 @@ export default function VirtualMachinesPage() {
                           : '—'}
                       </td>
                       <td className="px-6 py-4 text-right space-x-2">
-                        {isRunning ? (
+                        {isConfigured && (isRunning ? (
                           <>
                             <button
                               onClick={() => handlePower(vm.vmid, 'stop')}
@@ -534,6 +558,16 @@ export default function VirtualMachinesPage() {
                           >
                             <Play className="w-3.5 h-3.5 inline mr-1" /> Start
                           </button>
+                        ))}
+
+                        {virtManagerEnabled && (
+                          <Link
+                            href={`/compute/vms/${vm.vmid}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-xs transition-colors"
+                            title="Edit VM Hardware"
+                          >
+                            <Settings2 className="w-3.5 h-3.5" /> Edit
+                          </Link>
                         )}
 
                         <Link
@@ -545,28 +579,32 @@ export default function VirtualMachinesPage() {
                           <Terminal className="w-3.5 h-3.5" /> Console
                         </Link>
 
-                        <button
-                          onClick={() => handleSnapshotVm(vm.vmid)}
-                          className="px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-xs"
-                          title="Take atomic ZFS ZVOL + QMP Snapshot"
-                        >
-                          Snap
-                        </button>
-                        <button
-                          onClick={() => handleCloneVm(vm.vmid, vm.name)}
-                          className="px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded text-xs"
-                          title="Instant Zero-Copy ZFS Linked Clone"
-                        >
-                          Clone
-                        </button>
-                        {isRunning && (
-                          <button
-                            onClick={() => handleMigrateVm(vm.vmid)}
-                            className="px-2 py-1.5 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 rounded text-xs"
-                            title="Zero-downtime QEMU QMP + ZFS Live Migration"
-                          >
-                            Migrate
-                          </button>
+                        {isConfigured && (
+                          <>
+                            <button
+                              onClick={() => handleSnapshotVm(vm.vmid)}
+                              className="px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-xs"
+                              title="Take atomic ZFS ZVOL + QMP Snapshot"
+                            >
+                              Snap
+                            </button>
+                            <button
+                              onClick={() => handleCloneVm(vm.vmid, vm.name)}
+                              className="px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded text-xs"
+                              title="Instant Zero-Copy ZFS Linked Clone"
+                            >
+                              Clone
+                            </button>
+                            {isRunning && (
+                              <button
+                                onClick={() => handleMigrateVm(vm.vmid)}
+                                className="px-2 py-1.5 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 rounded text-xs"
+                                title="Zero-downtime QEMU QMP + ZFS Live Migration"
+                              >
+                                Migrate
+                              </button>
+                            )}
+                          </>
                         )}
                         <button
                           onClick={() => handleExportLibvirtXml(vm.vmid)}
@@ -576,14 +614,16 @@ export default function VirtualMachinesPage() {
                           XML
                         </button>
 
-                        <button
-                          onClick={() => handleDelete(vm.vmid)}
-                          disabled={isRunning || isBusy}
-                          className="p-1.5 text-slate-500 hover:text-rose-400 disabled:opacity-30 transition-colors"
-                          title="Delete VM"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {isConfigured && (
+                          <button
+                            onClick={() => handleDelete(vm.vmid)}
+                            disabled={isRunning || isBusy}
+                            className="p-1.5 text-slate-500 hover:text-rose-400 disabled:opacity-30 transition-colors"
+                            title="Delete VM"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );

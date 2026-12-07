@@ -70,6 +70,20 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     },
   },
   {
+    id: 'virt-manager',
+    name: 'Virt Manager Studio (VM Hardware Editor)',
+    version: '0.1.0',
+    category: 'extension',
+    defaultEnabled: false,
+    dependencies: ['core-virt'],
+    description:
+      'virt-manager-style per-VM hardware editor (CPU, memory, boot, disks, NICs, firmware/TPM, watchdog, PCI/USB passthrough, VirtioFS, Cloud-Init, libvirt XML) backed by /etc/axonwall/virt.yaml.',
+    author: 'Axonwall Core',
+    systemdUnits: [],
+    privileges: ['virt.admin'],
+    menuEntry: { title: 'VM Hardware Editor', path: '/compute/vms', icon: 'Cpu' },
+  },
+  {
     id: 'core-firewall',
     name: 'Axonwall Lean NGFW & Router Core',
     version: '0.3.1',

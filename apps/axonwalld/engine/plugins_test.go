@@ -1176,3 +1176,25 @@ func TestTailscaleAptRepoHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestVirtManagerExtensionPluginDefinition(t *testing.T) {
+	def, ok := findExtensionPluginDefinition("virt-manager")
+	if !ok {
+		t.Fatalf("virt-manager extension plugin definition missing from Go registry")
+	}
+	if def.Category != "extension" {
+		t.Fatalf("expected virt-manager category=extension, got %q", def.Category)
+	}
+	if def.DefaultEnabled {
+		t.Fatalf("virt-manager must default disabled")
+	}
+	if len(def.Dependencies) != 1 || def.Dependencies[0] != "core-virt" {
+		t.Fatalf("expected virt-manager dependencies [core-virt], got %v", def.Dependencies)
+	}
+	if len(def.Privileges) != 1 || def.Privileges[0] != "virt.admin" {
+		t.Fatalf("expected virt-manager privileges [virt.admin], got %v", def.Privileges)
+	}
+	if len(def.DebianPackages) != 0 || len(def.ArchPackages) != 0 || len(def.AlpinePackages) != 0 || len(def.SystemdUnits) != 0 {
+		t.Fatalf("virt-manager extension plugin must declare zero OS packages and zero systemd units")
+	}
+}

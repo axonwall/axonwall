@@ -5989,9 +5989,14 @@ func main() {
 				return
 			}
 			pool := r.URL.Query().Get("pool")
+			isos := virtManager.ListISOs(pool)
 			w.Header().Set("Content-Type", "application/json")
+			if isos == nil {
+				_ = json.NewEncoder(w).Encode(map[string]any{"isos": []any{}})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"isos": virtManager.ListISOs(pool),
+				"isos": isos,
 			})
 		})
 
