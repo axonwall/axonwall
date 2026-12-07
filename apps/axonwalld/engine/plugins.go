@@ -28,6 +28,23 @@ import (
 	"time"
 )
 
+// PluginSource records which repo a plugin definition comes from (Batch 0,
+// custom plugin repos design §8.1). The manifest reader / codegen that
+// lands with Batch 1 populates it; until then it is nil (omitted from
+// JSON) for every compiled-in definition. The verification fields reserve
+// the per-repo catalog-signature mechanism (same shape as the docs
+// bundle); the trust model (D2) is decided later and nothing verifies
+// these fields yet.
+type PluginSource struct {
+	Repo                  string `json:"repo"`
+	URL                   string `json:"url,omitempty"`
+	Ref                   string `json:"ref,omitempty"`
+	Official              bool   `json:"official"`
+	CatalogSHA256         string `json:"catalogSha256,omitempty"`
+	SignatureAlgorithm    string `json:"signatureAlgorithm,omitempty"`
+	SigningKeyFingerprint string `json:"signingKeyFingerprint,omitempty"`
+}
+
 type PluginDefinition struct {
 	ID               string   `json:"id"`
 	Name             string   `json:"name"`
@@ -64,6 +81,7 @@ type PluginDefinition struct {
 	BinDirs         []string              `json:"binDirs,omitempty"`
 	Env             map[string]string     `json:"env,omitempty"`
 	LdapIntegration *PluginLDAPSpec       `json:"ldapIntegration,omitempty"`
+	Source          *PluginSource         `json:"source,omitempty"`
 }
 
 // PluginBundledBinary declares one binary artifact bundled with a
@@ -218,6 +236,7 @@ type PluginStatus struct {
 	InstalledAt     string          `json:"installedAt,omitempty"`
 	SystemdUnits    []string        `json:"systemdUnits"`
 	LdapIntegration *PluginLDAPSpec `json:"ldapIntegration,omitempty"`
+	Source          *PluginSource  `json:"source,omitempty"`
 }
 
 type PluginActionRequest struct {
@@ -4037,6 +4056,7 @@ func (pm *PluginManager) ListPlugins() []PluginStatus {
 			InstalledAt:      installedAt,
 			SystemdUnits:     d.SystemdUnits,
 			LdapIntegration:  d.LdapIntegration,
+			Source:           d.Source,
 		})
 	}
 	return results
