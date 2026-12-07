@@ -30,6 +30,7 @@ import {
   getVmDetailAction,
   updateVmAction,
   restartVmAction,
+  migrateVmRuntimeAction,
   exportVmLibvirtXmlAction,
   type VmDetailResult,
 } from '@/server/virt';
@@ -101,6 +102,7 @@ export default function VmHardwareEditorPage() {
   const [libvirtXml, setLibvirtXml] = useState<string>('');
   const [xmlLoading, setXmlLoading] = useState(false);
   const [libvirtEnabled, setLibvirtEnabled] = useState(false);
+  const [migratingRuntime, setMigratingRuntime] = useState(false);
 
   const loadData = useCallback(async () => {
     if (!Number.isInteger(vmidNum) || vmidNum < 100) {
@@ -219,6 +221,30 @@ export default function VmHardwareEditorPage() {
       });
     } finally {
       setRestarting(false);
+    }
+  };
+
+  const handleMigrateRuntime = async (target: 'libvirt' | 'native') => {
+    if (!draft || readOnly || draft.vmid === 100) return;
+    try {
+      setMigratingRuntime(true);
+      const res = await migrateVmRuntimeAction(draft.vmid, target, {
+        expectedFingerprint: getFingerprint() ?? undefined,
+        restart: true,
+      });
+      setStatusBanner({ type: res.success ? 'success' : 'error', message: res.message });
+      if (res.success) {
+        setRestartRequired(false);
+        await refreshFingerprint();
+        await loadData();
+      }
+    } catch (err: unknown) {
+      setStatusBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Runtime migration failed',
+      });
+    } finally {
+      setMigratingRuntime(false);
     }
   };
 
@@ -719,6 +745,49 @@ export default function VmHardwareEditorPage() {
                     <p className="text-[11px] text-slate-500 mt-1">
                       Enable the <code className="text-slate-300">libvirt</code> extension plugin to switch runtimes.
                     </p>
+                  ) : !readOnly ? (
+                    <div className="mt-2 space-y-1.5">
+                      <button
+                        type="button"
+                        disabled={
+                          migratingRuntime ||
+                          dirty ||
+                          Boolean(
+                            (originalVm?.runtime ?? 'native') !== 'libvirt' &&
+                              detail?.migrationEligibility &&
+                              !detail.migrationEligibility.eligible
+                          )
+                        }
+                        onClick={() =>
+                          void handleMigrateRuntime(
+                            (originalVm?.runtime ?? 'native') === 'libvirt' ? 'native' : 'libvirt'
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 disabled:opacity-50 transition-colors"
+                        title={
+                          dirty
+                            ? 'Apply or revert pending hardware edits before migrating runtime'
+                            : undefined
+                        }
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${migratingRuntime ? 'animate-spin' : ''}`} />
+                        {migratingRuntime
+                          ? 'Migrating runtime...'
+                          : (originalVm?.runtime ?? 'native') === 'libvirt'
+                            ? 'Rollback to native QEMU'
+                            : 'Migrate to libvirt'}
+                      </button>
+                      {detail?.migrationEligibility && !detail.migrationEligibility.eligible && (
+                        <p className="text-[11px] text-rose-400">
+                          Blocked: {detail.migrationEligibility.blockers.join('; ')}
+                        </p>
+                      )}
+                      {detail?.migrationEligibility?.warnings?.length ? (
+                        <p className="text-[11px] text-slate-400">
+                          {detail.migrationEligibility.warnings.join(' ')}
+                        </p>
+                      ) : null}
+                    </div>
                   ) : null}
                 </div>
                 <div className="md:col-span-2">

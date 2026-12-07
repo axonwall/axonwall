@@ -24,6 +24,72 @@ export const HOSTED_EDGE_VM_ID = 'edge';
 export const HOSTED_EDGE_VMID = 100;
 export const HOSTED_EDGE_VM_NAME = 'axonwall-edge-ngfw';
 
+export interface LibvirtMigrationEligibility {
+  eligible: boolean;
+  blockers: string[];
+  warnings: string[];
+}
+
+export function checkLibvirtMigrationEligibility(
+  vm: VirtualMachine,
+  opts?: { targetRuntime?: 'libvirt' | 'native'; libvirtPluginEnabled?: boolean },
+): LibvirtMigrationEligibility {
+  const target = opts?.targetRuntime ?? 'libvirt';
+  const blockers: string[] = [];
+  const warnings: string[] = [];
+
+  if (vm.vmid === HOSTED_EDGE_VMID) {
+    blockers.push('Hosted Edge VM 100 must remain on the native QEMU runtime in this phase.');
+    return { eligible: false, blockers, warnings };
+  }
+
+  if (target === 'native') {
+    if (vm.bios === 'ovmf') {
+      warnings.push(
+        `OVMF NVRAM will be copied from /var/lib/libvirt/qemu/nvram/axonwall-vm-${vm.vmid}_VARS.fd back to /var/lib/axonwall/nvram/vm-${vm.vmid}.fd.`,
+      );
+    }
+    return { eligible: true, blockers, warnings };
+  }
+
+  if (opts?.libvirtPluginEnabled === false) {
+    blockers.push("Extension plugin 'libvirt' is not enabled.");
+  }
+  if ((vm.virtioFsShares?.length ?? 0) > 0) {
+    blockers.push('feature virtiofs not yet supported on libvirt runtime');
+  }
+  if ((vm.pciPassthrough?.length ?? 0) > 0) {
+    blockers.push('feature PCI passthrough not yet supported on libvirt runtime');
+  }
+  if ((vm.usbPassthrough?.length ?? 0) > 0) {
+    blockers.push('feature USB passthrough not yet supported on libvirt runtime');
+  }
+  if ((vm.fwCfg?.length ?? 0) > 0) {
+    blockers.push('feature fw_cfg not yet supported on libvirt runtime');
+  }
+  if (vm.cloudInit) {
+    blockers.push('feature cloud-init ISO not yet supported on libvirt runtime');
+  }
+  if (vm.kernelPath) {
+    blockers.push('feature direct kernel boot not yet supported on libvirt runtime');
+  }
+
+  if (vm.bios === 'ovmf') {
+    warnings.push(
+      `OVMF NVRAM (/var/lib/axonwall/nvram/vm-${vm.vmid}.fd) will be copied to /var/lib/libvirt/qemu/nvram/axonwall-vm-${vm.vmid}_VARS.fd.`,
+    );
+  }
+  if (vm.tpm2) {
+    warnings.push('TPM 2.0 state will be managed by libvirt swtpm emulator.');
+  }
+
+  return {
+    eligible: blockers.length === 0,
+    blockers,
+    warnings,
+  };
+}
+
 export interface CompiledVmProcess {
   id?: string;
   vmid: number;

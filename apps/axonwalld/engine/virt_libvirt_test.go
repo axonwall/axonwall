@@ -78,6 +78,9 @@ func TestBuildLibvirtDomainXMLAndEscaping(t *testing.T) {
 	if parsed.Name != "axonwall-vm-205" {
 		t.Fatalf("expected domain name axonwall-vm-205, got %q", parsed.Name)
 	}
+	if parsed.UUID != libvirtDomainUUID(205) || len(parsed.UUID) != 36 {
+		t.Fatalf("expected deterministic 36-char UUID %q, got %q", libvirtDomainUUID(205), parsed.UUID)
+	}
 	if parsed.Title != "edge<&'lab\"" {
 		t.Fatalf("expected unescaped title round-trip 'edge<&'lab\"', got %q", parsed.Title)
 	}
@@ -393,5 +396,125 @@ func TestLibvirtExtensionPluginDefinition(t *testing.T) {
 	}
 	if !slices.Contains(def.DebianPackages, "libvirt-daemon-driver-qemu") {
 		t.Fatalf("expected Debian packages to include libvirt-daemon-driver-qemu, got %v", def.DebianPackages)
+	}
+}
+
+func TestMigrateVMRuntimeAndNvramPreservation(t *testing.T) {
+	origRunner := virshRunner
+	origLookPath := virshLookPath
+	origPidDir := libvirtPidDir
+	origNativeNvram := nativeNvramDir
+	origLibvirtNvram := libvirtNvramDir
+	origSpecsPath := VirtSpecsPath
+	origKvm := kvmAvailable
+	defer func() {
+		virshRunner = origRunner
+		virshLookPath = origLookPath
+		libvirtPidDir = origPidDir
+		nativeNvramDir = origNativeNvram
+		libvirtNvramDir = origLibvirtNvram
+		VirtSpecsPath = origSpecsPath
+		kvmAvailable = origKvm
+	}()
+
+	tmpRoot := t.TempDir()
+	VirtSpecsPath = filepath.Join(tmpRoot, "virt-specs.json")
+	libvirtPidDir = filepath.Join(tmpRoot, "run-libvirt")
+	nativeNvramDir = filepath.Join(tmpRoot, "native-nvram")
+	libvirtNvramDir = filepath.Join(tmpRoot, "libvirt-nvram")
+	_ = os.MkdirAll(libvirtPidDir, 0755)
+	_ = os.MkdirAll(nativeNvramDir, 0755)
+	_ = os.MkdirAll(libvirtNvramDir, 0755)
+	kvmAvailable = func() bool { return true }
+
+	var verbs []string
+	virshLookPath = func(file string) (string, error) { return "/usr/bin/virsh", nil }
+	virshRunner = func(args ...string) ([]byte, error) {
+		if len(args) > 0 {
+			verbs = append(verbs, args[0])
+		}
+		if len(args) > 0 && args[0] == "domstate" {
+			return []byte("shut off\n"), nil
+		}
+		return []byte("ok"), nil
+	}
+
+	taskMgr := NewTaskManager()
+	vmMgr := NewVirtManager(taskMgr, &NasManager{})
+	vmMgr.SetPluginEnabledChecker(func(id string) bool { return id == "libvirt" })
+
+	// Seed native OVMF NVRAM for VM 260
+	origNvramBytes := []byte("OVMF-VARS-STATE-260")
+	if err := os.WriteFile(filepath.Join(nativeNvramDir, "vm-260.fd"), origNvramBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register eligible native VM 260
+	if err := vmMgr.RegisterVMSpec(CompiledVmSpec{
+		VMID:     260,
+		Name:     "mig-ovmf",
+		Runtime:  "native",
+		Binary:   "/usr/bin/qemu-system-x86_64",
+		Cores:    2,
+		MemoryMb: 1024,
+		Bios:     "ovmf",
+		Diskless: true,
+	}); err != nil {
+		t.Fatalf("RegisterVMSpec failed: %v", err)
+	}
+
+	// Refuse VM 100
+	if _, err := vmMgr.MigrateVMRuntime(100, "libvirt", false, "admin"); err == nil {
+		t.Fatalf("expected MigrateVMRuntime to reject VM 100")
+	}
+
+	// Refuse unsupported virtiofs VM 261
+	if err := vmMgr.RegisterVMSpec(CompiledVmSpec{
+		VMID:           261,
+		Name:           "mig-blocked",
+		Runtime:        "native",
+		Binary:         "/usr/bin/qemu-system-x86_64",
+		Diskless:       true,
+		VirtioFsShares: []VirtioFsShareSpec{{Tag: "s0", HostPath: "/mnt/tank/s0"}},
+	}); err != nil {
+		t.Fatalf("RegisterVMSpec(261) failed: %v", err)
+	}
+	if _, err := vmMgr.MigrateVMRuntime(261, "libvirt", false, "admin"); err == nil || !strings.Contains(err.Error(), "virtiofs") {
+		t.Fatalf("expected virtiofs blocker on MigrateVMRuntime, got %v", err)
+	}
+
+	// Migrate 260 native -> libvirt
+	res, err := vmMgr.MigrateVMRuntime(260, "libvirt", false, "admin")
+	if err != nil {
+		t.Fatalf("MigrateVMRuntime native->libvirt failed: %v", err)
+	}
+	if !res.Success || res.FromRuntime != "native" || res.ToRuntime != "libvirt" || !res.NvramCopied {
+		t.Fatalf("unexpected migration result: %+v", res)
+	}
+	copiedBytes, err := os.ReadFile(filepath.Join(libvirtNvramDir, "axonwall-vm-260_VARS.fd"))
+	if err != nil || string(copiedBytes) != string(origNvramBytes) {
+		t.Fatalf("expected OVMF NVRAM copied to libvirt dir, err=%v got=%q", err, string(copiedBytes))
+	}
+	if !slices.Contains(verbs, "define") {
+		t.Fatalf("expected virsh define during native->libvirt migration, verbs=%v", verbs)
+	}
+
+	// Update libvirt NVRAM and roll back libvirt -> native
+	updatedNvram := []byte("OVMF-VARS-UPDATED-IN-LIBVIRT")
+	_ = os.WriteFile(filepath.Join(libvirtNvramDir, "axonwall-vm-260_VARS.fd"), updatedNvram, 0600)
+
+	rbRes, err := vmMgr.MigrateVMRuntime(260, "native", false, "admin")
+	if err != nil {
+		t.Fatalf("MigrateVMRuntime libvirt->native rollback failed: %v", err)
+	}
+	if !rbRes.Success || rbRes.FromRuntime != "libvirt" || rbRes.ToRuntime != "native" || !rbRes.NvramCopied {
+		t.Fatalf("unexpected rollback result: %+v", rbRes)
+	}
+	backBytes, err := os.ReadFile(filepath.Join(nativeNvramDir, "vm-260.fd"))
+	if err != nil || string(backBytes) != string(updatedNvram) {
+		t.Fatalf("expected OVMF NVRAM copied back to native dir, err=%v got=%q", err, string(backBytes))
+	}
+	if !slices.Contains(verbs, "undefine") {
+		t.Fatalf("expected virsh undefine during libvirt->native rollback, verbs=%v", verbs)
 	}
 }

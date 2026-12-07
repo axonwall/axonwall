@@ -15,6 +15,7 @@ import {
   validateYamlConfigFiles,
 } from '@axonwall/lib/yaml';
 import { compileNftables } from '@axonwall/lib/compile/nft';
+import { checkLibvirtMigrationEligibility, HOSTED_EDGE_VMID } from '@axonwall/lib/compile/virt';
 import { synthesizeDefaultDhcpSubnet } from '@axonwall/lib/compile/kea';
 import { DesiredStateSchema, VigilanteConfigSchema, inferInterfaceRole, type DesiredState } from '@axonwall/lib/schemas';
 import {
@@ -4142,6 +4143,82 @@ async function cmdVirt(args: string[]) {
       console.log(
         JSON.stringify(await sendAgentSocketRequest<any>('/v1/virt/migrate', 'POST', { vmid, targetPeerIp, force }, 120_000), null, 2),
       );
+      return;
+    }
+    case 'migrate-runtime': {
+      const vmid = Number(positionals[1]);
+      const toRaw = String(flags.to || positionals[2] || '').toLowerCase();
+      if (!vmid || (toRaw !== 'libvirt' && toRaw !== 'native')) {
+        console.error(
+          `${cRed}Usage: axonwallctl virt migrate-runtime <vmid> --to <libvirt|native> [--dry-run] [--no-restart]${cReset}`,
+        );
+        process.exit(1);
+      }
+      const targetRuntime = toRaw as 'libvirt' | 'native';
+      if (vmid === HOSTED_EDGE_VMID) {
+        console.error(`${cRed}Hosted Edge VM 100 must remain on native runtime in this phase.${cReset}`);
+        process.exit(1);
+      }
+
+      const dryRun = parseBoolFlag(flags['dry-run']);
+      const restart = !parseBoolFlag(flags['no-restart']);
+      const state = cmdValidate(true);
+      const vm = (state.virt?.vms ?? []).find((v) => v.vmid === vmid);
+      if (!vm) {
+        console.error(`${cRed}VM ${vmid} not found in /etc/axonwall/virt.yaml.${cReset}`);
+        process.exit(1);
+      }
+
+      const eligibility = checkLibvirtMigrationEligibility(vm, {
+        targetRuntime,
+        libvirtPluginEnabled: isPluginEnabled('libvirt', state),
+      });
+      if (dryRun) {
+        console.log(
+          JSON.stringify(
+            {
+              dryRun: true,
+              vmid,
+              from: vm.runtime || 'native',
+              to: targetRuntime,
+              ...eligibility,
+            },
+            null,
+            2,
+          ),
+        );
+        if (!eligibility.eligible) process.exit(1);
+        return;
+      }
+      if (!eligibility.eligible) {
+        console.error(`${cRed}Migration blocked: ${eligibility.blockers.join('; ')}${cReset}`);
+        process.exit(1);
+      }
+
+      const daemonRes = await sendAgentSocketRequest<any>(
+        '/v1/virt/migrate-runtime',
+        'POST',
+        { vmid, targetRuntime, restart },
+        120_000,
+      );
+
+      let releaseLock: (() => void) | null = null;
+      try {
+        releaseLock = acquireMcpLockFile(desiredStateLockPath());
+        const latest = cmdValidate(true);
+        if (latest.virt?.vms) {
+          latest.virt.vms = latest.virt.vms.map((v) =>
+            v.vmid === vmid ? { ...v, runtime: targetRuntime } : v,
+          );
+          persistDesiredStateAtomic(latest);
+        }
+      } finally {
+        try {
+          releaseLock?.();
+        } catch {}
+      }
+
+      console.log(JSON.stringify(daemonRes, null, 2));
       return;
     }
     case 'qga': {

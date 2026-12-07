@@ -226,4 +226,53 @@ describe('virt-manager plugin server actions', () => {
     expect(detail.live?.vmid).toBe(100);
     expect(detail.live?.status).toBe('running');
   });
+
+  it('migrateVmRuntimeAction refuses VM 100 and unsupported features, migrates eligible VM', async () => {
+    hoisted.mockState.current = DesiredStateSchema.parse({
+      plugins: [
+        { id: 'core-virt', enabled: true },
+        { id: 'virt-manager', enabled: true },
+        { id: 'libvirt', enabled: true },
+      ],
+      virt: {
+        enabled: true,
+        vms: [
+          makeSampleVm({ vmid: 201, name: 'lab-vm', runtime: 'native' }),
+          makeSampleVm({
+            vmid: 202,
+            name: 'vfs-vm',
+            runtime: 'native',
+            virtioFsShares: [{ tag: 's0', hostPath: '/mnt/tank/s0' }],
+          }),
+        ],
+      },
+    });
+
+    const edgeRes = await virtMod.migrateVmRuntimeAction(100, 'libvirt');
+    expect(edgeRes.success).toBe(false);
+    expect(edgeRes.message).toMatch(/Hosted Edge|100/i);
+
+    const blockedRes = await virtMod.migrateVmRuntimeAction(202, 'libvirt');
+    expect(blockedRes.success).toBe(false);
+    expect(blockedRes.message).toMatch(/virtiofs/i);
+
+    hoisted.mockCallAgentApiResponse.mockResolvedValue({
+      success: true,
+      nvramCopied: true,
+      restarted: false,
+      message: 'Migrated VM 201 runtime from native to libvirt.',
+    });
+
+    const okRes = await virtMod.migrateVmRuntimeAction(201, 'libvirt');
+    expect(okRes.success).toBe(true);
+    expect(okRes.nvramCopied).toBe(true);
+    expect(hoisted.mockCallAgentApiResponse).toHaveBeenCalledWith(
+      '/v1/virt/migrate-runtime',
+      'POST',
+      expect.objectContaining({ vmid: 201, targetRuntime: 'libvirt' }),
+      60_000
+    );
+    const applied = hoisted.mockApplyDesiredState.mock.calls.at(-1)?.[0] as DesiredState;
+    expect(applied.virt?.vms.find((v) => v.vmid === 201)?.runtime).toBe('libvirt');
+  });
 });

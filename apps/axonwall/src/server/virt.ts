@@ -11,7 +11,14 @@ import {
   VirtualMachineSchema,
   LxcContainerSchema,
 } from '@axonwall/lib/schemas';
-import { compileVmProcess, compileLxcContainer, HOSTED_EDGE_VMID } from '@axonwall/lib';
+import {
+  compileVmProcess,
+  compileLxcContainer,
+  HOSTED_EDGE_VMID,
+  checkLibvirtMigrationEligibility,
+  type LibvirtMigrationEligibility,
+} from '@axonwall/lib';
+import { isPluginEnabled } from '@axonwall/lib/plugins';
 import { getCurrentDesiredState, applyDesiredState, getDesiredStateFingerprint } from './agent';
 import { getDesiredStateInternal } from './desired-state-internal';
 import { callAgentApi, callAgentApiResponse } from './agent-client';
@@ -285,6 +292,7 @@ export interface VmDetailResult {
   managedBy: 'virt' | 'hostedEdge' | 'unknown';
   readOnly: boolean;
   securityGroups: string[];
+  migrationEligibility?: LibvirtMigrationEligibility;
 }
 
 export async function getVmDetailAction(vmid: number): Promise<VmDetailResult> {
@@ -295,17 +303,23 @@ export async function getVmDetailAction(vmid: number): Promise<VmDetailResult> {
   const state = await getCurrentDesiredState();
   const configuredVm = (state.virt?.vms ?? []).find((v) => v.vmid === vmid) ?? null;
   const securityGroups = (state.virt?.securityGroups ?? []).map((sg) => sg.name);
+  const libvirtEnabled = isPluginEnabled('libvirt', state);
 
   const daemonResp = await callAgentApi<{ vms?: VMStatusItem[] }>('/v1/virt/vms');
   const live = daemonResp?.vms?.find((v) => v.vmid === vmid) ?? null;
 
   if (configuredVm) {
+    const targetRuntime = configuredVm.runtime === 'libvirt' ? 'native' : 'libvirt';
     return {
       vm: configuredVm,
       live,
       managedBy: 'virt',
       readOnly: false,
       securityGroups,
+      migrationEligibility: checkLibvirtMigrationEligibility(configuredVm, {
+        targetRuntime,
+        libvirtPluginEnabled: libvirtEnabled,
+      }),
     };
   }
   if (vmid === HOSTED_EDGE_VMID && (state.hostedEdge?.enabled || live !== null)) {
@@ -496,6 +510,106 @@ export async function restartVmAction(
     message: startRes.success
       ? `VM ${vmid} restarted with updated hardware configuration.`
       : startRes.message || `VM ${vmid} stopped, but failed to start again.`,
+  };
+}
+
+export async function migrateVmRuntimeAction(
+  vmid: number,
+  targetRuntime: 'libvirt' | 'native',
+  options?: FingerprintOptions & { restart?: boolean }
+): Promise<{
+  success: boolean;
+  message: string;
+  nvramCopied?: boolean;
+  restarted?: boolean;
+}> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('virt-manager');
+  if (targetRuntime === 'libvirt') {
+    await assertPluginEnabled('libvirt');
+  }
+
+  if (vmid === HOSTED_EDGE_VMID) {
+    return {
+      success: false,
+      message: `Hosted Edge VM ${vmid} must remain on the native QEMU runtime in this phase.`,
+    };
+  }
+
+  await assertFingerprintCurrent(options);
+  const state = await getCurrentDesiredState();
+  const currentVirt = state.virt;
+  const existing = currentVirt?.vms.find((v) => v.vmid === vmid);
+  if (!currentVirt || !existing) {
+    return { success: false, message: `VM ${vmid} does not exist in virt.yaml.` };
+  }
+
+  const eligibility = checkLibvirtMigrationEligibility(existing, {
+    targetRuntime,
+    libvirtPluginEnabled: isPluginEnabled('libvirt', state),
+  });
+  if (!eligibility.eligible) {
+    return {
+      success: false,
+      message: `Migration blocked: ${eligibility.blockers.join('; ')}`,
+    };
+  }
+
+  const daemonRes = await callAgentApiResponse<{
+    success?: boolean;
+    message?: string;
+    nvramCopied?: boolean;
+    restarted?: boolean;
+  }>(
+    '/v1/virt/migrate-runtime',
+    'POST',
+    {
+      vmid,
+      targetRuntime,
+      restart: options?.restart !== false,
+    },
+    60_000
+  );
+
+  if (!daemonRes || daemonRes.success === false) {
+    return {
+      success: false,
+      message: daemonRes?.message || `Daemon rejected runtime migration for VM ${vmid}.`,
+    };
+  }
+
+  const updatedVms = currentVirt.vms.map((v) =>
+    v.vmid === vmid ? { ...v, runtime: targetRuntime } : v
+  );
+  const updatedState = {
+    ...state,
+    virt: {
+      ...currentVirt,
+      enabled: true,
+      vms: updatedVms,
+    },
+  };
+
+  try {
+    await applyDesiredState(updatedState, 120, fingerprintArg(options));
+  } catch (err: any) {
+    if (
+      err?.message?.includes('axonwalld is unreachable') ||
+      err?.message?.includes('Configuration changed since it was loaded')
+    ) {
+      return { success: false, message: err.message };
+    }
+    throw err;
+  }
+
+  return {
+    success: true,
+    nvramCopied: daemonRes.nvramCopied,
+    restarted: daemonRes.restarted,
+    message:
+      daemonRes.message ||
+      `Migrated VM ${vmid} to ${targetRuntime} runtime and updated /etc/axonwall/virt.yaml.`,
   };
 }
 

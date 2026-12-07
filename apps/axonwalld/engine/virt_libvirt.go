@@ -2,10 +2,12 @@ package engine
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,13 +19,24 @@ var (
 		full := append([]string{"-c", "qemu:///system"}, args...)
 		return exec.Command("virsh", full...).CombinedOutput()
 	}
-	virshLookPath = exec.LookPath
-	libvirtPidDir = "/run/libvirt/qemu"
-	kvmAvailable  = func() bool { _, err := os.Stat("/dev/kvm"); return err == nil }
+	virshLookPath   = exec.LookPath
+	libvirtPidDir   = "/run/libvirt/qemu"
+	nativeNvramDir  = "/var/lib/axonwall/nvram"
+	libvirtNvramDir = "/var/lib/libvirt/qemu/nvram"
+	kvmAvailable    = func() bool { _, err := os.Stat("/dev/kvm"); return err == nil }
 )
 
 func libvirtDomainName(vmid int) string {
 	return fmt.Sprintf("axonwall-vm-%d", vmid)
+}
+
+func libvirtDomainUUID(vmid int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("axonwall-libvirt-domain-vm-%d", vmid)))
+	// Set RFC 4122 version 5 and variant 10xx bits for a valid deterministic UUID.
+	sum[6] = (sum[6] & 0x0f) | 0x50
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
 }
 
 func libvirtSerialSocketPath(vmid int) string {
@@ -38,8 +51,12 @@ func libvirtQgaSocketPath(vmid int) string {
 	return filepath.Join(libvirtPidDir, fmt.Sprintf("axonwall-vm-%d.qga.sock", vmid))
 }
 
+func nativeNvramPath(vmid int) string {
+	return filepath.Join(nativeNvramDir, fmt.Sprintf("vm-%d.fd", vmid))
+}
+
 func libvirtNvramPath(vmid int) string {
-	return fmt.Sprintf("/var/lib/libvirt/qemu/nvram/axonwall-vm-%d_VARS.fd", vmid)
+	return filepath.Join(libvirtNvramDir, fmt.Sprintf("axonwall-vm-%d_VARS.fd", vmid))
 }
 
 func libvirtAvailable() bool {
@@ -120,6 +137,9 @@ func validateLibvirtSupportedSpec(spec CompiledVmSpec) error {
 	if spec.CloudInit != nil || argsContainFlagOrToken(spec.Args, "-cidata.iso") {
 		return fmt.Errorf("feature cloud-init ISO not yet supported on libvirt runtime")
 	}
+	if strings.TrimSpace(spec.KernelPath) != "" {
+		return fmt.Errorf("feature direct kernel boot not yet supported on libvirt runtime")
+	}
 	return nil
 }
 
@@ -127,6 +147,7 @@ type xmlLibvirtDomain struct {
 	XMLName  xml.Name           `xml:"domain"`
 	Type     string             `xml:"type,attr"`
 	Name     string             `xml:"name"`
+	UUID     string             `xml:"uuid,omitempty"`
 	Title    string             `xml:"title,omitempty"`
 	Metadata *xmlLibvirtMeta    `xml:"metadata,omitempty"`
 	Memory   xmlLibvirtMemory   `xml:"memory"`
@@ -623,6 +644,7 @@ func BuildLibvirtDomainXML(spec CompiledVmSpec, defaultPool string) (string, err
 	dom := xmlLibvirtDomain{
 		Type:  domainType,
 		Name:  libvirtDomainName(spec.VMID),
+		UUID:  libvirtDomainUUID(spec.VMID),
 		Title: spec.Name,
 		Metadata: &xmlLibvirtMeta{
 			AxonwallVM: xmlAxonwallMetaVM{
@@ -857,4 +879,241 @@ func libvirtUndefine(vmid int) error {
 		}
 	}
 	return nil
+}
+
+// MigrateRuntimeResult summarizes a native <-> libvirt runtime migration.
+type MigrateRuntimeResult struct {
+	Success         bool   `json:"success"`
+	VMID            int    `json:"vmid"`
+	FromRuntime     string `json:"fromRuntime"`
+	ToRuntime       string `json:"toRuntime"`
+	WasRunning      bool   `json:"wasRunning"`
+	Restarted       bool   `json:"restarted"`
+	NvramCopied     bool   `json:"nvramCopied"`
+	AlreadyOnTarget bool   `json:"alreadyOnTarget,omitempty"`
+	Message         string `json:"message"`
+}
+
+func copyNvramFile(src, dst string, chownLibvirt bool) (bool, error) {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed reading source NVRAM %s: %w", src, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return false, fmt.Errorf("failed creating NVRAM dir %s: %w", filepath.Dir(dst), err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".nvram-mig-*")
+	if err != nil {
+		return false, fmt.Errorf("failed creating temp NVRAM file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return false, fmt.Errorf("failed writing temp NVRAM file: %w", err)
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if chownLibvirt && os.Geteuid() == 0 {
+		if u, uErr := user.Lookup("libvirt-qemu"); uErr == nil {
+			uid, _ := strconv.Atoi(u.Uid)
+			gid, _ := strconv.Atoi(u.Gid)
+			if uid > 0 && gid > 0 {
+				_ = os.Chown(tmpPath, uid, gid)
+			}
+		}
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return false, fmt.Errorf("failed committing NVRAM %s: %w", dst, err)
+	}
+	return true, nil
+}
+
+func libvirtDefineOnly(spec CompiledVmSpec, defaultPool string) error {
+	if err := validateLibvirtSupportedSpec(spec); err != nil {
+		return err
+	}
+	xmlStr, err := BuildLibvirtDomainXML(spec, defaultPool)
+	if err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp("", fmt.Sprintf("axonwall-vm-%d-*.xml", spec.VMID))
+	if err != nil {
+		return fmt.Errorf("failed to create temp domain XML: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmpFile.WriteString(xmlStr); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(0600); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	_ = tmpFile.Close()
+
+	if out, err := virshRunner("define", tmpPath); err != nil {
+		return fmt.Errorf("virsh define failed: %s (%w)", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+func (m *VirtManager) waitTaskCompletion(upid string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		task, err := m.taskMgr.GetTask(upid)
+		if err == nil && task != nil && task.Status != "running" {
+			if task.ExitStatus != "OK" {
+				return fmt.Errorf("task %s failed: %s", upid, task.ExitStatus)
+			}
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for task %s", upid)
+}
+
+// MigrateVMRuntime migrates a registered VM between the native QEMU and libvirt runtimes.
+// It fails closed on VM 100 and on unsupported features before stopping the VM, preserves OVMF NVRAM,
+// updates persisted specs, and rolls back spec.Runtime if restarting on the target runtime fails.
+func (m *VirtManager) MigrateVMRuntime(vmid int, targetRuntime string, restartIfRunning bool, userName string) (MigrateRuntimeResult, error) {
+	target := strings.ToLower(strings.TrimSpace(targetRuntime))
+	if target != "libvirt" && target != "native" {
+		return MigrateRuntimeResult{}, fmt.Errorf("invalid targetRuntime %q (expected 'libvirt' or 'native')", targetRuntime)
+	}
+	if vmid == 100 {
+		return MigrateRuntimeResult{}, fmt.Errorf("Hosted Edge VM 100 must remain on native runtime in this phase")
+	}
+
+	m.mu.RLock()
+	spec, exists := m.vmSpecs[vmid]
+	defaultPool := m.defaultPool
+	m.mu.RUnlock()
+	if !exists {
+		return MigrateRuntimeResult{}, fmt.Errorf("VM %d is not registered", vmid)
+	}
+
+	from := strings.ToLower(strings.TrimSpace(spec.Runtime))
+	if from == "" {
+		from = "native"
+	}
+	if from == target {
+		return MigrateRuntimeResult{
+			Success:         true,
+			VMID:            vmid,
+			FromRuntime:     from,
+			ToRuntime:       target,
+			AlreadyOnTarget: true,
+			Message:         fmt.Sprintf("VM %d is already using %s runtime.", vmid, target),
+		}, nil
+	}
+
+	if target == "libvirt" {
+		if !m.isLibvirtPluginEnabled() {
+			return MigrateRuntimeResult{}, fmt.Errorf("libvirt plugin is not enabled; enable the 'libvirt' plugin first")
+		}
+		if !libvirtAvailable() {
+			return MigrateRuntimeResult{}, fmt.Errorf("libvirt runtime unavailable: virsh / qemu:///system is not reachable")
+		}
+		if err := validateLibvirtSupportedSpec(spec); err != nil {
+			return MigrateRuntimeResult{}, err
+		}
+	}
+
+	wasRunning := false
+	if from == "libvirt" {
+		st, _ := libvirtState(vmid)
+		wasRunning = st == "running" || st == "paused"
+	} else {
+		pidFile := filepath.Join(virtPidDir, fmt.Sprintf("vm-%d.pid", vmid))
+		if pid := readPidFile(pidFile); pid > 0 && isQemuProcessForVM(pid, vmid) {
+			wasRunning = true
+		} else if findQemuPidForVM(vmid) > 0 {
+			wasRunning = true
+		}
+	}
+
+	if wasRunning {
+		stopUpid, err := m.StopVM(vmid, false, userName)
+		if err != nil {
+			return MigrateRuntimeResult{}, fmt.Errorf("failed to stop VM %d before runtime migration: %w", vmid, err)
+		}
+		if err := m.waitTaskCompletion(stopUpid, 20*time.Second); err != nil {
+			return MigrateRuntimeResult{}, fmt.Errorf("VM %d did not stop cleanly before migration: %w", vmid, err)
+		}
+	}
+
+	nvramCopied := false
+	if inferSpecBios(spec) == "ovmf" {
+		var copyErr error
+		if target == "libvirt" {
+			nvramCopied, copyErr = copyNvramFile(nativeNvramPath(vmid), libvirtNvramPath(vmid), true)
+		} else {
+			nvramCopied, copyErr = copyNvramFile(libvirtNvramPath(vmid), nativeNvramPath(vmid), false)
+		}
+		if copyErr != nil {
+			return MigrateRuntimeResult{}, copyErr
+		}
+	}
+
+	if from == "libvirt" && target == "native" && libvirtAvailable() {
+		_ = libvirtUndefine(vmid)
+	}
+
+	m.mu.Lock()
+	updated := m.vmSpecs[vmid]
+	updated.Runtime = target
+	m.vmSpecs[vmid] = updated
+	m.savePersistedSpecsLocked()
+	m.mu.Unlock()
+
+	restarted := false
+	if wasRunning && restartIfRunning {
+		startUpid, startErr := m.StartVM(vmid, userName)
+		if startErr == nil {
+			startErr = m.waitTaskCompletion(startUpid, 25*time.Second)
+		}
+		if startErr != nil {
+			m.mu.Lock()
+			rolled := m.vmSpecs[vmid]
+			rolled.Runtime = from
+			m.vmSpecs[vmid] = rolled
+			m.savePersistedSpecsLocked()
+			m.mu.Unlock()
+			return MigrateRuntimeResult{}, fmt.Errorf("failed to restart VM %d on %s runtime (rolled back to %s): %w", vmid, target, from, startErr)
+		}
+		restarted = true
+	} else if target == "libvirt" {
+		if defErr := libvirtDefineOnly(updated, defaultPool); defErr != nil {
+			m.mu.Lock()
+			rolled := m.vmSpecs[vmid]
+			rolled.Runtime = from
+			m.vmSpecs[vmid] = rolled
+			m.savePersistedSpecsLocked()
+			m.mu.Unlock()
+			return MigrateRuntimeResult{}, fmt.Errorf("failed to define VM %d in libvirt (rolled back to %s): %w", vmid, from, defErr)
+		}
+	}
+
+	return MigrateRuntimeResult{
+		Success:     true,
+		VMID:        vmid,
+		FromRuntime: from,
+		ToRuntime:   target,
+		WasRunning:  wasRunning,
+		Restarted:   restarted,
+		NvramCopied: nvramCopied,
+		Message:     fmt.Sprintf("Migrated VM %d runtime from %s to %s.", vmid, from, target),
+	}, nil
 }

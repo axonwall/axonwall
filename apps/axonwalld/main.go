@@ -6179,6 +6179,33 @@ func main() {
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "upid": upid})
 		})
 
+		mux.HandleFunc("/v1/virt/migrate-runtime", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				VMID          int    `json:"vmid"`
+				TargetRuntime string `json:"targetRuntime"`
+				Restart       *bool  `json:"restart,omitempty"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			restart := true
+			if req.Restart != nil {
+				restart = *req.Restart
+			}
+			res, err := virtManager.MigrateVMRuntime(req.VMID, req.TargetRuntime, restart, "root@axonwall")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
 		mux.HandleFunc("/v1/virt/libvirt-xml", func(w http.ResponseWriter, r *http.Request) {
 			vmid, _ := strconv.Atoi(r.URL.Query().Get("vmid"))
 			if vmid <= 0 {

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { DesiredStateSchema, VirtualMachineSchema } from '../schemas/index.js';
-import { compileVmProcess } from '../compile/virt/index.js';
+import { compileVmProcess, checkLibvirtMigrationEligibility } from '../compile/virt/index.js';
 import {
   BUILTIN_PLUGINS,
   findPluginById,
@@ -80,5 +80,58 @@ describe('Libvirt QEMU/KVM runtime extension plugin & schema', () => {
     expect(() =>
       compileVmProcess({ ...nativeVm, vmid: 100, runtime: 'libvirt' }),
     ).toThrow(/VM 100/);
+  });
+
+  it('checkLibvirtMigrationEligibility blocks VM 100 and unsupported features, warns on OVMF/TPM', () => {
+    const cleanVm = VirtualMachineSchema.parse({
+      vmid: 305,
+      name: 'clean-ovmf',
+      bios: 'ovmf',
+      tpm2: true,
+    });
+    const okRes = checkLibvirtMigrationEligibility(cleanVm, {
+      targetRuntime: 'libvirt',
+      libvirtPluginEnabled: true,
+    });
+    expect(okRes.eligible).toBe(true);
+    expect(okRes.blockers).toEqual([]);
+    expect(okRes.warnings.some((w) => w.includes('OVMF NVRAM'))).toBe(true);
+    expect(okRes.warnings.some((w) => w.includes('TPM 2.0'))).toBe(true);
+
+    const disabledPlugin = checkLibvirtMigrationEligibility(cleanVm, {
+      targetRuntime: 'libvirt',
+      libvirtPluginEnabled: false,
+    });
+    expect(disabledPlugin.eligible).toBe(false);
+    expect(disabledPlugin.blockers.some((b) => b.includes('libvirt'))).toBe(true);
+
+    const edgeVm = VirtualMachineSchema.parse({ vmid: 100, name: 'axonwall-edge-ngfw' });
+    const edgeRes = checkLibvirtMigrationEligibility(edgeVm, {
+      targetRuntime: 'libvirt',
+      libvirtPluginEnabled: true,
+    });
+    expect(edgeRes.eligible).toBe(false);
+
+    const unsupportedVm = VirtualMachineSchema.parse({
+      vmid: 306,
+      name: 'unsupported-vm',
+      virtioFsShares: [{ tag: 's0', hostPath: '/mnt/tank/s0' }],
+      pciPassthrough: ['0000:01:00.0'],
+      usbPassthrough: ['1050:0407'],
+      cloudInit: { user: 'axonadmin' },
+    });
+    const badRes = checkLibvirtMigrationEligibility(unsupportedVm, {
+      targetRuntime: 'libvirt',
+      libvirtPluginEnabled: true,
+    });
+    expect(badRes.eligible).toBe(false);
+    expect(badRes.blockers.length).toBeGreaterThanOrEqual(4);
+
+    const rollbackRes = checkLibvirtMigrationEligibility(
+      { ...cleanVm, runtime: 'libvirt' },
+      { targetRuntime: 'native', libvirtPluginEnabled: true },
+    );
+    expect(rollbackRes.eligible).toBe(true);
+    expect(rollbackRes.warnings.some((w) => w.includes('OVMF NVRAM'))).toBe(true);
   });
 });
