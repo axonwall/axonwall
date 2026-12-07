@@ -1337,7 +1337,7 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 		{
 			ID:               "ebpf-threat-harvester",
 			Name:             "eBPF Threat-LLM Harvester (Blackbox)",
-			Version:          "1.0.0",
+			Version:          "0.3.1",
 			Category:         "extension",
 			DefaultEnabled:   false,
 			Description:      "Extreme multi-plane CO-RE eBPF flight recorder (tcx ingress/egress, socket_cookie + cgroup_id process/memfd lineage, and guarded TLS uprobes) that correlates Gold honeypot/LSM and Silver IDS/XDP oracles into scrubbed SFT/RLVR Causal Episode JSONL and Apache Parquet datasets for custom Threat Detection LLMs.",
