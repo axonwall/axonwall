@@ -68,7 +68,7 @@ export const ThemeSwitcher: React.FC<ThemeSwitcherProps> = ({
   });
   const [customThemeName, setCustomThemeName] = useState('');
 
-  const modalRef = useRef<HTMLDivElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Initialize theme on mount
@@ -93,7 +93,7 @@ export const ThemeSwitcher: React.FC<ThemeSwitcherProps> = ({
   // Close on outside click
   useEffect(() => {
     const handleOutsideClick = (e: MouseEvent) => {
-      if (modalRef.current && !modalRef.current.contains(e.target as Node)) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsOpen(false);
       }
     };
@@ -251,10 +251,11 @@ export const ThemeSwitcher: React.FC<ThemeSwitcherProps> = ({
   });
 
   return (
-    <div className={`relative inline-block ${className}`}>
+    <div ref={containerRef} className={`relative inline-block ${className}`}>
       {/* Trigger Button */}
       <button
-        onClick={() => setIsOpen(!isOpen)}
+        type="button"
+        onClick={() => setIsOpen((prev) => !prev)}
         className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border border-slate-700/80 hover:border-emerald-500/50 transition cursor-pointer shadow-sm"
         title="Switch theme or customize colors"
       >
@@ -276,7 +277,6 @@ export const ThemeSwitcher: React.FC<ThemeSwitcherProps> = ({
       {/* Theme Switcher Modal / Dropdown */}
       {isOpen && (
         <div
-          ref={modalRef}
           className="absolute right-0 mt-2 w-[340px] sm:w-[480px] max-h-[85vh] rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl p-4 sm:p-5 z-50 overflow-hidden flex flex-col text-slate-100 backdrop-blur-xl animate-in fade-in zoom-in-95 duration-150"
         >
           {/* Header */}

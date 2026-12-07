@@ -59,3 +59,14 @@ body {
   padding: 0;
   min-height: 100vh;
 }
+
+::selection {
+  background-color: var(--theme-selection-bg, rgba(16, 185, 129, 0.28));
+  color: var(--theme-selection-text, #f8fafc);
+}
+
+/* Keep headings, labels, and inputs legible when a light theme is active
+   without overriding white text on solid accent/semantic buttons & badges. */
+html.light :is(h1, h2, h3, h4, h5, h6, p, span, div, td, th, label, input, select, textarea).text-white:not([class*="bg-emerald"]):not([class*="bg-cyan"]):not([class*="bg-blue"]):not([class*="bg-rose"]):not([class*="bg-red"]):not([class*="bg-amber"]):not([class*="bg-indigo"]):not([class*="bg-purple"]):not([class*="bg-green"]):not([class*="bg-teal"]) {
+  color: var(--theme-text);
+}

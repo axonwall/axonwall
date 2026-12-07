@@ -782,6 +782,75 @@ export function applyTheme(theme: AxonwallTheme, targetElement?: HTMLElement): v
   target.style.setProperty('--wf-selection-bg', colors.selectionBg);
   target.style.setProperty('--wf-selection-text', colors.selectionText);
 
+  // Map Tailwind v4 color tokens so every console surface, border, text, and
+  // brand accent responds immediately to the selected theme.
+  const twOverrideProps = [
+    '--color-slate-950',
+    '--color-slate-900',
+    '--color-slate-800',
+    '--color-slate-700',
+    '--color-slate-600',
+    '--color-slate-500',
+    '--color-slate-400',
+    '--color-slate-300',
+    '--color-slate-200',
+    '--color-slate-100',
+    '--color-slate-50',
+    '--color-emerald-300',
+    '--color-emerald-400',
+    '--color-emerald-500',
+    '--color-emerald-600',
+    '--color-cyan-300',
+    '--color-cyan-400',
+    '--color-cyan-500',
+    '--color-cyan-600',
+  ];
+
+  if (safeTheme.id === DEFAULT_THEME_ID) {
+    for (const prop of twOverrideProps) {
+      target.style.removeProperty(prop);
+    }
+  } else {
+    target.style.setProperty('--color-slate-950', colors.bg);
+    target.style.setProperty('--color-slate-900', colors.cardBg);
+    target.style.setProperty(
+      '--color-slate-800',
+      `color-mix(in srgb, ${colors.cardBg} 72%, ${colors.border} 28%)`
+    );
+    target.style.setProperty('--color-slate-700', colors.border);
+    target.style.setProperty(
+      '--color-slate-600',
+      `color-mix(in srgb, ${colors.border} 65%, ${colors.textMuted} 35%)`
+    );
+    target.style.setProperty(
+      '--color-slate-500',
+      `color-mix(in srgb, ${colors.textMuted} 82%, ${colors.bg} 18%)`
+    );
+    target.style.setProperty('--color-slate-400', colors.textMuted);
+    target.style.setProperty(
+      '--color-slate-300',
+      `color-mix(in srgb, ${colors.text} 82%, ${colors.textMuted} 18%)`
+    );
+    target.style.setProperty(
+      '--color-slate-200',
+      `color-mix(in srgb, ${colors.text} 92%, ${colors.textMuted} 8%)`
+    );
+    target.style.setProperty('--color-slate-100', colors.text);
+    target.style.setProperty('--color-slate-50', colors.text);
+
+    const accentSoft = `color-mix(in srgb, ${colors.accent} 80%, ${colors.text} 20%)`;
+    target.style.setProperty('--color-emerald-300', accentSoft);
+    target.style.setProperty('--color-emerald-400', colors.accent);
+    target.style.setProperty('--color-emerald-500', colors.accent);
+    target.style.setProperty('--color-emerald-600', colors.accentHover);
+    target.style.setProperty('--color-cyan-300', accentSoft);
+    target.style.setProperty('--color-cyan-400', colors.accent);
+    target.style.setProperty('--color-cyan-500', colors.accent);
+    target.style.setProperty('--color-cyan-600', colors.accentHover);
+  }
+
+  target.style.colorScheme = safeTheme.isDark ? 'dark' : 'light';
+
   // Also style body directly for solid visual cohesion
   if (document.body) {
     document.body.style.backgroundColor = colors.bg;
