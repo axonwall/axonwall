@@ -155,11 +155,11 @@ jobs:
           SNAP_TS="20261207T000000Z"
           SNAP_SOURCES="$(mktemp /tmp/noble-snapshot.XXXXXX.list)"
           trap 'rm -f "$SNAP_SOURCES"' EXIT
-          cat > "$SNAP_SOURCES" <<EOF
-deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/${SNAP_TS} noble main restricted universe multiverse
-deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/${SNAP_TS} noble-updates main restricted universe multiverse
-deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/${SNAP_TS} noble-security main restricted universe multiverse
-EOF
+          printf '%s\n' \
+            "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/${SNAP_TS} noble main restricted universe multiverse" \
+            "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/${SNAP_TS} noble-updates main restricted universe multiverse" \
+            "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://snapshot.ubuntu.com/ubuntu/${SNAP_TS} noble-security main restricted universe multiverse" \
+            > "$SNAP_SOURCES"
 
           # Retry update up to 5 times with exponential backoff
           for attempt in 1 2 3 4 5; do
