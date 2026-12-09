@@ -53,6 +53,7 @@ import cachingProxyManifest from './catalog/caching-proxy.json' with { type: 'js
 import mailGatewayManifest from './catalog/mail-gateway.json' with { type: 'json' };
 import netbootPxeManifest from './catalog/netboot-pxe.json' with { type: 'json' };
 import reverseProxyWafManifest from './catalog/reverse-proxy-waf.json' with { type: 'json' };
+import decknexusManifest from './catalog/decknexus.json' with { type: 'json' };
 export type { PluginManifest, PluginStarterPack };
 export { PLUGIN_STARTER_PACKS, findStarterPackById };
 
@@ -1645,6 +1646,7 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
   validatePluginManifest(cachingProxyManifest),
   validatePluginManifest(netbootPxeManifest),
   validatePluginManifest(reverseProxyWafManifest),
+  validatePluginManifest({ ...decknexusManifest, defaultEnabled: true }),
 ];
 
 export function resolveCapabilities(state?: Partial<DesiredState>): CoreCapabilities {
