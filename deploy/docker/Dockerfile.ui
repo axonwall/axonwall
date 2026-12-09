@@ -8,6 +8,7 @@ FROM base AS builder
 WORKDIR /app
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json turbo.json tsconfig.base.json biome.json ./
 COPY packages/axonwall_lib ./packages/axonwall_lib
+COPY plugins ./plugins
 COPY packages/nastymap ./packages/nastymap
 COPY packages/vigilante_lib ./packages/vigilante_lib
 COPY apps/axonwall ./apps/axonwall
