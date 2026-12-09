@@ -2,8 +2,8 @@
 
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { KeyRound, Plus, Trash2, Copy, Check, FileText, Save, CheckCircle2, ShieldCheck, AlertCircle } from 'lucide-react';
-import { compileWireGuard } from '@axonwall/lib/compile/wireguard';
+import { KeyRound, Plus, Trash2, Copy, Check, FileText, Save, CheckCircle2, ShieldCheck, AlertCircle, Upload, Network, Eye, EyeOff } from 'lucide-react';
+import { compileWireGuard, compileWireGuardInstance, parseWireGuardConf } from '@axonwall/lib/compile/wireguard';
 import { isPluginEnabled } from '@axonwall/lib/plugins';
 import { getCurrentDesiredState } from '@/server/agent';
 import { getWireGuardServerPublicKey } from '@/server/wg';
@@ -14,7 +14,7 @@ import {
   hasControlOrNewline,
   isValidCidr,
 } from '@/lib/shell-quote';
-import type { DesiredState } from '@axonwall/lib/schemas';
+import type { DesiredState, WireGuardInstance } from '@axonwall/lib/schemas';
 
 export default function WireGuardPage() {
   const { applyState } = useDesiredStateApply();
@@ -49,11 +49,30 @@ export default function WireGuardPage() {
   const [peerAllowedIps, setPeerAllowedIps] = useState('10.50.0.2/32');
   const [peerEndpoint, setPeerEndpoint] = useState('');
 
+  // Additional WireGuard Connections & .conf Import
+  const [additionalInstances, setAdditionalInstances] = useState<WireGuardInstance[]>([]);
+  const [importName, setImportName] = useState('wg1');
+  const [importDesc, setImportDesc] = useState('');
+  const [importRaw, setImportRaw] = useState('');
+  const [importWarnings, setImportWarnings] = useState<string[]>([]);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [previewInstanceName, setPreviewInstanceName] = useState<string | null>(null);
+
+  const nextAvailableWgName = (instances: WireGuardInstance[]) => {
+    const used = new Set(instances.map((i) => i.name));
+    for (let n = 1; n <= 99; n++) {
+      const candidate = `wg${n}`;
+      if (!used.has(candidate)) return candidate;
+    }
+    return 'wg1';
+  };
+
   useEffect(() => {
     getCurrentDesiredState()
       .then((state) => {
         setFullState(state);
         if (state.wireguard) {
+          const loadedInstances = state.wireguard.additionalInstances ?? [];
           setServerConfig({
             enabled: state.wireguard.enabled,
             address: state.wireguard.address || '10.50.0.1/24',
@@ -62,6 +81,8 @@ export default function WireGuardPage() {
             privateKey: state.wireguard.privateKey || '',
             peers: state.wireguard.peers || [],
           });
+          setAdditionalInstances(loadedInstances);
+          setImportName(nextAvailableWgName(loadedInstances));
         }
         // G3: derive the real server public key from the stored private key
         // server-side. An empty result means no server key is configured —
@@ -75,10 +96,15 @@ export default function WireGuardPage() {
       .catch(() => {});
   }, []);
 
-  const persistWireGuard = async (nextWg: typeof serverConfig) => {
+  const persistWireGuard = async (
+    nextWg: typeof serverConfig,
+    nextInstances: WireGuardInstance[] = additionalInstances,
+  ) => {
     const prevFullState = fullState;
     const prevServerConfig = serverConfig;
+    const prevInstances = additionalInstances;
     setServerConfig(nextWg);
+    setAdditionalInstances(nextInstances);
     setSaving(true);
     setStatusMsg(null);
     try {
@@ -98,19 +124,90 @@ export default function WireGuardPage() {
           // instead of being silently dropped.
           privateKey: nextWg.privateKey || undefined,
           peers: mergedPeers,
+          additionalInstances: nextInstances,
         },
       };
       setServerConfig({ ...nextWg, peers: mergedPeers });
+      setAdditionalInstances(nextInstances);
       setFullState(nextState);
       const res = await applyState(nextState);
       setStatusMsg(res.message || 'Saved WireGuard configuration to /etc/axonwall/vpn.yaml');
     } catch (err: any) {
       setServerConfig(prevServerConfig);
+      setAdditionalInstances(prevInstances);
       setFullState(prevFullState);
       setStatusMsg(`Error: ${err?.message || 'Failed to save WireGuard settings'}`);
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleConfFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!importDesc.trim()) {
+      setImportDesc(file.name.replace(/\.conf$/i, ''));
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setImportRaw(reader.result);
+        setImportError(null);
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleImportConf = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setImportError(null);
+    setImportWarnings([]);
+    const trimmedName = importName.trim();
+    if (!/^wg[1-9][0-9]?$/.test(trimmedName)) {
+      setImportError('Interface name must be wg1–wg99 (wg0 is reserved for the primary server interface).');
+      return;
+    }
+    if (additionalInstances.some((inst) => inst.name === trimmedName)) {
+      setImportError(`Interface ${trimmedName} already exists. Choose another name or remove the existing connection first.`);
+      return;
+    }
+    if (!importRaw.trim()) {
+      setImportError('Paste a WireGuard .conf or upload a .conf file first.');
+      return;
+    }
+    try {
+      const usedPorts = new Set([serverConfig.listenPort, ...additionalInstances.map((i) => i.listenPort)]);
+      let defaultPort = 51821;
+      while (usedPorts.has(defaultPort) && defaultPort < 65535) defaultPort++;
+
+      const { instance, warnings } = parseWireGuardConf(importRaw, {
+        name: trimmedName,
+        description: importDesc.trim() || undefined,
+        defaultListenPort: defaultPort,
+      });
+      setImportWarnings(warnings);
+      const nextInstances = [...additionalInstances, instance];
+      await persistWireGuard(serverConfig, nextInstances);
+      setImportRaw('');
+      setImportDesc('');
+      setImportName(nextAvailableWgName(nextInstances));
+    } catch (err: any) {
+      setImportError(err?.message || 'Failed to parse WireGuard .conf');
+    }
+  };
+
+  const handleToggleInstance = async (name: string) => {
+    const nextInstances = additionalInstances.map((inst) =>
+      inst.name === name ? { ...inst, enabled: !inst.enabled } : inst,
+    );
+    await persistWireGuard(serverConfig, nextInstances);
+  };
+
+  const handleRemoveInstance = async (name: string) => {
+    const nextInstances = additionalInstances.filter((inst) => inst.name !== name);
+    if (previewInstanceName === name) setPreviewInstanceName(null);
+    await persistWireGuard(serverConfig, nextInstances);
+    setImportName(nextAvailableWgName(nextInstances));
   };
 
   const handleAddPeer = async (e: React.FormEvent) => {
@@ -440,6 +537,180 @@ export default function WireGuardPage() {
             <Plus className="w-3.5 h-3.5" />
             <span>Add Peer</span>
           </button>
+        </form>
+      </div>
+
+      {/* Additional WireGuard Connections & .conf Import */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-800 pb-3">
+          <div>
+            <h2 className="text-base font-bold text-white flex items-center gap-2">
+              <Network className="w-4 h-4 text-emerald-400" />
+              Additional WireGuard Connections ({additionalInstances.length})
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Manage external client/site-to-site tunnels (<code className="text-emerald-400 font-mono">wg1</code>–<code className="text-emerald-400 font-mono">wg99</code>) by importing a <code className="text-emerald-400 font-mono">.conf</code> file directly.
+            </p>
+          </div>
+        </div>
+
+        {/* Existing Additional Connections */}
+        {additionalInstances.length > 0 && (
+          <div className="space-y-3">
+            {additionalInstances.map((inst) => {
+              const isPreviewOpen = previewInstanceName === inst.name;
+              const compiledPreview = isPreviewOpen ? compileWireGuardInstance(inst, fullState?.rosenpass).wgConfig : '';
+              return (
+                <div key={inst.name} className="p-4 bg-slate-950 border border-slate-800 rounded-lg space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-sm font-bold text-white">{inst.name}</span>
+                        {inst.description && (
+                          <span className="text-xs text-slate-300 bg-slate-800 px-2 py-0.5 rounded">
+                            {inst.description}
+                          </span>
+                        )}
+                        <span
+                          className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                            inst.enabled
+                              ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                              : 'bg-slate-800 text-slate-400 border-slate-700'
+                          }`}
+                        >
+                          {inst.enabled ? 'enabled' : 'disabled'}
+                        </span>
+                      </div>
+                      <div className="text-xs font-mono text-slate-400">
+                        Address: <span className="text-emerald-400">{inst.address}</span> • Port:{' '}
+                        <span className="text-slate-200">{inst.listenPort}</span> • Peers:{' '}
+                        <span className="text-slate-200">{inst.peers.length}</span>
+                        {inst.peers[0]?.endpoint && (
+                          <>
+                            {' '}• Endpoint: <span className="text-slate-200">{inst.peers[0].endpoint}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewInstanceName(isPreviewOpen ? null : inst.name)}
+                        className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {isPreviewOpen ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {isPreviewOpen ? 'Hide .conf' : 'Preview .conf'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleInstance(inst.name)}
+                        disabled={saving}
+                        className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                      >
+                        {inst.enabled ? 'Disable' : 'Enable'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveInstance(inst.name)}
+                        disabled={saving}
+                        className="text-red-400 hover:text-red-300 p-1.5 cursor-pointer"
+                        title={`Remove ${inst.name}`}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isPreviewOpen && (
+                    <pre className="p-3 bg-slate-900 border border-slate-800 rounded-lg text-xs font-mono text-emerald-300 overflow-x-auto whitespace-pre-wrap">
+                      {compiledPreview}
+                    </pre>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Import .conf Form */}
+        <form onSubmit={handleImportConf} className="space-y-3 bg-slate-950/60 border border-slate-800 rounded-lg p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-white uppercase tracking-wider flex items-center gap-1.5">
+              <Upload className="w-3.5 h-3.5 text-emerald-400" />
+              Import WireGuard .conf
+            </span>
+            <label className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer flex items-center gap-1.5">
+              <Upload className="w-3.5 h-3.5" />
+              Choose .conf File
+              <input
+                type="file"
+                accept=".conf,.txt"
+                onChange={handleConfFileUpload}
+                className="hidden"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Interface Name (wg1–wg99)</label>
+              <input
+                type="text"
+                value={importName}
+                onChange={(e) => setImportName(e.target.value)}
+                placeholder="wg1"
+                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-white font-mono"
+                required
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] text-slate-400 mb-1">Description (optional)</label>
+              <input
+                type="text"
+                value={importDesc}
+                onChange={(e) => setImportDesc(e.target.value)}
+                placeholder="External Eluvix Server"
+                className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-white"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Paste WireGuard .conf</label>
+            <textarea
+              rows={7}
+              value={importRaw}
+              onChange={(e) => setImportRaw(e.target.value)}
+              placeholder={`[Interface]\nPrivateKey = ...\nAddress = 10.x.x.2/32\n\n[Peer]\nPublicKey = ...\nEndpoint = host:51820\nAllowedIPs = 10.x.x.1/32`}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg p-3 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          {importError && (
+            <div className="p-2.5 bg-red-500/10 border border-red-500/30 rounded-lg text-xs text-red-300 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{importError}</span>
+            </div>
+          )}
+
+          {importWarnings.length > 0 && (
+            <div className="p-2.5 bg-amber-500/10 border border-amber-500/30 rounded-lg text-xs text-amber-200 space-y-1">
+              {importWarnings.map((w, i) => (
+                <div key={i}>• {w}</div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={saving}
+              className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg px-4 py-2 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{saving ? 'Importing & Applying...' : 'Parse, Import & Apply'}</span>
+            </button>
+          </div>
         </form>
       </div>
 

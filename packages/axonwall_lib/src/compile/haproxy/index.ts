@@ -78,7 +78,7 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
   lines.push('defaults');
   lines.push('    log global');
   lines.push(`    mode ${safeConfigMode}`);
-  lines.push('    option httplog');
+  lines.push(`    option ${safeConfigMode === 'tcp' ? 'tcplog' : 'httplog'}`);
   lines.push('    option dontlognull');
   lines.push('    timeout connect 5000ms');
   lines.push('    timeout client  50000ms');
@@ -240,6 +240,27 @@ export function compileHaProxy(config: HaProxyPluginConfig): string {
           lines.push(`    use_backend ${safeIdentifier(grp.backend)} if ${expr}`);
         }
       });
+    } else if (feMode === 'tcp') {
+      const compiledHostRules: Array<{ aclId: string; backend: string; host: string }> = [];
+      (fe.hostRules ?? []).forEach((hr, idx) => {
+        const cleanHost = sanitizeHaProxyHostname(hr.hostname);
+        if (!cleanHost) return;
+        compiledHostRules.push({
+          aclId: `sni_rule_${idx}`,
+          backend: safeIdentifier(hr.backend),
+          host: cleanHost,
+        });
+      });
+      if (compiledHostRules.length > 0) {
+        lines.push('    tcp-request inspect-delay 5s');
+        lines.push('    tcp-request content accept if { req.ssl_hello_type 1 }');
+        for (const hr of compiledHostRules) {
+          lines.push(`    acl ${hr.aclId} req.ssl_sni -i ${hr.host}`);
+        }
+        for (const hr of compiledHostRules) {
+          lines.push(`    use_backend ${hr.backend} if ${hr.aclId}`);
+        }
+      }
     }
     if (!fe.silentDropUnmatched) {
       lines.push(`    default_backend ${safeIdentifier(fe.defaultBackend)}`);

@@ -1,4 +1,5 @@
-import type { WireGuardConfig, WireGuardInstance, RosenpassConfig } from '../../schemas/index.js';
+import { WireGuardInstanceSchema } from '../../schemas/index.js';
+import type { WireGuardConfig, WireGuardInstance, WireGuardPeer, RosenpassConfig } from '../../schemas/index.js';
 
 export interface WireGuardCompileResult {
   wgConfig: string;
@@ -100,4 +101,158 @@ export function compileWireGuard(
   return {
     wgConfig: lines.join('\n'),
   };
+}
+
+export interface ParsedWireGuardConfResult {
+  instance: WireGuardInstance;
+  warnings: string[];
+}
+
+export interface ParseWireGuardConfOptions {
+  name?: string;
+  description?: string;
+  defaultListenPort?: number;
+}
+
+/**
+ * Parses a standard wg-quick .conf file into a validated WireGuardInstance
+ * for Axonwall's multi-connection WireGuard manager.
+ */
+export function parseWireGuardConf(
+  raw: string,
+  options: ParseWireGuardConfOptions = {},
+): ParsedWireGuardConfResult {
+  const warnings: string[] = [];
+  const name = (options.name || 'wg1').trim();
+  const description = options.description?.trim() || undefined;
+  const defaultListenPort = options.defaultListenPort ?? 51821;
+
+  let section: 'none' | 'interface' | 'peer' = 'none';
+  let address = '';
+  let privateKey: string | undefined;
+  let listenPort: number | undefined;
+  let mtu: number | undefined;
+  let tableOff = false;
+
+  const peers: WireGuardPeer[] = [];
+  let currentPeer: Partial<WireGuardPeer> | null = null;
+
+  const flushPeer = () => {
+    if (!currentPeer) return;
+    if (currentPeer.publicKey) {
+      peers.push({
+        name: currentPeer.name || `peer-${peers.length + 1}`,
+        publicKey: currentPeer.publicKey,
+        presharedKey: currentPeer.presharedKey,
+        allowedIps: currentPeer.allowedIps ?? [],
+        endpoint: currentPeer.endpoint,
+        persistentKeepalive: currentPeer.persistentKeepalive ?? 25,
+        enabled: true,
+      });
+    }
+    currentPeer = null;
+  };
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+
+    const lower = line.toLowerCase();
+    if (lower === '[interface]') {
+      flushPeer();
+      section = 'interface';
+      continue;
+    }
+    if (lower === '[peer]') {
+      flushPeer();
+      section = 'peer';
+      currentPeer = {
+        name: `peer-${peers.length + 1}`,
+        allowedIps: [],
+        persistentKeepalive: 25,
+        enabled: true,
+      };
+      continue;
+    }
+
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim().toLowerCase();
+    const val = line.slice(eqIdx + 1).trim();
+    if (!val) continue;
+
+    if (section === 'interface') {
+      if (key === 'address') {
+        const firstAddr = val.split(',')[0]?.trim() || '';
+        if (firstAddr) address = firstAddr;
+        if (val.includes(',')) {
+          warnings.push('Multiple Interface Address entries found; using the first CIDR.');
+        }
+      } else if (key === 'privatekey') {
+        privateKey = val.replace(/\s+/g, '');
+      } else if (key === 'listenport') {
+        const parsed = Number.parseInt(val, 10);
+        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+          listenPort = parsed;
+        }
+      } else if (key === 'mtu') {
+        const parsed = Number.parseInt(val, 10);
+        if (Number.isInteger(parsed) && parsed >= 576 && parsed <= 9000) {
+          mtu = parsed;
+        }
+      } else if (key === 'table' && val.toLowerCase() === 'off') {
+        tableOff = true;
+      } else if (key === 'dns') {
+        warnings.push('Stripped DNS directive from [Interface] to avoid overwriting host /etc/resolv.conf.');
+      }
+    } else if (section === 'peer' && currentPeer) {
+      if (key === 'publickey') {
+        currentPeer.publicKey = val.replace(/\s+/g, '');
+      } else if (key === 'presharedkey') {
+        currentPeer.presharedKey = val.replace(/\s+/g, '');
+      } else if (key === 'allowedips') {
+        currentPeer.allowedIps = val
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      } else if (key === 'endpoint') {
+        currentPeer.endpoint = val.replace(/\s+/g, '');
+      } else if (key === 'persistentkeepalive') {
+        const parsed = Number.parseInt(val, 10);
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 3600) {
+          currentPeer.persistentKeepalive = parsed;
+        }
+      }
+    }
+  }
+  flushPeer();
+
+  if (!address) {
+    throw new Error('Missing [Interface] Address in WireGuard .conf');
+  }
+  if (peers.length === 0) {
+    throw new Error('No valid [Peer] section with PublicKey found in WireGuard .conf');
+  }
+
+  const effectivePort = listenPort ?? defaultListenPort;
+  if (effectivePort === 51820) {
+    warnings.push('ListenPort 51820 may conflict with wg0 or K3s flannel-wg; consider using 51821+.');
+  }
+  if (peers.some((p) => p.allowedIps.some((ip) => ip === '0.0.0.0/0' || ip === '::/0'))) {
+    warnings.push('AllowedIPs contains 0.0.0.0/0 or ::/0 (full-tunnel). Scope it to the remote tunnel subnet if you do not want to hijack host SSH/K3s routing.');
+  }
+
+  const instance = WireGuardInstanceSchema.parse({
+    name,
+    description,
+    enabled: true,
+    listenPort: effectivePort,
+    privateKey,
+    address,
+    mtu,
+    tableOff,
+    peers,
+  });
+
+  return { instance, warnings };
 }

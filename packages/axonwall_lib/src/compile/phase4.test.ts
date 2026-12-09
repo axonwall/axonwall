@@ -331,6 +331,47 @@ describe('Phase 4: Plugin Compilers', () => {
     const nftBundle = compileNftables(DesiredStateSchema.parse({ haproxy: httpConfig }));
     const hapFile = nftBundle.files.find((f) => f.path === '/etc/haproxy/haproxy.cfg');
     expect(hapFile?.fileMode).toBe(0o640);
+
+    const sniConfig: HaProxyPluginConfig = {
+      enabled: true,
+      mode: 'tcp',
+      frontends: [
+        {
+          name: 'https_sni',
+          bindPort: 443,
+          ssl: false,
+          defaultBackend: 'k3s_ingress_https',
+          hostRules: [
+            { hostname: 'portal.axonwall.com', backend: 'caddy_https' },
+            { hostname: 'mesh.axonwall.com', backend: 'caddy_https' },
+          ],
+        },
+      ],
+      backends: [
+        {
+          name: 'caddy_https',
+          mode: 'tcp',
+          balance: 'roundrobin',
+          servers: [{ name: 'caddy', address: '127.0.0.1', port: 8443, check: false }],
+        },
+        {
+          name: 'k3s_ingress_https',
+          mode: 'tcp',
+          balance: 'roundrobin',
+          servers: [{ name: 'ingress_nginx', address: '127.0.0.1', port: 31121, check: false }],
+        },
+      ],
+    };
+    const sniOut = compileHaProxy(sniConfig);
+    expect(sniOut).toContain('option tcplog');
+    expect(sniOut).not.toContain('option httplog');
+    expect(sniOut).toContain('tcp-request inspect-delay 5s');
+    expect(sniOut).toContain('tcp-request content accept if { req.ssl_hello_type 1 }');
+    expect(sniOut).toContain('acl sni_rule_0 req.ssl_sni -i portal.axonwall.com');
+    expect(sniOut).toContain('acl sni_rule_1 req.ssl_sni -i mesh.axonwall.com');
+    expect(sniOut).toContain('use_backend caddy_https if sni_rule_0');
+    expect(sniOut).toContain('use_backend caddy_https if sni_rule_1');
+    expect(sniOut).toContain('default_backend k3s_ingress_https');
   });
 
   it('compiles FreeRADIUS clients configuration', () => {

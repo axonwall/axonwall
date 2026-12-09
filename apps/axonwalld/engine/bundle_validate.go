@@ -262,7 +262,7 @@ var k3sConfigAllowedKeys = map[string]bool{
 	"etcd-snapshot-schedule-cron": true, "etcd-snapshot-retention": true,
 	"etcd-snapshot-dir": true, "etcd-s3": true, "etcd-s3-endpoint": true,
 	"etcd-s3-bucket": true, "etcd-s3-region": true,
-	"kubelet-arg": true,
+	"kubelet-arg": true, "node-label": true,
 	// Basic node addressing an operator may set through the same flow:
 	"node-name": true, "node-ip": true, "advertise-address": true,
 	"cluster-dns": true, "cluster-domain": true,
@@ -753,7 +753,7 @@ func validateK3sConfig(content string) error {
 			default:
 				return fmt.Errorf("k3s config.yaml: etcd-snapshot-retention must be an integer")
 			}
-		case "disable", "tls-san":
+		case "disable", "tls-san", "node-label":
 			list, ok := rawVal.([]any)
 			if !ok {
 				return fmt.Errorf("k3s config.yaml: %s must be an array of strings", key)
