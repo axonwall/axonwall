@@ -236,7 +236,7 @@ type PluginStatus struct {
 	InstalledAt     string          `json:"installedAt,omitempty"`
 	SystemdUnits    []string        `json:"systemdUnits"`
 	LdapIntegration *PluginLDAPSpec `json:"ldapIntegration,omitempty"`
-	Source          *PluginSource  `json:"source,omitempty"`
+	Source          *PluginSource   `json:"source,omitempty"`
 }
 
 type PluginActionRequest struct {
@@ -468,12 +468,12 @@ func GetCorePluginDefinitions() []PluginDefinition {
 			// (LICENSE, README.md, k9s — no wrapping directory,
 			// verified 2026-11-20), so PathInArchive defaults
 			// to the binary name "k9s".
-			ID:               "core-k3s",
-			Name:             "Kubernetes (K3s) & OpenEBS Distributed Storage",
-			Version:          "1.31.2",
-			Category:         "core_role",
-			Description:      "Lightweight multi-node Kubernetes control plane with automatic HA second-node cluster join, OpenEBS ZFS-LocalPV, and synchronous 2-node Replicated Persistent Volumes.",
-			Author:           "CNCF / OpenEBS / Axonwall Core",
+			ID:          "core-k3s",
+			Name:        "Kubernetes (K3s) & OpenEBS Distributed Storage",
+			Version:     "1.31.2",
+			Category:    "core_role",
+			Description: "Lightweight multi-node Kubernetes control plane with automatic HA second-node cluster join, OpenEBS ZFS-LocalPV, and synchronous 2-node Replicated Persistent Volumes.",
+			Author:      "CNCF / OpenEBS / Axonwall Core",
 			// DefaultEnabled: false — k3s is opt-in. Matches the TS
 			// manifest (defaultEnabled: false), the DesiredState schema
 			// default (k3sEnabled defaults to false), and
@@ -1850,6 +1850,46 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			AlpinePackages:   []string{"tcpdump"},
 			ArchPackages:     []string{"tcpdump"},
 			RequiredBinaries: []string{"tcpdump"},
+		},
+		{
+			ID:               "decknexus",
+			Name:             "DeckNexus Headscale Portal",
+			Version:          "0.1.0",
+			Category:         "extension",
+			DefaultEnabled:   true,
+			Dependencies:     []string{},
+			Description:      "DeckNexus — Standalone Next.js self-service portal for Headscale (dependent on Headscale) with deep Axonwall OpenLDAP user/group integration, custom domain routing, and group-based firewall ACL sync.",
+			Author:           "DeckNexus / Axonwall Community",
+			SystemdUnits:     []string{"decknexus.service"},
+			Privileges:       []string{"vpn.admin", "directory.read", "directory.write", "network.proxy"},
+			DebianPackages:   []string{"nodejs"},
+			AlpinePackages:   []string{"nodejs"},
+			ArchPackages:     []string{"nodejs"},
+			RequiredBinaries: []string{},
+			Env: map[string]string{
+				"DECKNEXUS_ENV_FILE": "/etc/axonwall/decknexus/decknexus.env",
+			},
+			LdapIntegration: &PluginLDAPSpec{
+				EnabledByDefault: true,
+				ServiceAccountCN: "decknexus",
+				Groups: []PluginLdapGroupSpec{
+					{
+						CN:        "decknexus-admins",
+						GIDNumber: 12100,
+						Role:      "admin",
+					},
+					{
+						CN:        "decknexus-operators",
+						GIDNumber: 12101,
+						Role:      "operator",
+					},
+					{
+						CN:        "decknexus-users",
+						GIDNumber: 12102,
+						Role:      "readonly",
+					},
+				},
+			},
 		},
 	}
 	// Batch 1 completion: the nft four (mail-gateway, caching-proxy,
