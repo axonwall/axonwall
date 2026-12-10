@@ -411,6 +411,59 @@ const frrHook: NftPluginHook = {
   },
 };
 
+const LOOKING_GLASS_DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+const bgpLookingGlassHook: NftPluginHook = {
+  pluginId: 'bgp-looking-glass',
+  source: BUILTIN_PLUGIN_SOURCE,
+  compileNftRules(state) {
+    if (
+      !(
+        isPluginEnabled('bgp-looking-glass', state) &&
+        state.lookingGlass?.publicEnabled &&
+        state.lookingGlass?.exposeWanHttps === true
+      )
+    ) {
+      return EMPTY_NFT;
+    }
+    return {
+      sets: [],
+      rules: ['tcp dport 443 accept comment "bgp-looking-glass-https"'],
+    };
+  },
+  compileFiles(state) {
+    const lg = state.lookingGlass;
+    const rawDomain = lg?.publicDomain?.trim().toLowerCase() ?? '';
+    if (!(isPluginEnabled('bgp-looking-glass', state) && lg?.publicEnabled && LOOKING_GLASS_DOMAIN_RE.test(rawDomain))) {
+      return EMPTY_FILES;
+    }
+    const caddy = [
+      '# Managed by Axonwall BGP Looking Glass plugin',
+      `${rawDomain} {`,
+      '\thandle /api/v1/public/looking-glass* {',
+      '\t\treverse_proxy 127.0.0.1:3000',
+      '\t}',
+      '\thandle /_next/* {',
+      '\t\treverse_proxy 127.0.0.1:3000',
+      '\t}',
+      '\thandle /lg* {',
+      '\t\treverse_proxy 127.0.0.1:3000',
+      '\t}',
+      '\thandle {',
+      '\t\trewrite * /lg',
+      '\t\treverse_proxy 127.0.0.1:3000',
+      '\t}',
+      '}',
+      '',
+    ].join('\n');
+    return {
+      files: [{ path: '/etc/axonwall/caddy.d/bgp-looking-glass.caddy', content: caddy, fileMode: 0o644 }],
+      reloadServices: ['caddy'],
+    };
+  },
+};
+
 const rosenpassHook: NftPluginHook = {
   pluginId: 'rosenpass',
   source: BUILTIN_PLUGIN_SOURCE,
@@ -1046,6 +1099,7 @@ export const BUILTIN_NFT_PLUGIN_HOOKS: Array<NftPluginHook<unknown>> = [
   suricataHook,
   crowdsecHook,
   frrHook,
+  bgpLookingGlassHook,
   rosenpassHook,
   vigilanteHook,
   vowHook,

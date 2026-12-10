@@ -3856,6 +3856,20 @@ export const ReverseProxyWafConfigSchema = z.object({
 });
 export type ReverseProxyWafConfig = z.infer<typeof ReverseProxyWafConfigSchema>;
 
+export const LookingGlassConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  publicEnabled: z.boolean().default(false),
+  publicDomain: z.string().trim().max(253).optional(),
+  siteName: z.string().trim().max(120).optional(),
+  asn: z.number().int().min(1).max(4294967295).optional(),
+  peeringDbUrl: z.string().trim().max(512).optional(),
+  allowProbes: z.boolean().default(true),
+  allowPublicProbes: z.boolean().default(false),
+  rateLimitPerMinute: z.number().int().min(1).max(300).default(30),
+  exposeWanHttps: z.boolean().default(false),
+});
+export type LookingGlassConfig = z.infer<typeof LookingGlassConfigSchema>;
+
 export const DesiredStateSchema = z.object({
   version: z.number().int().default(1),
   capabilities: CoreCapabilitiesSchema.optional(),
@@ -3920,6 +3934,7 @@ export const DesiredStateSchema = z.object({
   cachingProxy: CachingProxyConfigSchema.optional(),
   netbootPxe: NetbootPxeConfigSchema.optional(),
   reverseProxyWaf: ReverseProxyWafConfigSchema.optional(),
+  lookingGlass: LookingGlassConfigSchema.optional(),
 });
 export type DesiredState = z.infer<typeof DesiredStateSchema>;
 

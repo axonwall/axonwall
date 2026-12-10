@@ -87,6 +87,8 @@ jobs:
           helm lint deploy/k8s/helm/axonwall
           helm template test-axonwall deploy/k8s/helm/axonwall >/dev/null
           helm lint deploy/k8s/helm/axonwall-analytics
+          helm lint deploy/k8s/helm/decknexus
+          helm template test-decknexus deploy/k8s/helm/decknexus >/dev/null
           helm template test-homelab deploy/k8s/helm/axonwall-analytics -f deploy/k8s/helm/axonwall-analytics/values-homelab.yaml >/dev/null
           helm template test-standard deploy/k8s/helm/axonwall-analytics -f deploy/k8s/helm/axonwall-analytics/values-standard.yaml >/dev/null
           helm template test-enterprise deploy/k8s/helm/axonwall-analytics -f deploy/k8s/helm/axonwall-analytics/values-enterprise.yaml >/dev/null

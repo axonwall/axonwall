@@ -27,7 +27,7 @@ import type {
   HaProxyBackend,
 } from '@axonwall/lib/schemas';
 
-const DEFAULT_EDGE_HOSTS = 'portal.axonwall.com, mesh.axonwall.com, vox.axonwall.com, watch.axonwall.com';
+const DEFAULT_EDGE_HOSTS = 'mesh.axonwall.com, vox.axonwall.com';
 
 function HaProxyPageContent() {
   const { applyState } = useDesiredStateApply();

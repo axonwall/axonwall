@@ -1326,6 +1326,30 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     },
   },
   {
+    id: 'bgp-looking-glass',
+    name: 'BGP Looking Glass',
+    version: '1.0.0',
+    category: 'extension',
+    defaultEnabled: false,
+    dependencies: ['frr-routing'],
+    description:
+      'Interactive BGP Looking Glass (route lookup, AS-path/community search, RPKI status, and ping/traceroute/mtr probes) with optional public read-only portal & JSON API.',
+    author: 'Axonwall Core',
+    systemdUnits: [],
+    privileges: ['network.routing'],
+    packages: {
+      debian: ['iputils-ping', 'traceroute', 'mtr-tiny'],
+      alpine: ['iputils', 'traceroute', 'mtr'],
+      arch: ['iputils', 'traceroute', 'mtr'],
+    },
+    cliBinaries: ['vtysh'],
+    menuEntry: {
+      title: 'BGP Looking Glass',
+      path: '/routing/looking-glass',
+      icon: 'Search',
+    },
+  },
+  {
     id: 'openvpn',
     name: 'OpenVPN 2.6 Data Channel Offload (DCO) Server',
     version: '2.6.12',
@@ -1851,6 +1875,9 @@ export function isPluginEnabled(pluginId: string, state?: Partial<DesiredState> 
   }
   if (pluginId === 'frr-routing') {
     return isServiceExtensionEnabled(state.frr?.enabled, state.plugins, 'frr-routing');
+  }
+  if (pluginId === 'bgp-looking-glass') {
+    return isServiceExtensionEnabled(state.lookingGlass?.enabled, state.plugins, 'bgp-looking-glass');
   }
   if (pluginId === 'openvpn') {
     return isServiceExtensionEnabled(state.openvpn?.enabled, state.plugins, 'openvpn');

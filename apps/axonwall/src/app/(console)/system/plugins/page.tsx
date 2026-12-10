@@ -76,6 +76,7 @@ const PLUGIN_GROUP_MAP: Record<string, Exclude<PluginFilterGroup, 'all' | 'activ
   'firewall-importer': 'security',
   'etckeeper-audit': 'security',
   'frr-routing': 'routing',
+  'bgp-looking-glass': 'routing',
   openvpn: 'routing',
   'ipsec-strongswan': 'routing',
   headscale: 'routing',

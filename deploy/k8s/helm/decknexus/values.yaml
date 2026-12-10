@@ -1,0 +1,125 @@
+replicaCount: 1
+
+image:
+  repository: localhost:5001/decknexus/portal
+  pullPolicy: IfNotPresent
+  tag: "0.1.0"
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+hostAliases: []
+
+podSecurityContext:
+  fsGroup: 1000
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 3100
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+  hosts:
+    - host: portal.axonwall.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: decknexus-origin-tls
+      hosts:
+        - portal.axonwall.com
+
+persistence:
+  enabled: true
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 2Gi
+  mountPath: /var/lib/decknexus
+  annotations: {}
+
+config:
+  PORT: "3100"
+  HOSTNAME: "0.0.0.0"
+  DECKNEXUS_PORTAL_NAME: "DeckNexus"
+  DECKNEXUS_PUBLIC_URL: "https://portal.axonwall.com"
+  DECKNEXUS_HEADSCALE_PUBLIC_URL: "https://mesh.axonwall.com"
+  DECKNEXUS_HEADSCALE_API_URL: "https://mesh.axonwall.com"
+  DECKNEXUS_AUTH_MODE: "ldap"
+  DECKNEXUS_LDAP_URL: "ldaps://axonwall.local:636"
+  DECKNEXUS_LDAP_BASE_DN: "dc=axonwall,dc=local"
+  DECKNEXUS_LDAP_BIND_DN: "cn=decknexus,ou=services,dc=axonwall,dc=local"
+  DECKNEXUS_ADMIN_GROUPS: "decknexus-admins,axonwall-admin,axonwall-admins,admins"
+  DECKNEXUS_ALLOW_SIGNUP: "false"
+  DECKNEXUS_ALLOW_PASSWORD_RESET: "false"
+  DECKNEXUS_ALLOW_PASSWORD_CHANGE: "false"
+  DECKNEXUS_ALLOW_SSH_KEY_MANAGEMENT: "false"
+  DECKNEXUS_ALLOW_DEVICE_REGISTRATION: "true"
+  DECKNEXUS_GROUP_CREATION_POLICY: "disabled"
+  DECKNEXUS_MAX_DEVICES_PER_USER: "10"
+  DECKNEXUS_GROUP_RULES_PATH: "/var/lib/decknexus/group-rules.json"
+  DECKNEXUS_DEVICE_STATE_PATH: "/var/lib/decknexus/device-quarantine.json"
+  DECKNEXUS_HEADSCALE_POLICY_PATH: "/var/lib/decknexus/acl.hujson"
+
+secret:
+  # When set, the chart mounts envFrom using this existing Secret instead of creating one.
+  existingSecret: ""
+  sessionSecret: ""
+  headscaleApiKey: ""
+  ldapBindPassword: ""
+  watchtalkAdminToken: ""
+  eluvixAdminKey: ""
+  extraEnv: {}
+
+extraEnvFrom: []
+extraVolumes: []
+extraVolumeMounts: []
+
+livenessProbe:
+  httpGet:
+    path: /api/health
+    port: http
+  initialDelaySeconds: 10
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /api/health
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+resources: {}
+
+nodeSelector: {}
+
+tolerations: []
+
+affinity: {}

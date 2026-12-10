@@ -149,6 +149,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { name: 'Routing Overview', href: '/routing', icon: Route },
       { name: 'Gateways & Multi-WAN', href: '/routing/gateways', icon: Compass },
       { name: 'Dynamic Routing (FRR)', href: '/routing/dynamic', icon: Compass, pluginId: 'frr-routing' },
+      { name: 'BGP Looking Glass', href: '/routing/looking-glass', icon: Search, pluginId: 'bgp-looking-glass' },
       { name: 'HAProxy & Edge 443', href: '/routing/haproxy', icon: Network, pluginId: 'haproxy' },
     ],
   },

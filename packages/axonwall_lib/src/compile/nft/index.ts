@@ -968,6 +968,7 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
   // Emit FRRouting (FRR) configuration (only when core-firewall is enabled),
   // automatically integrating K3s Bare-Metal ServiceLB BGP pools when BGP is active.
   emitHookFiles('frr-routing');
+  emitHookFiles('bgp-looking-glass');
 
   // Emit strongSwan IKEv2 IPsec configuration when enabled
   emitHookFiles('ipsec-strongswan');
@@ -2033,6 +2034,10 @@ export function compileNftables(state: DesiredState, opts?: CompileNftablesOptio
     if (wafPorts.length > 0) {
       lines.push(`    tcp dport { ${wafPorts.join(', ')} } accept comment "reverse-proxy-waf"`);
     }
+  }
+  const bgpLookingGlassRules = getNftPluginHook('bgp-looking-glass')?.compileNftRules?.(state)?.rules ?? [];
+  for (const lgRule of bgpLookingGlassRules) {
+    lines.push(`    ${lgRule}`);
   }
 
   const isFloating = (ifaceName: string) => ifaceName === 'any' || ifaceName === 'floating';

@@ -1,0 +1,11 @@
+1. Get the DeckNexus Portal URL by running:
+{{- if .Values.ingress.enabled }}
+{{- range $host := .Values.ingress.hosts }}
+  {{- range .paths }}
+  https://{{ $host.host }}{{ .path }}
+  {{- end }}
+{{- end }}
+{{- else }}
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "decknexus.fullname" . }} 3100:{{ .Values.service.port }}
+  http://127.0.0.1:3100/api/health
+{{- end }}

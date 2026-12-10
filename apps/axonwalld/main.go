@@ -8484,6 +8484,28 @@ func main() {
 			_ = json.NewEncoder(w).Encode(rep)
 		})
 
+		mux.HandleFunc("/v1/routing/looking-glass", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req engine.LookingGlassRequest
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(engine.LookingGlassResponse{
+					OK:    false,
+					Error: "Invalid JSON request body",
+				})
+				return
+			}
+			res := engine.RunLookingGlassQuery(r.Context(), req)
+			if !res.OK && res.Error != "" && res.Output == "" {
+				w.WriteHeader(http.StatusBadRequest)
+			}
+			_ = json.NewEncoder(w).Encode(res)
+		})
+
 		mux.HandleFunc("/v1/edge/subordinate/diagnose", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)

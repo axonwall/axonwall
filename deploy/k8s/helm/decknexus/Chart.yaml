@@ -1,0 +1,6 @@
+apiVersion: v2
+name: decknexus
+description: DeckNexus Headscale & OpenLDAP self-service portal
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

@@ -15,6 +15,7 @@ const EXPECTED_PLUGIN_IDS = [
   'suricata-ids',
   'crowdsec-bouncer',
   'frr-routing',
+  'bgp-looking-glass',
   'rosenpass',
   'core-vigilante',
   'vigilant-octo-waffle',
@@ -199,5 +200,29 @@ describe('nft plugin hook registry (Batch 0)', () => {
       'iifname "eth2" tcp dport 80 redirect to :8999 comment "captive-guest-http"',
     );
     expect(out.allowPorts).toEqual([{ dev: 'eth2', port: 8999, safeZoneName: 'guest' }]);
+  });
+
+  it('bgp-looking-glass hook emits Caddy vhost and optional WAN HTTPS rule when publicEnabled', () => {
+    const state = DesiredStateSchema.parse({
+      plugins: [
+        { id: 'frr-routing', enabled: true },
+        { id: 'bgp-looking-glass', enabled: true },
+      ],
+      frr: { enabled: true },
+      lookingGlass: {
+        enabled: true,
+        publicEnabled: true,
+        publicDomain: 'lg.axonwall.example',
+        exposeWanHttps: true,
+      },
+    });
+    const hook = getNftPluginHook('bgp-looking-glass')!;
+    const nft = hook.compileNftRules!(state);
+    expect(nft.rules).toEqual(['tcp dport 443 accept comment "bgp-looking-glass-https"']);
+    const files = hook.compileFiles!(state);
+    expect(files.files.map((f) => f.path)).toEqual(['/etc/axonwall/caddy.d/bgp-looking-glass.caddy']);
+    expect(files.files[0]!.content).toContain('lg.axonwall.example {');
+    expect(files.files[0]!.content).toContain('rewrite * /lg');
+    expect(files.reloadServices).toEqual(['caddy']);
   });
 });
