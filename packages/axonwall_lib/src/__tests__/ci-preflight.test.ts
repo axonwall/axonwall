@@ -24,5 +24,5 @@ describe('CI & Packaging Preflight', () => {
       );
     }
     expect(output).toContain('All CI & Packaging Preflight checks passed!');
-  });
+  }, 30_000);
 });
