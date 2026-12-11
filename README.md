@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🛡️ Axonwall (`v0.16.4`)
+# 🛡️ Axonwall
 
 ### The Sovereign Linux Next-Generation Firewall, OpenZFS NAS, Hypervisor & Autonomous AI SecOps Platform
 
