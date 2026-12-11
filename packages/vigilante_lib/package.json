@@ -27,7 +27,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "detect-port": "^2.1.0",
     "execa": "^10.2.1",
-    "fast-xml-parser": "^5.11.0",
+    "fast-xml-parser": "^5.12.1",
     "hostile": "^1.4.0",
     "ink": "^8.0.0",
     "ink-select-input": "^6.2.0",
