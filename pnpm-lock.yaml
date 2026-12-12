@@ -316,8 +316,8 @@ importers:
         specifier: ^6.3.0
         version: 6.3.0
       ldapts:
-        specifier: ^9.2.0
-        version: 9.2.0
+        specifier: ^9.3.6
+        version: 9.3.6
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
@@ -2094,8 +2094,8 @@ packages:
   json-schema-typed@8.0.2:
     resolution: {integrity: sha512-fQhoXdcvc3V28x7C7BMs4P5+kNlgUURe2jmUT1T//oBRMDrqy1QPelJimwZGo7Hg9VPV3EQV5Bnq4hbFy2vetA==}
 
-  ldapts@9.2.0:
-    resolution: {integrity: sha512-5mDg3OT5fDP9DUXga9dCLW8cMW24OTOKT4pv/Qj+f2zCV3qxb+gkZLCzMAqzVTOANoycidKkYpPvkclUQU2aXw==}
+  ldapts@9.3.6:
+    resolution: {integrity: sha512-ioiqQpJbirNCI7KOEsJbfV5t84Fi95rpcwZxwRrEUWNWDixKAbB5l8yx1LN70VnnHCNuw4GPbAxSvIOcjfR4og==}
     engines: {node: '>=22'}
 
   lightningcss-android-arm64@1.33.0:
@@ -4209,7 +4209,7 @@ snapshots:
 
   json-schema-typed@8.0.2: {}
 
-  ldapts@9.2.0:
+  ldapts@9.3.6:
     dependencies:
       strict-event-emitter-types: 2.0.0
 
