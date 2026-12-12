@@ -67,8 +67,20 @@ esac
 
 # Audit D3: Alpine 3.21 is EOL, so the builder and base ISO use 3.23.
 # If not running inside Alpine Linux, automatically delegate to digest-pinned Alpine 3.23 Docker container (SEC-M36).
-# Override ALPINE_BUILDER_IMAGE only when using a pre-cached offline or custom local Alpine image.
-ALPINE_BUILDER_IMAGE="${ALPINE_BUILDER_IMAGE:-alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2}"
+# The builder pin lives in packaging/alpine/Dockerfile (Audit D18) so
+# Dependabot's docker ecosystem tracks and updates it; this script reads
+# the FROM reference from there. Override ALPINE_BUILDER_IMAGE only when
+# using a pre-cached offline or custom local Alpine image.
+if [[ -z "${ALPINE_BUILDER_IMAGE:-}" ]]; then
+  ALPINE_BUILDER_IMAGE="$(awk 'toupper($1) == "FROM" { print $2; exit }' "${SCRIPT_DIR}/Dockerfile" 2>/dev/null || true)"
+  if [[ -z "${ALPINE_BUILDER_IMAGE}" ]]; then
+    echo "[!] ERROR: cannot read the Alpine builder image pin from ${SCRIPT_DIR}/Dockerfile." >&2
+    echo "    The Dockerfile must carry a 'FROM alpine:<version>@sha256:<digest>' line" >&2
+    echo "    (Dependabot tracks it there, Audit D18), or set ALPINE_BUILDER_IMAGE" >&2
+    echo "    to a pre-cached offline or custom local Alpine image." >&2
+    exit 1
+  fi
+fi
 if [[ "$IN_CONTAINER" -eq 0 ]] && [[ ! -f /etc/alpine-release ]]; then
   echo "[+] Host is not Alpine Linux. Launching isolated ${ALPINE_BUILDER_IMAGE} build container..."
   exec docker run --rm \
@@ -82,7 +94,14 @@ if [[ "$IN_CONTAINER" -eq 0 ]] && [[ ! -f /etc/alpine-release ]]; then
     /bin/sh -c 'apk add --no-cache bash >/dev/null && exec /bin/bash /repo/packaging/alpine/build-alpine-iso.sh --in-container "$@"' -- "${ARGS[@]}"
 fi
 
+# Derive the apk branch from the builder pin's tag (alpine:3.23@sha256:...
+# -> v3.23) so a Dependabot builder minor bump cannot leave the branch
+# silently lagging the builder image. Unparseable overrides fall back to
+# the current branch.
 ALPINE_BRANCH="v3.23"
+if [[ "${ALPINE_BUILDER_IMAGE}" =~ (^|/)alpine:([0-9]+\.[0-9]+) ]]; then
+  ALPINE_BRANCH="v${BASH_REMATCH[2]}"
+fi
 ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}"
 WORK_DIR="$(mktemp -d /tmp/axonwall-alpine-build.XXXXXX)"
 chmod 0700 "${WORK_DIR}"
