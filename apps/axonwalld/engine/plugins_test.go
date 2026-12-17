@@ -770,7 +770,6 @@ func TestLeanCorePluginDefinitionsAndUpgradePreservation(t *testing.T) {
 		"enterprise-sso",
 		"firewall-importer",
 		"mcp-ai-control",
-		"custom-kernel-studio",
 		"high-availability",
 		"fleet-controller",
 		"etckeeper-audit",

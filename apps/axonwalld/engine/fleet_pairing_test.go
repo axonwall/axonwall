@@ -84,7 +84,7 @@ func TestFleetPairingLifecycleSecurityAndCertMinting(t *testing.T) {
 	efiSha := hex.EncodeToString(efiSum[:])
 
 	var registered *FleetPairingUpsertNodeInput
-	mgr := NewFleetPairingManager(nil, func(in FleetPairingUpsertNodeInput) error {
+	mgr := NewFleetPairingManager(func(in FleetPairingUpsertNodeInput) error {
 		cp := in
 		registered = &cp
 		return nil

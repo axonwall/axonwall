@@ -49,7 +49,6 @@ vi.mock('../agent-client', () => ({
 
 import { assertPluginEnabled, checkPluginApiGuard } from '../plugin-guard';
 import { getOidcConfig } from '../oidc';
-import { getKernelStudioTelemetry } from '../kernel-studio';
 import {
   getLibreNmsStatusAction,
   getLocalTopologyProbeAction,
@@ -141,9 +140,6 @@ describe('Lean Core fail-closed UI API & server action plugin gating', () => {
     expect(payload.groups).toHaveLength(1);
   });
 
-  it('getKernelStudioTelemetry rejects when custom-kernel-studio is disabled', async () => {
-    await expect(getKernelStudioTelemetry()).rejects.toThrow(/custom-kernel-studio/);
-  });
 
   it('/api/diagnostics/packet-capture/download returns 403 when packet-diagnostics is disabled', async () => {
     const req = new NextRequest('http://localhost/api/diagnostics/packet-capture/download?id=cap1');

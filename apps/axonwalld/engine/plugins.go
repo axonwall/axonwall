@@ -1911,22 +1911,6 @@ func GetExtensionPluginDefinitions() []PluginDefinition {
 			RequiredBinaries: []string{},
 		},
 		{
-			ID:               "custom-kernel-studio",
-			Name:             "Custom Hardened Kernel Builder & Studio (KSPP)",
-			Version:          "1.0.0",
-			Category:         "extension",
-			DefaultEnabled:   false,
-			Dependencies:     []string{},
-			Description:      "In-appliance Linux kernel compiler studio generating KSPP-hardened, eBPF/XDP-tuned, or minimal UKI kernels directly from curated profiles.",
-			Author:           "Axonwall Core",
-			SystemdUnits:     []string{},
-			Privileges:       []string{"system.hardware", "system.config.write"},
-			DebianPackages:   []string{"build-essential", "bc", "bison", "flex", "libssl-dev", "libelf-dev", "dwarves", "zstd"},
-			AlpinePackages:   []string{"alpine-sdk", "bc", "bison", "flex", "openssl-dev", "elfutils-dev"},
-			ArchPackages:     []string{"base-devel", "bc", "pahole"},
-			RequiredBinaries: []string{"make"},
-		},
-		{
 			ID:               "high-availability",
 			Name:             "2-Host High Availability (Keepalived + conntrackd)",
 			Version:          "1.0.0",
@@ -7501,7 +7485,7 @@ func (pm *PluginManager) ReconfigurePlugin(pluginID string) PluginActionResponse
 	switch pluginID {
 	case "coroot-ebpf-apm", "suricata-ids", "crowdsec-bouncer", "frr-routing", "openvpn", "ipsec-strongswan",
 		"captive-portal", "tls-decryption", "identity-aware-proxy", "enterprise-sso",
-		"firewall-importer", "mcp-ai-control", "custom-kernel-studio", "high-availability",
+		"firewall-importer", "mcp-ai-control", "high-availability",
 		"fleet-controller", "web-terminal", "packet-diagnostics",
 		"mail-gateway", "caching-proxy", "netboot-pxe", "reverse-proxy-waf":
 		pm.mu.Lock()

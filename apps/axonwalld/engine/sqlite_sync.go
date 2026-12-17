@@ -188,7 +188,6 @@ var hostScopedPlugins = map[string]bool{
 	"lxc":                  true,
 	"virt-manager":         true,
 	"nut-ups":              true,
-	"custom-kernel-studio": true,
 	"cli-workstation":      true,
 	"cli-emacs":            true,
 	"cli-emacs-doom":       true,

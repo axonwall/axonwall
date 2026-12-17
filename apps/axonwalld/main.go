@@ -4506,8 +4506,6 @@ func main() {
 	pcapManager := engine.NewPacketCaptureManager()
 	packetStreamMgr := engine.NewPacketStreamManager(pcapManager)
 	hardwareMgr := engine.NewHardwareManager()
-	kernelStudioMgr := engine.NewKernelStudioManager()
-	ukiStudioMgr := engine.NewUkiStudioManager()
 	terminalMgr := engine.NewTerminalManager()
 	taskManager := engine.NewTaskManager()
 	virtManager := engine.NewVirtManager(taskManager, nasManager)
@@ -4525,7 +4523,7 @@ func main() {
 	}
 	stateDir := axonwallStateDir()
 	etcDir := axonwallEtcDir()
-	fleetPairMgr := engine.NewFleetPairingManager(ukiStudioMgr, func(in engine.FleetPairingUpsertNodeInput) error {
+	fleetPairMgr := engine.NewFleetPairingManager(func(in engine.FleetPairingUpsertNodeInput) error {
 		stateCandidates := []string{
 			filepath.Join(stateDir, "state.json"),
 			filepath.Join(etcDir, "state.json"),
@@ -5488,74 +5486,6 @@ func main() {
 			_ = json.NewEncoder(w).Encode(telem)
 		})
 		mux.HandleFunc("/v1/system/kernel/studio", func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodGet {
-				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			if !requirePluginEnabled(w, "custom-kernel-studio") {
-				return
-			}
-			upid := strings.TrimSpace(r.URL.Query().Get("upid"))
-			state := kernelStudioMgr.InspectStudioState(watchdog, taskManager, upid)
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(state)
-		})
-		mux.HandleFunc("/v1/system/kernel/build", func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			if !requirePluginEnabled(w, "custom-kernel-studio") {
-				return
-			}
-			var req engine.KernelBuildRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
-				return
-			}
-			upid, buildID, err := kernelStudioMgr.StartBuild(taskManager, req, "api@axonwall")
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"success": true,
-				"upid":    upid,
-				"buildId": buildID,
-				"message": "Kernel build task started",
-			})
-		})
-		mux.HandleFunc("/v1/system/kernel/install", func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			if !requirePluginEnabled(w, "custom-kernel-studio") {
-				return
-			}
-			var req struct {
-				ArtifactName string `json:"artifactName"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
-				return
-			}
-			upid, installMode, safetyNote, err := kernelStudioMgr.InstallArtifactSafely(taskManager, watchdog, req.ArtifactName, "api@axonwall")
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"success":     true,
-				"upid":        upid,
-				"installMode": installMode,
-				"safetyNote":  safetyNote,
-				"message":     fmt.Sprintf("Safe kernel install staged (%s)", installMode),
-			})
-		})
-		mux.HandleFunc("/v1/terminal/exec", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 				return
@@ -5945,7 +5875,7 @@ func main() {
 			})
 		})
 		registerK3sPairingRoutes(mux, k3sManager)
-		registerFleetPairingAndUkiRoutes(mux, fleetPairMgr, ukiStudioMgr, taskManager, requirePluginEnabled)
+		registerFleetPairingAndUkiRoutes(mux, fleetPairMgr, taskManager, requirePluginEnabled)
 		mux.HandleFunc("/v1/k3s/pulse", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			if r.Method != http.MethodGet {
@@ -9617,7 +9547,7 @@ func writeFleetPairingError(w http.ResponseWriter, err error) {
 func registerFleetPairingAndUkiRoutes(
 	mux *http.ServeMux,
 	fleetPairMgr *engine.FleetPairingManager,
-	ukiStudioMgr *engine.UkiStudioManager,
+	
 	taskManager *engine.TaskManager,
 	requirePluginEnabled func(http.ResponseWriter, string) bool,
 ) {
@@ -9733,108 +9663,4 @@ func registerFleetPairingAndUkiRoutes(
 		http.ServeContent(w, r, fname, info.ModTime(), f)
 	})
 
-	mux.HandleFunc("/v1/fleet/uki/studio", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !requirePluginEnabled(w, "fleet-controller") {
-			return
-		}
-		upid := strings.TrimSpace(r.URL.Query().Get("upid"))
-		state := ukiStudioMgr.InspectCatalog(taskManager, upid)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(state)
-	})
-
-	mux.HandleFunc("/v1/fleet/uki/preview", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !requirePluginEnabled(w, "fleet-controller") {
-			return
-		}
-		var req engine.UkiBuildRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-			http.Error(w, fmt.Sprintf("invalid json: %v", err), http.StatusBadRequest)
-			return
-		}
-		_, preview, err := ukiStudioMgr.CompileRecipe(req)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(preview)
-	})
-
-	mux.HandleFunc("/v1/fleet/uki/build", func(w http.ResponseWriter, r *http.Request) {
-		if !requirePluginEnabled(w, "fleet-controller") {
-			return
-		}
-		if r.Method == http.MethodDelete {
-			id := strings.TrimSpace(r.URL.Query().Get("id"))
-			if err := ukiStudioMgr.DeleteArtifact(id); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
-			return
-		}
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		var req engine.UkiBuildRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
-			http.Error(w, fmt.Sprintf("invalid json: %v", err), http.StatusBadRequest)
-			return
-		}
-		upid, buildID, err := ukiStudioMgr.StartBuild(taskManager, req, "api@axonwall")
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"success": true,
-			"upid":    upid,
-			"buildId": buildID,
-			"message": "Edge UKI build started",
-		})
-	})
-
-	mux.HandleFunc("/v1/fleet/uki/download", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !requirePluginEnabled(w, "fleet-controller") {
-			return
-		}
-		id := strings.TrimSpace(r.URL.Query().Get("id"))
-		efiPath, shaHex, fname, err := ukiStudioMgr.ResolveEfiArtifact(id)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		f, err := os.Open(efiPath)
-		if err != nil {
-			httpErrorInternal(w, r, err)
-			return
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil {
-			httpErrorInternal(w, r, err)
-			return
-		}
-		w.Header().Set("X-Axonwall-UKI-SHA256", shaHex)
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(fname)))
-		http.ServeContent(w, r, fname, info.ModTime(), f)
-	})
 }

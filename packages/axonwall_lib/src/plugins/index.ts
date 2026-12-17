@@ -1624,29 +1624,6 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
     },
   },
   {
-    id: 'custom-kernel-studio',
-    name: 'Custom Hardened Kernel Builder & Studio (KSPP)',
-    version: '1.0.0',
-    category: 'extension',
-    defaultEnabled: false,
-    description:
-      'In-appliance Linux kernel compiler studio generating KSPP-hardened, eBPF/XDP-tuned, or minimal UKI kernels directly from curated profiles.',
-    author: 'Axonwall Core',
-    systemdUnits: [],
-    privileges: ['system.hardware', 'system.config.write'],
-    packages: {
-      debian: ['build-essential', 'bc', 'bison', 'flex', 'libssl-dev', 'libelf-dev', 'dwarves', 'zstd'],
-      alpine: ['alpine-sdk', 'bc', 'bison', 'flex', 'openssl-dev', 'elfutils-dev'],
-      arch: ['base-devel', 'bc', 'pahole'],
-    },
-    cliBinaries: ['make', 'pahole'],
-    menuEntry: {
-      title: 'Custom Kernel Studio',
-      path: '/system/kernel',
-      icon: 'Cpu',
-    },
-  },
-  {
     id: 'high-availability',
     name: '2-Host High Availability (Keepalived + conntrackd)',
     version: '1.0.0',

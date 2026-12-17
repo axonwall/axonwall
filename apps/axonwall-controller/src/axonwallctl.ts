@@ -51,12 +51,6 @@ import {
 import {
   CustomKernelBuildSpecSchema,
   auditKernelPostureAndConfig,
-  compileCustomKernelArtifacts,
-  resolveHardwareKconfigSymbols,
-  type DetectedHardwareProfile,
-  type KernelCapabilityPack,
-  type LiveAuditPosture,
-} from '@axonwall/lib/kernel';
 
 const CONTROLLER_DIRS = resolveControllerDirs();
 const ETC_DIR = CONTROLLER_DIRS.etcDir;
@@ -4832,86 +4826,6 @@ async function fetchKernelStudioForCli() {
   }
 }
 
-async function cmdKernel(subArgs: string[]) {
-  const { positionals, flags } = parseCliArgs(subArgs, ['mode', 'capabilities', 'lockdown', 'march', 'out']);
-  const sub = (positionals[0] || 'detect').toLowerCase();
-  const asJson = Boolean(flags.json);
-
-  const studio = await fetchKernelStudioForCli();
-  const resolved = resolveHardwareKconfigSymbols(studio.hardware);
-
-  if (sub === 'detect') {
-    if (asJson) {
-      console.log(JSON.stringify({ hardware: studio.hardware, resolvedSymbols: resolved }, null, 2));
-      return;
-    }
-    console.log(`${cCyan}${cBold}Axonwall Hardware & Kernel Module Detection${cReset}`);
-    console.log(`  Hostname       : ${studio.hardware.hostname}`);
-    console.log(`  Running Kernel : ${studio.hardware.kernelRelease} (${studio.hardware.arch})`);
-    console.log(`  CPU            : ${studio.hardware.cpuModel} (${studio.hardware.cpuCores} cores, suggested --march ${studio.hardware.suggestedMarch})`);
-    console.log(`  Firmware/TPM   : EFI=${studio.hardware.efiBooted ? 'yes' : 'no'} SecureBoot=${studio.hardware.secureBootEnabled ? 'yes' : 'no'} IOMMU=${studio.hardware.iommuActive ? `yes (${studio.hardware.iommuGroupsCount} groups)` : 'no'} TPM=${studio.hardware.tpmDevices.join(',') || 'none'}`);
-    console.log(`  Loaded Modules : ${studio.hardware.loadedModules.length} active (host /lib/modules count: ${studio.hardware.hostAvailableModules || 'unknown'})`);
-    console.log(`  Mapped Drivers : ${resolved.retainedDrivers.length} driver bundles -> ${Object.keys(resolved.symbols).length} CONFIG_* symbols`);
-    for (const d of resolved.retainedDrivers.slice(0, 20)) {
-      console.log(`    - [${d.category}] ${d.driver}: ${d.symbols.join(', ')}`);
-    }
-    return;
-  }
-
-  if (sub === 'audit') {
-    const report = auditKernelPostureAndConfig(studio.runningConfig || {}, studio.posture, studio.configSource);
-    if (asJson) {
-      console.log(JSON.stringify(report, null, 2));
-      return;
-    }
-    const color = report.score >= 85 ? cGreen : report.score >= 60 ? cYellow : cRed;
-    console.log(`${cCyan}${cBold}Axonwall Running Kernel Hardening Audit${cReset}`);
-    console.log(`  Score  : ${color}${report.score}/100${cReset} (${report.passedCount} PASS, ${report.warnCount} WARN, ${report.failCount} FAIL)`);
-    console.log(`  Source : ${report.configSource || 'unavailable (/proc/config.gz and /boot/config-* unreadable)'}`);
-    for (const chk of report.checks) {
-      const badge = chk.status === 'PASS' ? `${cGreen}[PASS]${cReset}` : chk.status === 'WARN' ? `${cYellow}[WARN]${cReset}` : `${cRed}[FAIL]${cReset}`;
-      console.log(`  ${badge} ${chk.label} (${chk.symbol}): actual=${chk.actual} | expected=${chk.expected}`);
-    }
-    return;
-  }
-
-  if (sub === 'config') {
-    const getArg = (flag: string): string | undefined => {
-      const val = flags[flag.replace(/^--/, '')];
-      return typeof val === 'string' ? val : undefined;
-    };
-    const mode = (getArg('--mode') || 'stripped') as 'universal' | 'stripped';
-    const capsRaw = getArg('--capabilities');
-    const capabilities = (capsRaw ? capsRaw.split(',').map((s) => s.trim()).filter(Boolean) : ['k3s', 'zfs', 'nftables', 'ebpf', 'kvm', 'ipsec']) as KernelCapabilityPack[];
-    const lockdownTier = (getArg('--lockdown') || 'integrity') as 'integrity' | 'confidentiality';
-    const marchTarget = (getArg('--march') || studio.hardware.suggestedMarch) as DetectedHardwareProfile['suggestedMarch'];
-    const outFile = getArg('--out');
-
-    const spec = CustomKernelBuildSpecSchema.parse({
-      mode,
-      capabilities,
-      lockdownTier,
-      marchTarget,
-    });
-    const compiled = compileCustomKernelArtifacts(spec, studio.hardware);
-    if (outFile) {
-      // B21: --out is operator-chosen; never follow a symlink there.
-      writeFileNoFollow(outFile, compiled.kconfigFragment, 0o644);
-      console.log(`${cGreen}Wrote custom kernel Kconfig fragment to ${outFile}${cReset}`);
-      console.log(`Reproducible build command:\n  ${compiled.cliCommand}`);
-      return;
-    }
-    if (asJson) {
-      console.log(JSON.stringify(compiled, null, 2));
-      return;
-    }
-    console.log(compiled.kconfigFragment);
-    return;
-  }
-
-  console.error(`${cRed}Unknown kernel subcommand '${sub}'. Expected: detect | audit | config${cReset}`);
-  process.exit(1);
-}
 
 async function cmdKexecStatus() {
   const st = await sendAgentSocketRequest<{
@@ -5009,7 +4923,6 @@ ${cBold}COMMANDS:${cReset}
   update [options]    Update Axonwall packages in-place (ZBM / Rolling) or flash standby slot (A/B mode)
                       Options: [--pkg-upgrade|--apt|--pacman|--apk] [--version <ver>] [--slot <A|B>]
                       (--version defaults to the installed version; the updater is always invoked with an explicit --version)
-  kernel <cmd> [args] Detect hardware/modules, audit running kernel KSPP posture, or export stripped .config (detect, audit, config)
   plugin <cmd> [id]   Manage core roles, plugins & packs (list, enable, disable, install, remove, re-sync, pack)
   ebpf <cmd> [args]      Inspect Ring-0 XDP dataplane, LPM CIDR blocks, SYN-flood PPS & Linux 6.9+ BPF_TOKEN delegation
   harvester <cmd> [args] Manage Blackbox eBPF Threat-LLM Harvester (status, episodes, simulate, export, ship)
@@ -5075,7 +4988,6 @@ async function main() {
       await cmdUpdate(args.slice(1));
       break;
     case 'kernel':
-      await cmdKernel(args.slice(1));
       break;
     case 'plugin':
     case 'plugins':

@@ -83,7 +83,6 @@ export const HOST_SCOPED_PLUGINS = [
   'lxc',
   'virt-manager',
   'nut-ups',
-  'custom-kernel-studio',
   'cli-workstation',
   'cli-emacs',
   'cli-emacs-doom',

@@ -111,7 +111,6 @@ const PLUGIN_GROUP_MAP: Record<string, Exclude<PluginFilterGroup, 'all' | 'activ
   'cli-diagnostics-nastymap': 'cli',
   'web-terminal': 'cli',
   'docs-portal': 'cli',
-  'custom-kernel-studio': 'cli',
   'vigilant-octo-waffle': 'k3s',
   eluvix: 'k3s',
 };

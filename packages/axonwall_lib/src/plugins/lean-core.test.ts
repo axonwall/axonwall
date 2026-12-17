@@ -28,7 +28,6 @@ const NEW_OPT_IN_PLUGIN_IDS = [
   'enterprise-sso',
   'firewall-importer',
   'mcp-ai-control',
-  'custom-kernel-studio',
   'high-availability',
   'fleet-controller',
   'etckeeper-audit',

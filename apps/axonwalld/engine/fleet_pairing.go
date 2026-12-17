@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -223,7 +224,7 @@ type FleetPairingManager struct {
 	hooks        FleetPairingHooks
 }
 
-func NewFleetPairingManager(ukiStudio *UkiStudioManager, upsertFn func(FleetPairingUpsertNodeInput) error) *FleetPairingManager {
+func NewFleetPairingManager(upsertFn func(FleetPairingUpsertNodeInput) error) *FleetPairingManager {
 	etcDir := "/etc/axonwall"
 	if v := strings.TrimSpace(os.Getenv("AXONWALL_ETC_DIR")); v != "" {
 		etcDir = v
@@ -240,9 +241,6 @@ func NewFleetPairingManager(ukiStudio *UkiStudioManager, upsertFn func(FleetPair
 
 	resolveFn := func(string) (string, string, string, error) {
 		return "", "", "", fmt.Errorf("no uki studio attached")
-	}
-	if ukiStudio != nil {
-		resolveFn = ukiStudio.ResolveEfiArtifact
 	}
 
 	return &FleetPairingManager{
@@ -1069,4 +1067,12 @@ func UpsertPairedSatelliteIntoStateFiles(statePaths []string, in FleetPairingUps
 		}
 	}
 	return nil
+}
+var ukiBuildNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+var allowedUkiSKUs = map[string]string{
+	"sku-vm-virtio":              "KVM / QEMU / Proxmox VirtIO Edge NGFW (x86_64)",
+	"sku-x86-intel-n100-i226":    "Intel N100 / Atom + I225/I226 2.5G Appliance (x86_64)",
+	"sku-x86-enterprise-10g-25g": "Intel Xeon / E810 / Mellanox ConnectX 10G/25G Edge (x86_64)",
+	"sku-arm64-router":           "ARM64 / Cortex-A72+ Bare-Metal Router (aarch64)",
 }
