@@ -89,7 +89,6 @@ func nextHarvesterEpisodeID(firstSeen time.Time) string {
 var excludedUprobeBinaries = map[string]bool{
 	"axonwalld":  true,
 	"sshd":       true,
-	"eluvix":     true,
 	"slapd":      true,
 	"vault":      true,
 	"minio":      true,
@@ -292,7 +291,7 @@ func isExcludedUprobePath(p string) bool {
 }
 
 // IsBinaryAllowedForTlsUprobe enforces strict safety gating on TLS cleartext uprobes.
-// Control-plane daemons (axonwalld, sshd, eluvix, vault, slapd, minio, k3s, containerd, systemd)
+// Control-plane daemons (axonwalld, sshd, vault, slapd, minio, k3s, containerd, systemd)
 // are unconditionally rejected even via symlinks, wildcards, or allowlist entries.
 func IsBinaryAllowedForTlsUprobe(exePath, comm string, allowlist []string, isHoneypot, autoHoneypot bool) bool {
 	rawExe, resolvedExe := canonicalizeUprobeCandidatePath(exePath)

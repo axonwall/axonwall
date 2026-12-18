@@ -337,14 +337,13 @@ func TestWriteAndReadThreatParquet(t *testing.T) {
 }
 
 func TestTlsUprobeControlPlaneExclusion(t *testing.T) {
-	allowAllDangerous := []string{"*", "/usr/sbin/axonwalld", "sshd", "eluvix", "/usr/sbin/haproxy"}
+	allowAllDangerous := []string{"*", "/usr/sbin/axonwalld", "sshd", "/usr/sbin/haproxy"}
 	for _, blocked := range []struct {
 		exe  string
 		comm string
 	}{
 		{"/usr/sbin/axonwalld", "axonwalld"},
 		{"/usr/sbin/sshd", "sshd"},
-		{"/opt/eluvix/bin/eluvix", "node"},
 		{"/usr/sbin/slapd", "slapd"},
 		{"/usr/local/bin/vault", "vault"},
 		{"/usr/local/bin/minio", "minio"},

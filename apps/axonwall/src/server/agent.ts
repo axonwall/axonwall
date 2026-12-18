@@ -7451,7 +7451,6 @@ export async function getThreatHarvesterStatus(): Promise<ThreatHarvesterStatusS
     excludedUprobeDaemons: [
       'axonwalld',
       'sshd',
-      'eluvix',
       'slapd',
       'vault',
       'minio',

@@ -2996,10 +2996,6 @@ userPassword: %s
 			mirrorErrs = append(mirrorErrs, fmt.Sprintf("%s: %v", path, err))
 		}
 	}
-	if pluginID == "eluvix" {
-		_ = os.MkdirAll("/etc/axonwall/eluvix", 0755)
-		mirrorWrite("/etc/axonwall/eluvix/ldap.json", jsonBytes)
-	}
 	if pluginID == "vigilant-octo-waffle" {
 		_ = os.MkdirAll("/etc/axonwall/vow", 0755)
 		mirrorWrite("/etc/axonwall/vow/ldap.json", jsonBytes)

@@ -2339,7 +2339,7 @@ export function AxonwallTuiApp({
         );
       } else if (activeTab === 'compute') {
         if (cmpSubView === 'roles') {
-          const roles = ['core-k3s', 'core-virt', 'core-vigilante', 'vigilant-octo-waffle', 'eluvix', 'host-malware-rootkit', 'netbox', 'librenms', 'topology-studio', 'netflow-collector', 'ai-copilot', 'docs-portal'];
+          const roles = ['core-k3s', 'core-virt', 'core-vigilante', 'vigilant-octo-waffle', 'host-malware-rootkit', 'netbox', 'librenms', 'topology-studio', 'netflow-collector', 'ai-copilot', 'docs-portal'];
           const roleId = roles[cursorIdx % roles.length]!;
           if (CORE_ROLE_PLUGIN_IDS.has(roleId)) {
             const next = structuredClone(state);
@@ -2952,9 +2952,6 @@ export function AxonwallTuiApp({
                 detail: 'In-house K3s GitOps & App Platform (requires core-k3s)',
               },
               {
-                id: 'eluvix',
-                name: 'Eluvix Sovereign AI Router & Prompt Guard',
-                enabled: isPluginEnabled('eluvix', state),
                 detail: 'Enterprise Tokenomics & PII Guard (:3588)',
               },
               {

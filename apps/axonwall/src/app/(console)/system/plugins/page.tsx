@@ -113,7 +113,6 @@ const PLUGIN_GROUP_MAP: Record<string, Exclude<PluginFilterGroup, 'all' | 'activ
   'docs-portal': 'cli',
   'custom-kernel-studio': 'cli',
   'vigilant-octo-waffle': 'k3s',
-  eluvix: 'k3s',
 };
 
 function getPluginGroup(plugin: PluginManifest): Exclude<PluginFilterGroup, 'all' | 'active' | 'installed'> {

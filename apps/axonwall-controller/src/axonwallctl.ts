@@ -1276,7 +1276,6 @@ function cmdSaveJson(fileArg?: string) {
       'vow',
       'hostedEdge',
       'hostDefense',
-      'eluvix',
       'sso',
       'fleet',
       'zeroTrust',

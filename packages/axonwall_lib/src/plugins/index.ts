@@ -4,7 +4,6 @@ import {
   VigilanteConfigSchema,
   HostMalwareDefenseConfigSchema,
   ThreatHarvesterConfigSchema,
-  EluvixConfigSchema,
   NetBoxConfigSchema,
   LibreNmsConfigSchema,
   TopologyConfigSchema,
@@ -1050,56 +1049,6 @@ export const BUILTIN_PLUGINS: PluginManifest[] = [
       'hunt-ebpf-rootkits.sh',
       'audit_hidden_bpf_prog_idr.py',
     ],
-  },
-  {
-    id: 'eluvix',
-    name: 'Eluvix Sovereign AI Router, Enterprise Tokenomics & Prompt/PII Guard',
-    version: '1.0.0',
-    category: 'extension',
-    defaultEnabled: false,
-    description:
-      'Enterprise-wide LLM routing gateway (git@github.com:Eluvixrouter/eluvix.git) delivering up to 85% tokenomics savings via Switchyard cost-complexity routing, sub-2ms Semantic Caching, and DeepSeek MLA FP8 / RDMA KV-cache disaggregation (vLLM NIXL & SGLang Mooncake), paired with inline PromptGuard injection defense, PrivacyGuard PII/secret DLP redaction, confidential TEE attestation, and an 8-harness agent mesh (OpenCode, ACP, TrueForge, OpenHands, Mastra, Letta, A2A, Hermes).',
-    author: 'Eluvix Router / Axonwall Core',
-    systemdUnits: ['eluvix.service'],
-    privileges: ['system.ai', 'security.forensics', 'services.dns'],
-    ldapIntegration: {
-      enabledByDefault: true,
-      serviceAccountCn: 'svc-eluvix',
-      inheritApplianceRoleGroups: true,
-      envPrefix: 'ELUVIX_LDAP_',
-      groups: [
-        {
-          cn: 'eluvix-admin',
-          gidNumber: 10200,
-          description: 'Eluvix AI Router Full Administrators',
-          role: 'admin',
-        },
-        {
-          cn: 'eluvix-operator',
-          gidNumber: 10201,
-          description: 'Eluvix AI Router Operators (Chat & Playground)',
-          role: 'operator',
-        },
-        {
-          cn: 'eluvix-readonly',
-          gidNumber: 10202,
-          description: 'Eluvix AI Router Read-Only Auditors',
-          role: 'readonly',
-        },
-      ],
-    },
-    nftHooks: [{ table: 'inet axonwall', chain: 'input', priority: 0 }],
-    menuEntry: {
-      title: 'Eluvix AI Router & DLP',
-      path: '/ai/eluvix',
-      icon: 'Sparkles',
-    },
-    packages: {
-      debian: ['nodejs', 'git', 'curl', 'jq', 'sqlite3'],
-      alpine: ['nodejs', 'git', 'curl', 'jq', 'sqlite'],
-      arch: ['nodejs', 'git', 'curl', 'jq', 'sqlite'],
-    },
-    cliBinaries: ['eluvix', 'opencode', 'agy'],
   },
   {
     id: 'coroot-ebpf-apm',
@@ -2149,9 +2098,6 @@ export function isPluginEnabled(pluginId: string, state?: Partial<DesiredState> 
   if (pluginId === 'vigilant-octo-waffle') {
     return isServiceExtensionEnabled(state.vow?.enabled, state.plugins, 'vigilant-octo-waffle');
   }
-  if (pluginId === 'eluvix') {
-    return isServiceExtensionEnabled(state.eluvix?.enabled, state.plugins, 'eluvix');
-  }
   if (pluginId === 'netbox') {
     return isServiceExtensionEnabled(state.netbox?.enabled, state.plugins, 'netbox');
   }
@@ -2372,10 +2318,6 @@ export function enablePluginWithDependencies(
       next.threatHarvester = next.threatHarvester
         ? { ...next.threatHarvester, enabled: true }
         : ThreatHarvesterConfigSchema.parse({ enabled: true });
-    } else if (id === 'eluvix') {
-      next.eluvix = next.eluvix
-        ? { ...next.eluvix, enabled: true }
-        : EluvixConfigSchema.parse({ enabled: true });
     } else if (id === 'netbox') {
       next.netbox = next.netbox
         ? { ...next.netbox, enabled: true }
@@ -2621,10 +2563,6 @@ export function disablePluginWithDependents(
     } else if (id === 'ebpf-threat-harvester') {
       if (next.threatHarvester) {
         next.threatHarvester.enabled = false;
-      }
-    } else if (id === 'eluvix') {
-      if (next.eluvix) {
-        next.eluvix.enabled = false;
       }
     } else if (id === 'netbox') {
       if (next.netbox) {
