@@ -343,7 +343,7 @@ export async function getAgentStatus(): Promise<AgentStatus> {
   const mockState = getMockApplyState();
   return {
     nodeId: `axonwall-${os.hostname()}`,
-    version: '0.23.11',
+    version: '0.25.1',
     uptimeSeconds: Math.floor(os.uptime()),
     activeBundleHash: mockState.activeBundleHash,
     pendingConfirm: mockState.pendingConfirm,
@@ -2876,7 +2876,7 @@ function getCurrentInstalledVersion(): string {
       }
     } catch {}
   }
-  return '0.23.11';
+  return '0.25.1';
 }
 
 function compareSemver(v1: string, v2: string): number {
@@ -2934,6 +2934,71 @@ export async function setReleaseChannel(channel: string): Promise<{ success: boo
   return {
     success: false,
     message: res.kind === 'http_error' ? res.message : 'Failed to update release channel',
+  };
+}
+
+export type AutoUpdateRebootPolicy = 'stage-only' | 'auto-reboot' | 'maintenance-window';
+
+export interface AutoUpdateConfig {
+  enabled?: boolean;
+  rebootPolicy?: AutoUpdateRebootPolicy;
+  checkIntervalHours?: number;
+  maintenanceWindowStart?: string;
+  maintenanceWindowEnd?: string;
+  rebootRequiresOnSite?: boolean;
+  allowUnsignedKexec?: boolean;
+  coldRebootFallback?: boolean;
+}
+
+export interface AutoUpdateStatus {
+  config: AutoUpdateConfig;
+  enabled: boolean;
+  rebootPolicy: AutoUpdateRebootPolicy;
+  rebootRequiresOnSite: boolean;
+  channel?: string;
+  currentVersion: string;
+  state: {
+    lastCheckAt?: string;
+    lastResult?: string;
+    latestSeen?: string;
+    stagedVersion?: string;
+    pendingReboot?: boolean;
+    confirmedVersion?: string;
+  };
+  nextCheckInSeconds?: number;
+}
+
+export async function getAutoUpdateStatus(): Promise<{ status: AutoUpdateStatus | null; error?: string }> {
+  const session = await getSession();
+  assertActionPermitted(session);
+  if (isPasswordChangeEnforced(session)) throw new Error('Forbidden: Password change required');
+  const res = await callAgentApiDetailed<{ success?: boolean; status?: AutoUpdateStatus }>(
+    '/v1/system/auto-update',
+    'GET',
+  );
+  if (res.kind === 'ok' && res.data?.success && res.data.status) {
+    return { status: res.data.status };
+  }
+  return { status: null, error: 'Automatic update status unavailable (daemon unreachable)' };
+}
+
+export async function setAutoUpdateConfig(
+  config: AutoUpdateConfig,
+): Promise<{ success: boolean; status?: AutoUpdateStatus; message: string }> {
+  const session = await getSession();
+  assertActionPermitted(session, 'admin', 'system:update');
+  if (isPasswordChangeEnforced(session)) throw new Error('Forbidden: Password change required');
+  const res = await callAgentApiDetailed<{ success?: boolean; status?: AutoUpdateStatus; message?: string }>(
+    '/v1/system/auto-update',
+    'POST',
+    { config },
+  );
+  if (res.kind === 'ok' && res.data?.success) {
+    return { success: true, status: res.data.status, message: 'Automatic update settings saved' };
+  }
+  return {
+    success: false,
+    message: res.kind === 'http_error' ? res.message : 'Failed to save automatic update settings',
   };
 }
 
@@ -3772,7 +3837,7 @@ export async function applySystemFirmwareUpdate(targetSlot: 'A' | 'B'): Promise<
 
     const currentVersion = getCurrentInstalledVersion();
     const release = await getReleaseInfo(true);
-    const targetVersion = (release.latestVersion || '0.23.11').replace(/[^0-9a-zA-Z._-]/g, '');
+    const targetVersion = (release.latestVersion || '0.25.1').replace(/[^0-9a-zA-Z._-]/g, '');
 
     // 1. Delegate privileged firmware update to root daemon (axonwalld) first
     const daemonResp = await callAgentApi<any>(
@@ -3868,8 +3933,14 @@ export async function applySystemFirmwareUpdate(targetSlot: 'A' | 'B'): Promise<
       }
     }
 
-    // Persist per-slot version metadata
-    try {
+    // Persist per-slot version metadata. Klaxon 2026-12-20: this was
+    // the last in-place-truncation writer left (the updater and the
+    // daemon moved to temp+rename in #338); in-place writes are
+    // denied on a read-only-mode/foreign-owned slot_versions.json
+    // and the empty catch hid the staleness. Write atomically via
+    // temp+rename in the same directory and surface any failure.
+    const slotVersionsFailures: string[] = [];
+    {
       const svPaths = ['/var/lib/axonwall/slot_versions.json', '/etc/axonwall/slot_versions.json'];
       let existing: any = {};
       for (const p of svPaths) {
@@ -3890,14 +3961,31 @@ export async function applySystemFirmwareUpdate(targetSlot: 'A' | 'B'): Promise<
       existing.updatedAt = new Date().toISOString();
       const content = JSON.stringify(existing, null, 2);
       for (const p of svPaths) {
+        const dir = p.substring(0, p.lastIndexOf('/'));
+        if (!fs.existsSync(dir)) continue;
+        const tmpPath = `${dir}/.slot_versions.tmp.${process.pid}.${Date.now()}`;
         try {
-          const dir = p.substring(0, p.lastIndexOf('/'));
-          if (fs.existsSync(dir)) {
-            fs.writeFileSync(p, content, 'utf8');
-          }
-        } catch {}
+          fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o664 });
+          fs.renameSync(tmpPath, p);
+        } catch (err: any) {
+          try {
+            fs.rmSync(tmpPath, { force: true });
+          } catch {}
+          slotVersionsFailures.push(`${p}: ${err?.message || String(err)}`);
+        }
       }
-    } catch {}
+    }
+    if (slotVersionsFailures.length > 0) {
+      return {
+        success: false,
+        message:
+          `Firmware v${targetVersion} was flashed to Slot ${cleanSlot} and the watchdog bootcount is armed, ` +
+          `but writing slot_versions.json failed (${slotVersionsFailures.join('; ')}); ` +
+          `live version metadata is stale until reboot. Reboot when ready.`,
+        targetSlot: cleanSlot,
+        newVersion: targetVersion,
+      };
+    }
 
     // Update /etc/axonwall/version if writing to currently active rootfs
     try {
@@ -9599,6 +9687,126 @@ export async function syncTopologyNetBoxAction(options: {
       error: (errData?.error as string) || (res.kind === 'http_error' ? res.message : 'axonwalld unreachable'),
     }
   );
+}
+
+export interface MultiDcNetBoxSourceSnapshot {
+  sourceId: string;
+  name: string;
+  datacenter: string;
+  color?: string;
+  isLocal?: boolean;
+  latencyMs?: number;
+  inventory: {
+    timestamp: string;
+    endpoint?: string;
+    available: boolean;
+    error?: string;
+    sites: string[];
+    racks?: Array<{ id?: number; name: string; site?: string; uHeight?: number }>;
+    devices: Array<{
+      id?: number;
+      name: string;
+      role?: string;
+      deviceType?: string;
+      site?: string;
+      rack?: string;
+      primaryIp?: string;
+      status?: string;
+      comments?: string;
+    }>;
+    interfaces: Array<{
+      id?: number;
+      deviceId?: number;
+      deviceName: string;
+      name: string;
+      type?: string;
+      enabled?: boolean;
+      mtu?: number;
+      macAddress?: string;
+      description?: string;
+    }>;
+    cables: Array<{
+      id?: number;
+      aDevice: string;
+      aInterface: string;
+      bDevice: string;
+      bInterface: string;
+      type?: string;
+      status?: string;
+      label?: string;
+      color?: string;
+      length?: number;
+      lengthUnit?: string;
+      comments?: string;
+    }>;
+    prefixes: string[];
+    vlans: number[];
+  };
+}
+
+export interface MultiDcNetBoxResponse {
+  success: boolean;
+  action?: string;
+  dryRun?: boolean;
+  error?: string;
+  snapshot?: {
+    timestamp: string;
+    sources: MultiDcNetBoxSourceSnapshot[];
+  };
+  results?: Array<{
+    sourceId: string;
+    name?: string;
+    datacenter?: string;
+    error?: string;
+    result?: Record<string, unknown>;
+  }>;
+}
+
+export async function syncMultiDcNetBoxAction(options: {
+  action: 'pull-all' | 'pull' | 'test' | 'preview' | 'push';
+  sourceId?: string;
+  source?: {
+    id: string;
+    name: string;
+    datacenter: string;
+    apiUrl: string;
+    apiToken?: string;
+    tlsCaCert?: string;
+    tlsCertSha256?: string;
+    siteFilter?: string;
+    color?: string;
+    isLocal?: boolean;
+    enabled: boolean;
+  };
+  dryRun?: boolean;
+  overwriteLabels?: boolean;
+  devices?: Array<{ name: string; role?: string; model?: string; mfg?: string; primaryIp?: string; status?: string; comments?: string }>;
+  cables?: Array<{ aDevice: string; aInterface: string; bDevice: string; bInterface: string; type?: string; status?: string; label?: string; color?: string; length?: number; lengthUnit?: string; comments?: string }>;
+  targets?: Array<{
+    sourceId: string;
+    devices?: Array<{ name: string; role?: string; model?: string; mfg?: string; primaryIp?: string; status?: string; comments?: string }>;
+    cables?: Array<{ aDevice: string; aInterface: string; bDevice: string; bInterface: string; type?: string; status?: string; label?: string; color?: string; length?: number; lengthUnit?: string; comments?: string }>;
+  }>;
+}): Promise<MultiDcNetBoxResponse> {
+  const session = await getSession();
+  await enforceRateLimit(15, 60000);
+  assertActionPermitted(session, 'admin');
+  await assertPluginEnabled('topology-studio');
+
+  const res = await callAgentApiDetailed<MultiDcNetBoxResponse>(
+    '/v1/topology/multidc/netbox',
+    'POST',
+    options,
+    60_000,
+  );
+  if (res.kind === 'ok' && res.data) {
+    return res.data;
+  }
+  const errData = (res.kind === 'http_error' ? res.data : undefined) as { error?: string } | undefined;
+  return {
+    success: false,
+    error: errData?.error || (res.kind === 'http_error' ? res.message : 'axonwalld unreachable'),
+  };
 }
 
 export async function syncTopologyLibreNmsAction(options: {

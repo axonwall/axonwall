@@ -4654,11 +4654,16 @@ func main() {
 	consoleProxy := engine.NewConsoleProxy()
 	watchdog := engine.NewWatchdogEngine()
 	kexecMgr := engine.NewKexecManager(watchdog)
+	autoUpdater := engine.NewAutoUpdater(watchdog, kexecMgr)
 	if err := engine.EnsureLdapsK3sNftRule(context.Background()); err != nil {
 		log.Printf("[Agent] Startup LDAPS/k3s nftables check warning: %v", err)
 	}
 	if runtimeMode == engine.ModeAppliance {
 		watchdog.Start()
+		// Automatic updates default ON: jittered channel checks,
+		// staged slot/BE, kexec warmboot only where reboot policy
+		// allows (wizards stage-only). See docs/automatic-updates.md.
+		autoUpdater.Start()
 	} else {
 		log.Printf("[Agent] Mode %s: skipping hardware boot watchdog takeover", runtimeMode)
 	}
@@ -5432,6 +5437,47 @@ func main() {
 			}
 			ch, _ := watchdog.GetReleaseChannel()
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "channel": ch})
+		})
+		mux.HandleFunc("/v1/system/auto-update", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "status": autoUpdater.Status()})
+				return
+			}
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Config   *engine.AutoUpdateConfig `json:"config,omitempty"`
+				CheckNow bool                     `json:"checkNow,omitempty"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "invalid json payload"})
+				return
+			}
+			if req.Config != nil {
+				status, err := autoUpdater.SetConfig(*req.Config)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": err.Error()})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "status": status})
+				return
+			}
+			if req.CheckNow {
+				status, err := autoUpdater.CheckOnce()
+				if err != nil {
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": err.Error(), "status": status})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "status": status})
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "message": "config or checkNow required"})
 		})
 		mux.HandleFunc("/v1/system/kexec/status", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {
@@ -7471,6 +7517,172 @@ func main() {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(res)
+		})
+
+		mux.HandleFunc("/v1/topology/multidc/netbox", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			type pushTarget struct {
+				SourceID string                          `json:"sourceId"`
+				Devices  []engine.NetBoxUpsertDeviceSpec `json:"devices,omitempty"`
+				Cables   []engine.NetBoxUpsertCableSpec  `json:"cables,omitempty"`
+			}
+			var req struct {
+				Action          string                              `json:"action"` // "pull-all" | "pull" | "test" | "preview" | "push"
+				SourceID        string                              `json:"sourceId,omitempty"`
+				Source          *engine.TopologyNetBoxSourcePayload `json:"source,omitempty"`
+				DryRun          bool                                `json:"dryRun,omitempty"`
+				OverwriteLabels bool                                `json:"overwriteLabels,omitempty"`
+				Devices         []engine.NetBoxUpsertDeviceSpec     `json:"devices,omitempty"`
+				Cables          []engine.NetBoxUpsertCableSpec      `json:"cables,omitempty"`
+				Targets         []pushTarget                        `json:"targets,omitempty"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				http.Error(w, fmt.Sprintf("invalid json payload: %v", err), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			sources, tokens := topologyManager.ListNetBoxSourcesWithTokens()
+			findSource := func(id string) (engine.TopologyNetBoxSourcePayload, bool) {
+				for _, s := range sources {
+					if s.ID == id {
+						return s, true
+					}
+				}
+				return engine.TopologyNetBoxSourcePayload{}, false
+			}
+
+			action := strings.ToLower(strings.TrimSpace(req.Action))
+			if action == "" {
+				action = "pull-all"
+			}
+
+			switch action {
+			case "pull-all":
+				if len(sources) == 0 {
+					sources = []engine.TopologyNetBoxSourcePayload{{
+						ID:         "local",
+						Name:       "Local NetBox",
+						Datacenter: "LocalDC",
+						Color:      "#38bdf8",
+						IsLocal:    true,
+						Enabled:    true,
+					}}
+				}
+				snap := netboxManager.ExportMultiDcInventories(r.Context(), sources, tokens, topologyManager.BuildNetBoxSourceHTTPClient)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":  true,
+					"action":   "pull-all",
+					"snapshot": snap,
+				})
+				return
+			case "pull":
+				src, ok := findSource(req.SourceID)
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": fmt.Sprintf("unknown netbox source %q", req.SourceID)})
+					return
+				}
+				snap := netboxManager.ExportMultiDcInventories(r.Context(), []engine.TopologyNetBoxSourcePayload{src}, tokens, topologyManager.BuildNetBoxSourceHTTPClient)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":  true,
+					"action":   "pull",
+					"snapshot": snap,
+				})
+				return
+			case "test":
+				var src engine.TopologyNetBoxSourcePayload
+				var tok string
+				if req.Source != nil {
+					src = *req.Source
+					tok = strings.TrimSpace(src.APIToken)
+					if tok == "" || tok == "********" {
+						tok = tokens[src.ID]
+					}
+				} else {
+					var ok bool
+					src, ok = findSource(req.SourceID)
+					if !ok {
+						w.WriteHeader(http.StatusNotFound)
+						_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": fmt.Sprintf("unknown netbox source %q", req.SourceID)})
+						return
+					}
+					tok = tokens[src.ID]
+				}
+				testTokens := map[string]string{src.ID: tok}
+				snap := netboxManager.ExportMultiDcInventories(r.Context(), []engine.TopologyNetBoxSourcePayload{src}, testTokens, topologyManager.BuildNetBoxSourceHTTPClient)
+				ok := len(snap.Sources) > 0 && snap.Sources[0].Inventory != nil && snap.Sources[0].Inventory.Available
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":  ok,
+					"action":   "test",
+					"snapshot": snap,
+				})
+				return
+			case "preview", "push":
+				dry := req.DryRun || action == "preview"
+				targets := req.Targets
+				if len(targets) == 0 && req.SourceID != "" {
+					targets = []pushTarget{{SourceID: req.SourceID, Devices: req.Devices, Cables: req.Cables}}
+				}
+				results := make([]engine.MultiDcNetBoxPushResult, 0, len(targets))
+				allOK := true
+				for _, t := range targets {
+					src, ok := findSource(t.SourceID)
+					if !ok {
+						allOK = false
+						results = append(results, engine.MultiDcNetBoxPushResult{
+							SourceID: t.SourceID,
+							Error:    fmt.Sprintf("unknown netbox source %q", t.SourceID),
+						})
+						continue
+					}
+					var hc *http.Client
+					var hcErr error
+					if !src.IsLocal && strings.TrimSpace(src.APIURL) != "" {
+						hc, hcErr = topologyManager.BuildNetBoxSourceHTTPClient(src)
+					}
+					if hcErr != nil {
+						allOK = false
+						results = append(results, engine.MultiDcNetBoxPushResult{
+							SourceID:   src.ID,
+							Name:       src.Name,
+							Datacenter: src.Datacenter,
+							Error:      hcErr.Error(),
+						})
+						continue
+					}
+					res, err := netboxManager.SyncMultiDcNetBoxSource(r.Context(), src, tokens[src.ID], hc, &engine.NetBoxCablesSyncRequest{
+						DryRun:          dry,
+						OverwriteLabels: req.OverwriteLabels,
+						Devices:         t.Devices,
+						Cables:          t.Cables,
+					})
+					entry := engine.MultiDcNetBoxPushResult{
+						SourceID:   src.ID,
+						Name:       src.Name,
+						Datacenter: src.Datacenter,
+						Result:     res,
+					}
+					if err != nil {
+						allOK = false
+						entry.Error = err.Error()
+					}
+					results = append(results, entry)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": allOK,
+					"action":  action,
+					"dryRun":  dry,
+					"results": results,
+				})
+				return
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "error": fmt.Sprintf("unsupported action %q", action)})
+				return
+			}
 		})
 
 		mux.HandleFunc("/v1/topology/sync/librenms", func(w http.ResponseWriter, r *http.Request) {
