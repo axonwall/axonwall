@@ -3,13 +3,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
 import { BaseModule } from '../base.js';
-import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
-import { resolveChartValuesArgs, renderTemplate } from '../../engine/helm.js';
-import { logger } from '../../utils/logger.js';
+import { getClusterContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
+import { renderTemplate } from '../../engine/helm.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export class KCTFModule extends BaseModule {
   constructor() {
@@ -20,15 +17,11 @@ export class KCTFModule extends BaseModule {
       category: 'ctf',
       version: '1.0.0',
       dependencies: [],
-      defaultEnabled: false
+      defaultEnabled: false,
+      namespace: 'kctf'
     });
-    this.namespace = 'kctf';
-    this.tlsSecretName = 'kctf-tls';
   }
 
-  /**
-   * Install kCTF CRD, Controller, Web Portal & Starter Challenges into target namespace
-   */
   async install({
     domain = 'vigilante.local',
     certPath = null,
@@ -37,100 +30,61 @@ export class KCTFModule extends BaseModule {
     namespace = null,
     onLog = null,
     options = {}
-  }) {
-    const targetNamespace = namespace || options?.namespace || this.namespace;
-    const targetTlsSecret = `${targetNamespace}-tls`;
-    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'kctf';
-    const ingressHost = isStandardNs ? `kctf.${domain}` : `${targetNamespace}-kctf.${domain}`;
+  } = {}) {
+    const { targetNamespace, targetTlsSecret, isStandardNs, ingressHost } = this.resolveTarget({ domain, namespace, options });
     const ctfHost = isStandardNs ? `ctf.${domain}` : `${targetNamespace}-ctf.${domain}`;
 
-    if (onLog) {
-      onLog(`[kctf] Preparing kCTF environment in namespace '${targetNamespace}' on cluster '${clusterName}'...`);
-    }
-
-    // 1. Ensure target namespace exists safely
-    await ensureNamespace(targetNamespace, { onLog });
-
-    // 2. Inject TLS certificate for Ingress
-    if (certPath && keyPath) {
-      if (onLog) onLog(`[kctf] Injecting mkcert TLS secret '${targetTlsSecret}' into namespace '${targetNamespace}'...`);
-      await applyK8sTlsSecret({
-        namespace: targetNamespace,
-        secretName: targetTlsSecret,
-        certPath,
-        keyPath
-      });
-    }
+    await this.prepareNamespaceAndTls({ targetNamespace, targetTlsSecret, clusterName, certPath, keyPath, onLog });
 
     const kubeEnv = getKubeExecutionEnv();
     const ctxArgs = await getClusterContextArgs(clusterName);
+    const applyManifest = async (file, { rawFile = false, namespaced = true, render = false, logMsg, errPrefix }) => {
+      try {
+        const mPath = path.join(__dirname, 'manifests', file);
+        if (rawFile) {
+          await fs.access(mPath);
+          if (onLog) onLog(logMsg);
+          await execa('kubectl', ['apply', '-f', mPath, ...ctxArgs], { env: kubeEnv });
+          return;
+        }
+        let content = await fs.readFile(mPath, 'utf8');
+        if (render) {
+          content = renderTemplate(content, { domain, tlsSecretName: targetTlsSecret, namespace: targetNamespace, clusterName });
+        }
+        content = content.replace(/namespace: kctf/g, `namespace: ${targetNamespace}`);
+        if (onLog) onLog(logMsg);
+        const args = namespaced ? ['apply', ...ctxArgs, '-n', targetNamespace, '-f', '-'] : ['apply', ...ctxArgs, '-f', '-'];
+        await execa('kubectl', args, { input: content, env: kubeEnv });
+      } catch (err) {
+        if (onLog) onLog(`${errPrefix}: ${err.message}`);
+      }
+    };
 
-    // 3. Apply challenges.kctf.dev CustomResourceDefinition
-    const crdPath = path.join(__dirname, 'manifests', '00-crd-challenges.yaml');
-    try {
-      await fs.access(crdPath);
-      if (onLog) onLog('[kctf] Applying kctf.dev/v1 Challenge CustomResourceDefinition (CRD)...');
-      await execa('kubectl', ['apply', '-f', crdPath, ...ctxArgs], { env: kubeEnv });
-    } catch (err) {
-      if (onLog) onLog(`[kctf] Warning: Could not apply CRD: ${err.message}`);
-    }
-
-    // 4. Apply RBAC Manifest (with parameterized namespace)
-    const rbacPath = path.join(__dirname, 'manifests', '01-rbac.yaml');
-    try {
-      const rawRbac = await fs.readFile(rbacPath, 'utf8');
-      const renderedRbac = rawRbac.replace(/namespace: kctf/g, `namespace: ${targetNamespace}`);
-      if (onLog) onLog(`[kctf] Applying Controller RBAC in namespace '${targetNamespace}'...`);
-      await execa('kubectl', ['apply', ...ctxArgs, '-f', '-'], {
-        input: renderedRbac,
-        env: kubeEnv
-      });
-    } catch (err) {
-      if (onLog) onLog(`[kctf] Warning: Could not apply RBAC: ${err.message}`);
-    }
-
-    // 5. Apply Portal, Deployment, Service & Ingress Manifest
-    const portalPath = path.join(__dirname, 'manifests', '02-kctf-portal.yaml');
-    try {
-      const rawPortal = await fs.readFile(portalPath, 'utf8');
-      const renderedPortal = renderTemplate(rawPortal, {
-        domain,
-        tlsSecretName: targetTlsSecret,
-        namespace: targetNamespace,
-        clusterName
-      }).replace(/namespace: kctf/g, `namespace: ${targetNamespace}`);
-
-      if (onLog) onLog(`[kctf] Deploying kCTF Challenge Explorer & Web Portal (Ingress: https://${ingressHost})...`);
-      await execa('kubectl', ['apply', ...ctxArgs, '-n', targetNamespace, '-f', '-'], {
-        input: renderedPortal,
-        env: kubeEnv
-      });
-    } catch (err) {
-      if (onLog) onLog(`[kctf] Warning: Could not deploy portal: ${err.message}`);
-    }
-
-    // 6. Deploy Starter Challenges (Web & Pwn sandbox)
-    const challengesPath = path.join(__dirname, 'manifests', '03-sample-challenges.yaml');
-    try {
-      const rawChallenges = await fs.readFile(challengesPath, 'utf8');
-      const renderedChallenges = rawChallenges.replace(/namespace: kctf/g, `namespace: ${targetNamespace}`);
-      if (onLog) onLog(`[kctf] Deploying built-in starter CTF challenges (web-flag-leak, pwn-nsjail-echo)...`);
-      await execa('kubectl', ['apply', ...ctxArgs, '-n', targetNamespace, '-f', '-'], {
-        input: renderedChallenges,
-        env: kubeEnv
-      });
-    } catch (err) {
-      if (onLog) onLog(`[kctf] Note: Starter challenges skipped or already present: ${err.message}`);
-    }
+    await applyManifest('00-crd-challenges.yaml', {
+      rawFile: true,
+      logMsg: '[kctf] Applying kctf.dev/v1 Challenge CustomResourceDefinition (CRD)...',
+      errPrefix: '[kctf] Warning: Could not apply CRD'
+    });
+    await applyManifest('01-rbac.yaml', {
+      namespaced: false,
+      logMsg: `[kctf] Applying Controller RBAC in namespace '${targetNamespace}'...`,
+      errPrefix: '[kctf] Warning: Could not apply RBAC'
+    });
+    await applyManifest('02-kctf-portal.yaml', {
+      render: true,
+      logMsg: `[kctf] Deploying kCTF Challenge Explorer & Web Portal (Ingress: https://${ingressHost})...`,
+      errPrefix: '[kctf] Warning: Could not deploy portal'
+    });
+    await applyManifest('03-sample-challenges.yaml', {
+      logMsg: '[kctf] Deploying built-in starter CTF challenges (web-flag-leak, pwn-nsjail-echo)...',
+      errPrefix: '[kctf] Note: Starter challenges skipped or already present'
+    });
 
     if (onLog) {
       onLog(`[kctf] Successfully deployed kCTF Platform in namespace '${targetNamespace}'! Web: https://${ingressHost} | Event: https://${ctfHost}`);
     }
   }
 
-  /**
-   * Uninstall kCTF and optionally clean up namespace
-   */
   async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false } = {}) {
     const targetNamespace = namespace || this.namespace;
     const kubeEnv = getKubeExecutionEnv();
@@ -138,68 +92,31 @@ export class KCTFModule extends BaseModule {
 
     if (onLog) onLog(`[kctf] Uninstalling kCTF Platform from namespace '${targetNamespace}'...`);
 
-    const manifests = [
-      path.join(__dirname, 'manifests', '03-sample-challenges.yaml'),
-      path.join(__dirname, 'manifests', '02-kctf-portal.yaml'),
-      path.join(__dirname, 'manifests', '01-rbac.yaml')
-    ];
-
-    for (const mPath of manifests) {
+    for (const file of ['03-sample-challenges.yaml', '02-kctf-portal.yaml', '01-rbac.yaml']) {
       try {
-        await execa('kubectl', ['delete', '-f', mPath, '-n', targetNamespace, ...ctxArgs, '--ignore-not-found=true'], { env: kubeEnv });
+        await execa('kubectl', ['delete', '-f', path.join(__dirname, 'manifests', file), '-n', targetNamespace, ...ctxArgs, '--ignore-not-found=true'], { env: kubeEnv });
       } catch {
         // Ignore deletion errors
       }
     }
 
-    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
-      if (onLog) onLog(`[kctf] Deleting namespace '${targetNamespace}'...`);
-      try {
-        await execa('kubectl', ['delete', 'namespace', targetNamespace, '--timeout=60s', ...ctxArgs], { env: kubeEnv });
-      } catch {
-        // Ignore
-      }
+    if (deleteNamespace) {
+      await this.deleteTargetNamespace(targetNamespace, { clusterName, onLog, ctxArgs, kubeEnv });
     }
   }
 
-  /**
-   * Check status of kCTF components and active challenges
-   */
   async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null } = {}) {
     const targetNamespace = namespace || this.namespace;
 
     try {
-      const kubeEnv = getKubeExecutionEnv();
-      const ctxArgs = await getClusterContextArgs(clusterName);
-      const { stdout: podsJson } = await execa('kubectl', [
-        'get', 'pods',
-        '-n', targetNamespace,
-        ...ctxArgs,
-        '--request-timeout=3s',
-        '-o', 'json'
-      ], { env: kubeEnv });
+      const { pods, ctxArgs, kubeEnv } = await this.queryPods({ targetNamespace, clusterName });
 
-      const parsed = JSON.parse(podsJson);
-      const pods = (parsed.items || []).map(p => ({
-        name: p.metadata.name,
-        namespace: p.metadata.namespace || targetNamespace,
-        phase: p.status.phase,
-        ready: p.status.containerStatuses?.every(c => c.ready) || false,
-        restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
-      }));
-
-      // Query challenges
       let challenges = [];
       try {
         const { stdout: chalJson } = await execa('kubectl', [
-          'get', 'challenges.kctf.dev',
-          '-n', targetNamespace,
-          ...ctxArgs,
-          '--request-timeout=3s',
-          '-o', 'json'
+          'get', 'challenges.kctf.dev', '-n', targetNamespace, ...ctxArgs, '--request-timeout=3s', '-o', 'json'
         ], { env: kubeEnv });
-        const parsedChals = JSON.parse(chalJson);
-        challenges = (parsedChals.items || []).map(c => ({
+        challenges = (JSON.parse(chalJson).items || []).map(c => ({
           name: c.metadata.name,
           category: c.spec?.category || 'misc',
           deployed: c.spec?.deployed ?? true,
@@ -237,19 +154,14 @@ export class KCTFModule extends BaseModule {
     }
   }
 
-  /**
-   * List accessible web and challenge endpoints for kCTF
-   */
   async getEndpoints({ domain = 'vigilante.local', namespace = null } = {}) {
-    const targetNamespace = namespace || this.namespace;
-    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'kctf';
-    const webUrl = isStandardNs ? `https://kctf.${domain}` : `https://${targetNamespace}-kctf.${domain}`;
+    const { targetNamespace, isStandardNs, ingressHost } = this.resolveTarget({ domain, namespace });
     const ctfUrl = isStandardNs ? `https://ctf.${domain}` : `https://${targetNamespace}-ctf.${domain}`;
 
     return [
       {
         name: `kCTF Challenge Explorer & Web Portal (${targetNamespace})`,
-        url: webUrl,
+        url: `https://${ingressHost}`,
         namespace: targetNamespace,
         description: 'Web dashboard listing active challenges, port bindings, categories, and connection guides'
       },
@@ -268,22 +180,15 @@ export class KCTFModule extends BaseModule {
     ];
   }
 
-  /**
-   * Helper to retrieve all active challenges as structured objects
-   */
   async listChallenges({ clusterName = 'vigilante-dev', namespace = null } = {}) {
     const targetNamespace = namespace || this.namespace;
     try {
       const kubeEnv = getKubeExecutionEnv();
       const ctxArgs = await getClusterContextArgs(clusterName);
       const { stdout } = await execa('kubectl', [
-        'get', 'challenges.kctf.dev',
-        '-n', targetNamespace,
-        ...ctxArgs,
-        '-o', 'json'
+        'get', 'challenges.kctf.dev', '-n', targetNamespace, ...ctxArgs, '-o', 'json'
       ], { env: kubeEnv });
-      const data = JSON.parse(stdout);
-      return (data.items || []).map(item => ({
+      return (JSON.parse(stdout).items || []).map(item => ({
         name: item.metadata.name,
         category: item.spec?.category || 'misc',
         deployed: item.spec?.deployed ?? true,

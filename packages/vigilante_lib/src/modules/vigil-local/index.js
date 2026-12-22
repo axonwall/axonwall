@@ -1,26 +1,15 @@
-import { execa } from 'execa';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
 import os from 'node:os';
-import { BaseModule } from '../base.js';
-import { execStream } from '../../utils/exec.js';
-import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace, ensureGeneratedK8sSecret, generateStrongSecret, getClusterContextArgs, getHelmContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
-import { resolveChartValuesArgs, cleanupHelmTempValues } from '../../engine/helm.js';
+import { VigilBaseModule } from '../vigil-soc/index.js';
 import { loadConfig, saveConfig } from '../../engine/config.js';
-import {
-  prepareVigilSocLdapPreHelm,
-  finalizeVigilSocLdapPostHelm,
-  cleanupVigilSocLdapIntegration
-} from '../../engine/vigil-sync.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const DEFAULT_VIGIL_LOCAL_CHART_PATH = '/opt/vigil/infra/helm/vigil';
 
-export class VigilLocalModule extends BaseModule {
+export class VigilLocalModule extends VigilBaseModule {
   constructor() {
     super({
       id: 'vigil-local',
@@ -29,28 +18,33 @@ export class VigilLocalModule extends BaseModule {
       category: 'soc',
       version: '0.6.0',
       dependencies: ['opensearch'],
-      defaultEnabled: false
+      defaultEnabled: false,
+      namespace: 'vigil-local',
+      helm: {
+        dir: __dirname,
+        chartName: 'vigil',
+        releaseBase: 'vigil-local',
+        ingressSubdomain: 'vigil-local',
+        wait: false,
+        timeout: '10m',
+        setIngress: false,
+        useProvider: true,
+        ingressPlaceholder: true,
+        deployLabel: 'local Vigil AI SOC',
+        successLabel: 'Vigil AI SOC (Local)',
+        uninstallLabel: 'Vigil AI SOC (Local)'
+      }
     });
-    this.namespace = 'vigil-local';
-    this.tlsSecretName = 'vigil-local-tls';
   }
 
-  /**
-   * Get dynamic module description reflecting current local chart path
-   */
   get description() {
-    const curPath = this.getChartPath();
-    return `Vigil Autonomous AI-Native SOC Platform installed directly from local checkout at ${curPath}`;
+    return `Vigil Autonomous AI-Native SOC Platform installed directly from local checkout at ${this.getChartPath()}`;
   }
 
   set description(val) {
     this._description = val;
   }
 
-  /**
-   * Get configured local Vigil Helm chart path
-   * @returns {string}
-   */
   getChartPath() {
     const cfg = loadConfig();
     return process.env.VIGIL_LOCAL_CHART_PATH ||
@@ -59,11 +53,6 @@ export class VigilLocalModule extends BaseModule {
       DEFAULT_VIGIL_LOCAL_CHART_PATH;
   }
 
-  /**
-   * Update configured local Vigil Helm chart path in config.yaml
-   * @param {string} newPath
-   * @returns {Promise<{ path: string, exists: boolean }>}
-   */
   async setChartPath(newPath) {
     if (!newPath || typeof newPath !== 'string') {
       throw new Error('Chart path must be a non-empty string');
@@ -90,21 +79,15 @@ export class VigilLocalModule extends BaseModule {
     return { path: resolved, exists };
   }
 
-  /**
-   * Resolve and validate the path to the local Vigil Helm chart
-   * @param {Object} [options]
-   * @returns {Promise<string>}
-   */
   async resolveLocalChartPath(options = {}) {
     const candidatePath = options?.chartPath || this.getChartPath();
     const expanded = candidatePath.startsWith('~') ? path.join(os.homedir(), candidatePath.slice(1)) : candidatePath;
     const resolved = path.resolve(expanded);
-    const chartYaml = path.join(resolved, 'Chart.yaml');
 
     try {
-      await fs.access(chartYaml);
+      await fs.access(path.join(resolved, 'Chart.yaml'));
       return resolved;
-    } catch (err) {
+    } catch {
       throw new Error(
         `Local Vigil Helm chart not found at '${resolved}'. ` +
         `Please ensure the repository is checked out or configure 'vigilLocalChartPath' in config.yaml.`
@@ -112,239 +95,18 @@ export class VigilLocalModule extends BaseModule {
     }
   }
 
-  /**
-   * Install Vigil AI SOC Platform from local checkout into target namespace
-   */
-  async install({
-    domain = 'vigilante.local',
-    certPath,
-    keyPath,
-    clusterName = 'vigilante-dev',
-    namespace = null,
-    onLog = null,
-    options = {}
-  }) {
-    const targetNamespace = namespace || options?.namespace || this.namespace;
-    const targetTlsSecret = `${targetNamespace}-tls`;
-    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-local';
-    const releaseName = isStandardNs ? 'vigil-local' : `${targetNamespace}-vigil-local`;
-    const ingressHost = isStandardNs ? `vigil-local.${domain}` : `${targetNamespace}-vigil-local.${domain}`;
-    const provider = options?.provider || null;
-
-    // 1. Resolve local chart path
-    const vigilChartPath = await this.resolveLocalChartPath(options);
-    if (onLog) {
-      onLog(`[vigil-local] Resolved local Vigil Helm chart: ${vigilChartPath}`);
-      onLog(`[vigil-local] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
-    }
-
-    // 2. Ensure namespace exists safely
-    await ensureNamespace(targetNamespace, { clusterName, provider, onLog });
-
-    // 3. Inject mkcert TLS secret for Ingress into target namespace
-    if (certPath && keyPath) {
-      if (onLog) onLog(`[vigil-local] Injecting mkcert TLS secret '${targetTlsSecret}' into namespace '${targetNamespace}'...`);
-      await applyK8sTlsSecret({
-        namespace: targetNamespace,
-        secretName: targetTlsSecret,
-        certPath,
-        keyPath,
-        clusterName,
-        provider,
-        onLog
-      });
-    }
-
-    // 4. Resolve default and custom Helm values
-    if (onLog) onLog(`[vigil-local] Deploying local Vigil AI SOC '${releaseName}' (Ingress: https://${ingressHost})...`);
-    const defaultValuesPath = path.join(__dirname, 'values', 'vigil.yaml');
-    const kubeEnv = getKubeExecutionEnv();
-    const helmCtxArgs = await getHelmContextArgs(clusterName, provider);
-    const vigilValuesArgs = await resolveChartValuesArgs({
-      moduleId: this.id,
-      chartName: 'vigil',
-      defaultValuesPath,
-      customValuesPath: options?.customValuesPath || options?.values,
-      customValuesDir: options?.customValuesDir || options?.valuesDir,
-      domain,
-      tlsSecretName: targetTlsSecret,
-      namespace: targetNamespace,
-      clusterName,
-      replacements: { '{{INGRESS_HOST}}': ingressHost },
-      onLog
-    });
-
-    // 5. Execute Helm install / upgrade from local chart directory
-    let ldapPrep = { enabled: false, helmValuesFile: null, cleanup: async () => {} };
-    if (!options?.skipLdapSync) {
-      ldapPrep = await prepareVigilSocLdapPreHelm({
-        namespace: targetNamespace,
-        releaseName,
-        ingressHost,
-        tlsSecretName: targetTlsSecret,
-        certPath,
-        clusterName,
-        provider,
-        onLog
-      });
-    }
-
-    try {
-      const secretName = `${releaseName}-secrets`;
-      await ensureGeneratedK8sSecret({
-        namespace: targetNamespace,
-        secretName,
-        clusterName,
-        clusterProvider: provider,
-        keys: {
-          POSTGRES_PASSWORD: () => generateStrongSecret(),
-          JWT_SECRET_KEY: () => generateStrongSecret(),
-          AGENT_INTERNAL_TOKEN: () => generateStrongSecret()
-        }
-      });
-
-      const vigilArgs = [
-        'upgrade', '--install', releaseName, vigilChartPath,
-        ...helmCtxArgs,
-        '--namespace', targetNamespace,
-        '--timeout', options?.timeout || '10m',
-        '--set', `secrets.existingSecret=${secretName}`,
-        ...vigilValuesArgs,
-        ...(ldapPrep.enabled && ldapPrep.helmValuesFile ? ['-f', ldapPrep.helmValuesFile] : [])
-      ];
-      await execStream('helm', vigilArgs, { onLog, env: kubeEnv });
-
-      if (onLog) onLog(`[vigil-local] Successfully deployed Vigil AI SOC (Local) in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
-
-      if (ldapPrep.enabled) {
-        try {
-          await finalizeVigilSocLdapPostHelm({
-            namespace: targetNamespace,
-            releaseName,
-            ingressHost,
-            domain,
-            certPath: ldapPrep.certPath || certPath,
-            clusterName,
-            provider: options?.provider || null,
-            ldapCfg: ldapPrep.ldapCfg,
-            podLdapTarget: ldapPrep.podLdapTarget,
-            onLog
-          });
-        } catch (ldapErr) {
-          if (options?.strictLdapSync) {
-            throw ldapErr;
-          }
-          if (onLog) {
-            onLog(`[vigil-local] Warning: Vigil OpenLDAP/SCIM sync failed (${ldapErr.message}); Helm release remains healthy.`);
-          }
-        }
-      }
-    } finally {
-      await cleanupHelmTempValues(vigilValuesArgs);
-      await ldapPrep.cleanup();
-    }
+  async resolveHelmChartPath({ options, onLog }) {
+    const chartPath = await this.resolveLocalChartPath(options);
+    if (onLog) onLog(`[vigil-local] Resolved local Vigil Helm chart: ${chartPath}`);
+    return chartPath;
   }
 
-  /**
-   * Uninstall vigil-local and optionally delete its namespace
-   */
-  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false, options = {} } = {}) {
-    const targetNamespace = namespace || this.namespace;
-    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-local';
-    const releaseName = isStandardNs ? 'vigil-local' : `${targetNamespace}-vigil-local`;
-    const kubeEnv = getKubeExecutionEnv();
-    const helmCtxArgs = await getHelmContextArgs(clusterName, options?.provider || null);
-    const ctxArgs = await getClusterContextArgs(clusterName, options?.provider || null);
-
-    if (onLog) onLog(`[vigil-local] Uninstalling Vigil AI SOC (Local) from namespace '${targetNamespace}'...`);
-    try {
-      await cleanupVigilSocLdapIntegration({
-        namespace: targetNamespace,
-        clusterName,
-        provider: options?.provider || null,
-        onLog
-      });
-    } catch {
-      // Ignore LDAP integration cleanup errors during uninstall
-    }
-    try {
-      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace, ...helmCtxArgs], { env: kubeEnv });
-    } catch {
-      // Ignore if not present
-    }
-
-    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
-      if (onLog) onLog(`[vigil-local] Deleting namespace '${targetNamespace}'...`);
-      try {
-        await execa('kubectl', ['delete', 'namespace', targetNamespace, '--timeout=60s', ...ctxArgs], { env: kubeEnv });
-      } catch {
-        // Ignore if already deleted
-      }
-    }
-  }
-
-  /**
-   * Check status of vigil-local components in target namespace
-   */
-  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, options = {} } = {}) {
-    const targetNamespace = namespace || this.namespace;
-
-    try {
-      const kubeEnv = getKubeExecutionEnv();
-      const ctxArgs = await getClusterContextArgs(clusterName, options?.provider || null);
-      const { stdout: podsJson } = await execa('kubectl', [
-        'get', 'pods',
-        '-n', targetNamespace,
-        ...ctxArgs,
-        '--request-timeout=3s',
-        '-o', 'json'
-      ], { env: kubeEnv });
-      const parsed = JSON.parse(podsJson);
-      const pods = (parsed.items || []).map(p => ({
-        name: p.metadata.name,
-        namespace: p.metadata.namespace || targetNamespace,
-        phase: p.status.phase,
-        ready: p.status.containerStatuses?.every(c => c.ready) || false,
-        restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
-      }));
-
-      const isInstalled = pods.length > 0;
-      const allReady = isInstalled && pods.every(p => p.ready || p.phase === 'Succeeded');
-
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: isInstalled,
-        status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
-        pods,
-        endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
-      };
-    } catch {
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: false,
-        status: 'Not Installed',
-        pods: [],
-        endpoints: []
-      };
-    }
-  }
-
-  /**
-   * List endpoints for vigil-local in target namespace
-   */
   async getEndpoints({ domain = 'vigilante.local', namespace = null } = {}) {
-    const targetNamespace = namespace || this.namespace;
-    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-local';
-    const webUrl = isStandardNs ? `https://vigil-local.${domain}` : `https://${targetNamespace}-vigil-local.${domain}`;
-
+    const { targetNamespace, ingressHost } = this.resolveTarget({ domain, namespace });
     return [
       {
         name: `Vigil AI SOC Platform (Local, ${targetNamespace})`,
-        url: webUrl,
+        url: `https://${ingressHost}`,
         namespace: targetNamespace,
         description: 'Vigil autonomous AI SOC investigation platform running from local repository checkout'
       },
@@ -355,18 +117,5 @@ export class VigilLocalModule extends BaseModule {
         description: 'Vigil REST API & real-time investigation endpoints'
       }
     ];
-  }
-
-  /**
-   * Run network threat simulation against OpenSearch SIEM in target namespace
-   */
-  async simulateThreats({ clusterName = 'vigilante-dev', namespace = null, onLog = null } = {}) {
-    const targetNamespace = namespace || this.namespace;
-    const { globalModuleRegistry } = await import('../registry.js');
-    const osModule = globalModuleRegistry.get('opensearch');
-    if (osModule && typeof osModule.simulateThreats === 'function') {
-      return osModule.simulateThreats({ clusterName, namespace: targetNamespace, onLog });
-    }
-    throw new Error('OpenSearch module is required to simulate and ingest threat events.');
   }
 }

@@ -4,12 +4,10 @@ import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
 import { BaseModule } from '../base.js';
 import { execStream } from '../../utils/exec.js';
-import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace, ensureGeneratedK8sSecret, generateStrongSecret, getClusterContextArgs, getHelmContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
+import { ensureGeneratedK8sSecret, generateStrongSecret, getClusterContextArgs, getHelmContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
 import { resolveChartValuesArgs, cleanupHelmTempValues } from '../../engine/helm.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export class OpenSearchModule extends BaseModule {
   constructor() {
@@ -24,9 +22,6 @@ export class OpenSearchModule extends BaseModule {
     });
   }
 
-  /**
-   * Install OpenSearch SIEM & Security Dashboards into target namespace
-   */
   async install({
     domain = 'vigilante.local',
     certPath = null,
@@ -35,30 +30,13 @@ export class OpenSearchModule extends BaseModule {
     namespace = 'default',
     onLog = null,
     options = {}
-  }) {
-    const targetNamespace = namespace || options?.namespace || this.namespace;
-    const targetTlsSecret = `${targetNamespace}-tls`;
-    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'opensearch';
-    const osRelease = isStandardNs ? 'opensearch' : `${targetNamespace}-opensearch`;
+  } = {}) {
+    const { targetNamespace, targetTlsSecret, isStandardNs, releaseName: osRelease, ingressHost: dashboardHost } =
+      this.resolveTarget({ domain, namespace, options }, { defaultNamespace: 'default', ingressSubdomain: 'siem' });
     const dashboardsRelease = isStandardNs ? 'opensearch-dashboards' : `${targetNamespace}-opensearch-dashboards`;
 
-    if (onLog) onLog(`[opensearch] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
+    await this.prepareNamespaceAndTls({ targetNamespace, targetTlsSecret, clusterName, certPath, keyPath, onLog });
 
-    // 1. Ensure namespace exists safely
-    await ensureNamespace(targetNamespace, { onLog });
-
-    // 2. Inject mkcert TLS secret for Ingress into target namespace
-    if (certPath && keyPath) {
-      if (onLog) onLog(`[opensearch] Injecting mkcert TLS secret '${targetTlsSecret}' into namespace '${targetNamespace}'...`);
-      await applyK8sTlsSecret({
-        namespace: targetNamespace,
-        secretName: targetTlsSecret,
-        certPath,
-        keyPath
-      });
-    }
-
-    // 3. Add and update OpenSearch Helm repository
     const kubeEnv = getKubeExecutionEnv();
     const helmCtxArgs = await getHelmContextArgs(clusterName);
     const ctxArgs = await getClusterContextArgs(clusterName);
@@ -66,74 +44,41 @@ export class OpenSearchModule extends BaseModule {
     await execa('helm', ['repo', 'add', 'opensearch', 'https://opensearch-project.github.io/helm-charts/'], { env: kubeEnv });
     await execa('helm', ['repo', 'update', 'opensearch'], { env: kubeEnv });
 
-    // 4. Install OpenSearch Single-Node Dev Cluster
     if (onLog) onLog(`[opensearch] Deploying OpenSearch cluster '${osRelease}' in namespace '${targetNamespace}'...`);
     const adminSecretName = `${osRelease}-admin-secret`;
     await ensureGeneratedK8sSecret({
       namespace: targetNamespace,
       secretName: adminSecretName,
       clusterName,
-      keys: {
-        OPENSEARCH_INITIAL_ADMIN_PASSWORD: () => generateStrongSecret({ requireComplex: true })
-      }
+      keys: { OPENSEARCH_INITIAL_ADMIN_PASSWORD: () => generateStrongSecret({ requireComplex: true }) }
     });
 
-    const osDefaultValues = path.join(__dirname, 'values', 'opensearch.yaml');
+    const sharedValues = {
+      moduleId: this.id,
+      customValuesPath: options?.customValuesPath || options?.values,
+      customValuesDir: options?.customValuesDir || options?.valuesDir,
+      domain, tlsSecretName: targetTlsSecret, namespace: targetNamespace, clusterName, onLog
+    };
     const osValuesArgs = await resolveChartValuesArgs({
-      moduleId: this.id,
-      chartName: 'opensearch',
-      defaultValuesPath: osDefaultValues,
-      customValuesPath: options?.customValuesPath || options?.values,
-      customValuesDir: options?.customValuesDir || options?.valuesDir,
-      domain,
-      tlsSecretName: targetTlsSecret,
-      namespace: targetNamespace,
-      clusterName,
-      replacements: { '{{OPENSEARCH_ADMIN_SECRET}}': adminSecretName },
-      onLog
+      ...sharedValues, chartName: 'opensearch',
+      defaultValuesPath: path.join(__dirname, 'values', 'opensearch.yaml'),
+      replacements: { '{{OPENSEARCH_ADMIN_SECRET}}': adminSecretName }
     });
-
-    const dashboardHost = isStandardNs ? `siem.${domain}` : `${targetNamespace}-siem.${domain}`;
-    const dashboardsDefaultValues = path.join(__dirname, 'values', 'opensearch-dashboards.yaml');
     const dashboardsValuesArgs = await resolveChartValuesArgs({
-      moduleId: this.id,
-      chartName: 'opensearch-dashboards',
-      defaultValuesPath: dashboardsDefaultValues,
-      customValuesPath: options?.customValuesPath || options?.values,
-      customValuesDir: options?.customValuesDir || options?.valuesDir,
-      domain,
-      tlsSecretName: targetTlsSecret,
-      namespace: targetNamespace,
-      clusterName,
-      onLog
+      ...sharedValues, chartName: 'opensearch-dashboards',
+      defaultValuesPath: path.join(__dirname, 'values', 'opensearch-dashboards.yaml')
     });
 
+    const timeout = options?.timeout || '10m';
     try {
-      const osArgs = [
-        'upgrade', '--install', '--wait', osRelease, 'opensearch/opensearch',
-        ...helmCtxArgs,
-        '--namespace', targetNamespace,
-        '--timeout', options?.timeout || '10m',
-        ...osValuesArgs
-      ];
-      await execStream('helm', osArgs, { onLog, env: kubeEnv });
-
-      // 5. Install OpenSearch Dashboards with Ingress and TLS
+      await execStream('helm', ['upgrade', '--install', '--wait', osRelease, 'opensearch/opensearch', ...helmCtxArgs, '--namespace', targetNamespace, '--timeout', timeout, ...osValuesArgs], { onLog, env: kubeEnv });
       if (onLog) onLog(`[opensearch] Deploying Dashboards '${dashboardsRelease}' (Ingress: https://${dashboardHost})...`);
-      const dashboardsArgs = [
-        'upgrade', '--install', '--wait', dashboardsRelease, 'opensearch/opensearch-dashboards',
-        ...helmCtxArgs,
-        '--namespace', targetNamespace,
-        '--timeout', options?.timeout || '10m',
-        ...dashboardsValuesArgs
-      ];
-      await execStream('helm', dashboardsArgs, { onLog, env: kubeEnv });
+      await execStream('helm', ['upgrade', '--install', '--wait', dashboardsRelease, 'opensearch/opensearch-dashboards', ...helmCtxArgs, '--namespace', targetNamespace, '--timeout', timeout, ...dashboardsValuesArgs], { onLog, env: kubeEnv });
     } finally {
       await cleanupHelmTempValues(osValuesArgs);
       await cleanupHelmTempValues(dashboardsValuesArgs);
     }
 
-    // 6. Apply Network Threat Detection Rules Manifest
     const rulesManifestPath = path.join(__dirname, 'manifests', 'network-threat-pipeline.yaml');
     try {
       await fs.access(rulesManifestPath);
@@ -146,104 +91,33 @@ export class OpenSearchModule extends BaseModule {
     if (onLog) onLog(`[opensearch] Successfully deployed OpenSearch SIEM in namespace '${targetNamespace}'! Ingress: https://${dashboardHost}`);
   }
 
-  /**
-   * Uninstall OpenSearch and optionally delete its namespace
-   */
   async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false } = {}) {
-    const targetNamespace = namespace || this.namespace;
-    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'opensearch';
-    const osRelease = isStandardNs ? 'opensearch' : `${targetNamespace}-opensearch`;
+    const { targetNamespace, isStandardNs, releaseName: osRelease } = this.resolveTarget({ namespace });
     const dashboardsRelease = isStandardNs ? 'opensearch-dashboards' : `${targetNamespace}-opensearch-dashboards`;
     const kubeEnv = getKubeExecutionEnv();
     const helmCtxArgs = await getHelmContextArgs(clusterName);
     const ctxArgs = await getClusterContextArgs(clusterName);
 
-    if (onLog) onLog(`[opensearch] Uninstalling OpenSearch Dashboards from namespace '${targetNamespace}'...`);
-    try {
-      await execa('helm', ['uninstall', dashboardsRelease, '-n', targetNamespace, ...helmCtxArgs], { env: kubeEnv });
-    } catch {
-      // Ignore if not present
-    }
-
-    if (onLog) onLog(`[opensearch] Uninstalling OpenSearch core cluster from namespace '${targetNamespace}'...`);
-    try {
-      await execa('helm', ['uninstall', osRelease, '-n', targetNamespace, ...helmCtxArgs], { env: kubeEnv });
-    } catch {
-      // Ignore if not present
-    }
-
-    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
-      if (onLog) onLog(`[opensearch] Deleting namespace '${targetNamespace}'...`);
+    for (const [label, rel] of [['OpenSearch Dashboards', dashboardsRelease], ['OpenSearch core cluster', osRelease]]) {
+      if (onLog) onLog(`[opensearch] Uninstalling ${label} from namespace '${targetNamespace}'...`);
       try {
-        await execa('kubectl', ['delete', 'namespace', targetNamespace, '--timeout=60s', ...ctxArgs], { env: kubeEnv });
+        await execa('helm', ['uninstall', rel, '-n', targetNamespace, ...helmCtxArgs], { env: kubeEnv });
       } catch {
-        // Ignore if already deleted
+        // Ignore if not present
       }
     }
-  }
 
-  /**
-   * Check status of OpenSearch components in target namespace
-   */
-  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null } = {}) {
-    const targetNamespace = namespace || this.namespace;
-
-    try {
-      const kubeEnv = getKubeExecutionEnv();
-      const ctxArgs = await getClusterContextArgs(clusterName);
-      const { stdout: podsJson } = await execa('kubectl', [
-        'get', 'pods',
-        '-n', targetNamespace,
-        ...ctxArgs,
-        '--request-timeout=3s',
-        '-o', 'json'
-      ], { env: kubeEnv });
-      const parsed = JSON.parse(podsJson);
-      const pods = (parsed.items || []).map(p => ({
-        name: p.metadata.name,
-        namespace: p.metadata.namespace || targetNamespace,
-        phase: p.status.phase,
-        ready: p.status.containerStatuses?.every(c => c.ready) || false,
-        restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
-      }));
-
-      const isInstalled = pods.length > 0;
-      const allReady = isInstalled && pods.every(p => p.ready || p.phase === 'Succeeded');
-
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: isInstalled,
-        status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
-        pods,
-        endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
-      };
-    } catch {
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: false,
-        status: 'Not Installed',
-        pods: [],
-        endpoints: []
-      };
+    if (deleteNamespace) {
+      await this.deleteTargetNamespace(targetNamespace, { clusterName, onLog, ctxArgs, kubeEnv });
     }
   }
 
-  /**
-   * List endpoints for OpenSearch in target namespace
-   */
   async getEndpoints({ domain = 'vigilante.local', namespace = null } = {}) {
-    const targetNamespace = namespace || this.namespace;
-    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'opensearch';
-    const webUrl = isStandardNs ? `https://siem.${domain}` : `https://${targetNamespace}-siem.${domain}`;
-
+    const { targetNamespace, ingressHost } = this.resolveTarget({ domain, namespace }, { ingressSubdomain: 'siem' });
     return [
       {
         name: `OpenSearch SIEM Dashboard (${targetNamespace})`,
-        url: webUrl,
+        url: `https://${ingressHost}`,
         namespace: targetNamespace,
         description: 'Web console for security event monitoring, MITRE threat mapping & dashboards'
       },
@@ -256,9 +130,6 @@ export class OpenSearchModule extends BaseModule {
     ];
   }
 
-  /**
-   * Run the network threat simulator with modular playbooks
-   */
   async simulateThreats({
     clusterName = 'vigilante-dev',
     namespace = null,
@@ -269,10 +140,8 @@ export class OpenSearchModule extends BaseModule {
   } = {}) {
     const targetNamespace = namespace || this.namespace;
     const { executeThreatPlaybook } = await import('../../engine/threats.js');
-
-    const targetPlaybook = playbook || scenarioId || 'recon-sweep';
     return executeThreatPlaybook({
-      playbook: targetPlaybook,
+      playbook: playbook || scenarioId || 'recon-sweep',
       namespace: targetNamespace,
       clusterName,
       customDir,
