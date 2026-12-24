@@ -1,6 +1,0 @@
----
-# Managed dynamically via Kubernetes Secret in templates/secret.yaml
-# (credentials and bcrypt hashes are generated per release and preserved via lookup).
-_meta:
-  type: "internalusers"
-  config_version: 2

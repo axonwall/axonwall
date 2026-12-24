@@ -339,7 +339,7 @@ if [[ -n "${SATELLITE_GO_TAGS}" ]]; then
   GO_BUILD_ARGS+=(-tags "${SATELLITE_GO_TAGS}")
 fi
 (
-  cd "${REPO_ROOT}/apps/axonwall-satellite"
+  if [ -f "${REPO_ROOT}/go.mod" ]; then cd "${REPO_ROOT}"; else cd "${REPO_ROOT}/apps/axonwall-satellite"; fi
   if [[ -n "${SKU_GOAMD64}" ]]; then
     CGO_ENABLED=0 GOOS=linux GOARCH="${SKU_ARCH}" GOAMD64="${SKU_GOAMD64}" \
       go build "${GO_BUILD_ARGS[@]}" \

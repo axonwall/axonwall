@@ -1,0 +1,24 @@
+{
+  "name": "@axonwall/uki-sdk",
+  "version": "0.28.0",
+  "description": "TypeScript SDK and Zod schemas for the Axonwall Zero-Shell UEFI UKI API v1",
+  "license": "GPL-2.0-or-later",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.9",
+    "typescript": "^5.8.2"
+  }
+}

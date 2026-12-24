@@ -1,6 +1,0 @@
-#!/bin/sh
-set -e
-
-if [ -x "$(dirname "$0")/../live/0050-boot-kernel-links.hook.binary" ]; then
-  exec "$(dirname "$0")/../live/0050-boot-kernel-links.hook.binary" "$@"
-fi

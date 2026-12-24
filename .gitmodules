@@ -1,9 +1,6 @@
 [submodule "axonwall.com"]
 	path = axonwall.com
 	url = https://github.com/axonwall/axonwall.com
-[submodule "plugins"]
-	path = plugins
-	url = https://github.com/axonwall/plugins
 [submodule ".spec-repo"]
 	path = .spec-repo
 	url = https://github.com/axonwall/spec.git
