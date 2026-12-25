@@ -2,7 +2,7 @@ apiVersion: myelin.axonwall.io/v1alpha1
 kind: ImageManifest
 metadata:
   id: axonwall-edge-uki
-  version: 0.28.0
+  version: 0.29.0
 branding:
   product: Axonwall
   labelPrefix: axon
@@ -27,6 +27,6 @@ artifacts:
   - id: edge-uki-efi
     role: uki
     format: pe-efi
-    uri: https://github.com/axonwall/axonwall/releases/download/v0.28.0/axonwall-edge-sku-vm-virtio.efi
+    uri: https://github.com/axonwall/axonwall/releases/download/v0.29.0/axonwall-edge-sku-vm-virtio.efi
     sha256: 0000000000000000000000000000000000000000000000000000000000000000
     requirePeSignature: true

@@ -411,7 +411,7 @@ func main() {
 		finalizePID1Nft(*coreURL, baselineScript, baselineApplied, pid1Deps)
 	}
 
-	slog.Info("Starting Axonwall Satellite / Edge NGFW Agent", "version", "0.27.0", "id", *satID, "pid1", engine.IsPID1() || *pid1Mode)
+	slog.Info("Starting Axonwall Satellite / Edge NGFW Agent", "version", "0.29.0", "id", *satID, "pid1", engine.IsPID1() || *pid1Mode)
 
 	if !*standaloneMode && (*satID == "" || *token == "") {
 		slog.Error("Missing required ZTP parameters. Must provide -id and -token (or axonwall.id / axonwall.token on kernel cmdline).")
@@ -510,7 +510,7 @@ func main() {
 
 	ukiAPI := engine.NewUkiAPIServer(engine.UkiAPIDeps{
 		NodeID:     *satID,
-		Version:    "0.27.0",
+		Version:    "0.29.0",
 		SkuProfile: bootCfg.SkuProfile,
 		Pid1Mode:   engine.IsPID1() || *pid1Mode,
 		APIToken:   *apiToken,
