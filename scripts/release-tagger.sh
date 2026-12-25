@@ -158,7 +158,8 @@ fi
 echo ">> Running pre-release tests..."
 CGO_ENABLED=0 go test . ./engine
 CGO_ENABLED=0 go test -tags threat_harvester . ./engine
-CGO_ENABLED=0 go build -trimpath -o /tmp/axonwall . && rm -f /tmp/axonwall
+_tmp_bin="$(mktemp /tmp/axonwall-bin.XXXXXX)"
+CGO_ENABLED=0 go build -trimpath -o "${_tmp_bin}" . && rm -f "${_tmp_bin}"
 (cd terraform-provider-axonwall && CGO_ENABLED=0 go test ./...)
 bash -n packaging/edge-uki/build-edge-uki.sh
 repospec verify
