@@ -156,122 +156,43 @@ if [ "${RELEASE_TYPE}" == "major" ] || [ "${RELEASE_TYPE}" == "minor" ]; then
 fi
 
 echo ">> Running pre-release tests..."
-pnpm test:ci
+CGO_ENABLED=0 go test . ./engine
+CGO_ENABLED=0 go test -tags threat_harvester . ./engine
+CGO_ENABLED=0 go build -trimpath -o /tmp/axonwall . && rm -f /tmp/axonwall
+(cd terraform-provider-axonwall && CGO_ENABLED=0 go test ./...)
+bash -n packaging/edge-uki/build-edge-uki.sh
+repospec verify
 
 echo ">> Updating VERSION file..."
 echo "${NEW_VERSION}" > "${VERSION_FILE}"
 
-echo ">> Updating package.json files..."
-for pkg in package.json            apps/axonwall/package.json            apps/axonwall-controller/package.json            packages/axonwall_lib/package.json; do
-  if [ -f "${pkg}" ]; then
-    node -e '
-      const fs = require("fs");
-      const [p, ver] = process.argv.slice(1);
-      const json = JSON.parse(fs.readFileSync(p, "utf8"));
-      json.version = ver;
-      fs.writeFileSync(p, JSON.stringify(json, null, 2) + "\n");
-    ' -- "${pkg}" "${NEW_VERSION}"
-  fi
-done
-
-echo ">> Updating Go and Makefile versions..."
-if [ -f apps/axonwall-satellite/Makefile ]; then
-  sed -i -E "s/VERSION := [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/VERSION := ${NEW_VERSION}/" apps/axonwall-satellite/Makefile
+echo ">> Updating Makefile, Go, SDK, and Myelin manifest versions..."
+if [ -f Makefile ]; then
+  sed -i -E "s/^VERSION := [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/VERSION := ${NEW_VERSION}/" Makefile
 fi
 
-if [ -f apps/axonwall-satellite/main.go ]; then
-  sed -i -E "s/\"version\", \"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/\"version\", \"${NEW_VERSION}\"/" apps/axonwall-satellite/main.go
+if [ -f main.go ]; then
+  sed -i -E "s/\"version\", \"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/\"version\", \"${NEW_VERSION}\"/" main.go
+  sed -i -E "s/Version:([[:space:]]+)\"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/Version:\1\"${NEW_VERSION}\"/" main.go
 fi
 
-if [ -f apps/axonwalld/main.go ]; then
-  sed -i -E "s/Version: +\"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/Version:             \"${NEW_VERSION}\"/" apps/axonwalld/main.go
-fi
-
-if [ -f apps/axonwalld/engine/watchdog.go ]; then
-  sed -i -E "s/appVer := \"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/appVer := \"${NEW_VERSION}\"/" apps/axonwalld/engine/watchdog.go
-fi
-
-if [ -f packaging/debian/build-deb.sh ]; then
-  sed -i -E "s/echo \"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/echo \"${NEW_VERSION}\"/" packaging/debian/build-deb.sh
-fi
-
-echo ">> Updating UI and Agent references..."
-if [ -f apps/axonwall/src/components/ConsoleHeader.tsx ]; then
-  sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/v${NEW_VERSION}/" apps/axonwall/src/components/ConsoleHeader.tsx
-fi
-
-if [ -f apps/axonwall/src/components/ConsoleSidebar.tsx ]; then
-  sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/v${NEW_VERSION}/" apps/axonwall/src/components/ConsoleSidebar.tsx
-fi
-
-if [ -f apps/axonwall/src/app/api/v1/openapi.json/route.ts ]; then
-  sed -i -E "s/version: '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'/version: '${NEW_VERSION}'/" apps/axonwall/src/app/api/v1/openapi.json/route.ts
-fi
-
-UPDATES_PAGE="apps/axonwall/src/app/(console)/system/updates/page.tsx"
-if [ -f "${UPDATES_PAGE}" ]; then
-  sed -i -E "s/version: '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?( \(Standby\))?'/version: '${NEW_VERSION}\2'/g" "${UPDATES_PAGE}"
-  sed -i -E "s/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/v${NEW_VERSION}/g" "${UPDATES_PAGE}"
-fi
-
-AGENT_FILE="apps/axonwall/src/server/agent.ts"
-if [ -f "${AGENT_FILE}" ]; then
-  sed -i -E "s/Axonwall-Appliance-Updater\/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/Axonwall-Appliance-Updater\/${NEW_VERSION}/g" "${AGENT_FILE}"
-  sed -i -E "s/version: daemonStatus\.version \|\| '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'/version: daemonStatus.version || '${NEW_VERSION}'/" "${AGENT_FILE}"
-  sed -i -E "s/version: '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?',/version: '${NEW_VERSION}',/" "${AGENT_FILE}"
-  sed -i -E "s/return '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?';/return '${NEW_VERSION}';/" "${AGENT_FILE}"
-  sed -i -E "s/release\.latestVersion \|\| '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'/release.latestVersion || '${NEW_VERSION}'/" "${AGENT_FILE}"
-fi
-
-echo ">> Updating Kubernetes and Helm manifests..."
-if [ -f deploy/k8s/daemonset.yaml ]; then
-  sed -i -E "s/axonwalld:v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/axonwalld:${TAG_NAME}/g" deploy/k8s/daemonset.yaml
-fi
-
-if [ -f deploy/k8s/router-pod.yaml ]; then
-  sed -i -E "s/axonwalld:v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/axonwalld:${TAG_NAME}/g" deploy/k8s/router-pod.yaml
-fi
-
-if [ -f deploy/k8s/helm/axonwall/Chart.yaml ]; then
-  sed -i -E "s/^version: [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/version: ${NEW_VERSION}/" deploy/k8s/helm/axonwall/Chart.yaml
-  sed -i -E "s/^appVersion: [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/appVersion: ${NEW_VERSION}/" deploy/k8s/helm/axonwall/Chart.yaml
-fi
-
-if [ -f deploy/k8s/helm/axonwall/values.yaml ]; then
-  sed -i -E "s/tag: \"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"/tag: \"${TAG_NAME}\"/g" deploy/k8s/helm/axonwall/values.yaml
-fi
-
-if [ -f deploy/k8s/helm/axonwall-analytics/Chart.yaml ]; then
-  sed -i -E "s/^version: [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/version: ${NEW_VERSION}/" deploy/k8s/helm/axonwall-analytics/Chart.yaml
-  sed -i -E "s/^appVersion: \"?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\"?/appVersion: \"${NEW_VERSION}\"/" deploy/k8s/helm/axonwall-analytics/Chart.yaml
-fi
-
-if [ -f deploy/k8s/helm/axonwall-analytics/values.yaml ]; then
+if [ -f sdk/ts/package.json ]; then
   node -e '
     const fs = require("fs");
-    const [p, tagName] = process.argv.slice(1);
-    const lines = fs.readFileSync(p, "utf8").split("\n");
-    let inAxonwallRepo = false;
-    for (let i = 0; i < lines.length; i++) {
-      if (/repository:\s*ghcr\.io\/axonwall\//.test(lines[i])) {
-        inAxonwallRepo = true;
-      } else if (/repository:/.test(lines[i])) {
-        inAxonwallRepo = false;
-      } else if (inAxonwallRepo && /\btag:\s*"?v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?"?/.test(lines[i])) {
-        lines[i] = lines[i].replace(/tag:\s*"?v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?"?/, () => `tag: "${tagName}"`);
-        inAxonwallRepo = false;
-      }
-    }
-    fs.writeFileSync(p, lines.join("\n"));
-  ' -- "deploy/k8s/helm/axonwall-analytics/values.yaml" "${TAG_NAME}"
+    const [p, ver] = process.argv.slice(1);
+    const json = JSON.parse(fs.readFileSync(p, "utf8"));
+    json.version = ver;
+    fs.writeFileSync(p, JSON.stringify(json, null, 2) + "\n");
+  ' -- "sdk/ts/package.json" "${NEW_VERSION}"
 fi
 
-if [ -f packaging/k3s-storage/02-axonwall-analytics-helmchart.yaml.example ]; then
-  sed -i -E "s/^([[:space:]]*version: \")[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\")/\1${NEW_VERSION}\3/" packaging/k3s-storage/02-axonwall-analytics-helmchart.yaml.example
+if [ -f packaging/myelin/axonwall-appliance.manifest.yaml ]; then
+  sed -i -E "s/^(  version: )[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/\1${NEW_VERSION}/" packaging/myelin/axonwall-appliance.manifest.yaml
 fi
 
-if [ -f packaging/k3s-storage/axonwall-k3s-firstboot ]; then
-  sed -i -E "s/^([[:space:]]*version: \")[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\")/\1${NEW_VERSION}\3/" packaging/k3s-storage/axonwall-k3s-firstboot
+if [ -f packaging/myelin/axonwall-edge-uki.manifest.yaml ]; then
+  sed -i -E "s/^(  version: )[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/\1${NEW_VERSION}/" packaging/myelin/axonwall-edge-uki.manifest.yaml
+  sed -i -E "s|/releases/download/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/axonwall-edge-sku-vm-virtio\.efi|/releases/download/v${NEW_VERSION}/axonwall-edge-sku-vm-virtio.efi|" packaging/myelin/axonwall-edge-uki.manifest.yaml
 fi
 
 SITE_SYNCED=false
@@ -316,28 +237,11 @@ echo ">> Staging and creating git commit..."
 STAGE_FILES=()
 for cand in \
   VERSION \
-  package.json \
-  apps/axonwall/package.json \
-  apps/axonwall-controller/package.json \
-  packages/axonwall_lib/package.json \
-  apps/axonwall-satellite/Makefile \
-  apps/axonwall-satellite/main.go \
-  apps/axonwalld/main.go \
-  apps/axonwalld/engine/watchdog.go \
-  packaging/debian/build-deb.sh \
-  apps/axonwall/src/components/ConsoleHeader.tsx \
-  apps/axonwall/src/components/ConsoleSidebar.tsx \
-  apps/axonwall/src/app/api/v1/openapi.json/route.ts \
-  "apps/axonwall/src/app/(console)/system/updates/page.tsx" \
-  apps/axonwall/src/server/agent.ts \
-  deploy/k8s/daemonset.yaml \
-  deploy/k8s/router-pod.yaml \
-  deploy/k8s/helm/axonwall/Chart.yaml \
-  deploy/k8s/helm/axonwall/values.yaml \
-  deploy/k8s/helm/axonwall-analytics/Chart.yaml \
-  deploy/k8s/helm/axonwall-analytics/values.yaml \
-  packaging/k3s-storage/02-axonwall-analytics-helmchart.yaml.example \
-  packaging/k3s-storage/axonwall-k3s-firstboot; do
+  Makefile \
+  main.go \
+  sdk/ts/package.json \
+  packaging/myelin/axonwall-appliance.manifest.yaml \
+  packaging/myelin/axonwall-edge-uki.manifest.yaml; do
   if [ -e "${cand}" ]; then
     STAGE_FILES+=("${cand}")
   fi
@@ -366,7 +270,7 @@ if [ "${PUSH_FLAG}" = true ]; then
   echo ">> Pushing HEAD and tag to origin..."
   git push origin HEAD
   git push origin "${TAG_NAME}"
-  echo ">> Pushed! GitHub Actions workflow \"Build Axonwall Appliance ISO\" will now trigger on tag ${TAG_NAME}."
+  echo ">> Pushed! GitHub Actions workflow \"Axonwall CI & UKI Release\" will now trigger on tag ${TAG_NAME}."
 else
   echo ""
   echo "To trigger GitHub Actions build for this release, push branch and tag:"
