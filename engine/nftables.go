@@ -262,83 +262,14 @@ func (e *NftablesEngine) BlockTarget(target string, isMac bool, ttlSeconds int) 
 // RestoreFleetBlocks can re-insert persisted blocks under the same
 // lock.
 func (e *NftablesEngine) blockTargetLocked(target string, isMac bool, ttlSeconds int) error {
-	target = strings.TrimSpace(target)
-	var setName string
-	var keyBytes []byte
-
-	if isMac {
-		hw, err := net.ParseMAC(target)
-		if err != nil {
-			return fmt.Errorf("invalid MAC address target %q: %w", target, err)
-		}
-		target = hw.String()
-		setName = "blocked_macs"
-		keyBytes = []byte(hw)
-	} else {
-		if ip := net.ParseIP(target); ip != nil {
-			target = ip.String()
-			if ip4 := ip.To4(); ip4 != nil {
-				setName = "blocked_ips"
-				keyBytes = []byte(ip4)
-			} else {
-				setName = "blocked_ips6"
-				keyBytes = []byte(ip.To16())
-			}
-		} else if _, ipNet, err := net.ParseCIDR(target); err == nil && ipNet != nil {
-			target = ipNet.String()
-			var startBytes []byte
-			var maskBytes []byte
-			if ip4 := ipNet.IP.To4(); ip4 != nil {
-				setName = "blocked_ips"
-				startBytes = []byte(ip4)
-				maskBytes = []byte(ipNet.Mask)
-			} else {
-				setName = "blocked_ips6"
-				startBytes = []byte(ipNet.IP.To16())
-				maskBytes = []byte(ipNet.Mask)
-			}
-			if len(startBytes) == len(maskBytes) {
-				bcast := make([]byte, len(startBytes))
-				for i := range startBytes {
-					bcast[i] = startBytes[i] | ^maskBytes[i]
-				}
-				if endBytes, ok := incrementIPBytes(bcast); ok {
-					if err := AddIntervalSetElementNetlink("axonwall", setName, startBytes, endBytes); err == nil {
-						slog.Info("Micro-segmentation active: CIDR target blocked via NETLINK_NETFILTER", "target", target, "set", setName)
-						e.recordFleetBlockLocked(setName, target, isMac, ttlSeconds)
-						return nil
-					}
-				}
-			}
-			keyBytes = nil
-		} else {
-			return fmt.Errorf("invalid IP or CIDR target %q", target)
-		}
+	normTarget, setName, keyBytes, endBytes, err := parseBlockTarget(target, isMac)
+	if err != nil {
+		return err
 	}
-
-	if len(keyBytes) > 0 {
-		if err := AddSetElementNetlink("axonwall", setName, keyBytes); err == nil {
-			slog.Info("Micro-segmentation active: target blocked via NETLINK_NETFILTER", "target", target, "set", setName)
-			e.recordFleetBlockLocked(setName, target, isMac, ttlSeconds)
-			return nil
-		}
+	if err := mutateBlockSetElement(normTarget, setName, keyBytes, endBytes, true); err != nil {
+		return err
 	}
-
-	nftBin, lookErr := exec.LookPath("nft")
-	if lookErr != nil {
-		return fmt.Errorf("NETLINK_NETFILTER set element insert failed for %s (%s) and no nft binary installed", target, setName)
-	}
-
-	cmd := exec.Command(nftBin, "add", "element", "inet", "axonwall", setName, "{", target, "}")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to add element %s to set %s: %w (stderr: %s)", target, setName, err, stderr.String())
-	}
-
-	slog.Info("Micro-segmentation active: target blocked", "target", target, "set", setName)
-	e.recordFleetBlockLocked(setName, target, isMac, ttlSeconds)
+	e.recordFleetBlockLocked(setName, normTarget, isMac, ttlSeconds)
 	return nil
 }
 
@@ -453,104 +384,110 @@ func (e *NftablesEngine) UnblockTarget(target string, isMac bool) error {
 // (required for zero-binary Edge UKI appliances where /usr/sbin/nft is absent),
 // falling back to the nft CLI if Netlink is unavailable or unsupported.
 func (e *NftablesEngine) unblockTargetLocked(entry *fleetBlockEntry) error {
-	target := strings.TrimSpace(entry.Target)
-	if entry.IsMac {
-		if hw, err := net.ParseMAC(target); err == nil {
-			if nlErr := DeleteSetElementNetlink("axonwall", entry.SetName, hw); nlErr == nil {
-				return nil
-			} else if !errors.Is(nlErr, syscall.ENOENT) {
-				if _, lookErr := exec.LookPath("nft"); lookErr != nil {
-					return nlErr
-				}
-			} else {
+	_, _, keyBytes, endBytes, _ := parseBlockTarget(entry.Target, entry.IsMac)
+	return mutateBlockSetElement(entry.Target, entry.SetName, keyBytes, endBytes, false)
+}
+
+func mutateBlockSetElement(target, setName string, keyBytes, endBytes []byte, add bool) error {
+	if len(keyBytes) > 0 {
+		var nlErr error
+		switch {
+		case add && endBytes != nil:
+			nlErr = AddIntervalSetElementNetlink("axonwall", setName, keyBytes, endBytes)
+		case add:
+			nlErr = AddSetElementNetlink("axonwall", setName, keyBytes)
+		case endBytes != nil:
+			nlErr = DeleteIntervalSetElementNetlink("axonwall", setName, keyBytes, endBytes)
+		default:
+			nlErr = DeleteSetElementNetlink("axonwall", setName, keyBytes)
+		}
+		if nlErr == nil {
+			if add {
+				slog.Info("Micro-segmentation active: target blocked via NETLINK_NETFILTER", "target", target, "set", setName)
+			}
+			return nil
+		}
+		if !add {
+			if errors.Is(nlErr, syscall.ENOENT) {
 				return nil
 			}
-		}
-	} else if ip := net.ParseIP(target); ip != nil {
-		var keyBytes []byte
-		if v4 := ip.To4(); v4 != nil {
-			keyBytes = []byte(v4)
-		} else {
-			keyBytes = []byte(ip.To16())
-		}
-		if nlErr := DeleteSetElementNetlink("axonwall", entry.SetName, keyBytes); nlErr == nil {
-			return nil
-		} else if errors.Is(nlErr, syscall.ENOENT) {
-			return nil
-		} else if _, lookErr := exec.LookPath("nft"); lookErr != nil {
-			return nlErr
-		}
-	} else if _, ipNet, err := net.ParseCIDR(target); err == nil && ipNet != nil {
-		var startBytes, maskBytes []byte
-		if ip4 := ipNet.IP.To4(); ip4 != nil {
-			startBytes = []byte(ip4)
-			maskBytes = []byte(ipNet.Mask)
-		} else if ip6 := ipNet.IP.To16(); ip6 != nil {
-			startBytes = []byte(ip6)
-			maskBytes = []byte(ipNet.Mask)
-		}
-		if len(startBytes) == len(maskBytes) {
-			bcast := make([]byte, len(startBytes))
-			for i := range startBytes {
-				bcast[i] = startBytes[i] | ^maskBytes[i]
-			}
-			if endBytes, ok := incrementIPBytes(bcast); ok {
-				if nlErr := DeleteIntervalSetElementNetlink("axonwall", entry.SetName, startBytes, endBytes); nlErr == nil {
-					return nil
-				} else if errors.Is(nlErr, syscall.ENOENT) {
-					return nil
-				} else if _, lookErr := exec.LookPath("nft"); lookErr != nil {
-					return nlErr
-				}
+			if _, lookErr := exec.LookPath("nft"); lookErr != nil {
+				return nlErr
 			}
 		}
 	}
 
 	nftBin, lookErr := exec.LookPath("nft")
 	if lookErr != nil {
-		return fmt.Errorf("no nft binary installed to remove element %s from set %s", entry.Target, entry.SetName)
+		if add {
+			return fmt.Errorf("NETLINK_NETFILTER set element insert failed for %s (%s) and no nft binary installed", target, setName)
+		}
+		return fmt.Errorf("no nft binary installed to remove element %s from set %s", target, setName)
 	}
-	cmd := exec.Command(nftBin, "delete", "element", "inet", "axonwall", entry.SetName, "{", entry.Target, "}")
+	op := "delete"
+	if add {
+		op = "add"
+	}
+	cmd := exec.Command(nftBin, op, "element", "inet", "axonwall", setName, "{", target, "}")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		// Idempotent delete: the element is already gone.
-		if strings.Contains(stderr.String(), "No such file or directory") {
+		if !add && strings.Contains(stderr.String(), "No such file or directory") {
 			return nil
 		}
-		return fmt.Errorf("failed to delete element %s from set %s: %w (stderr: %s)", entry.Target, entry.SetName, err, stderr.String())
+		return fmt.Errorf("failed to %s element %s in set %s: %w (stderr: %s)", op, target, setName, err, stderr.String())
+	}
+	if add {
+		slog.Info("Micro-segmentation active: target blocked", "target", target, "set", setName)
 	}
 	return nil
 }
 
-// normalizeBlockTarget validates a block/unblock target and returns
-// its canonical form and the set it lives in. It mirrors the
-// normalization in blockTargetLocked (which also needs the key
-// bytes for the netlink insert, so it keeps its own inline parse).
-func normalizeBlockTarget(target string, isMac bool) (normTarget, setName string, err error) {
+// parseBlockTarget validates a block/unblock target and returns its canonical
+// string, nftables set name, and Netlink key/interval bytes (endBytes is set
+// for CIDR intervals; both byte slices are nil if a CIDR overflows the address space).
+func parseBlockTarget(target string, isMac bool) (normTarget, setName string, keyBytes, endBytes []byte, err error) {
 	target = strings.TrimSpace(target)
 	if isMac {
 		hw, err := net.ParseMAC(target)
 		if err != nil {
-			return "", "", fmt.Errorf("invalid MAC address target %q: %w", target, err)
+			return "", "", nil, nil, fmt.Errorf("invalid MAC address target %q: %w", target, err)
 		}
-		return hw.String(), "blocked_macs", nil
+		return hw.String(), "blocked_macs", []byte(hw), nil, nil
 	}
 	if ip := net.ParseIP(target); ip != nil {
-		target = ip.String()
-		if ip.To4() != nil {
-			return target, "blocked_ips", nil
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip.String(), "blocked_ips", []byte(ip4), nil, nil
 		}
-		return target, "blocked_ips6", nil
+		return ip.String(), "blocked_ips6", []byte(ip.To16()), nil, nil
 	}
 	if _, ipNet, err := net.ParseCIDR(target); err == nil && ipNet != nil {
-		target = ipNet.String()
-		if ipNet.IP.To4() != nil {
-			return target, "blocked_ips", nil
+		var startBytes []byte
+		if ip4 := ipNet.IP.To4(); ip4 != nil {
+			setName = "blocked_ips"
+			startBytes = []byte(ip4)
+		} else {
+			setName = "blocked_ips6"
+			startBytes = []byte(ipNet.IP.To16())
 		}
-		return target, "blocked_ips6", nil
+		maskBytes := []byte(ipNet.Mask)
+		if len(startBytes) == len(maskBytes) {
+			bcast := make([]byte, len(startBytes))
+			for i := range startBytes {
+				bcast[i] = startBytes[i] | ^maskBytes[i]
+			}
+			if end, ok := incrementIPBytes(bcast); ok {
+				return ipNet.String(), setName, startBytes, end, nil
+			}
+		}
+		return ipNet.String(), setName, nil, nil, nil
 	}
-	return "", "", fmt.Errorf("invalid IP or CIDR target %q", target)
+	return "", "", nil, nil, fmt.Errorf("invalid IP or CIDR target %q", target)
+}
+
+func normalizeBlockTarget(target string, isMac bool) (string, string, error) {
+	normTarget, setName, _, _, err := parseBlockTarget(target, isMac)
+	return normTarget, setName, err
 }
 
 // persistFleetBlocksLocked writes the TTL-bounded fleet blocks to

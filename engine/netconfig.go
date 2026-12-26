@@ -136,10 +136,10 @@ func (e *EdgeNetworkEngine) startDHCPv4Renewal(dev string, initial DHCPv4Lease, 
 			}
 
 			if renewed.CIDR != "" {
-				if err := addInterfaceAddressNetlink(dev, renewed.CIDR); err != nil {
+				if err := sendInterfaceAddressNetlink(dev, renewed.CIDR, false); err != nil {
 					slog.Warn("DHCPv4 renewal failed to apply address", "device", dev, "cidr", renewed.CIDR, "error", err)
 				} else if current.CIDR != "" && current.CIDR != renewed.CIDR {
-					_ = delInterfaceAddressNetlink(dev, current.CIDR)
+					_ = sendInterfaceAddressNetlink(dev, current.CIDR, true)
 				}
 			}
 			gw := strings.TrimSpace(explicitGw)
@@ -274,7 +274,7 @@ func (e *EdgeNetworkEngine) RemoveAddress(dev, cidr string) error {
 	if _, _, err := net.ParseCIDR(cidr); err != nil {
 		return fmt.Errorf("invalid CIDR %q: %w", cidr, err)
 	}
-	if err := delInterfaceAddressNetlink(dev, cidr); err != nil {
+	if err := sendInterfaceAddressNetlink(dev, cidr, true); err != nil {
 		if errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.ENOENT) {
 			return nil
 		}
@@ -391,18 +391,8 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 	}
 
 	if addr != "" {
-		if err := addInterfaceAddressNetlink(dev, addr); err != nil {
-			// Fallback to /sbin/ip if available. A-L2: if the
-			// fallback fails too, that is an error — the old code
-			// discarded the fallback's result, so an interface on
-			// a nonexistent device was reported as configured.
-			if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
-				if fbErr := exec.Command(ipBin, "addr", "replace", addr, "dev", dev).Run(); fbErr != nil {
-					return fmt.Errorf("address assignment failed on %s (%s): netlink: %v; ip fallback: %w", dev, addr, err, fbErr)
-				}
-			} else {
-				return fmt.Errorf("netlink address assignment failed on %s (%s): %w", dev, addr, err)
-			}
+		if err := applyInterfaceAddress(dev, addr, "address"); err != nil {
+			return err
 		}
 		if e.SysClassNetDir == "/sys/class/net" {
 			if ip, _, pErr := net.ParseCIDR(addr); pErr == nil && ip != nil {
@@ -427,14 +417,8 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 		if sec == "" {
 			continue
 		}
-		if err := addInterfaceAddressNetlink(dev, sec); err != nil {
-			if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
-				if fbErr := exec.Command(ipBin, "addr", "replace", sec, "dev", dev).Run(); fbErr != nil {
-					return fmt.Errorf("secondary address assignment failed on %s (%s): %w", dev, sec, fbErr)
-				}
-			} else {
-				return fmt.Errorf("netlink secondary address assignment failed on %s (%s): %w", dev, sec, err)
-			}
+		if err := applyInterfaceAddress(dev, sec, "secondary address"); err != nil {
+			return err
 		}
 		if e.SysClassNetDir == "/sys/class/net" {
 			if ip, _, pErr := net.ParseCIDR(sec); pErr == nil && ip.To4() != nil {
@@ -444,20 +428,11 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 	}
 
 	// 3c. Assign static/ULA IPv6 address if configured and IPv6 is not disabled on the interface
-	// A-L36: the old code discarded the error while the IPv4 path
-	// (round-1 A-L2) returns it, so a failing IPv6 address was
-	// acked as configured. Mirror the IPv4 netlink + `ip`
-	// fallback here so a working fallback still succeeds.
+	// A-L36: surface IPv6 address failures instead of acking them as configured.
 	v6Addr := strings.TrimSpace(spec.IPv6Address)
 	if v6Addr != "" && !strings.EqualFold(strings.TrimSpace(spec.IPv6Mode), "disabled") {
-		if err := addInterfaceAddressNetlink(dev, v6Addr); err != nil {
-			if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
-				if fbErr := exec.Command(ipBin, "addr", "replace", v6Addr, "dev", dev).Run(); fbErr != nil {
-					return fmt.Errorf("IPv6 address assignment failed on %s (%s): netlink: %v; ip fallback: %w", dev, v6Addr, err, fbErr)
-				}
-			} else {
-				return fmt.Errorf("netlink IPv6 address assignment failed on %s (%s): %w", dev, v6Addr, err)
-			}
+		if err := applyInterfaceAddress(dev, v6Addr, "IPv6 address"); err != nil {
+			return err
 		}
 	}
 
@@ -504,7 +479,7 @@ func (e *EdgeNetworkEngine) AddRoute(route EdgeRouteSpec) error {
 		}
 	}
 
-	if err := addRouteNetlink(route); err != nil {
+	if err := sendRouteNetlink(route, false); err != nil {
 		if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
 			args := []string{"route", "replace", route.Destination, "via", route.Gateway}
 			if route.Device != "" {
@@ -531,7 +506,7 @@ func (e *EdgeNetworkEngine) RemoveRoute(route EdgeRouteSpec) error {
 		return err
 	}
 
-	if err := removeRouteNetlink(route); err != nil {
+	if err := sendRouteNetlink(route, true); err != nil {
 		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
 			return nil
 		}
@@ -562,12 +537,12 @@ func (e *EdgeNetworkEngine) RemoveRoute(route EdgeRouteSpec) error {
 	return nil
 }
 
-func removeRouteNetlink(route EdgeRouteSpec) error {
-	msg, err := buildRouteDeleteNetlinkMessage(route)
+func sendRouteNetlink(route EdgeRouteSpec, isDelete bool) error {
+	msg, err := buildRouteNetlinkMessageFor(route, isDelete)
 	if err != nil {
 		return err
 	}
-	return sendNetlinkRouteMessage(msg)
+	return sendNetlinkRequest(syscall.NETLINK_ROUTE, msg)
 }
 
 // ifreqFlags represents the C struct ifreq for SIOCGIFFLAGS / SIOCSIFFLAGS.
@@ -677,17 +652,16 @@ func buildCreateVlanLinkNetlinkMessage(parentIndex int, vlanDev string, vlanID u
 	)
 	// nlmsghdr (16B) + ifinfomsg (16B)
 	msg := make([]byte, 32)
-	msg = addRouteAttr(msg, iflaIfname, append([]byte(vlanDev), 0))
+	msg = append(msg, nlAttrStr(iflaIfname, vlanDev)...)
 	var linkIdx [4]byte
 	binary.NativeEndian.PutUint32(linkIdx[:], uint32(parentIndex))
-	msg = addRouteAttr(msg, iflaLink, linkIdx[:])
+	msg = append(msg, nlAttr(iflaLink, linkIdx[:])...)
 
 	var vidBytes [2]byte
 	binary.NativeEndian.PutUint16(vidBytes[:], vlanID)
-	infoData := addRouteAttr(nil, iflaVlanID, vidBytes[:])
-	linkInfo := addRouteAttr(nil, iflaInfoKind, []byte("vlan\x00"))
-	linkInfo = addRouteAttr(linkInfo, iflaInfoData|nlaFNested, infoData)
-	msg = addRouteAttr(msg, iflaLinkInfo|nlaFNested, linkInfo)
+	infoData := nlAttr(iflaVlanID, vidBytes[:])
+	linkInfo := append(nlAttrStr(iflaInfoKind, "vlan"), nlAttr(iflaInfoData|nlaFNested, infoData)...)
+	msg = append(msg, nlAttr(iflaLinkInfo|nlaFNested, linkInfo)...)
 
 	binary.NativeEndian.PutUint32(msg[0:4], uint32(len(msg)))
 	binary.NativeEndian.PutUint16(msg[4:6], uint16(syscall.RTM_NEWLINK))
@@ -716,7 +690,7 @@ func (e *EdgeNetworkEngine) ensureVlanSubinterface(dev string) error {
 	}
 	_ = setInterfaceFlags(parent, true)
 	nlMsg := buildCreateVlanLinkNetlinkMessage(parentIface.Index, dev, vid)
-	if nlErr := sendNetlinkRouteMessage(nlMsg); nlErr != nil && !errors.Is(nlErr, syscall.EEXIST) {
+	if nlErr := sendNetlinkRequest(syscall.NETLINK_ROUTE, nlMsg); nlErr != nil && !errors.Is(nlErr, syscall.EEXIST) {
 		if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
 			if out, cmdErr := exec.Command(ipBin, "link", "add", "link", parent, "name", dev, "type", "vlan", "id", strconv.Itoa(int(vid))).CombinedOutput(); cmdErr != nil {
 				if _, statErr := net.InterfaceByName(dev); statErr != nil {
@@ -731,17 +705,21 @@ func (e *EdgeNetworkEngine) ensureVlanSubinterface(dev string) error {
 	return nil
 }
 
-func addRouteAttr(buf []byte, attrType uint16, payload []byte) []byte {
-	rtaLen := uint16(4 + len(payload))
-	alignedLen := (int(rtaLen) + 3) & ^3
-	attr := make([]byte, alignedLen)
-	binary.NativeEndian.PutUint16(attr[0:2], rtaLen)
-	binary.NativeEndian.PutUint16(attr[2:4], attrType)
-	copy(attr[4:], payload)
-	return append(buf, attr...)
+func applyInterfaceAddress(dev, cidr, label string) error {
+	err := sendInterfaceAddressNetlink(dev, cidr, false)
+	if err == nil {
+		return nil
+	}
+	if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
+		if fbErr := exec.Command(ipBin, "addr", "replace", cidr, "dev", dev).Run(); fbErr != nil {
+			return fmt.Errorf("%s assignment failed on %s (%s): netlink: %v; ip fallback: %w", label, dev, cidr, err, fbErr)
+		}
+		return nil
+	}
+	return fmt.Errorf("netlink %s assignment failed on %s (%s): %w", label, dev, cidr, err)
 }
 
-func addInterfaceAddressNetlink(dev, cidr string) error {
+func sendInterfaceAddressNetlink(dev, cidr string, isDelete bool) error {
 	iface, err := net.InterfaceByName(dev)
 	if err != nil {
 		return err
@@ -763,65 +741,25 @@ func addInterfaceAddressNetlink(dev, cidr string) error {
 	msg := make([]byte, 24)
 	msg[16] = family
 	msg[17] = uint8(ones)
-	msg[18] = 0 // flags
 	msg[19] = uint8(syscall.RT_SCOPE_UNIVERSE)
 	binary.NativeEndian.PutUint32(msg[20:24], uint32(iface.Index))
 
-	msg = addRouteAttr(msg, syscall.IFA_LOCAL, ipBytes)
-	msg = addRouteAttr(msg, syscall.IFA_ADDRESS, ipBytes)
+	msg = append(msg, nlAttr(syscall.IFA_LOCAL, ipBytes)...)
+	msg = append(msg, nlAttr(syscall.IFA_ADDRESS, ipBytes)...)
 
+	msgType := uint16(syscall.RTM_NEWADDR)
+	flags := uint16(syscall.NLM_F_REQUEST | syscall.NLM_F_CREATE | syscall.NLM_F_REPLACE | syscall.NLM_F_ACK)
+	if isDelete {
+		msgType = uint16(syscall.RTM_DELADDR)
+		flags = uint16(syscall.NLM_F_REQUEST | syscall.NLM_F_ACK)
+	}
 	binary.NativeEndian.PutUint32(msg[0:4], uint32(len(msg)))
-	binary.NativeEndian.PutUint16(msg[4:6], uint16(syscall.RTM_NEWADDR))
-	binary.NativeEndian.PutUint16(msg[6:8], uint16(syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE|syscall.NLM_F_REPLACE|syscall.NLM_F_ACK))
+	binary.NativeEndian.PutUint16(msg[4:6], msgType)
+	binary.NativeEndian.PutUint16(msg[6:8], flags)
 	binary.NativeEndian.PutUint32(msg[8:12], nlSeq.Add(1))
 	binary.NativeEndian.PutUint32(msg[12:16], uint32(os.Getpid()))
 
-	return sendNetlinkRouteMessage(msg)
-}
-
-func delInterfaceAddressNetlink(dev, cidr string) error {
-	iface, err := net.InterfaceByName(dev)
-	if err != nil {
-		return err
-	}
-	ip, ipNet, err := net.ParseCIDR(cidr)
-	if err != nil {
-		return err
-	}
-	ones, _ := ipNet.Mask.Size()
-
-	family := uint8(syscall.AF_INET)
-	ipBytes := ip.To4()
-	if ipBytes == nil {
-		family = uint8(syscall.AF_INET6)
-		ipBytes = ip.To16()
-	}
-
-	msg := make([]byte, 24)
-	msg[16] = family
-	msg[17] = uint8(ones)
-	msg[18] = 0
-	msg[19] = uint8(syscall.RT_SCOPE_UNIVERSE)
-	binary.NativeEndian.PutUint32(msg[20:24], uint32(iface.Index))
-
-	msg = addRouteAttr(msg, syscall.IFA_LOCAL, ipBytes)
-	msg = addRouteAttr(msg, syscall.IFA_ADDRESS, ipBytes)
-
-	binary.NativeEndian.PutUint32(msg[0:4], uint32(len(msg)))
-	binary.NativeEndian.PutUint16(msg[4:6], uint16(syscall.RTM_DELADDR))
-	binary.NativeEndian.PutUint16(msg[6:8], uint16(syscall.NLM_F_REQUEST|syscall.NLM_F_ACK))
-	binary.NativeEndian.PutUint32(msg[8:12], nlSeq.Add(1))
-	binary.NativeEndian.PutUint32(msg[12:16], uint32(os.Getpid()))
-
-	return sendNetlinkRouteMessage(msg)
-}
-
-func addRouteNetlink(route EdgeRouteSpec) error {
-	msg, err := buildRouteNetlinkMessage(route)
-	if err != nil {
-		return err
-	}
-	return sendNetlinkRouteMessage(msg)
+	return sendNetlinkRequest(syscall.NETLINK_ROUTE, msg)
 }
 
 func (e *EdgeNetworkEngine) addOnLinkHostRoute(dev string, dstIP net.IP) error {
@@ -829,7 +767,7 @@ func (e *EdgeNetworkEngine) addOnLinkHostRoute(dev string, dstIP net.IP) error {
 	if err != nil {
 		return err
 	}
-	if err := sendNetlinkRouteMessage(msg); err != nil {
+	if err := sendNetlinkRequest(syscall.NETLINK_ROUTE, msg); err != nil {
 		if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
 			dst4 := dstIP.To4()
 			if out, cmdErr := exec.Command(ipBin, "route", "replace", dst4.String()+"/32", "dev", strings.TrimSpace(dev), "scope", "link").CombinedOutput(); cmdErr != nil {
@@ -868,10 +806,8 @@ func buildOnLinkHostRouteNetlinkMessage(dev string, dstIP net.IP) ([]byte, error
 	msg[22] = syscall.RT_SCOPE_LINK
 	msg[23] = syscall.RTN_UNICAST
 
-	msg = addRouteAttr(msg, syscall.RTA_DST, dst4)
-	oif := make([]byte, 4)
-	binary.NativeEndian.PutUint32(oif, uint32(iface.Index))
-	msg = addRouteAttr(msg, syscall.RTA_OIF, oif)
+	msg = append(msg, nlAttr(syscall.RTA_DST, dst4)...)
+	msg = append(msg, nlAttrU32LE(syscall.RTA_OIF, uint32(iface.Index))...)
 
 	binary.NativeEndian.PutUint32(msg[0:4], uint32(len(msg)))
 	binary.NativeEndian.PutUint16(msg[4:6], uint16(syscall.RTM_NEWROUTE))
@@ -942,9 +878,9 @@ func buildRouteNetlinkMessageFor(route EdgeRouteSpec, isDelete bool) ([]byte, er
 	msg[23] = syscall.RTN_UNICAST
 
 	if len(dstBytes) > 0 {
-		msg = addRouteAttr(msg, syscall.RTA_DST, dstBytes)
+		msg = append(msg, nlAttr(syscall.RTA_DST, dstBytes)...)
 	}
-	msg = addRouteAttr(msg, syscall.RTA_GATEWAY, gwBytes)
+	msg = append(msg, nlAttr(syscall.RTA_GATEWAY, gwBytes)...)
 
 	if route.Device != "" {
 		// A-L3: do not silently install a device-bound route with
@@ -959,9 +895,7 @@ func buildRouteNetlinkMessageFor(route EdgeRouteSpec, isDelete bool) ([]byte, er
 				return nil, fmt.Errorf("route device %q does not exist: %w", route.Device, err)
 			}
 		} else {
-			oif := make([]byte, 4)
-			binary.NativeEndian.PutUint32(oif, uint32(iface.Index))
-			msg = addRouteAttr(msg, syscall.RTA_OIF, oif)
+			msg = append(msg, nlAttrU32LE(syscall.RTA_OIF, uint32(iface.Index))...)
 		}
 	}
 
@@ -979,8 +913,8 @@ func buildRouteNetlinkMessageFor(route EdgeRouteSpec, isDelete bool) ([]byte, er
 	return msg, nil
 }
 
-func sendNetlinkRouteMessage(msg []byte) error {
-	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, syscall.NETLINK_ROUTE)
+func sendNetlinkRequest(proto int, msg []byte) error {
+	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, proto)
 	if err != nil {
 		return err
 	}

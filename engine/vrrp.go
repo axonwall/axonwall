@@ -508,7 +508,7 @@ func (e *EdgeVrrpEngine) runLoop(
 		}
 		slog.Info("VRRP transitioning to MASTER", "interface", spec.Interface, "vrid", spec.VRID, "priority", spec.Priority, "vips", spec.VirtualIPs)
 		for _, vipCIDR := range spec.VirtualIPs {
-			if aErr := addInterfaceAddressNetlink(spec.Interface, vipCIDR); aErr != nil {
+			if aErr := sendInterfaceAddressNetlink(spec.Interface, vipCIDR, false); aErr != nil {
 				slog.Error("VRRP failed to assign VIP", "interface", spec.Interface, "vip", vipCIDR, "error", aErr)
 			}
 		}
