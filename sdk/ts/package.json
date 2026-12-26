@@ -1,6 +1,6 @@
 {
   "name": "@axonwall/uki-sdk",
-  "version": "0.29.0",
+  "version": "0.30.0",
   "description": "TypeScript SDK and Zod schemas for the Axonwall Zero-Shell UEFI UKI API v1",
   "license": "GPL-2.0-or-later",
   "type": "module",
