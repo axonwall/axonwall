@@ -24,8 +24,18 @@ type SatelliteMetrics struct {
 	UkiSlot           string   `json:"ukiSlot,omitempty"`
 	EmbeddedPlugins   []string `json:"embeddedPlugins,omitempty"`
 	RunningCompanions int      `json:"runningCompanions,omitempty"`
-	VrrpState         string   `json:"vrrpState,omitempty"`
-	VrrpMasterIP      string   `json:"vrrpMasterIp,omitempty"`
+	VrrpState         string     `json:"vrrpState,omitempty"`
+	VrrpMasterIP      string     `json:"vrrpMasterIp,omitempty"`
+	MemTotalBytes     uint64     `json:"memTotalBytes,omitempty"`
+	MemAvailBytes     uint64     `json:"memAvailBytes,omitempty"`
+	CpuTempC          float64    `json:"cpuTempC,omitempty"`
+	CpuCores          int        `json:"cpuCores,omitempty"`
+	CpuModel          string     `json:"cpuModel,omitempty"`
+	BoardName         string     `json:"boardName,omitempty"`
+	CidataTotalBytes  uint64     `json:"cidataTotalBytes,omitempty"`
+	CidataFreeBytes   uint64     `json:"cidataFreeBytes,omitempty"`
+	Disks             []DiskStat `json:"disks,omitempty"`
+	Nics              []NicStat  `json:"nics,omitempty"`
 }
 
 // CollectMetrics gathers metrics from the Linux kernel (/proc)
@@ -131,6 +141,18 @@ func CollectMetrics() SatelliteMetrics {
 		metrics.RxBytesTotal = totalRx
 		metrics.TxBytesTotal = totalTx
 	}
+
+	hw := CollectHardwareStats()
+	metrics.MemTotalBytes = hw.MemTotalBytes
+	metrics.MemAvailBytes = hw.MemAvailBytes
+	metrics.CpuTempC = hw.CpuTempC
+	metrics.CpuCores = hw.CpuCores
+	metrics.CpuModel = hw.CpuModel
+	metrics.BoardName = hw.BoardName
+	metrics.CidataTotalBytes = hw.CidataTotalBytes
+	metrics.CidataFreeBytes = hw.CidataFreeBytes
+	metrics.Disks = hw.Disks
+	metrics.Nics = hw.Nics
 
 	return metrics
 }

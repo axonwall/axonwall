@@ -1160,6 +1160,25 @@ func main() {
 
 		// Telemetry & Keepalive loop
 		telemetryTicker := time.NewTicker(15 * time.Second)
+		pkCtx, pkCancel := context.WithCancel(context.Background())
+		engine.StartPowerKeyMonitor(pkCtx, func(devPath string) {
+			msg := fmt.Sprintf("Physical power button pressed on %s (%s) — power-off suppressed", *satID, devPath)
+			slog.Warn(msg)
+			alertPayload := map[string]any{
+				"satelliteId": *satID,
+				"event":       "power_button_pressed",
+				"severity":    "warning",
+				"device":      devPath,
+				"message":     msg,
+				"timestamp":   time.Now().Unix(),
+			}
+			if ab, mErr := json.Marshal(alertPayload); mErr == nil {
+				env := EnvelopeMessage{Type: "HARDWARE_ALERT", Payload: ab}
+				if eb, eErr := json.Marshal(env); eErr == nil {
+					_ = writeWS(websocket.TextMessage, eb)
+				}
+			}
+		})
 
 		sessionActive := true
 		for sessionActive {
@@ -1258,11 +1277,13 @@ func main() {
 				case <-time.After(time.Second):
 				}
 				_ = c.Close()
+				pkCancel()
 				telemetryTicker.Stop()
 				return
 			}
 		}
 
+		pkCancel()
 		telemetryTicker.Stop()
 		_ = c.Close()
 		select {
