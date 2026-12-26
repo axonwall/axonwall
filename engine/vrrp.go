@@ -31,9 +31,10 @@ type EdgeVrrpSpec struct {
 	Interface    string   `json:"interface"`
 	Priority     int      `json:"priority"`
 	NoPreempt    bool     `json:"nopreempt,omitempty"`
-	AdvertIntSec int      `json:"advertIntSec,omitempty"`
-	AuthPassword string   `json:"authPassword,omitempty"`
-	VirtualIPs   []string `json:"virtualIps"`
+	AdvertIntSec    int      `json:"advertIntSec,omitempty"`
+	AuthPassword    string   `json:"authPassword,omitempty"`
+	VirtualIPs      []string `json:"virtualIps"`
+	GateWanOnMaster bool     `json:"gateWanOnMaster,omitempty"`
 }
 
 // ParsedVrrpPacket represents a validated VRRPv2 advertisement payload.
@@ -209,8 +210,22 @@ type EdgeVrrpEngine struct {
 	spec     EdgeVrrpSpec
 	state    string // "DISABLED" | "BACKUP" | "MASTER"
 	masterIP string
+	wanSpec  *EdgeInterfaceSpec
 	stopCh   chan struct{}
 	doneCh   chan struct{}
+}
+
+// SetWanGatingSpec registers the WAN interface config brought UP on VRRP MASTER
+// and DOWN on VRRP BACKUP when EdgeVrrpSpec.GateWanOnMaster is true (single-ISP 5-port WAN switch HA).
+func (e *EdgeVrrpEngine) SetWanGatingSpec(spec *EdgeInterfaceSpec) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if spec == nil {
+		e.wanSpec = nil
+		return
+	}
+	cp := *spec
+	e.wanSpec = &cp
 }
 
 func NewEdgeVrrpEngine() *EdgeVrrpEngine {
@@ -500,10 +515,20 @@ func (e *EdgeVrrpEngine) runLoop(
 		isMaster = true
 		e.mu.Lock()
 		e.state = "MASTER"
+		wanSpec := e.wanSpec
 		if primaryIP != nil {
 			e.masterIP = primaryIP.String()
 		}
 		e.mu.Unlock()
+
+		if spec.GateWanOnMaster && wanSpec != nil && netEngine != nil {
+			ws := *wanSpec
+			ws.Enabled = true
+			ws.ForceDHCP = strings.EqualFold(ws.Address, "dhcp")
+			if wErr := netEngine.ConfigureInterface(ws); wErr != nil {
+				slog.Error("VRRP WAN gating failed bringing WAN UP on MASTER", "device", ws.Device, "error", wErr)
+			}
+		}
 
 		_ = syscall.Sendto(fd, advertPkt, 0, mcastSockaddr)
 		for round := 0; round < 3; round++ {
@@ -532,7 +557,13 @@ func (e *EdgeVrrpEngine) runLoop(
 		e.mu.Lock()
 		e.state = "BACKUP"
 		e.masterIP = peerSrc
+		wanSpec := e.wanSpec
 		e.mu.Unlock()
+		if spec.GateWanOnMaster && wanSpec != nil && netEngine != nil {
+			netEngine.cancelDHCPv4Renewal(wanSpec.Device)
+			_ = netEngine.SetLinkUp(wanSpec.Device, false)
+			slog.Info("VRRP WAN gating set WAN link DOWN on BACKUP", "device", wanSpec.Device)
+		}
 		resetTimer(masterDownTimer, masterDownDur)
 	}
 

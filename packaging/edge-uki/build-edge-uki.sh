@@ -46,6 +46,7 @@ Options:
   --sku <profile>              Hardware SKU profile name (default: sku-vm-virtio)
                                Available SKUs:
                                  - sku-vm-virtio (default — KVM/QEMU/Proxmox/Cloud VirtIO)
+                                 - sku-x86-mini-pc (Jasper Lake N5105 / N100 Realtek+Intel x86-64-v2)
                                  - sku-x86-intel-n100-i226
                                  - sku-x86-enterprise-10g-25g
                                  - sku-arm64-router
@@ -258,6 +259,7 @@ fi
 SKU_ARCH="$(sed -n 's/^# AXONWALL_SKU_ARCH=//p' "${SKU_CONFIG}" | head -n 1 | tr -d '[:space:]')"
 SKU_GOAMD64="$(sed -n 's/^# AXONWALL_GOAMD64=//p' "${SKU_CONFIG}" | head -n 1 | tr -d '[:space:]')"
 SKU_KCFLAGS="$(sed -n 's/^# AXONWALL_KCFLAGS=//p' "${SKU_CONFIG}" | head -n 1)"
+SKU_EXTRA_FIRMWARE="$(sed -n 's/^# AXONWALL_EXTRA_FIRMWARE=//p' "${SKU_CONFIG}" | head -n 1)"
 SKU_ARCH="${SKU_ARCH:-amd64}"
 [[ -n "${OVERRIDE_GOAMD64}" ]] && SKU_GOAMD64="${OVERRIDE_GOAMD64}"
 [[ -n "${OVERRIDE_KCFLAGS}" ]] && SKU_KCFLAGS="${OVERRIDE_KCFLAGS}"
@@ -649,6 +651,50 @@ CONFIG_INITRAMFS_COMPRESSION_GZIP=y
 CONFIG_CMDLINE_BOOL=y
 CONFIG_CMDLINE="${DEFAULT_CMDLINE}"
 EOF
+
+if [[ -n "${SKU_EXTRA_FIRMWARE}" ]]; then
+  FW_STAGE_DIR="${WORK_DIR}/firmware"
+  mkdir -p "${FW_STAGE_DIR}"
+  STAGED_FW_LIST=""
+  for fw_rel in ${SKU_EXTRA_FIRMWARE}; do
+    fw_dst="${FW_STAGE_DIR}/${fw_rel}"
+    mkdir -p "$(dirname "${fw_dst}")"
+    found_fw=0
+    for fw_root in /lib/firmware /usr/lib/firmware; do
+      if [[ -f "${fw_root}/${fw_rel}" ]]; then
+        cp "${fw_root}/${fw_rel}" "${fw_dst}"
+        found_fw=1
+        break
+      elif [[ -f "${fw_root}/${fw_rel}.zst" ]]; then
+        zstd -dc "${fw_root}/${fw_rel}.zst" > "${fw_dst}"
+        found_fw=1
+        break
+      elif [[ -f "${fw_root}/${fw_rel}.xz" ]]; then
+        xz -dc "${fw_root}/${fw_rel}.xz" > "${fw_dst}"
+        found_fw=1
+        break
+      elif [[ -f "${fw_root}/${fw_rel}.gz" ]]; then
+        gzip -dc "${fw_root}/${fw_rel}.gz" > "${fw_dst}"
+        found_fw=1
+        break
+      fi
+    done
+    if [[ "${found_fw}" -eq 1 ]]; then
+      echo "[+] Staged built-in firmware: ${fw_rel} ($(wc -c < "${fw_dst}") bytes)"
+      STAGED_FW_LIST="${STAGED_FW_LIST:+${STAGED_FW_LIST} }${fw_rel}"
+    else
+      echo "[!] ERROR: Required built-in firmware '${fw_rel}' not found in /lib/firmware or /usr/lib/firmware!" >&2
+      exit 1
+    fi
+  done
+  cat <<EOF >> "${MERGED_KCONFIG}"
+
+# Baked-in NIC Firmware Blobs (Zero Runtime Filesystem Dependency)
+CONFIG_FW_LOADER=y
+CONFIG_EXTRA_FIRMWARE="${STAGED_FW_LIST}"
+CONFIG_EXTRA_FIRMWARE_DIR="${FW_STAGE_DIR}"
+EOF
+fi
 
 if [[ -n "${KEXEC_SIGN_CERT}" ]]; then
   if [[ ! -f "${KEXEC_SIGN_CERT}" ]]; then

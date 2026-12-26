@@ -176,6 +176,8 @@ func applyCloudInitUserDataWithOpts(cfg *EdgeBootConfig, raw string, rootDir str
 		inVrrpSection             bool
 		inVrrpVipsList            bool
 		vrrpIndent                int
+		inDhcpFallbackSection     bool
+		dhcpFallbackIndent        int
 		listSectionIndent         int
 		currentBlockKey           string
 		currentBlockIndent        int
@@ -276,6 +278,10 @@ func applyCloudInitUserDataWithOpts(cfg *EdgeBootConfig, raw string, rootDir str
 			inVrrpVipsList = false
 		}
 
+		if inDhcpFallbackSection && !strings.HasPrefix(trimmedLine, "-") && indent <= dhcpFallbackIndent {
+			inDhcpFallbackSection = false
+		}
+
 		// Exit any active list section when dedented back to or above the list section header
 		// (A-H9, round 2): the old check only closed on indent 0, so a
 		// scalar dedented back to the axonwall section's child indent
@@ -319,6 +325,20 @@ func applyCloudInitUserDataWithOpts(cfg *EdgeBootConfig, raw string, rootDir str
 				if inVrrpSection && !fromIMDS {
 					inVrrpVipsList = true
 				}
+				continue
+			case "dhcp_fallback", "dhcpfallback":
+				if !fromIMDS {
+					inDhcpFallbackSection = true
+					dhcpFallbackIndent = indent
+					if cfg.DhcpFallback == nil {
+						cfg.DhcpFallback = &EdgeDhcpServerSpec{}
+					}
+				}
+				inInterfacesList = false
+				inRoutesList = false
+				inWriteFilesList = false
+				inVrrpSection = false
+				inVrrpVipsList = false
 				continue
 			case "interfaces":
 				inInterfacesList = true
@@ -387,9 +407,16 @@ func applyCloudInitUserDataWithOpts(cfg *EdgeBootConfig, raw string, rootDir str
 					}
 				case "auth_password", "authpassword", "password":
 					cfg.Vrrp.AuthPassword = vv
+				case "gate_wan_on_master", "gatewanonmaster":
+					cfg.Vrrp.GateWanOnMaster = strings.EqualFold(vv, "true") || vv == "1"
 				}
 				continue
 			}
+		}
+
+		if inDhcpFallbackSection && !fromIMDS && cfg.DhcpFallback != nil && strings.Contains(trimmedLine, ":") {
+			applyDhcpFallbackKV(cfg.DhcpFallback, trimmedLine)
+			continue
 		}
 
 		// Handle list items under interfaces:, routes:, or write_files:
@@ -647,6 +674,8 @@ func ParseCloudInitNetworkConfig(raw string) ([]EdgeInterfaceSpec, []EdgeRouteSp
 						if ip.To4() != nil {
 							if firstStaticV4 == "" {
 								firstStaticV4 = addrVal
+							} else {
+								curSpec.SecondaryAddresses = append(curSpec.SecondaryAddresses, addrVal)
 							}
 						} else if firstStaticV6 == "" {
 							firstStaticV6 = addrVal
@@ -738,6 +767,8 @@ func ParseCloudInitNetworkConfig(raw string) ([]EdgeInterfaceSpec, []EdgeRouteSp
 					if mtu, err := strconv.Atoi(v); err == nil && mtu >= 576 && mtu <= 9216 {
 						curSpec.MTU = mtu
 					}
+				case "macaddress", "mac", "clone_mac":
+					curSpec.MAC = v
 				}
 			}
 		}
@@ -866,6 +897,8 @@ func ParseCloudInitNetworkConfig(raw string) ([]EdgeInterfaceSpec, []EdgeRouteSp
 					if mtu, err := strconv.Atoi(v); err == nil && mtu >= 576 && mtu <= 9216 {
 						curSpec.MTU = mtu
 					}
+				case "macaddress", "mac", "clone_mac":
+					curSpec.MAC = v
 				}
 			}
 		}
@@ -1234,6 +1267,47 @@ func applyScalarConfigKVWithOpts(cfg *EdgeBootConfig, rawKey, val string, fromIM
 	}
 }
 
+func applyDhcpFallbackKV(d *EdgeDhcpServerSpec, line string) {
+	parts := strings.SplitN(line, ":", 2)
+	if len(parts) != 2 {
+		return
+	}
+	k := strings.ToLower(strings.TrimSpace(parts[0]))
+	v := unquoteYAML(strings.TrimSpace(parts[1]))
+	switch k {
+	case "mode":
+		d.Mode = v
+	case "interface", "device", "dev":
+		d.Interface = v
+	case "server_ip", "serverip":
+		d.ServerIP = v
+	case "range_start", "rangestart":
+		d.RangeStart = v
+	case "range_end", "rangeend":
+		d.RangeEnd = v
+	case "netmask":
+		d.Netmask = v
+	case "gateway", "gw":
+		d.Gateway = v
+	case "dns":
+		v = strings.Trim(v, "[]")
+		d.DNS = nil
+		for _, item := range strings.Split(v, ",") {
+			if clean := unquoteYAML(strings.TrimSpace(item)); clean != "" {
+				d.DNS = append(d.DNS, clean)
+			}
+		}
+	case "lease_sec", "leasesec":
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			d.LeaseSec = n
+		}
+	case "failover_after_sec", "failoveraftersec":
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			d.FailoverAfterSec = n
+		}
+	}
+}
+
 func applyInterfaceKV(spec *EdgeInterfaceSpec, line string) {
 	parts := strings.SplitN(line, ":", 2)
 	if len(parts) != 2 {
@@ -1248,6 +1322,15 @@ func applyInterfaceKV(spec *EdgeInterfaceSpec, line string) {
 		spec.Device = v
 	case "address", "ip", "cidr":
 		spec.Address = v
+	case "mac", "macaddress", "clone_mac":
+		spec.MAC = v
+	case "secondary_addresses", "secondaryaddresses":
+		v = strings.Trim(v, "[]")
+		for _, item := range strings.Split(v, ",") {
+			if clean := unquoteYAML(strings.TrimSpace(item)); clean != "" {
+				spec.SecondaryAddresses = append(spec.SecondaryAddresses, clean)
+			}
+		}
 	case "gateway", "gw":
 		spec.Gateway = v
 	case "ipv6_mode", "ipv6mode":

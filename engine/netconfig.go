@@ -28,12 +28,14 @@ type EdgeNetworkEngine struct {
 	SysClassNetDir   string
 	dhcpMu           sync.Mutex
 	dhcpRenewCancels map[string]context.CancelFunc
+	factoryMACs      map[string]string
 }
 
 func NewEdgeNetworkEngine() *EdgeNetworkEngine {
 	return &EdgeNetworkEngine{
 		SysClassNetDir:   "/sys/class/net",
 		dhcpRenewCancels: make(map[string]context.CancelFunc),
+		factoryMACs:      make(map[string]string),
 	}
 }
 
@@ -183,6 +185,17 @@ func ValidateInterfaceSpec(spec EdgeInterfaceSpec) error {
 	if srv := strings.TrimSpace(spec.ExpectedDHCPServer); srv != "" && net.ParseIP(srv) == nil {
 		return fmt.Errorf("invalid expected DHCP server IP %q for %s", srv, dev)
 	}
+	if mac := strings.TrimSpace(spec.MAC); mac != "" {
+		hw, err := net.ParseMAC(mac)
+		if err != nil || len(hw) != 6 || hw[0]&1 == 1 {
+			return fmt.Errorf("invalid unicast MAC %q for %s", mac, dev)
+		}
+	}
+	for _, sec := range spec.SecondaryAddresses {
+		if _, _, err := net.ParseCIDR(strings.TrimSpace(sec)); err != nil {
+			return fmt.Errorf("invalid secondary CIDR %q for %s: %w", sec, dev, err)
+		}
+	}
 	return nil
 }
 
@@ -293,6 +306,27 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 		}
 	}
 
+	// 1b. Apply optional hardware MAC clone/override while link is briefly down.
+	if targetMAC := strings.ToLower(strings.TrimSpace(spec.MAC)); targetMAC != "" {
+		rawMAC, _ := os.ReadFile(filepath.Join(e.SysClassNetDir, dev, "address"))
+		curMAC := strings.ToLower(strings.TrimSpace(string(rawMAC)))
+		if curMAC != "" && curMAC != targetMAC {
+			e.dhcpMu.Lock()
+			if e.factoryMACs == nil {
+				e.factoryMACs = make(map[string]string)
+			}
+			if _, ok := e.factoryMACs[dev]; !ok {
+				e.factoryMACs[dev] = curMAC
+			}
+			e.dhcpMu.Unlock()
+			_ = setInterfaceFlags(dev, false)
+			if err := e.SetLinkMAC(dev, targetMAC); err != nil {
+				return fmt.Errorf("failed to clone MAC %s onto %s: %w", targetMAC, dev, err)
+			}
+			slog.Info("Cloned Ethernet MAC onto interface", "device", dev, "mac", targetMAC, "factoryMac", curMAC)
+		}
+	}
+
 	// 2. Set link UP or DOWN via ioctl SIOCSIFFLAGS
 	if err := setInterfaceFlags(dev, spec.Enabled); err != nil {
 		if !spec.Enabled {
@@ -387,7 +421,29 @@ func (e *EdgeNetworkEngine) ConfigureInterface(spec EdgeInterfaceSpec) error {
 		}
 	}
 
-	// 3b. Assign static/ULA IPv6 address if configured and IPv6 is not disabled on the interface
+	// 3b. Assign secondary IPv4/IPv6 CIDR addresses on the same interface.
+	for _, rawSec := range spec.SecondaryAddresses {
+		sec := strings.TrimSpace(rawSec)
+		if sec == "" {
+			continue
+		}
+		if err := addInterfaceAddressNetlink(dev, sec); err != nil {
+			if ipBin, lookErr := exec.LookPath("ip"); lookErr == nil {
+				if fbErr := exec.Command(ipBin, "addr", "replace", sec, "dev", dev).Run(); fbErr != nil {
+					return fmt.Errorf("secondary address assignment failed on %s (%s): %w", dev, sec, fbErr)
+				}
+			} else {
+				return fmt.Errorf("netlink secondary address assignment failed on %s (%s): %w", dev, sec, err)
+			}
+		}
+		if e.SysClassNetDir == "/sys/class/net" {
+			if ip, _, pErr := net.ParseCIDR(sec); pErr == nil && ip.To4() != nil {
+				_ = SendGratuitousARP(dev, ip.To4())
+			}
+		}
+	}
+
+	// 3c. Assign static/ULA IPv6 address if configured and IPv6 is not disabled on the interface
 	// A-L36: the old code discarded the error while the IPv4 path
 	// (round-1 A-L2) returns it, so a failing IPv6 address was
 	// acked as configured. Mirror the IPv4 netlink + `ip`

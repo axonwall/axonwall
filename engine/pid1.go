@@ -17,8 +17,10 @@ import (
 type EdgeInterfaceSpec struct {
 	Name        string `json:"name"`                  // e.g. "wan", "lan", "mgmt"
 	Device      string `json:"device"`                // e.g. "eth0", "eth1"
-	Address     string `json:"address,omitempty"`     // CIDR e.g. "10.0.0.1/24" or "dhcp"
-	Gateway     string `json:"gateway,omitempty"`     // IP e.g. "203.0.113.1"
+	Address            string   `json:"address,omitempty"`            // CIDR e.g. "10.0.0.1/24" or "dhcp"
+	SecondaryAddresses []string `json:"secondaryAddresses,omitempty"` // Additional CIDRs on the same interface
+	MAC                string   `json:"mac,omitempty"`                // Optional cloned/override Ethernet MAC
+	Gateway            string   `json:"gateway,omitempty"`            // IP e.g. "203.0.113.1"
 	IPv6Mode    string `json:"ipv6Mode,omitempty"`    // "disabled", "auto", "static", "delegated", "ula-only"
 	IPv6Address string `json:"ipv6Address,omitempty"` // IPv6 CIDR e.g. "fd00::1/64"
 	MTU         int    `json:"mtu,omitempty"`         // e.g. 1500 or 9000
@@ -57,6 +59,7 @@ type EdgeBootConfig struct {
 	Interfaces         []EdgeInterfaceSpec `json:"interfaces,omitempty"`
 	Routes             []EdgeRouteSpec     `json:"routes,omitempty"`
 	Vrrp               *EdgeVrrpSpec       `json:"vrrp,omitempty"`
+	DhcpFallback       *EdgeDhcpServerSpec `json:"dhcpFallback,omitempty"`
 	EnabledCompanions  []string            `json:"enabledCompanions,omitempty"`
 	DisabledCompanions []string            `json:"disabledCompanions,omitempty"`
 }
@@ -408,6 +411,28 @@ func BootstrapPID1() (EdgeBootConfig, error) {
 		} else if bootCfg.SatelliteID != "" {
 			_ = syscall.Sethostname([]byte(bootCfg.SatelliteID))
 		}
+	}
+
+	// 5b. Load persisted Last-Known-Good state from cidata (/axonwall-lkg/*) for <1.5s cold recovery.
+	lkg := LoadLKGBootState()
+	if lkg.NftablesScript != "" {
+		if _, err := os.Stat("/etc/nftables.conf"); os.IsNotExist(err) {
+			if wErr := os.WriteFile("/etc/nftables.conf", []byte(lkg.NftablesScript), 0o600); wErr == nil {
+				slog.Info("Restored LKG nftables policy from cidata")
+			}
+		}
+	}
+	if len(lkg.Interfaces) > 0 {
+		bootCfg.Interfaces = mergeInterfaceSpecs(bootCfg.Interfaces, lkg.Interfaces)
+	}
+	if len(lkg.Routes) > 0 && len(bootCfg.Routes) == 0 {
+		bootCfg.Routes = lkg.Routes
+	}
+	if lkg.Vrrp != nil && bootCfg.Vrrp == nil {
+		bootCfg.Vrrp = lkg.Vrrp
+	}
+	if lkg.DhcpFallback != nil && bootCfg.DhcpFallback == nil {
+		bootCfg.DhcpFallback = lkg.DhcpFallback
 	}
 
 	// 6. Zombie reaping: Go's os/exec already waits on every child it spawns.

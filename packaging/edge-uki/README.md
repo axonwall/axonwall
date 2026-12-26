@@ -27,6 +27,7 @@ Instead of shipping a traditional Linux distribution (Debian, Alpine, or OpenWrt
 | Profile | Target Hardware | Built-in NIC Drivers | Compiler Tuning |
 | :--- | :--- | :--- | :--- |
 | **`sku-vm-virtio` *(Default)*** | **KVM / QEMU / Proxmox / Cloud Virtual Edge** | **`virtio_net`, `virtio_pci` only (zero physical NIC/storage drivers)** | **`-march=x86-64`, `GOAMD64=v1`** |
+| **`sku-x86-mini-pc`** | **2-Port / 4-Port Mini-PC Edge Routers (Jasper Lake N5105 / Elkhart / N100)** | **`r8169` (+ built-in `rtl_nic/*.fw`), `igc`, `igb`, `e1000e`, `virtio_net`, NVMe/SATA/eMMC/USB, HDMI SimpleDRM** | **`-march=x86-64-v2`, `GOAMD64=v2`** |
 | `sku-x86-intel-n100-i226` | Intel Alder Lake-N (N100/N305) Desktop/1U Branch Appliance | `igc` (2.5GbE i225/i226), `igb`, `e1000e` | `-march=x86-64-v3 -mtune=alderlake`, `GOAMD64=v3` |
 | `sku-x86-enterprise-10g-25g` | 1U/2U Xeon / EPYC Rack NGFW | `ixgbe` (10G), `i40e` (25/40G), `ice` (100G), `mlx5_core` | `-march=x86-64-v3`, `GOAMD64=v3` |
 | `sku-arm64-router` | ARM64 SoC Edge Gateway (MT7988A / Armada) | `mt7530_dsa`, `mtk_eth_soc`, `mvpp2` | `-mcpu=cortex-a73+crypto`, `GOARCH=arm64` |

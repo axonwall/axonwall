@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -317,6 +318,10 @@ func main() {
 	if engine.IsPID1() || *pid1Mode {
 		var err error
 		bootCfg, err = engine.BootstrapPID1()
+		if ttyF, tErr := os.OpenFile("/dev/ttyS0", os.O_WRONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0); tErr == nil {
+			defer ttyF.Close()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(io.MultiWriter(os.Stdout, ttyF), &slog.HandlerOptions{Level: slog.LevelDebug})))
+		}
 		if err != nil {
 			slog.Error("PID 1 bootstrap error", "error", err)
 		}
@@ -434,9 +439,24 @@ func main() {
 	haEngine := engine.NewEdgeHAEngine("hosted", "active")
 	vrrpEngine := engine.NewEdgeVrrpEngine()
 	defer vrrpEngine.Stop()
+	for i := range bootCfg.Interfaces {
+		if strings.EqualFold(bootCfg.Interfaces[i].Name, "wan") {
+			vrrpEngine.SetWanGatingSpec(&bootCfg.Interfaces[i])
+			break
+		}
+	}
 	if bootCfg.Vrrp != nil && bootCfg.Vrrp.Enabled {
 		if vErr := vrrpEngine.Apply(netEngine, *bootCfg.Vrrp); vErr != nil {
 			slog.Warn("Boot VRRP initialization warning", "error", vErr)
+		}
+	}
+	var dhcpFallbackSrv *engine.EdgeDhcpServer
+	if bootCfg.DhcpFallback != nil && bootCfg.DhcpFallback.Mode != "" && !strings.EqualFold(bootCfg.DhcpFallback.Mode, "disabled") {
+		dhcpFallbackSrv = engine.NewEdgeDhcpServer(*bootCfg.DhcpFallback)
+		if dErr := dhcpFallbackSrv.Start(); dErr != nil {
+			slog.Warn("LAN DHCPv4 fallback server start warning", "error", dErr)
+		} else {
+			defer dhcpFallbackSrv.Stop()
 		}
 	}
 
@@ -601,6 +621,9 @@ func main() {
 		slog.Info("Connecting to Axonwall Core Hub...", "url", u.String())
 		c, _, err := dialer.Dial(u.String(), headers)
 		if err != nil {
+			if dhcpFallbackSrv != nil {
+				dhcpFallbackSrv.SetHubConnected(false)
+			}
 			slog.Warn("Failed to connect to core hub, retrying...", "error", err, "backoff", backoff)
 			select {
 			case <-interrupt:
@@ -616,6 +639,9 @@ func main() {
 
 		// Connected successfully: reset backoff
 		backoff = 2 * time.Second
+		if dhcpFallbackSrv != nil {
+			dhcpFallbackSrv.SetHubConnected(true)
+		}
 		slog.Info("Connected to Axonwall Core Hub. Engines initialized.")
 
 		done := make(chan struct{})
@@ -793,6 +819,7 @@ func main() {
 								// blocks (and re-arm their timers)
 								// after the new ruleset lands.
 								nftEngine.RestoreFleetBlocks()
+								_ = engine.SaveLKGComponent("nftables.conf", []byte(p.Script))
 								slog.Info("nftables ruleset applied successfully")
 								sendAck(env.Type, env.CommandID, nil)
 							}
@@ -842,9 +869,17 @@ func main() {
 						slog.Info("Applying edge network interface configurations...", "count", len(ifPayload.Interfaces), "haRole", haEngine.Role())
 						var errs []error
 						for _, iface := range ifPayload.Interfaces {
+							if strings.EqualFold(iface.Name, "wan") {
+								vrrpEngine.SetWanGatingSpec(&iface)
+							}
 							if err := haEngine.ApplySyncedInterface(netEngine, iface); err != nil {
 								slog.Error("Failed to configure edge interface", "device", iface.Device, "error", err)
 								errs = append(errs, err)
+							}
+						}
+						if len(errs) == 0 {
+							if raw, mErr := json.Marshal(ifPayload.Interfaces); mErr == nil {
+								_ = engine.SaveLKGComponent("interfaces.json", raw)
 							}
 						}
 						sendAck(env.Type, env.CommandID, errors.Join(errs...))
@@ -869,6 +904,11 @@ func main() {
 							if err := netEngine.RemoveRoute(rt); err != nil {
 								slog.Error("Failed to delete edge route", "destination", rt.Destination, "error", err)
 								errs = append(errs, err)
+							}
+						}
+						if len(errs) == 0 {
+							if raw, mErr := json.Marshal(rtPayload.Routes); mErr == nil {
+								_ = engine.SaveLKGComponent("routes.json", raw)
 							}
 						}
 						sendAck(env.Type, env.CommandID, errors.Join(errs...))
@@ -994,6 +1034,9 @@ func main() {
 						slog.Error("Failed to apply VRRP configuration", "error", err)
 						sendAck(env.Type, env.CommandID, err)
 					} else {
+						if raw, mErr := json.Marshal(vp); mErr == nil {
+							_ = engine.SaveLKGComponent("vrrp.json", raw)
+						}
 						sendAck(env.Type, env.CommandID, nil)
 					}
 
@@ -1122,6 +1165,9 @@ func main() {
 		for sessionActive {
 			select {
 			case <-done:
+				if dhcpFallbackSrv != nil {
+					dhcpFallbackSrv.SetHubConnected(false)
+				}
 				slog.Warn("Core connection closed. Entering autonomous edge mode and scheduling reconnect...")
 				sessionActive = false
 
