@@ -26,6 +26,7 @@ type LKGBootState struct {
 	Routes         []EdgeRouteSpec     `json:"routes,omitempty"`
 	Vrrp           *EdgeVrrpSpec       `json:"vrrp,omitempty"`
 	DhcpFallback   *EdgeDhcpServerSpec `json:"dhcpFallback,omitempty"`
+	EdgeVault      *EdgeVaultPolicy    `json:"edgeVault,omitempty"`
 }
 
 func lkgDirOverride() string {
@@ -123,6 +124,12 @@ func readLKGFromDir(dir string) LKGBootState {
 		var d EdgeDhcpServerSpec
 		if json.Unmarshal(raw, &d) == nil {
 			st.DhcpFallback = &d
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "edge-vault.json")); err == nil {
+		var ev EdgeVaultPolicy
+		if json.Unmarshal(raw, &ev) == nil {
+			st.EdgeVault = &ev
 		}
 	}
 	return st
