@@ -257,16 +257,6 @@ func ensureWireGuardLinkNetlink(ifname string) error {
 		return nil // Already exists
 	}
 
-	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, syscall.NETLINK_ROUTE)
-	if err != nil {
-		return err
-	}
-	defer syscall.Close(fd)
-
-	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
-		return err
-	}
-
 	ifnameAttr := nlAttrStr(iflaIfname, ifname)
 	linkInfoAttr := nlAttrNested(iflaLinkinfo, nlAttrStr(iflaInfoKind, "wireguard"))
 
@@ -280,14 +270,9 @@ func ensureWireGuardLinkNetlink(ifname string) error {
 
 	offset := syscall.NLMSG_HDRLEN + 16
 	copy(msg[offset:], ifnameAttr)
-	offset += len(ifnameAttr)
-	copy(msg[offset:], linkInfoAttr)
+	copy(msg[offset+len(ifnameAttr):], linkInfoAttr)
 
-	if err := syscall.Sendto(fd, msg, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
-		return err
-	}
-
-	return readNetlinkAck(fd)
+	return sendNetlinkRequest(syscall.NETLINK_ROUTE, msg)
 }
 
 func resolveGenlFamilyID(familyName string) (uint16, error) {
@@ -366,16 +351,6 @@ func resolveGenlFamilyID(familyName string) (uint16, error) {
 }
 
 func sendGenlMsg(familyID uint16, cmd, version uint8, attrs []byte) error {
-	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, syscall.NETLINK_GENERIC)
-	if err != nil {
-		return err
-	}
-	defer syscall.Close(fd)
-
-	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
-		return err
-	}
-
 	totalLen := syscall.NLMSG_HDRLEN + 4 + len(attrs)
 	msg := make([]byte, totalLen)
 	binary.NativeEndian.PutUint32(msg[0:4], uint32(totalLen))
@@ -386,37 +361,5 @@ func sendGenlMsg(familyID uint16, cmd, version uint8, attrs []byte) error {
 	msg[17] = version
 	copy(msg[20:], attrs)
 
-	if err := syscall.Sendto(fd, msg, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
-		return err
-	}
-
-	return readNetlinkAck(fd)
-}
-
-func readNetlinkAck(fd int) error {
-	tv := syscall.Timeval{Sec: 2, Usec: 0}
-	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
-	reply := make([]byte, 4096)
-	var n int
-	var err error
-	for {
-		n, _, err = syscall.Recvfrom(fd, reply, 0)
-		if err == syscall.EINTR {
-			continue
-		}
-		break
-	}
-	if err != nil {
-		return err
-	}
-	if n >= 20 {
-		msgType := binary.NativeEndian.Uint16(reply[4:6])
-		if msgType == syscall.NLMSG_ERROR {
-			errCode := int32(binary.NativeEndian.Uint32(reply[16:20]))
-			if errCode != 0 {
-				return syscall.Errno(-errCode)
-			}
-		}
-	}
-	return nil
+	return sendNetlinkRequest(syscall.NETLINK_GENERIC, msg)
 }

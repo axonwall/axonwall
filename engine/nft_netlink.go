@@ -222,6 +222,7 @@ type NftCompiledBatch struct {
 	Chains     []NftChainSpec
 	Rules      []NftRuleSpec
 	RawMsgs    [][]byte
+	rawDescs   []string
 	// DroppedFlowOffloadRules records flow_offload rules that
 	// serializeNftBatch skipped because the batch defines no
 	// flowtable. CompileNftScriptToNetlinkBatch treats any entry
@@ -473,6 +474,12 @@ func countBraceDelta(s string) (opens, closes int) {
 	return opens, closes
 }
 
+func hasInlineBlockBody(line string) bool {
+	openIdx := strings.Index(line, "{")
+	closeIdx := strings.LastIndex(line, "}")
+	return openIdx >= 0 && closeIdx > openIdx && strings.TrimSpace(line[openIdx+1:closeIdx]) != ""
+}
+
 // CompileNftScriptToNetlinkBatch parses an Axonwall nftables script (emergency lockdown or
 // satellite/edge-ngfw policy) into an atomic sequence of NETLINK_NETFILTER messages.
 // It requires zero userland binaries (/usr/sbin/nft) or C libraries.
@@ -494,6 +501,18 @@ func CompileNftScriptToNetlinkBatch(script string) (*NftCompiledBatch, error) {
 	nextSetID := uint32(1)
 	inElements := false
 	var elemBuf strings.Builder
+
+	closeSet := func() error {
+		if err := resolveSetElements(&curSet); err != nil {
+			return fmt.Errorf("set %s: %w", curSet.Name, err)
+		}
+		batch.Sets = append(batch.Sets, curSet)
+		inSet = ""
+		if braceDepth == 0 {
+			inTable = false
+		}
+		return nil
+	}
 
 	for _, rawLine := range lines {
 		line := stripUnquotedNftComment(strings.TrimSpace(rawLine))
@@ -530,9 +549,7 @@ func CompileNftScriptToNetlinkBatch(script string) (*NftCompiledBatch, error) {
 					return nil, fmt.Errorf("unexpected '}' in table declaration %q", line)
 				}
 				if braceDepth == 0 {
-					openIdx := strings.Index(line, "{")
-					closeIdx := strings.LastIndex(line, "}")
-					if openIdx >= 0 && closeIdx > openIdx && strings.TrimSpace(line[openIdx+1:closeIdx]) != "" {
+					if hasInlineBlockBody(line) {
 						return nil, fmt.Errorf("single-line populated table %q requires nft binary fallback", tableName)
 					}
 					batch.TableName = tableName
@@ -567,13 +584,8 @@ func CompileNftScriptToNetlinkBatch(script string) (*NftCompiledBatch, error) {
 					elemBuf.Reset()
 					inElements = false
 					if braceDepth <= 1 {
-						if err := resolveSetElements(&curSet); err != nil {
-							return nil, fmt.Errorf("set %s: %w", curSet.Name, err)
-						}
-						batch.Sets = append(batch.Sets, curSet)
-						inSet = ""
-						if braceDepth == 0 {
-							inTable = false
+						if err := closeSet(); err != nil {
+							return nil, err
 						}
 					}
 				} else {
@@ -597,13 +609,8 @@ func CompileNftScriptToNetlinkBatch(script string) (*NftCompiledBatch, error) {
 				} else if line != "}" && strings.TrimSpace(strings.ReplaceAll(line, " ", "")) != "}}" {
 					return nil, fmt.Errorf("set %s: unexpected closing line %q", curSet.Name, line)
 				}
-				if err := resolveSetElements(&curSet); err != nil {
-					return nil, fmt.Errorf("set %s: %w", curSet.Name, err)
-				}
-				batch.Sets = append(batch.Sets, curSet)
-				inSet = ""
-				if braceDepth == 0 {
-					inTable = false
+				if err := closeSet(); err != nil {
+					return nil, err
 				}
 				continue
 			}
@@ -647,13 +654,8 @@ func CompileNftScriptToNetlinkBatch(script string) (*NftCompiledBatch, error) {
 					curSet.ElementSpecs = append(curSet.ElementSpecs, splitSetElementEntries(rest[:closeIdx])...)
 					// A trailing "}" on the same line closes the set itself.
 					if strings.TrimSpace(rest[closeIdx+1:]) == "}" {
-						if err := resolveSetElements(&curSet); err != nil {
-							return nil, fmt.Errorf("set %s: %w", curSet.Name, err)
-						}
-						batch.Sets = append(batch.Sets, curSet)
-						inSet = ""
-						if braceDepth == 0 {
-							inTable = false
+						if err := closeSet(); err != nil {
+							return nil, err
 						}
 					}
 				} else {
@@ -748,9 +750,7 @@ func CompileNftScriptToNetlinkBatch(script string) (*NftCompiledBatch, error) {
 			}
 			nextSetID++
 			if braceDepth == 1 {
-				openIdx := strings.Index(line, "{")
-				closeIdx := strings.LastIndex(line, "}")
-				if openIdx >= 0 && closeIdx > openIdx && strings.TrimSpace(line[openIdx+1:closeIdx]) != "" {
+				if hasInlineBlockBody(line) {
 					return nil, fmt.Errorf("single-line populated set %q requires nft binary fallback", setName)
 				}
 				batch.Sets = append(batch.Sets, curSet)
@@ -773,9 +773,7 @@ func CompileNftScriptToNetlinkBatch(script string) (*NftCompiledBatch, error) {
 				Name: ftName,
 			}
 			if braceDepth == 1 {
-				openIdx := strings.Index(line, "{")
-				closeIdx := strings.LastIndex(line, "}")
-				if openIdx >= 0 && closeIdx > openIdx && strings.TrimSpace(line[openIdx+1:closeIdx]) != "" {
+				if hasInlineBlockBody(line) {
 					return nil, fmt.Errorf("single-line populated flowtable %q requires nft binary fallback", ftName)
 				}
 				batch.Flowtables = append(batch.Flowtables, curFt)
@@ -800,9 +798,7 @@ func CompileNftScriptToNetlinkBatch(script string) (*NftCompiledBatch, error) {
 				Policy: nfAccept,
 			}
 			if braceDepth == 1 {
-				openIdx := strings.Index(line, "{")
-				closeIdx := strings.LastIndex(line, "}")
-				if openIdx >= 0 && closeIdx > openIdx && strings.TrimSpace(line[openIdx+1:closeIdx]) != "" {
+				if hasInlineBlockBody(line) {
 					return nil, fmt.Errorf("single-line populated chain %q requires nft binary fallback", chainName)
 				}
 				batch.Chains = append(batch.Chains, curChain)
@@ -840,7 +836,7 @@ func CompileNftScriptToNetlinkBatch(script string) (*NftCompiledBatch, error) {
 		}
 	}
 
-	batch.RawMsgs = serializeNftBatch(batch)
+	batch.RawMsgs, batch.rawDescs = serializeNftBatchWithDescs(batch)
 	if len(batch.DroppedFlowOffloadRules) > 0 {
 		return nil, fmt.Errorf("nftables script references flowtable(s) not defined in the batch; dropped %d flow_offload rule(s): %q", len(batch.DroppedFlowOffloadRules), batch.DroppedFlowOffloadRules)
 	}
@@ -1069,6 +1065,48 @@ func parseCmpOpToken(tokens []string, opIdx int) (op uint32, valIdx int) {
 	return nftCmpEq, opIdx
 }
 
+func compileIPAddrMatch(target string, op uint32, isV6 bool) ([][]byte, error) {
+	if strings.HasPrefix(target, "@") {
+		return [][]byte{buildExprLookupOp(strings.TrimPrefix(target, "@"), nftReg1, op == nftCmpNeq)}, nil
+	}
+	if strings.Contains(target, "/") {
+		// A-M36 (round 2): compile CIDR matches as payload & mask == network.
+		_, ipNet, err := net.ParseCIDR(target)
+		if err != nil {
+			return nil, fmt.Errorf("invalid IP address or prefix %q", target)
+		}
+		var network []byte
+		if isV6 {
+			network = ipNet.IP.To16()
+			if network == nil || len(ipNet.Mask) != 16 {
+				return nil, fmt.Errorf("invalid IPv6 prefix %q", target)
+			}
+		} else {
+			network = ipNet.IP.To4()
+			if network == nil {
+				return nil, fmt.Errorf("invalid IPv4 prefix %q", target)
+			}
+		}
+		return [][]byte{
+			buildExprBitwiseMaskBytes(nftReg1, nftReg1, []byte(ipNet.Mask)),
+			buildExprCmpOp(nftReg1, op, network),
+		}, nil
+	}
+	var ip []byte
+	if isV6 {
+		ip = net.ParseIP(target).To16()
+		if ip == nil {
+			return nil, fmt.Errorf("invalid IPv6 address %q", target)
+		}
+	} else {
+		ip = net.ParseIP(target).To4()
+		if ip == nil {
+			return nil, fmt.Errorf("invalid IPv4 address %q", target)
+		}
+	}
+	return [][]byte{buildExprCmpOp(nftReg1, op, ip)}, nil
+}
+
 // compileRuleTokens translates one (already set-expanded) rule line into a
 // rule spec. `line` is the expanded line; `spec` carries the chain and
 // comment from the original line.
@@ -1079,34 +1117,21 @@ func compileRuleTokens(chainName, line string, spec NftRuleSpec, tokens []string
 	for i < len(tokens) {
 		tok := tokens[i]
 		switch tok {
-		case "iif", "iifname":
+		case "iif", "iifname", "oif", "oifname":
 			op, valIdx := parseCmpOpToken(tokens, i+1)
 			if valIdx >= len(tokens) {
 				return spec, fmt.Errorf("missing interface name after %s", tok)
 			}
-			dev := strings.Trim(tokens[valIdx], `"`)
-			ifBytes, err := encodeIfnameBytes(dev)
+			ifBytes, err := encodeIfnameBytes(strings.Trim(tokens[valIdx], `"`))
 			if err != nil {
 				return spec, err
 			}
-			exprs = append(exprs,
-				buildExprMetaLoad(nftMetaIIfName, nftReg1),
-				buildExprCmpOp(nftReg1, op, ifBytes),
-			)
-			i = valIdx + 1
-
-		case "oif", "oifname":
-			op, valIdx := parseCmpOpToken(tokens, i+1)
-			if valIdx >= len(tokens) {
-				return spec, fmt.Errorf("missing interface name after %s", tok)
-			}
-			dev := strings.Trim(tokens[valIdx], `"`)
-			ifBytes, err := encodeIfnameBytes(dev)
-			if err != nil {
-				return spec, err
+			metaKey := uint32(nftMetaIIfName)
+			if tok[0] == 'o' {
+				metaKey = nftMetaOIfName
 			}
 			exprs = append(exprs,
-				buildExprMetaLoad(nftMetaOIfName, nftReg1),
+				buildExprMetaLoad(metaKey, nftReg1),
 				buildExprCmpOp(nftReg1, op, ifBytes),
 			)
 			i = valIdx + 1
@@ -1158,36 +1183,16 @@ func compileRuleTokens(chainName, line string, spec NftRuleSpec, tokens []string
 			default:
 				return spec, fmt.Errorf("unsupported ip field %q (want saddr, daddr, ttl, or protocol)", field)
 			}
+			matchExprs, err := compileIPAddrMatch(target, op, false)
+			if err != nil {
+				return spec, err
+			}
 			exprs = append(exprs,
 				buildExprMetaLoad(nftMetaNFProto, nftReg1),
 				buildExprCmpEq(nftReg1, []byte{nfprotoIPv4}),
 				buildExprPayloadLoad(nftPayloadNetworkHeader, offset, 4, nftReg1),
 			)
-			if strings.HasPrefix(target, "@") {
-				exprs = append(exprs, buildExprLookupOp(strings.TrimPrefix(target, "@"), nftReg1, op == nftCmpNeq))
-			} else if strings.Contains(target, "/") {
-				// A-M36 (round 2): a CIDR match used to fail the whole
-				// ruleset ("invalid IPv4 address"). Compile it as a
-				// masked compare: payload & mask == network.
-				_, ipNet, err := net.ParseCIDR(target)
-				if err != nil {
-					return spec, fmt.Errorf("invalid IPv4 address or prefix %q", target)
-				}
-				network := ipNet.IP.To4()
-				if network == nil {
-					return spec, fmt.Errorf("invalid IPv4 prefix %q", target)
-				}
-				exprs = append(exprs,
-					buildExprBitwiseMaskBytes(nftReg1, nftReg1, []byte(ipNet.Mask)),
-					buildExprCmpOp(nftReg1, op, network),
-				)
-			} else {
-				ip := net.ParseIP(target).To4()
-				if ip == nil {
-					return spec, fmt.Errorf("invalid IPv4 address %q", target)
-				}
-				exprs = append(exprs, buildExprCmpOp(nftReg1, op, ip))
-			}
+			exprs = append(exprs, matchExprs...)
 			i = valIdx + 1
 
 		case "ip6":
@@ -1223,34 +1228,16 @@ func compileRuleTokens(chainName, line string, spec NftRuleSpec, tokens []string
 			default:
 				return spec, fmt.Errorf("unsupported ip6 field %q (want saddr, daddr, or hoplimit)", field)
 			}
+			matchExprs, err := compileIPAddrMatch(target, op, true)
+			if err != nil {
+				return spec, err
+			}
 			exprs = append(exprs,
 				buildExprMetaLoad(nftMetaNFProto, nftReg1),
 				buildExprCmpEq(nftReg1, []byte{nfprotoIPv6}),
 				buildExprPayloadLoad(nftPayloadNetworkHeader, offset, 16, nftReg1),
 			)
-			if strings.HasPrefix(target, "@") {
-				exprs = append(exprs, buildExprLookupOp(strings.TrimPrefix(target, "@"), nftReg1, op == nftCmpNeq))
-			} else if strings.Contains(target, "/") {
-				// A-M36 (round 2): see the `ip` case above.
-				_, ipNet, err := net.ParseCIDR(target)
-				if err != nil {
-					return spec, fmt.Errorf("invalid IPv6 address or prefix %q", target)
-				}
-				network := ipNet.IP.To16()
-				if network == nil || len(ipNet.Mask) != 16 {
-					return spec, fmt.Errorf("invalid IPv6 prefix %q", target)
-				}
-				exprs = append(exprs,
-					buildExprBitwiseMaskBytes(nftReg1, nftReg1, []byte(ipNet.Mask)),
-					buildExprCmpOp(nftReg1, op, network),
-				)
-			} else {
-				ip := net.ParseIP(target).To16()
-				if ip == nil {
-					return spec, fmt.Errorf("invalid IPv6 address %q", target)
-				}
-				exprs = append(exprs, buildExprCmpOp(nftReg1, op, ip))
-			}
+			exprs = append(exprs, matchExprs...)
 			i = valIdx + 1
 
 		case "ether":
@@ -1905,8 +1892,8 @@ func nlAttrChecked(typ uint16, payload []byte) ([]byte, error) {
 	}
 	alignedLen := (rawLen + 3) & ^3
 	buf := make([]byte, alignedLen)
-	binary.LittleEndian.PutUint16(buf[0:2], uint16(rawLen))
-	binary.LittleEndian.PutUint16(buf[2:4], typ)
+	binary.NativeEndian.PutUint16(buf[0:2], uint16(rawLen))
+	binary.NativeEndian.PutUint16(buf[2:4], typ)
 	copy(buf[4:], payload)
 	return buf, nil
 }
@@ -1993,10 +1980,6 @@ func buildExprLookupOp(setName string, sreg uint32, invert bool) []byte {
 		attrs = append(attrs, nlAttrU32BE(nftaLookupFlags, nftLookupFInv))
 	}
 	return wrapExpr("lookup", attrs...)
-}
-
-func buildExprLookup(setName string, sreg uint32) []byte {
-	return buildExprLookupOp(setName, sreg, false)
 }
 
 func buildExprCtLoad(key, dreg uint32) []byte {
@@ -2214,26 +2197,26 @@ func buildSetElemMsgs(tableName, setName string, elems []NftSetElement, seqStart
 	return msgs, seq
 }
 
-// buildSetElemMsg builds one NFT_MSG_NEW_SET_ELEM message carrying elements
-// (use buildSetElemMsgs when chunks may exceed 500 elements / 32 KiB).
-func buildSetElemMsg(tableName, setName string, elems []NftSetElement, seq uint32) []byte {
-	msgs, _ := buildSetElemMsgs(tableName, setName, elems, seq)
-	if len(msgs) == 0 {
-		return nil
-	}
-	return msgs[0]
+func serializeNftBatch(b *NftCompiledBatch) [][]byte {
+	msgs, _ := serializeNftBatchWithDescs(b)
+	return msgs
 }
 
-func serializeNftBatch(b *NftCompiledBatch) [][]byte {
+func serializeNftBatchWithDescs(b *NftCompiledBatch) ([][]byte, []string) {
 	var msgs [][]byte
+	var descs []string
 	seq := uint32(1)
+	emit := func(desc string, msg []byte) {
+		msgs = append(msgs, msg)
+		descs = append(descs, desc)
+		seq++
+	}
 
 	// 1. NFNL_MSG_BATCH_BEGIN (res_id = NFNL_SUBSYS_NFTABLES)
-	msgs = append(msgs, buildNfgenMsg(nfnlMsgBatchBegin, syscall.NLM_F_REQUEST, seq, nfprotoUnspec, nfnlSubsysNftables))
-	seq++
+	emit("BATCH_BEGIN", buildNfgenMsg(nfnlMsgBatchBegin, syscall.NLM_F_REQUEST, seq, nfprotoUnspec, nfnlSubsysNftables))
 
 	// 2. Create table inet <TableName>
-	msgs = append(msgs, buildNfgenMsg(
+	emit("NEWTABLE "+b.TableName, buildNfgenMsg(
 		nftMsgType(nftMsgNewTable),
 		syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE,
 		seq,
@@ -2242,7 +2225,6 @@ func serializeNftBatch(b *NftCompiledBatch) [][]byte {
 		nlAttrStr(nftaTableName, b.TableName),
 		nlAttrU32BE(nftaTableFlags, 0),
 	))
-	seq++
 
 	// 3. Create sets (blocked_ips, blocked_ips6, blocked_macs)
 	for _, s := range b.Sets {
@@ -2257,7 +2239,7 @@ func serializeNftBatch(b *NftCompiledBatch) [][]byte {
 		case "ether_addr":
 			keyType = 9
 		}
-		msgs = append(msgs, buildNfgenMsg(
+		emit("NEWSET "+s.Name, buildNfgenMsg(
 			nftMsgType(nftMsgNewSet),
 			syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE,
 			seq,
@@ -2270,12 +2252,14 @@ func serializeNftBatch(b *NftCompiledBatch) [][]byte {
 			nlAttrU32BE(nftaSetKeyLen, s.KeyLen),
 			nlAttrU32BE(nftaSetID, s.SetID),
 		))
-		seq++
 
 		// 3a. Populate initial `elements = { ... }` (A-H7, round 2) in safe Netlink chunks.
 		if len(s.Elements) > 0 {
 			elemMsgs, nextSeq := buildSetElemMsgs(b.TableName, s.Name, s.Elements, seq)
-			msgs = append(msgs, elemMsgs...)
+			for _, em := range elemMsgs {
+				msgs = append(msgs, em)
+				descs = append(descs, "NEWSETELEM "+s.Name)
+			}
 			seq = nextSeq
 		}
 	}
@@ -2299,7 +2283,7 @@ func serializeNftBatch(b *NftCompiledBatch) [][]byte {
 			// NFT_FLOWTABLE_HW_OFFLOAD = 0x2
 			ftAttrs = append(ftAttrs, nlAttrU32BE(nftaFlowtableFlags, 0x2))
 		}
-		msgs = append(msgs, buildNfgenMsg(
+		emit("NEWFLOWTABLE "+ft.Name, buildNfgenMsg(
 			nftMsgType(nftMsgNewFlowtable),
 			syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE,
 			seq,
@@ -2307,7 +2291,6 @@ func serializeNftBatch(b *NftCompiledBatch) [][]byte {
 			0,
 			ftAttrs...,
 		))
-		seq++
 	}
 
 	// 4. Create base chains (input, forward, output, postrouting) and helper chains (Hook == "")
@@ -2326,7 +2309,7 @@ func serializeNftBatch(b *NftCompiledBatch) [][]byte {
 				nlAttrU32BE(nftaChainPolicy, ch.Policy),
 			)
 		}
-		msgs = append(msgs, buildNfgenMsg(
+		emit("NEWCHAIN "+ch.Name, buildNfgenMsg(
 			nftMsgType(nftMsgNewChain),
 			syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE,
 			seq,
@@ -2334,24 +2317,18 @@ func serializeNftBatch(b *NftCompiledBatch) [][]byte {
 			0,
 			chainAttrs...,
 		))
-		seq++
 	}
 
 	// 5. Append rules to chains
 	for _, r := range b.Rules {
-		// A-L34: a flow_offload rule whose flowtable is not in the
-		// batch used to be skipped silently, so the batch applied
-		// without the requested offload. Record the drop (Compile
-		// turns it into an error) and warn loudly; the kernel
-		// would otherwise have rejected the whole batch, which at
-		// least fails loudly.
+		// A-L34: record dropped flow_offload rules when no flowtable is defined.
 		hasFlowOffload := strings.Contains(r.RawLine, "flow add @") || strings.Contains(r.RawLine, "flow offload @")
 		if hasFlowOffload && len(b.Flowtables) == 0 {
 			b.DroppedFlowOffloadRules = append(b.DroppedFlowOffloadRules, r.RawLine)
 			slog.Warn("Dropping flow_offload rule: no flowtable defined in batch", "rule", r.RawLine)
 			continue
 		}
-		msgs = append(msgs, buildNfgenMsg(
+		emit("NEWRULE "+r.Chain+": "+r.RawLine, buildNfgenMsg(
 			nftMsgType(nftMsgNewRule),
 			syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE|syscall.NLM_F_APPEND,
 			seq,
@@ -2361,19 +2338,14 @@ func serializeNftBatch(b *NftCompiledBatch) [][]byte {
 			nlAttrStr(nftaRuleChain, r.Chain),
 			nlAttrNested(nftaRuleExpressions, r.Expressions...),
 		))
-		seq++
 	}
 
-	// 6. NFNL_MSG_BATCH_END. A-L1: request an ack on the batch end so
-	// the kernel positively confirms the whole transaction. None of
-	// the messages above requests one, so without this the sender
-	// could never tell an accepted batch from one the kernel had not
-	// finished (or had rejected) yet.
-	msgs = append(msgs, buildNfgenMsg(nfnlMsgBatchEnd, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, seq, nfprotoUnspec, nfnlSubsysNftables))
-	return msgs
+	// 6. NFNL_MSG_BATCH_END with NLM_F_ACK (A-L1) so the kernel confirms the whole transaction.
+	emit("BATCH_END", buildNfgenMsg(nfnlMsgBatchEnd, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, seq, nfprotoUnspec, nfnlSubsysNftables))
+	return msgs, descs
 }
 
-// buildAtomicReplaceNetlinkWire serializes a single NFNL_MSG_BATCH transaction
+// buildAtomicReplaceNetlinkWireWithDescs serializes a single NFNL_MSG_BATCH transaction
 // that idempotently ensures TableName exists, deletes it within the generation,
 // and recreates the full replacement ruleset atomically before BATCH_END. If the
 // kernel rejects any message, the previous table stays intact.
@@ -2385,11 +2357,15 @@ func buildAtomicReplaceNetlinkWireWithDescs(batch *NftCompiledBatch) ([]byte, ma
 	var wire bytes.Buffer
 	descs := make(map[uint32]string)
 	seq := uint32(1)
-	descs[seq] = "BATCH_BEGIN"
-	wire.Write(buildNfgenMsg(nfnlMsgBatchBegin, syscall.NLM_F_REQUEST, seq, nfprotoUnspec, nfnlSubsysNftables))
-	seq++
-	descs[seq] = "PRE_NEWTABLE " + tableName
-	wire.Write(buildNfgenMsg(
+	writeMsg := func(desc string, msg []byte) {
+		if desc != "" {
+			descs[seq] = desc
+		}
+		wire.Write(msg)
+		seq++
+	}
+	writeMsg("BATCH_BEGIN", buildNfgenMsg(nfnlMsgBatchBegin, syscall.NLM_F_REQUEST, seq, nfprotoUnspec, nfnlSubsysNftables))
+	writeMsg("PRE_NEWTABLE "+tableName, buildNfgenMsg(
 		nftMsgType(nftMsgNewTable),
 		syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE,
 		seq,
@@ -2398,9 +2374,7 @@ func buildAtomicReplaceNetlinkWireWithDescs(batch *NftCompiledBatch) ([]byte, ma
 		nlAttrStr(nftaTableName, tableName),
 		nlAttrU32BE(nftaTableFlags, 0),
 	))
-	seq++
-	descs[seq] = "PRE_DELTABLE " + tableName
-	wire.Write(buildNfgenMsg(
+	writeMsg("PRE_DELTABLE "+tableName, buildNfgenMsg(
 		nftMsgType(nftMsgDelTable),
 		syscall.NLM_F_REQUEST,
 		seq,
@@ -2408,53 +2382,32 @@ func buildAtomicReplaceNetlinkWireWithDescs(batch *NftCompiledBatch) ([]byte, ma
 		0,
 		nlAttrStr(nftaTableName, tableName),
 	))
-	seq++
 
-	var rawDescs []string
-	rawDescs = append(rawDescs, "NEWTABLE "+tableName)
-	for _, s := range batch.Sets {
-		rawDescs = append(rawDescs, "NEWSET "+s.Name)
-		if len(s.Elements) > 0 {
-			elemMsgs, _ := buildSetElemMsgs(batch.TableName, s.Name, s.Elements, 1)
-			for range elemMsgs {
-				rawDescs = append(rawDescs, "NEWSETELEM "+s.Name)
-			}
-		}
+	rawDescs := batch.rawDescs
+	if len(batch.RawMsgs) > 0 && len(rawDescs) != len(batch.RawMsgs) {
+		batchCopy := *batch
+		batchCopy.TableName = tableName
+		batchCopy.DroppedFlowOffloadRules = nil
+		_, rawDescs = serializeNftBatchWithDescs(&batchCopy)
 	}
-	for _, ft := range batch.Flowtables {
-		rawDescs = append(rawDescs, "NEWFLOWTABLE "+ft.Name)
-	}
-	for _, ch := range batch.Chains {
-		rawDescs = append(rawDescs, "NEWCHAIN "+ch.Name)
-	}
-	for _, r := range batch.Rules {
-		hasFlowOffload := strings.Contains(r.RawLine, "flow add @") || strings.Contains(r.RawLine, "flow offload @")
-		if hasFlowOffload && len(batch.Flowtables) == 0 {
-			continue
-		}
-		rawDescs = append(rawDescs, "NEWRULE "+r.Chain+": "+r.RawLine)
-	}
-
-	startIdx := 0
-	endIdx := len(batch.RawMsgs)
+	startIdx, endIdx := 0, len(batch.RawMsgs)
 	if endIdx >= 2 {
-		// Skip outer BATCH_BEGIN (index 0) and BATCH_END (last) from RawMsgs
+		// Skip outer BATCH_BEGIN (index 0) and BATCH_END (last) from RawMsgs.
 		startIdx = 1
 		endIdx--
 	}
-	for idx, m := range batch.RawMsgs[startIdx:endIdx] {
-		msgCopy := bytes.Clone(m)
+	for i := startIdx; i < endIdx; i++ {
+		msgCopy := bytes.Clone(batch.RawMsgs[i])
 		if len(msgCopy) >= 12 {
 			binary.NativeEndian.PutUint32(msgCopy[8:12], seq)
 		}
-		if idx < len(rawDescs) {
-			descs[seq] = rawDescs[idx]
+		var desc string
+		if i < len(rawDescs) {
+			desc = rawDescs[i]
 		}
-		seq++
-		wire.Write(msgCopy)
+		writeMsg(desc, msgCopy)
 	}
-	descs[seq] = "BATCH_END"
-	wire.Write(buildNfgenMsg(nfnlMsgBatchEnd, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, seq, nfprotoUnspec, nfnlSubsysNftables))
+	writeMsg("BATCH_END", buildNfgenMsg(nfnlMsgBatchEnd, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, seq, nfprotoUnspec, nfnlSubsysNftables))
 	return wire.Bytes(), descs
 }
 
@@ -2515,7 +2468,7 @@ func stripLogRulesFromBatch(batch *NftCompiledBatch) (*NftCompiledBatch, bool) {
 		Chains:     batch.Chains,
 		Rules:      filtered,
 	}
-	out.RawMsgs = serializeNftBatch(out)
+	out.RawMsgs, out.rawDescs = serializeNftBatchWithDescs(out)
 	return out, true
 }
 
@@ -2581,44 +2534,20 @@ func incrementIPBytes(ip []byte) ([]byte, bool) {
 	return nil, false
 }
 
-func sendSingletonSetElemNetlink(msgSubType uint16, nlFlags uint16, tableName, setName string, keyBytes []byte) error {
+func sendSetElemNetlink(msgSubType, nlFlags uint16, tableName, setName string, keyBytes, endBytes []byte) error {
 	if tableName == "" {
 		tableName = "axonwall"
 	}
-	elem := nlAttrNested(nftaListElem,
-		nlAttrNested(nftaSetElemKey, nlAttr(nftaDataValue, keyBytes)),
-	)
-	var wire bytes.Buffer
-	wire.Write(buildNfgenMsg(nfnlMsgBatchBegin, syscall.NLM_F_REQUEST, 1, nfprotoUnspec, nfnlSubsysNftables))
-	wire.Write(buildNfgenMsg(
-		nftMsgType(msgSubType),
-		nlFlags,
-		2,
-		nfprotoInet,
-		0,
-		nlAttrStr(nftaSetElemListTable, tableName),
-		nlAttrStr(nftaSetElemListSet, setName),
-		nlAttrNested(nftaSetElemListElements, elem),
-	))
-	wire.Write(buildNfgenMsg(nfnlMsgBatchEnd, syscall.NLM_F_REQUEST, 3, nfprotoUnspec, nfnlSubsysNftables))
-	return sendNetfilterNetlinkBatch(wire.Bytes())
-}
-
-func sendIntervalSetElemNetlink(msgSubType uint16, nlFlags uint16, tableName, setName string, startBytes, endBytes []byte) error {
-	if tableName == "" {
-		tableName = "axonwall"
-	}
-	startElem := nlAttrNested(nftaListElem,
-		nlAttrNested(nftaSetElemKey, nlAttr(nftaDataValue, startBytes)),
-	)
-	endElem := nlAttrNested(nftaListElem,
-		nlAttrU32BE(nftaSetElemFlags, 1), // NFT_SET_ELEM_INTERVAL_END = 1
-		nlAttrNested(nftaSetElemKey, nlAttr(nftaDataValue, endBytes)),
-	)
 	var elems bytes.Buffer
-	elems.Write(startElem)
-	elems.Write(endElem)
-
+	elems.Write(nlAttrNested(nftaListElem,
+		nlAttrNested(nftaSetElemKey, nlAttr(nftaDataValue, keyBytes)),
+	))
+	if endBytes != nil {
+		elems.Write(nlAttrNested(nftaListElem,
+			nlAttrU32BE(nftaSetElemFlags, 1), // NFT_SET_ELEM_INTERVAL_END = 1
+			nlAttrNested(nftaSetElemKey, nlAttr(nftaDataValue, endBytes)),
+		))
+	}
 	var wire bytes.Buffer
 	wire.Write(buildNfgenMsg(nfnlMsgBatchBegin, syscall.NLM_F_REQUEST, 1, nfprotoUnspec, nfnlSubsysNftables))
 	wire.Write(buildNfgenMsg(
@@ -2635,38 +2564,39 @@ func sendIntervalSetElemNetlink(msgSubType uint16, nlFlags uint16, tableName, se
 	return sendNetfilterNetlinkBatch(wire.Bytes())
 }
 
-// AddSetElementNetlink adds an IPv4, IPv6, or MAC address to `table inet <tableName> <setName>` via Netlink.
-func AddSetElementNetlink(tableName, setName string, keyBytes []byte) error {
+func sendAutoSetElemNetlink(tableName, setName string, keyBytes []byte, add bool) error {
+	var endBytes []byte
 	if setName == "blocked_ips" || setName == "blocked_ips6" {
-		endBytes, ok := incrementIPBytes(keyBytes)
+		end, ok := incrementIPBytes(keyBytes)
 		if !ok {
 			return fmt.Errorf("cannot encode interval end for max address in %s", setName)
 		}
+		endBytes = end
+	}
+	if add {
 		return AddIntervalSetElementNetlink(tableName, setName, keyBytes, endBytes)
 	}
-	return sendSingletonSetElemNetlink(nftMsgNewSetElem, syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE|syscall.NLM_F_ACK, tableName, setName, keyBytes)
+	return DeleteIntervalSetElementNetlink(tableName, setName, keyBytes, endBytes)
+}
+
+// AddSetElementNetlink adds an IPv4, IPv6, or MAC address to `table inet <tableName> <setName>` via Netlink.
+func AddSetElementNetlink(tableName, setName string, keyBytes []byte) error {
+	return sendAutoSetElemNetlink(tableName, setName, keyBytes, true)
 }
 
 // AddIntervalSetElementNetlink adds a half-open [startBytes, endBytes) interval to an NFT_SET_INTERVAL set via Netlink.
 func AddIntervalSetElementNetlink(tableName, setName string, startBytes, endBytes []byte) error {
-	return sendIntervalSetElemNetlink(nftMsgNewSetElem, syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE|syscall.NLM_F_ACK, tableName, setName, startBytes, endBytes)
+	return sendSetElemNetlink(nftMsgNewSetElem, syscall.NLM_F_REQUEST|syscall.NLM_F_CREATE|syscall.NLM_F_ACK, tableName, setName, startBytes, endBytes)
 }
 
 // DeleteSetElementNetlink deletes an IPv4, IPv6, or MAC address from `table inet <tableName> <setName>` via Netlink.
 func DeleteSetElementNetlink(tableName, setName string, keyBytes []byte) error {
-	if setName == "blocked_ips" || setName == "blocked_ips6" {
-		endBytes, ok := incrementIPBytes(keyBytes)
-		if !ok {
-			return fmt.Errorf("cannot encode interval end for max address in %s", setName)
-		}
-		return DeleteIntervalSetElementNetlink(tableName, setName, keyBytes, endBytes)
-	}
-	return sendSingletonSetElemNetlink(nftMsgDelSetElem, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, tableName, setName, keyBytes)
+	return sendAutoSetElemNetlink(tableName, setName, keyBytes, false)
 }
 
 // DeleteIntervalSetElementNetlink deletes a half-open [startBytes, endBytes) interval from an NFT_SET_INTERVAL set via Netlink.
 func DeleteIntervalSetElementNetlink(tableName, setName string, startBytes, endBytes []byte) error {
-	return sendIntervalSetElemNetlink(nftMsgDelSetElem, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, tableName, setName, startBytes, endBytes)
+	return sendSetElemNetlink(nftMsgDelSetElem, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, tableName, setName, startBytes, endBytes)
 }
 
 func sendNetfilterNetlinkBatch(payload []byte) error {
