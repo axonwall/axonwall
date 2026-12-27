@@ -138,17 +138,26 @@ func checkSyncRevision(env EnvelopeMessage) error {
 		}
 		return nil
 	}
+	if last := lastSyncRevision.Load(); env.Revision < last {
+		return fmt.Errorf("stale sync revision %d < last applied revision %d", env.Revision, last)
+	}
+	return nil
+}
+
+func commitSyncRevision(revision uint64) {
+	if revision == 0 {
+		return
+	}
 	for {
 		last := lastSyncRevision.Load()
-		if env.Revision < last {
-			return fmt.Errorf("stale sync revision %d < last applied revision %d", env.Revision, last)
+		if revision <= last {
+			return
 		}
-		if env.Revision == last || lastSyncRevision.CompareAndSwap(last, env.Revision) {
+		if lastSyncRevision.CompareAndSwap(last, revision) {
 			break
 		}
 	}
-	persistLastSyncRevision(env.Revision)
-	return nil
+	persistLastSyncRevision(revision)
 }
 
 // CommandAckPayload is the per-command acknowledgement the satellite
@@ -395,6 +404,11 @@ func main() {
 	if bootCfg.WatchdogSec > 0 && *watchdogTimeout == 60 {
 		*watchdogTimeout = bootCfg.WatchdogSec
 	}
+	if *watchdogTimeout < 10 {
+		*watchdogTimeout = 10
+	} else if *watchdogTimeout > 3600 {
+		*watchdogTimeout = 3600
+	}
 	if !*insecureBootstrap && bootCfg.InsecureBootstrap {
 		*insecureBootstrap = true
 	}
@@ -416,7 +430,7 @@ func main() {
 		finalizePID1Nft(*coreURL, baselineScript, baselineApplied, pid1Deps)
 	}
 
-	slog.Info("Starting Axonwall Satellite / Edge NGFW Agent", "version", "0.30.0", "id", *satID, "pid1", engine.IsPID1() || *pid1Mode)
+	slog.Info("Starting Axonwall Satellite / Edge NGFW Agent", "version", "0.30.1", "id", *satID, "pid1", engine.IsPID1() || *pid1Mode)
 
 	if !*standaloneMode && (*satID == "" || *token == "") {
 		slog.Error("Missing required ZTP parameters. Must provide -id and -token (or axonwall.id / axonwall.token on kernel cmdline).")
@@ -544,7 +558,7 @@ func main() {
 
 	ukiAPI := engine.NewUkiAPIServer(engine.UkiAPIDeps{
 		NodeID:     *satID,
-		Version:    "0.30.0",
+		Version:    "0.30.1",
 		SkuProfile: bootCfg.SkuProfile,
 		Pid1Mode:   engine.IsPID1() || *pid1Mode,
 		APIToken:   *apiToken,
@@ -835,6 +849,7 @@ func main() {
 								// after the new ruleset lands.
 								nftEngine.RestoreFleetBlocks()
 								_ = engine.SaveLKGComponent("nftables.conf", []byte(p.Script))
+								commitSyncRevision(env.Revision)
 								slog.Info("nftables ruleset applied successfully")
 								sendAck(env.Type, env.CommandID, nil)
 							}
@@ -896,6 +911,7 @@ func main() {
 							if raw, mErr := json.Marshal(ifPayload.Interfaces); mErr == nil {
 								_ = engine.SaveLKGComponent("interfaces.json", raw)
 							}
+							commitSyncRevision(env.Revision)
 						}
 						sendAck(env.Type, env.CommandID, errors.Join(errs...))
 					}
@@ -925,6 +941,7 @@ func main() {
 							if raw, mErr := json.Marshal(rtPayload.Routes); mErr == nil {
 								_ = engine.SaveLKGComponent("routes.json", raw)
 							}
+							commitSyncRevision(env.Revision)
 						}
 						sendAck(env.Type, env.CommandID, errors.Join(errs...))
 					}
@@ -1052,6 +1069,7 @@ func main() {
 						if raw, mErr := json.Marshal(vp); mErr == nil {
 							_ = engine.SaveLKGComponent("vrrp.json", raw)
 						}
+						commitSyncRevision(env.Revision)
 						sendAck(env.Type, env.CommandID, nil)
 					}
 

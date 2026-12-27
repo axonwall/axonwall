@@ -36,9 +36,114 @@ jobs:
       - name: Syntax-check UKI builder script
         run: bash -n packaging/edge-uki/build-edge-uki.sh
 
-  release:
-    name: Build & Publish Static Binaries
+  build-uki:
+    name: Build Edge UKI (sku-vm-virtio)
     needs: test-go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - name: Install kernel & UKI build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex libelf-dev libssl-dev xz-utils zstd
+      - name: Build Super-Slim Edge NGFW UKI (sku-vm-virtio)
+        env:
+          AXONWALL_UKI_SIGNING_CERT: ${{ secrets.AXONWALL_UKI_SIGNING_CERT }}
+        run: |
+          set -euo pipefail
+          kexec_args=()
+          if [ -n "${AXONWALL_UKI_SIGNING_CERT:-}" ]; then
+            uki_cert="$(mktemp /tmp/uki-sign-cert.XXXXXX.pem)"
+            printf '%s\n' "$AXONWALL_UKI_SIGNING_CERT" > "$uki_cert"
+            trap 'rm -f "$uki_cert"' EXIT
+            kexec_args=(--kexec-sign-cert "$uki_cert")
+          elif [ "$GITHUB_REF" = "refs/heads/main" ] || [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
+            echo "::error::AXONWALL_UKI_SIGNING_CERT secret is missing or empty; refusing to build an unsigned UKI for a publishable ref ($GITHUB_REF)."
+            exit 1
+          else
+            echo "::warning::AXONWALL_UKI_SIGNING_CERT not set; building an UNSIGNED UKI (non-publishable ref $GITHUB_REF only)."
+          fi
+          ./packaging/edge-uki/build-edge-uki.sh --sku sku-vm-virtio --mode full-uki "${kexec_args[@]}"
+      - name: Upload Unsigned Edge UKI Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: axonwall-edge-uki
+          path: |
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256
+          retention-days: 7
+
+  sign-uki:
+    name: Sign Edge UKI (Secure Boot)
+    needs: build-uki
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Download Unsigned Edge UKI Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: axonwall-edge-uki
+          path: packaging/edge-uki/output
+      - name: Install sbsigntool
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends sbsigntool
+      - name: PE-Sign Edge UKI & Verify Signature
+        env:
+          AXONWALL_UKI_SIGNING_CERT: ${{ secrets.AXONWALL_UKI_SIGNING_CERT }}
+          AXONWALL_UKI_SIGNING_KEY: ${{ secrets.AXONWALL_UKI_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AXONWALL_UKI_SIGNING_CERT:-}" ] || [ -z "${AXONWALL_UKI_SIGNING_KEY:-}" ]; then
+            echo "::error::AXONWALL_UKI_SIGNING_CERT/KEY secret is missing or empty; refusing to publish an unsigned UKI."
+            exit 1
+          fi
+          umask 077
+          uki_cert="$(mktemp /tmp/uki-sign-cert.XXXXXX.pem)"
+          uki_key="$(mktemp /tmp/uki-sign-key.XXXXXX.pem)"
+          trap 'rm -f "$uki_cert" "$uki_key"' EXIT
+          printf '%s\n' "$AXONWALL_UKI_SIGNING_CERT" > "$uki_cert"
+          printf '%s\n' "$AXONWALL_UKI_SIGNING_KEY" > "$uki_key"
+          chmod 600 "$uki_key"
+          cd packaging/edge-uki/output
+          test -s axonwall-edge-sku-vm-virtio.efi
+          sha256sum -c axonwall-edge-sku-vm-virtio.efi.sha256
+          sha256sum -c axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256
+          sbsign --key "$uki_key" --cert "$uki_cert" \
+            --output axonwall-edge-sku-vm-virtio.efi.signed \
+            axonwall-edge-sku-vm-virtio.efi
+          sbverify --cert "$uki_cert" axonwall-edge-sku-vm-virtio.efi.signed
+          mv -f axonwall-edge-sku-vm-virtio.efi.signed axonwall-edge-sku-vm-virtio.efi
+          sha256sum axonwall-edge-sku-vm-virtio.efi > axonwall-edge-sku-vm-virtio.efi.sha256
+          sha256sum -c axonwall-edge-sku-vm-virtio.efi.sha256
+      - name: Upload Signed Edge UKI Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: axonwall-edge-uki-signed
+          path: |
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256
+          retention-days: 7
+
+  release:
+    name: Build & Publish Static Binaries + Signed Edge UKI
+    needs: [test-go, sign-uki]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
@@ -47,6 +152,11 @@ jobs:
         with:
           go-version: '1.26.x'
           cache: true
+      - name: Download Signed Edge UKI Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: axonwall-edge-uki-signed
+          path: dist
       - name: Build static binaries
         run: |
           mkdir -p dist
@@ -56,7 +166,7 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/axonwall-linux-arm64 .
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags threat_harvester -ldflags="${LDFLAGS}" -o dist/axonwall-threat-harvester-linux-amd64 .
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags threat_harvester -ldflags="${LDFLAGS}" -o dist/axonwall-threat-harvester-linux-arm64 .
-          (cd dist && sha256sum axonwall-* > SHA256SUMS.txt)
+          (cd dist && sha256sum axonwall-linux-* axonwall-threat-harvester-* axonwall-edge-*.efi axonwall-edge-*.cpio.gz > SHA256SUMS.txt)
       - name: Upload Release Assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
