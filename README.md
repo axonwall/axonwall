@@ -56,7 +56,7 @@ See [packaging/edge-uki/README.md](packaging/edge-uki/README.md) and [axonwall.c
 ## Related Repositories
 
 - **EluvixOS (Ecosystem OS & Axonwall Studio)**: <https://github.com/Eluvixos/eluvixos> ([`eluvix.com`](https://eluvix.com))
-- **Eluvix AI Router**: <https://github.com/Eluvixrouter/eluvix>
+- **Eluvix AI Router**: <https://github.com/Eluvixos/router>
 - **Axonwall Docs**: <https://github.com/axonwall/docs>
 - **Axonwall Spec**: <https://github.com/axonwall/spec>
 
