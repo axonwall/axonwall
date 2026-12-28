@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,52 @@ type AxonwallClient struct {
 	Endpoint string
 	Token    string
 	Client   *http.Client
+}
+
+type apiEnvelope struct {
+	Status string `json:"status"`
+	Error  string `json:"error"`
+	Data   *struct {
+		Success *bool  `json:"success"`
+		Message string `json:"message"`
+		JobID   string `json:"jobId"`
+	} `json:"data"`
+}
+
+func (c *AxonwallClient) doRequest(ctx context.Context, method, reqPath string, payload any, maxBytes int64) (int, []byte, error) {
+	var body io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.Endpoint, "/")+reqPath, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	resp, err := c.Client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, min(maxBytes, 1<<20)))
+		return resp.StatusCode, respBody, nil
+	}
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("failed to read %s response: %w", reqPath, err)
+	}
+	return resp.StatusCode, respBody, nil
 }
 
 // DesiredStateResource defines the resource implementation.
@@ -213,40 +260,17 @@ func (r *DesiredStateResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	url := strings.TrimRight(r.client.Endpoint, "/") + "/state"
-	httpReq, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to create HTTP request to /state", err.Error())
-		return
-	}
-	if r.client.Token != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+r.client.Token)
-	}
-
-	httpResp, err := r.client.Client.Do(httpReq)
+	status, bodyBytes, err := r.client.doRequest(ctx, http.MethodGet, "/state", nil, 10<<20)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read state from Axonwall API", err.Error())
 		return
 	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		resp.State.RemoveResource(ctx)
 		return
 	}
-
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
-		resp.Diagnostics.AddError(
-			"Axonwall API returned error on state read",
-			fmt.Sprintf("HTTP %d: %s", httpResp.StatusCode, string(respBody)),
-		)
-		return
-	}
-
-	bodyBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, 10<<20))
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to read /state response body", err.Error())
+	if status < 200 || status >= 300 {
+		resp.Diagnostics.AddError("Axonwall API returned error on state read", fmt.Sprintf("HTTP %d: %s", status, string(bodyBytes)))
 		return
 	}
 	if len(bytes.TrimSpace(bodyBytes)) > 0 {
@@ -332,102 +356,48 @@ func (r *DesiredStateResource) applyState(ctx context.Context, stateJson string)
 		"state":                 parsedState,
 		"confirmTimeoutSeconds": 120,
 	}
-	bodyBytes, err := json.Marshal(payload)
+
+	status, applyRespBody, err := r.client.doRequest(ctx, http.MethodPost, "/apply", payload, 1<<20)
 	if err != nil {
 		return err
 	}
-
-	baseEndpoint := strings.TrimRight(r.client.Endpoint, "/")
-	url := baseEndpoint + "/apply"
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if r.client.Token != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+r.client.Token)
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("API error %d: %s", status, string(applyRespBody))
 	}
 
-	httpResp, err := r.client.Client.Do(httpReq)
-	if err != nil {
-		return err
-	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
-		return fmt.Errorf("API error %d: %s", httpResp.StatusCode, string(respBody))
-	}
-
-	applyRespBody, err := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
-	if err != nil {
-		return fmt.Errorf("failed to read /apply response: %w", err)
-	}
 	confirmJobID := jobID
 	if len(bytes.TrimSpace(applyRespBody)) > 0 {
-		var applyEnvelope struct {
-			Status string `json:"status"`
-			Error  string `json:"error"`
-			Data   *struct {
-				Success *bool  `json:"success"`
-				Message string `json:"message"`
-				JobID   string `json:"jobId"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(applyRespBody, &applyEnvelope); err != nil {
+		var env apiEnvelope
+		if err := json.Unmarshal(applyRespBody, &env); err != nil {
 			return fmt.Errorf("invalid /apply response JSON: %w", err)
 		}
-		if applyEnvelope.Status != "" && applyEnvelope.Status != "ok" {
-			return fmt.Errorf("/apply failed (status=%s): %s", applyEnvelope.Status, applyEnvelope.Error)
+		if env.Status != "" && env.Status != "ok" {
+			return fmt.Errorf("/apply failed (status=%s): %s", env.Status, env.Error)
 		}
-		if applyEnvelope.Data != nil {
-			if applyEnvelope.Data.Success != nil && !*applyEnvelope.Data.Success {
-				return fmt.Errorf("/apply rejected: %s", applyEnvelope.Data.Message)
+		if env.Data != nil {
+			if env.Data.Success != nil && !*env.Data.Success {
+				return fmt.Errorf("/apply rejected: %s", env.Data.Message)
 			}
-			if strings.TrimSpace(applyEnvelope.Data.JobID) != "" {
-				confirmJobID = strings.TrimSpace(applyEnvelope.Data.JobID)
-			}
+			confirmJobID = cmp.Or(strings.TrimSpace(env.Data.JobID), confirmJobID)
 		}
 	}
 
-	// Confirm the configuration so it does not auto-rollback after the timeout
-	confirmUrl := baseEndpoint + "/confirm"
-	confirmPayload, _ := json.Marshal(map[string]string{"jobId": confirmJobID})
-	confirmReq, err := http.NewRequestWithContext(ctx, "POST", confirmUrl, bytes.NewReader(confirmPayload))
+	// Confirm the configuration so it does not auto-rollback after the timeout.
+	status, confirmRespBody, err := r.client.doRequest(ctx, http.MethodPost, "/confirm", map[string]string{"jobId": confirmJobID}, 1<<20)
 	if err != nil {
-		return fmt.Errorf("failed to create confirm request: %w", err)
+		if status == 0 {
+			return fmt.Errorf("failed to send confirm request: %w", err)
+		}
+		return err
 	}
-	confirmReq.Header.Set("Content-Type", "application/json")
-	if r.client.Token != "" {
-		confirmReq.Header.Set("Authorization", "Bearer "+r.client.Token)
-	}
-
-	confirmResp, err := r.client.Client.Do(confirmReq)
-	if err != nil {
-		return fmt.Errorf("failed to send confirm request: %w", err)
-	}
-	defer confirmResp.Body.Close()
-
-	if confirmResp.StatusCode < 200 || confirmResp.StatusCode >= 300 {
-		respBody, _ := io.ReadAll(io.LimitReader(confirmResp.Body, 1<<20))
-		return fmt.Errorf("confirm error %d: %s", confirmResp.StatusCode, string(respBody))
-	}
-
-	confirmRespBody, err := io.ReadAll(io.LimitReader(confirmResp.Body, 1<<20))
-	if err != nil {
-		return fmt.Errorf("failed to read /confirm response: %w", err)
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("confirm error %d: %s", status, string(confirmRespBody))
 	}
 	if len(bytes.TrimSpace(confirmRespBody)) == 0 {
 		return fmt.Errorf("/confirm returned empty response body")
 	}
-	var confirmEnv struct {
-		Status string `json:"status"`
-		Error  string `json:"error"`
-		Data   *struct {
-			Success *bool  `json:"success"`
-			Message string `json:"message"`
-		} `json:"data"`
-	}
+
+	var confirmEnv apiEnvelope
 	if err := json.Unmarshal(confirmRespBody, &confirmEnv); err != nil {
 		return fmt.Errorf("invalid /confirm response JSON: %w", err)
 	}

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
@@ -200,83 +202,52 @@ func buildHTTPClient(caCert string, insecureSkipVerify bool, timeoutSeconds int6
 	}, nil
 }
 
+func validateAndWarnEndpoint(rawEndpoint string, allowInsecureVal types.Bool, diags *diag.Diagnostics) (string, bool) {
+	allowInsecure, err := resolveAllowInsecureHTTP(allowInsecureVal)
+	if err != nil {
+		diags.AddError("Invalid allow_insecure_http configuration", err.Error())
+		return "", false
+	}
+	ep, warnInsecure, err := validateProviderEndpoint(rawEndpoint, allowInsecure)
+	if err != nil {
+		diags.AddAttributeError(path.Root("endpoint"), "Insecure or invalid Axonwall API endpoint", err.Error())
+		return "", false
+	}
+	if warnInsecure {
+		diags.AddAttributeWarning(
+			path.Root("endpoint"),
+			"Insecure non-loopback HTTP endpoint",
+			fmt.Sprintf("Using plaintext http:// endpoint %q exposes API tokens and firewall DesiredState on the network; prefer https://.", ep),
+		)
+	}
+	return ep, true
+}
+
 func (p *axonwallProvider) ValidateConfig(ctx context.Context, req provider.ValidateConfigRequest, resp *provider.ValidateConfigResponse) {
 	var data axonwallProviderModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+	if resp.Diagnostics.HasError() || data.Endpoint.IsNull() || data.Endpoint.IsUnknown() || data.AllowInsecureHTTP.IsUnknown() {
 		return
 	}
-	if data.Endpoint.IsNull() || data.Endpoint.IsUnknown() || data.AllowInsecureHTTP.IsUnknown() {
-		return
-	}
-	rawEndpoint := strings.TrimSpace(data.Endpoint.ValueString())
-	if rawEndpoint == "" {
-		return
-	}
-	allowInsecure, err := resolveAllowInsecureHTTP(data.AllowInsecureHTTP)
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid allow_insecure_http configuration", err.Error())
-		return
-	}
-	if _, warnInsecure, err := validateProviderEndpoint(rawEndpoint, allowInsecure); err != nil {
-		resp.Diagnostics.AddAttributeError(path.Root("endpoint"), "Insecure or invalid Axonwall API endpoint", err.Error())
-		return
-	} else if warnInsecure {
-		resp.Diagnostics.AddAttributeWarning(
-			path.Root("endpoint"),
-			"Insecure non-loopback HTTP endpoint",
-			fmt.Sprintf("Using plaintext http:// endpoint %q exposes API tokens and firewall DesiredState on the network; prefer https://.", rawEndpoint),
-		)
+	if rawEndpoint := strings.TrimSpace(data.Endpoint.ValueString()); rawEndpoint != "" {
+		validateAndWarnEndpoint(rawEndpoint, data.AllowInsecureHTTP, &resp.Diagnostics)
 	}
 }
 
 func (p *axonwallProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
 	var data axonwallProviderModel
-
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	endpoint := strings.TrimSpace(data.Endpoint.ValueString())
-	if endpoint == "" {
-		endpoint = strings.TrimSpace(os.Getenv("AXONWALL_ENDPOINT"))
-	}
-	if endpoint == "" {
-		endpoint = "https://localhost:2966/api/v1"
-	}
-
-	allowInsecureHTTP, err := resolveAllowInsecureHTTP(data.AllowInsecureHTTP)
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid allow_insecure_http configuration", err.Error())
+	rawEndpoint := cmp.Or(strings.TrimSpace(data.Endpoint.ValueString()), strings.TrimSpace(os.Getenv("AXONWALL_ENDPOINT")), "https://localhost:2966/api/v1")
+	endpoint, ok := validateAndWarnEndpoint(rawEndpoint, data.AllowInsecureHTTP, &resp.Diagnostics)
+	if !ok {
 		return
 	}
 
-	validatedEndpoint, warnInsecureHTTP, err := validateProviderEndpoint(endpoint, allowInsecureHTTP)
-	if err != nil {
-		resp.Diagnostics.AddAttributeError(path.Root("endpoint"), "Insecure or invalid Axonwall API endpoint", err.Error())
-		return
-	}
-	if warnInsecureHTTP {
-		resp.Diagnostics.AddAttributeWarning(
-			path.Root("endpoint"),
-			"Insecure non-loopback HTTP endpoint",
-			fmt.Sprintf("Using plaintext http:// endpoint %q because allow_insecure_http is enabled; API tokens and DesiredState will be transmitted unencrypted.", validatedEndpoint),
-		)
-	}
-	endpoint = validatedEndpoint
-
-	token := data.Token.ValueString()
-	if token == "" {
-		token = os.Getenv("AXONWALL_TOKEN")
-	}
-
-	timeoutSec := int64(150)
-	if !data.TimeoutSeconds.IsNull() && !data.TimeoutSeconds.IsUnknown() && data.TimeoutSeconds.ValueInt64() > 0 {
-		timeoutSec = data.TimeoutSeconds.ValueInt64()
-	}
-	client, err := buildHTTPClient(data.CaCert.ValueString(), data.InsecureSkipVerify.ValueBool(), timeoutSec)
+	client, err := buildHTTPClient(data.CaCert.ValueString(), data.InsecureSkipVerify.ValueBool(), posInt64Or(data.TimeoutSeconds, 150))
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid Axonwall TLS configuration", err.Error())
 		return
@@ -284,10 +255,9 @@ func (p *axonwallProvider) Configure(ctx context.Context, req provider.Configure
 
 	apiClient := &AxonwallClient{
 		Endpoint: endpoint,
-		Token:    token,
+		Token:    cmp.Or(data.Token.ValueString(), os.Getenv("AXONWALL_TOKEN")),
 		Client:   client,
 	}
-
 	resp.DataSourceData = apiClient
 	resp.ResourceData = apiClient
 }
