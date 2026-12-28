@@ -35,6 +35,14 @@ jobs:
         run: CGO_ENABLED=0 go test ./...
       - name: Syntax-check UKI builder script
         run: bash -n packaging/edge-uki/build-edge-uki.sh
+      - name: Check RELEASE_NOTES.md covers VERSION
+        run: |
+          if [ -f VERSION ] && [ -f RELEASE_NOTES.md ]; then
+            ver="$(tr -d ' \r\n' < VERSION)"
+            if ! grep -q "${ver}" RELEASE_NOTES.md; then
+              echo "::warning::RELEASE_NOTES.md does not mention current VERSION (${ver})"
+            fi
+          fi
 
   build-uki:
     name: Build Edge UKI (sku-vm-virtio)

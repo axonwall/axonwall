@@ -6,6 +6,37 @@ Official build artifacts, SHA-256 checksums, and detached RSA-4096 SHA-256 signa
 
 ---
 
+## `v0.30.1` (2026-12-26) — Hardening & Signed Edge UKI Release
+
+- **Signed Edge UKI Publishing & Hardening (`334fbe45`)**: Backported hardening fixes and published signed Edge UKI artifacts on release.
+
+---
+
+## `v0.30.0` (2026-12-26) — Edge Vault, Hardware Telemetry & Mini-PC SKU
+
+- **Zero-FS Edge Vault (`7dc7afc9`)**: Added zero-FS pure-Go `AXNVLT01` raw store, idle-I/O QoS, and `/api/v1/vault/*` API.
+- **Hardware Telemetry (`4c959590`)**: Added pure-Go hardware telemetry and `KEY_POWER` alert capture.
+- **Edge UKI Mini-PC SKU (`c65d345e`)**: Added `sku-x86-mini-pc`, firmware bundling, MAC clone, LKG state, VRRP WAN gating, and DHCPv4 failover.
+
+---
+
+## `v0.29.0` (2026-12-24) — Pure-Go Dataplane Split & Official Myelin Manifests
+
+- **Pure-Go Dataplane & UKI API v1 SDK (`91caa6f4`, `3e7d6fcc`)**: Slimmed `axonwall` to a pure-Go dataplane binary, custom UEFI UKI builder, and UKI API v1 SDK following the EluvixOS ecosystem split.
+- **Myelin ImageManifests (`fc79184b`)**: Added official Axonwall Edge UKI and Appliance `ImageManifest` definitions.
+- **Security Audit Batch A (`67c58923`)**: Hardened pairing codes, redactor, console revocation, reset epoch, and NetBox gate (`#352`).
+- **Release Tooling & Tests (`d45a8606`, `a8430f81`, `4b326a22`, `f9763afe`)**: Updated `release-tagger.sh` for pure-Go builds, pinned `.spec-repo` after `spec#3`, and fixed `TestCompanionSupervisorLifecycle` for `uutils-coreutils`.
+
+---
+
+## `v0.27.0` (2026-12-23) — Multi-DC Topology Studio & Threat Harvester
+
+- **Multi-DC Topology Studio (`634e74d1`)**: Added LOD rendering, live traffic animations, failure simulation, RTT/loss overlays, and NetBox proxy.
+- **eBPF Threat Harvester UKI Plugin (`cefb993e`, `ac720c6e`, `997c6120`)**: Added opt-in `ebpf-threat-harvester` UKI plugin (Feature 005) and pinned spec lock.
+- **Stability & Bug Hunts (`ca0ac32f`, `955224f4`, `1fb0f543`, `2c756a0b`)**: Bumped through `v0.25.1` and `v0.26.0`, fixed `snmpd` A/B persistence (`#349`), Unbound reload on rollback (`#344`), automatic kexec updates (`#346`), and 43 bughunt findings (`#348`).
+
+---
+
 ## `v0.25.0` (2026-12-20) — Feature Release: Multi-DC NetBox Topology, Hosted Edge UKI Hardening & ACME DNS-01
 
 Introduces the Bi-Directional Multi-DC NetBox Topology Manager, native Cloudflare and deSEC RFC 8555 ACME DNS-01 solvers, automatic HAProxy + K3s Traefik `ClusterIP` coexistence, predictable MAC-pinned interface naming, and comprehensive Hosted Edge UKI cutover and rollback hardening.
