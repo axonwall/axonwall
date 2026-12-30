@@ -34,6 +34,9 @@ type SatelliteMetrics struct {
 	BoardName         string     `json:"boardName,omitempty"`
 	CidataTotalBytes  uint64     `json:"cidataTotalBytes,omitempty"`
 	CidataFreeBytes   uint64     `json:"cidataFreeBytes,omitempty"`
+	QgaActive         bool       `json:"qgaActive,omitempty"`
+	QgaDevice         string     `json:"qgaDevice,omitempty"`
+	QgaRequests       uint64     `json:"qgaRequests,omitempty"`
 	Disks             []DiskStat `json:"disks,omitempty"`
 	Nics              []NicStat  `json:"nics,omitempty"`
 }
@@ -153,6 +156,10 @@ func CollectMetrics() SatelliteMetrics {
 	metrics.CidataFreeBytes = hw.CidataFreeBytes
 	metrics.Disks = hw.Disks
 	metrics.Nics = hw.Nics
+	qgaStatus := ActiveQgaStatus()
+	metrics.QgaActive = qgaStatus.Active
+	metrics.QgaDevice = qgaStatus.Device
+	metrics.QgaRequests = qgaStatus.RequestsHandled
 
 	return metrics
 }

@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -402,13 +403,22 @@ func (ke *KexecEngine) StageUpdate(ctx context.Context, p KexecUpdatePayload) (s
 // path. (Anti-rollback version binding still needs the hub signer to
 // sign a version field — see hunt report follow-up.)
 func (ke *KexecEngine) verifyRequiredRSASignature(digest []byte, sigB64 string) error {
-	pubBytes, pubErr := os.ReadFile(ke.releasePubKeyPath)
 	sigTrim := strings.TrimSpace(sigB64)
-	if pubErr != nil {
-		return fmt.Errorf("release public key %s unavailable, refusing unsigned kexec update: %w", ke.releasePubKeyPath, pubErr)
+	var candidatePaths []string
+	if _, err := os.Stat(ke.releasePubKeyPath); err == nil {
+		candidatePaths = append(candidatePaths, ke.releasePubKeyPath)
 	}
-	if len(pubBytes) == 0 {
-		return fmt.Errorf("release public key %s is empty, refusing unsigned kexec update", ke.releasePubKeyPath)
+	keyringDir := filepath.Join(filepath.Dir(ke.releasePubKeyPath), "release-signing.d")
+	if entries, err := os.ReadDir(keyringDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".pub") {
+				continue
+			}
+			candidatePaths = append(candidatePaths, filepath.Join(keyringDir, e.Name()))
+		}
+	}
+	if len(candidatePaths) == 0 {
+		return fmt.Errorf("release public key %s unavailable, refusing unsigned kexec update", ke.releasePubKeyPath)
 	}
 
 	if sigTrim == "" {
@@ -420,38 +430,55 @@ func (ke *KexecEngine) verifyRequiredRSASignature(digest []byte, sigB64 string) 
 		return fmt.Errorf("decode signatureBase64: %w", err)
 	}
 
-	block, _ := pem.Decode(pubBytes)
-	if block == nil {
-		return errors.New("invalid PEM release public key")
-	}
-
-	var rsaPub *rsa.PublicKey
-	if parsed, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
-		var ok bool
-		rsaPub, ok = parsed.(*rsa.PublicKey)
-		if !ok {
-			return errors.New("release public key is not RSA")
+	var lastErr error
+	validAnchorSeen := false
+	for _, pubPath := range candidatePaths {
+		pubBytes, pubErr := os.ReadFile(pubPath)
+		if pubErr != nil || len(pubBytes) == 0 {
+			lastErr = fmt.Errorf("release public key %s empty or unreadable", pubPath)
+			continue
 		}
-	} else if parsedPKCS1, err2 := x509.ParsePKCS1PublicKey(block.Bytes); err2 == nil {
-		rsaPub = parsedPKCS1
-	} else {
-		return fmt.Errorf("parse RSA release public key: %w", err)
-	}
+		block, _ := pem.Decode(pubBytes)
+		if block == nil {
+			lastErr = fmt.Errorf("invalid PEM release public key %s", pubPath)
+			continue
+		}
 
-	// Audit L-06: new signatures are RSA-PSS; PKCS#1 v1.5 is kept as a
-	// verification fallback during the migration overlap so images
-	// signed with the old scheme keep working. Which method verified is
-	// logged so the fallback can be retired once nothing signs v1.5.
-	pssOpts := &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: crypto.SHA256}
-	if err := rsa.VerifyPSS(rsaPub, crypto.SHA256, digest, sigBytes, pssOpts); err == nil {
-		slog.Info("kexec release signature verified", "method", "RSA-PSS")
-		return nil
+		var rsaPub *rsa.PublicKey
+		if parsed, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+			var ok bool
+			rsaPub, ok = parsed.(*rsa.PublicKey)
+			if !ok {
+				lastErr = fmt.Errorf("release public key %s is not RSA", pubPath)
+				continue
+			}
+		} else if parsedPKCS1, err2 := x509.ParsePKCS1PublicKey(block.Bytes); err2 == nil {
+			rsaPub = parsedPKCS1
+		} else {
+			lastErr = fmt.Errorf("parse RSA release public key %s: %w", pubPath, err)
+			continue
+		}
+		validAnchorSeen = true
+
+		// Audit L-06: new signatures are RSA-PSS; PKCS#1 v1.5 is kept as a
+		// verification fallback during the migration overlap so images
+		// signed with the old scheme keep working.
+		pssOpts := &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: crypto.SHA256}
+		if err := rsa.VerifyPSS(rsaPub, crypto.SHA256, digest, sigBytes, pssOpts); err == nil {
+			slog.Info("kexec release signature verified", "method", "RSA-PSS", "key", filepath.Base(pubPath))
+			return nil
+		}
+		if err := rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, digest, sigBytes); err == nil {
+			slog.Info("kexec release signature verified", "method", "RSA-PKCS1v15-legacy", "key", filepath.Base(pubPath))
+			return nil
+		} else {
+			lastErr = err
+		}
 	}
-	if err := rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, digest, sigBytes); err != nil {
-		return fmt.Errorf("RSA release signature verification failed (tried RSA-PSS, then PKCS#1 v1.5): %w", err)
+	if !validAnchorSeen {
+		return fmt.Errorf("no valid RSA release public key available in %s or release-signing.d: %w", ke.releasePubKeyPath, lastErr)
 	}
-	slog.Info("kexec release signature verified", "method", "RSA-PKCS1v15-legacy")
-	return nil
+	return fmt.Errorf("RSA release signature verification failed across %d key(s) (tried RSA-PSS, then PKCS#1 v1.5): %w", len(candidatePaths), lastErr)
 }
 
 // ExecuteKexec refreshes the hardware watchdog, syncs filesystems, and jumps

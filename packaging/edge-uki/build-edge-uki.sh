@@ -376,6 +376,15 @@ else
   echo "[!] ERROR: release-signing.pub not found at ${DEFAULT_RELEASE_PUBKEY}; refusing to build an edge UKI without the release trust anchor. Pass --release-pubkey <pem>." >&2
   exit 1
 fi
+DEFAULT_RELEASE_KEYRING_DIR="${REPO_ROOT}/packaging/iso/config/includes.chroot/etc/axonwall/release-signing.d"
+if [[ -d "${DEFAULT_RELEASE_KEYRING_DIR}" ]]; then
+  mkdir -p "${INITRAMFS_ROOT}/etc/axonwall/certs/release-signing.d"
+  for _kr_pub in "${DEFAULT_RELEASE_KEYRING_DIR}"/*.pub; do
+    [[ -f "${_kr_pub}" ]] || continue
+    cp "${_kr_pub}" "${INITRAMFS_ROOT}/etc/axonwall/certs/release-signing.d/"
+    chmod 0644 "${INITRAMFS_ROOT}/etc/axonwall/certs/release-signing.d/$(basename "${_kr_pub}")"
+  done
+fi
 if [[ -f "${REPO_ROOT}/packaging/debian/lockdown.nft" ]]; then
   cp "${REPO_ROOT}/packaging/debian/lockdown.nft" "${INITRAMFS_ROOT}/etc/nftables.conf"
 fi
@@ -702,7 +711,19 @@ if [[ -n "${KEXEC_SIGN_CERT}" ]]; then
     exit 1
   fi
   KEXEC_SIGN_CERT="$(readlink -f "${KEXEC_SIGN_CERT}")"
-  echo "CONFIG_SYSTEM_TRUSTED_KEYS=\"${KEXEC_SIGN_CERT}\"" >> "${MERGED_KCONFIG}"
+  ELUVIXOS_UKI_CERT="${SCRIPT_DIR}/certs/eluvixos-uki-signing.pem"
+  if [[ -s "${ELUVIXOS_UKI_CERT}" ]]; then
+    COMBINED_TRUSTED_CERTS="${WORK_DIR}/trusted-kexec-certs.pem"
+    mkdir -p "${WORK_DIR}"
+    cat "${KEXEC_SIGN_CERT}" > "${COMBINED_TRUSTED_CERTS}"
+    if ! cmp -s "${KEXEC_SIGN_CERT}" "${ELUVIXOS_UKI_CERT}"; then
+      printf '\n' >> "${COMBINED_TRUSTED_CERTS}"
+      cat "${ELUVIXOS_UKI_CERT}" >> "${COMBINED_TRUSTED_CERTS}"
+    fi
+    echo "CONFIG_SYSTEM_TRUSTED_KEYS=\"${COMBINED_TRUSTED_CERTS}\"" >> "${MERGED_KCONFIG}"
+  else
+    echo "CONFIG_SYSTEM_TRUSTED_KEYS=\"${KEXEC_SIGN_CERT}\"" >> "${MERGED_KCONFIG}"
+  fi
 fi
 
 echo "[✓] Generated merged monolithic kernel config: ${MERGED_KCONFIG}"

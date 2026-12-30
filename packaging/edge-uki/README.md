@@ -19,6 +19,7 @@ Instead of shipping a traditional Linux distribution (Debian, Alpine, or OpenWrt
 - **Zero Storage Wear**: Runs 100% in RAM (`initramfs`). Conntrack flows (`/proc/net/nf_conntrack`) and `nftables` packet logs (`/dev/kmsg`) are harvested in memory and streamed over mTLS WebSockets (`EDGE_FLOW_BATCH`) to the internal Axonwall Hub.
 - **Wire-Speed Fastpath (`CONFIG_NF_FLOW_TABLE_INET=y`)**: Established TCP/UDP connections are offloaded to the kernel/hardware flowtable, bypassing per-packet rule traversal.
 - **Sub-Second Signed `kexec_file_load` Swaps (`CONFIG_KEXEC=n`, `CONFIG_KEXEC_FILE=y`, `CONFIG_KEXEC_SIG_FORCE=y`)**: Legacy unsigned `kexec_load(2)` stays permanently disabled, while signature-enforced `kexec_file_load(2)` lets `axonwall-satellite` jump directly from old kernel to new signed UKI via Hub command (`KEXEC_UPDATE` / `POST /api/v1/fleet/kexec`) without waiting for BIOS/UEFI POST.
+- **Built-In Zero-Shell QEMU Guest Agent (`org.qemu.guest_agent.0`)**: On KVM/QEMU/Proxmox SKUs (`CONFIG_VIRTIO_CONSOLE=y`), PID 1 runs a pure-Go QGA responder over `/dev/vportNpM` (symlinked at `/dev/virtio-ports/org.qemu.guest_agent.0` without `udev`). Provides `guest-ping`, `guest-info`, `guest-get-host-name`, `guest-get-osinfo`, `guest-network-get-interfaces`, `guest-get-time`, `guest-get-fsinfo`, `guest-fsfreeze-*` (60s auto-thaw watchdog), and `guest-shutdown`, while explicitly returning `CommandDisabled` for `guest-exec*`, `guest-file-*`, and `guest-set-user-password`.
 
 ---
 

@@ -6,6 +6,15 @@ Official build artifacts, SHA-256 checksums, and detached RSA-4096 SHA-256 signa
 
 ---
 
+## `v0.31.0` (2026-12-30) — Zero-Shell QEMU Guest Agent & Dual-Key Kexec Continuity
+
+- **Built-in Zero-Shell QEMU Guest Agent (`engine/qga_*.go`)**: Added a 100% pure-Go (`CGO_ENABLED=0`) QEMU Guest Agent daemon directly inside Edge UKI PID 1, auto-discovering `org.qemu.guest_agent.0` over virtio-serial (`/dev/vportNpM`, creating `/dev/virtio-ports/org.qemu.guest_agent.0` without `udev`). Supports `0xFF` sentinel framing, `guest-sync-delimited`, `guest-sync`, `guest-ping`, `guest-info`, `guest-get-host-name`, `guest-get-osinfo`, `guest-network-get-interfaces`, `guest-get-time`, `guest-get-timezone`, `guest-get-users`, `guest-get-fsinfo`, `guest-fsfreeze-*` (with 60s auto-thaw watchdog), and `guest-shutdown`. Explicitly disables `guest-exec*`, `guest-file-*`, and `guest-set-user-password` (`CommandDisabled`) to preserve the Zero-Shell NGFW invariant.
+- **QGA Telemetry & API Exposure**: Reports `qgaActive`, `qgaDevice`, `qgaRequests`, and the `"qemu-guest-agent"` capability in Hub `TELEMETRY_REPORT` payloads and `/api/v1/status`.
+- **Dual-Key `kexec` Continuity**: `KexecEngine.verifyRequiredRSASignature` now checks `release-signing.d/*.pub` alongside the primary release key, and `build-edge-uki.sh` embeds both the Axonwall and EluvixOS Secure Boot signing certs in `CONFIG_SYSTEM_TRUSTED_KEYS` for seamless signed `kexec_file_load(2)` transitions across both repos.
+- **CI Release Signatures**: `ci-and-release.yml` now emits `axonwall-edge-sku-vm-virtio.efi.sig` (RSA-PSS SHA-256) when `AXONWALL_RELEASE_SIGNING_KEY` is configured.
+
+---
+
 ## `v0.30.1` (2026-12-26) — Hardening & Signed Edge UKI Release
 
 - **Signed Edge UKI Publishing & Hardening (`334fbe45`)**: Backported hardening fixes and published signed Edge UKI artifacts on release.

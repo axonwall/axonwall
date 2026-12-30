@@ -28,6 +28,9 @@ import (
 
 const defaultCoreURL = "wss://axonwall.local:2966/ws/satellite"
 
+// Version is overridden at release build time via -ldflags "-X main.Version=<ver>".
+var Version = "0.31.0"
+
 var (
 	coreURL           = flag.String("core", defaultCoreURL, "URL of the Axonwall Core Hub")
 	token             = flag.String("token", "", "Zero-Touch Provisioning (ZTP) Token")
@@ -430,7 +433,7 @@ func main() {
 		finalizePID1Nft(*coreURL, baselineScript, baselineApplied, pid1Deps)
 	}
 
-	slog.Info("Starting Axonwall Satellite / Edge NGFW Agent", "version", "0.30.1", "id", *satID, "pid1", engine.IsPID1() || *pid1Mode)
+	slog.Info("Starting Axonwall Satellite / Edge NGFW Agent", "version", Version, "id", *satID, "pid1", engine.IsPID1() || *pid1Mode)
 
 	if !*standaloneMode && (*satID == "" || *token == "") {
 		slog.Error("Missing required ZTP parameters. Must provide -id and -token (or axonwall.id / axonwall.token on kernel cmdline).")
@@ -450,6 +453,10 @@ func main() {
 	defer close(kmsgStop)
 	flowStreamer.StartKmsgReader(kmsgStop)
 	engine.StartHardwareWatchdog(kmsgStop)
+	qgaCtx, qgaCancel := context.WithCancel(context.Background())
+	defer qgaCancel()
+	qgaDaemon := engine.StartQemuGuestAgent(qgaCtx, Version, func() string { return *satID })
+	defer qgaDaemon.Stop()
 	haEngine := engine.NewEdgeHAEngine("hosted", "active")
 	vrrpEngine := engine.NewEdgeVrrpEngine()
 	defer vrrpEngine.Stop()
@@ -558,7 +565,7 @@ func main() {
 
 	ukiAPI := engine.NewUkiAPIServer(engine.UkiAPIDeps{
 		NodeID:     *satID,
-		Version:    "0.30.1",
+		Version:    Version,
 		SkuProfile: bootCfg.SkuProfile,
 		Pid1Mode:   engine.IsPID1() || *pid1Mode,
 		APIToken:   *apiToken,
@@ -573,7 +580,9 @@ func main() {
 		Harvester:  harvesterSensor,
 		Flows:      flowStreamer,
 		Vault:      edgeVault,
+		Qga:        qgaDaemon,
 		OnKexecExecute: func() {
+			qgaDaemon.Stop()
 			companionSup.Stop()
 		},
 	})
@@ -1247,6 +1256,9 @@ func main() {
 				var caps []string
 				if hStatus.Supported {
 					caps = append(caps, "threat-harvester")
+				}
+				if qgaDaemon.Active() {
+					caps = append(caps, "qemu-guest-agent")
 				}
 				report := TelemetryReportPayload{
 					SatelliteID:            *satID,

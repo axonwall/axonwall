@@ -11,7 +11,7 @@
 
 | Path | Description |
 | --- | --- |
-| `main.go`, `engine/` | Pure-Go static firewall binary (`CGO_ENABLED=0`): netlink `nftables`, WireGuard, VRRP, DHCP/RA, Cloud-Init, companion supervisor, opt-in eBPF threat harvester (`-tags threat_harvester`), and OpenAPI v1 server (`/openapi.json`, `/api/v1/*`). |
+| `main.go`, `engine/` | Pure-Go static firewall binary (`CGO_ENABLED=0`): netlink `nftables`, WireGuard, VRRP, DHCP/RA, Cloud-Init, built-in Zero-Shell QEMU Guest Agent (`org.qemu.guest_agent.0`), companion supervisor, opt-in eBPF threat harvester (`-tags threat_harvester`), and OpenAPI v1 server (`/openapi.json`, `/api/v1/*`). |
 | `packaging/edge-uki/` | Zero-Shell UEFI UKI builder (`build-edge-uki.sh`), kernel SKU profiles, `uki-manifest.json` custom binary & service bundler, Secure Boot signing (`sbsign`), and A/B `kexec_file_load` tooling. |
 | `sdk/ts/` | Standalone TypeScript SDK (`@axonwall/uki-sdk`) with Zod schemas for `UkiDesiredConfig` and `UkiApiPathSchema`. |
 | `terraform-provider-axonwall/` | Terraform provider for declarative Axonwall configuration. |

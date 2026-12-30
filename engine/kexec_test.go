@@ -279,3 +279,33 @@ func TestKexecExecuteOrder(t *testing.T) {
 		t.Fatalf("got execution order %v", seq)
 	}
 }
+
+func TestVerifyRequiredRSASignature_KeyringFallback(t *testing.T) {
+	_, primaryPub := testRSAKeyPair(t)
+	altPriv, altPub := testRSAKeyPair(t)
+	keyringDir := filepath.Join(filepath.Dir(primaryPub), "release-signing.d")
+	if err := os.MkdirAll(keyringDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	altBytes, err := os.ReadFile(altPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyringDir, "eluvixos-release-signing.pub"), altBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	digest := sha256.Sum256([]byte("signed-by-eluvixos"))
+	sig, err := rsa.SignPSS(rand.Reader, altPriv, crypto.SHA256, digest[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: crypto.SHA256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ke := NewKexecEngine(nil)
+	ke.releasePubKeyPath = primaryPub
+	if err := ke.verifyRequiredRSASignature(digest[:], base64.StdEncoding.EncodeToString(sig)); err != nil {
+		t.Fatalf("expected keyring fallback to verify alt key signature, got: %v", err)
+	}
+	if err := ke.verifyRequiredRSASignature(digest[:], base64.StdEncoding.EncodeToString([]byte("invalid-sig"))); err == nil {
+		t.Fatal("expected invalid signature to fail across all keyring keys")
+	}
+}

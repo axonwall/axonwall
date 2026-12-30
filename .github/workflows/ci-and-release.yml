@@ -114,6 +114,7 @@ jobs:
         env:
           AXONWALL_UKI_SIGNING_CERT: ${{ secrets.AXONWALL_UKI_SIGNING_CERT }}
           AXONWALL_UKI_SIGNING_KEY: ${{ secrets.AXONWALL_UKI_SIGNING_KEY }}
+          AXONWALL_RELEASE_SIGNING_KEY: ${{ secrets.AXONWALL_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${AXONWALL_UKI_SIGNING_CERT:-}" ] || [ -z "${AXONWALL_UKI_SIGNING_KEY:-}" ]; then
@@ -138,6 +139,14 @@ jobs:
           mv -f axonwall-edge-sku-vm-virtio.efi.signed axonwall-edge-sku-vm-virtio.efi
           sha256sum axonwall-edge-sku-vm-virtio.efi > axonwall-edge-sku-vm-virtio.efi.sha256
           sha256sum -c axonwall-edge-sku-vm-virtio.efi.sha256
+          if [ -n "${AXONWALL_RELEASE_SIGNING_KEY:-}" ]; then
+            rel_key="$(mktemp /tmp/rel-sign-key.XXXXXX.pem)"
+            printf '%s\n' "$AXONWALL_RELEASE_SIGNING_KEY" > "$rel_key"
+            chmod 600 "$rel_key"
+            openssl dgst -sha256 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:-1 \
+              -sign "$rel_key" -out axonwall-edge-sku-vm-virtio.efi.sig axonwall-edge-sku-vm-virtio.efi
+            rm -f "$rel_key"
+          fi
       - name: Upload Signed Edge UKI Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -145,6 +154,7 @@ jobs:
           path: |
             packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi
             packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sha256
+            packaging/edge-uki/output/axonwall-edge-sku-vm-virtio.efi.sig
             packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz
             packaging/edge-uki/output/axonwall-edge-sku-vm-virtio-initramfs.cpio.gz.sha256
           retention-days: 7

@@ -51,6 +51,7 @@ type UkiAPIDeps struct {
 	Harvester         HarvesterSensor
 	Flows             *EdgeFlowStreamer
 	Vault             *EdgeVaultEngine
+	Qga               *QgaDaemon
 	OnKexecExecute    func()
 }
 
@@ -353,6 +354,10 @@ func (s *UkiAPIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	pendingConfirm := s.confirmTimer != nil
 	deadline := s.confirmDeadline
 	s.mu.Unlock()
+	qgaStatus := ActiveQgaStatus()
+	if s.deps.Qga != nil {
+		qgaStatus = s.deps.Qga.Status()
+	}
 	resp := map[string]any{
 		"nodeId":           s.deps.NodeID,
 		"version":          s.deps.Version,
@@ -366,6 +371,7 @@ func (s *UkiAPIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"nftBytes":         activeBytes,
 		"confirmPending":   pendingConfirm,
 		"harvester":        hStatus,
+		"qga":              qgaStatus,
 		"companions":       s.deps.Companions.StatusList(),
 		"embeddedPlugins":  s.deps.Companions.EmbeddedPlugins(),
 		"edgeVault":        s.deps.Vault.Status(),
