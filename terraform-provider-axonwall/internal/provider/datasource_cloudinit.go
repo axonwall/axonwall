@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -150,134 +151,78 @@ var (
 	}
 )
 
-type regexStringValidator struct {
-	pattern     *regexp.Regexp
+const passwordHashDesc = "value must be a supported Linux crypt ($6$, $5$, $y$, $2a$/$2b$/$2y$, $argon2id$) or Axonwall scrypt$ password hash"
+
+type stringFuncValidator struct {
 	description string
 	summary     string
-	maxLen      int
-	disallow    []string
+	check       func(string) error
 }
 
-func (v regexStringValidator) Description(ctx context.Context) string {
-	return v.description
-}
+func (v stringFuncValidator) Description(context.Context) string         { return v.description }
+func (v stringFuncValidator) MarkdownDescription(context.Context) string { return v.description }
 
-func (v regexStringValidator) MarkdownDescription(ctx context.Context) string {
-	return v.description
-}
-
-func (v regexStringValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+func (v stringFuncValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	val := req.ConfigValue.ValueString()
-	if val == "" {
-		return
-	}
-	if strings.ContainsAny(val, "\r\n\x00") {
-		resp.Diagnostics.AddAttributeError(req.Path, v.summary, "Value must not contain newlines or null bytes.")
-		return
-	}
-	if v.maxLen > 0 && len(val) > v.maxLen {
-		resp.Diagnostics.AddAttributeError(req.Path, v.summary, fmt.Sprintf("%s (length %d exceeds max %d).", v.description, len(val), v.maxLen))
-		return
-	}
-	for _, bad := range v.disallow {
-		if strings.Contains(val, bad) {
-			resp.Diagnostics.AddAttributeError(req.Path, v.summary, fmt.Sprintf("%s (disallowed sequence %q).", v.description, bad))
-			return
+	if val := req.ConfigValue.ValueString(); val != "" {
+		if err := v.check(val); err != nil {
+			resp.Diagnostics.AddAttributeError(req.Path, v.summary, err.Error())
 		}
 	}
-	if !v.pattern.MatchString(val) {
-		resp.Diagnostics.AddAttributeError(req.Path, v.summary, fmt.Sprintf("%s (got %q).", v.description, val))
+}
+
+func regexValidator(pattern *regexp.Regexp, maxLen int, disallow []string, summary, description string) validator.String {
+	return stringFuncValidator{
+		description: description,
+		summary:     summary,
+		check: func(val string) error {
+			if strings.ContainsAny(val, "\r\n\x00") {
+				return fmt.Errorf("Value must not contain newlines or null bytes.")
+			}
+			if maxLen > 0 && len(val) > maxLen {
+				return fmt.Errorf("%s (length %d exceeds max %d).", description, len(val), maxLen)
+			}
+			for _, bad := range disallow {
+				if strings.Contains(val, bad) {
+					return fmt.Errorf("%s (disallowed sequence %q).", description, bad)
+				}
+			}
+			if !pattern.MatchString(val) {
+				return fmt.Errorf("%s (got %q).", description, val)
+			}
+			return nil
+		},
 	}
 }
 
-type noControlCharsValidator struct {
-	description          string
-	rejectWhitespaceOnly bool
-}
-
-func (v noControlCharsValidator) Description(ctx context.Context) string {
-	return v.description
-}
-
-func (v noControlCharsValidator) MarkdownDescription(ctx context.Context) string {
-	return v.description
-}
-
-func (v noControlCharsValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	val := req.ConfigValue.ValueString()
-	if val == "" {
-		return
-	}
-	if strings.ContainsAny(val, "\r\n\x00") {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid control character", fmt.Sprintf("%s (cannot contain newlines or null bytes).", v.description))
-		return
-	}
-	if v.rejectWhitespaceOnly && strings.TrimSpace(val) == "" {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid blank value", fmt.Sprintf("%s (cannot be whitespace-only).", v.description))
+func noControlCharsValidator(description string, rejectWhitespaceOnly bool) validator.String {
+	return stringFuncValidator{
+		description: description,
+		summary:     "Invalid attribute value",
+		check: func(val string) error {
+			if strings.ContainsAny(val, "\r\n\x00") {
+				return fmt.Errorf("%s (cannot contain newlines or null bytes).", description)
+			}
+			if rejectWhitespaceOnly && strings.TrimSpace(val) == "" {
+				return fmt.Errorf("%s (cannot be whitespace-only).", description)
+			}
+			return nil
+		},
 	}
 }
 
-type passwordHashValidator struct{}
-
-func (v passwordHashValidator) Description(ctx context.Context) string {
-	return "value must be a supported Linux crypt ($6$, $5$, $y$, $2a$/$2b$/$2y$, $argon2id$) or Axonwall scrypt$ password hash"
-}
-
-func (v passwordHashValidator) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (v passwordHashValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	val := req.ConfigValue.ValueString()
-	if val == "" {
-		return
-	}
+func validatePasswordHash(val string) error {
 	if strings.ContainsAny(val, "\r\n\x00 \t:") {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid password hash format", "Password hash cannot contain whitespace, colons, newlines, or null bytes.")
-		return
+		return fmt.Errorf("Password hash cannot contain whitespace, colons, newlines, or null bytes.")
 	}
 	for _, pat := range passwordHashPatterns {
 		if pat.MatchString(val) {
-			return
+			return nil
 		}
 	}
-	resp.Diagnostics.AddAttributeError(
-		req.Path,
-		"Invalid password hash format",
-		fmt.Sprintf("%s.", v.Description(ctx)),
-	)
-}
-
-type httpURLValidator struct{}
-
-func (v httpURLValidator) Description(ctx context.Context) string {
-	return "value must be a valid http:// or https:// URL with a non-empty host and no embedded credentials"
-}
-
-func (v httpURLValidator) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
-}
-
-func (v httpURLValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	val := req.ConfigValue.ValueString()
-	if val == "" {
-		return
-	}
-	if _, err := parseHTTPURL(val); err != nil {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid controller URL", err.Error())
-	}
+	return fmt.Errorf("%s.", passwordHashDesc)
 }
 
 type listStringsValidator struct {
@@ -365,73 +310,66 @@ func (v ipOrCIDRValidator) matches(val string) bool {
 	return false
 }
 
-func isValidIPv4(s string) bool {
-	return ipOrCIDRValidator{allowIPv4: true, allowIP: true}.matches(s)
-}
-
-func isValidIPv6(s string) bool {
-	return ipOrCIDRValidator{allowIPv6: true, allowIP: true}.matches(s)
-}
-
-func isValidIPv4CIDR(s string) bool {
-	return ipOrCIDRValidator{allowIPv4: true, allowCIDR: true}.matches(s)
-}
-
-func isValidIPv6CIDR(s string) bool {
-	return ipOrCIDRValidator{allowIPv6: true, allowCIDR: true}.matches(s)
-}
-
-func isValidIPv4OrCIDR(s string) bool {
-	return ipOrCIDRValidator{allowIPv4: true, allowIP: true, allowCIDR: true}.matches(s)
-}
-
-func isValidIPv6OrCIDR(s string) bool {
-	return ipOrCIDRValidator{allowIPv6: true, allowIP: true, allowCIDR: true}.matches(s)
-}
-
-func isValidIPOrCIDR(s string) bool {
-	return ipOrCIDRValidator{allowIPv4: true, allowIPv6: true, allowIP: true, allowCIDR: true}.matches(s)
-}
-
-func isValidIP(s string) bool {
-	return ipOrCIDRValidator{allowIPv4: true, allowIPv6: true, allowIP: true}.matches(s)
-}
-
-func isValidCIDR(s string) bool {
-	return ipOrCIDRValidator{allowIPv4: true, allowIPv6: true, allowCIDR: true}.matches(s)
-}
+var (
+	validIPv4        = ipOrCIDRValidator{allowIPv4: true, allowIP: true}
+	validIPv6        = ipOrCIDRValidator{allowIPv6: true, allowIP: true}
+	validIPv4CIDR    = ipOrCIDRValidator{allowIPv4: true, allowCIDR: true}
+	validIPv6CIDR    = ipOrCIDRValidator{allowIPv6: true, allowCIDR: true}
+	validIPv4OrCIDR  = ipOrCIDRValidator{allowIPv4: true, allowIP: true, allowCIDR: true}
+	validIPv6OrCIDR  = ipOrCIDRValidator{allowIPv6: true, allowIP: true, allowCIDR: true}
+	validAnyIP       = ipOrCIDRValidator{allowIPv4: true, allowIPv6: true, allowIP: true}
+	validAnyCIDR     = ipOrCIDRValidator{allowIPv4: true, allowIPv6: true, allowCIDR: true}
+	validAnyIPOrCIDR = ipOrCIDRValidator{allowIPv4: true, allowIPv6: true, allowIP: true, allowCIDR: true}
+	fsTypeValidators = []validator.String{stringOneOfValidator{allowed: []string{"ext4", "xfs", "btrfs"}}}
+)
 
 func isValidFirewallEndpoint(s string) bool {
-	if s == "any" || s == "wan_ip" || s == "lan_net" || s == "self" {
-		return true
-	}
-	if aliasEndpointRegex.MatchString(s) {
-		return true
-	}
-	return isValidIPOrCIDR(s)
+	return s == "any" || s == "wan_ip" || s == "lan_net" || s == "self" ||
+		aliasEndpointRegex.MatchString(s) || validAnyIPOrCIDR.matches(s)
 }
 
-type desiredStateJSONValidator struct{}
-
-func (v desiredStateJSONValidator) Description(ctx context.Context) string {
-	return "value must be a valid DesiredState JSON object with well-formed hostnames, IPs, and CIDRs"
+type jsonFieldCheck struct {
+	key    string
+	label  string
+	valid  func(string) bool
+	isList bool
 }
 
-func (v desiredStateJSONValidator) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
+func checkJSONStringSlice(prefix string, raw interface{}, label string, valid func(string) bool) error {
+	list, ok := raw.([]interface{})
+	if !ok {
+		return nil
+	}
+	for i, item := range list {
+		if s, ok := item.(string); ok && s != "" && !valid(s) {
+			return fmt.Errorf("%s[%d] %q is not a valid %s", prefix, i, s, label)
+		}
+	}
+	return nil
 }
 
-func (v desiredStateJSONValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
+func checkJSONObjectList(prefix string, raw interface{}, checks ...jsonFieldCheck) error {
+	list, ok := raw.([]interface{})
+	if !ok {
+		return nil
 	}
-	val := req.ConfigValue.ValueString()
-	if val == "" {
-		return
+	for i, item := range list {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		for _, c := range checks {
+			fieldPath := fmt.Sprintf("%s[%d].%s", prefix, i, c.key)
+			if c.isList {
+				if err := checkJSONStringSlice(fieldPath, m[c.key], c.label, c.valid); err != nil {
+					return err
+				}
+			} else if s, ok := m[c.key].(string); ok && s != "" && !c.valid(s) {
+				return fmt.Errorf("%s %q is not a valid %s", fieldPath, s, c.label)
+			}
+		}
 	}
-	if err := validateDesiredStateJSON(val); err != nil {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid desired_state_json", err.Error())
-	}
+	return nil
 }
 
 func validateDesiredStateJSON(raw string) error {
@@ -445,167 +383,76 @@ func validateDesiredStateJSON(raw string) error {
 	}
 
 	if sysMap, ok := obj["system"].(map[string]interface{}); ok {
-		if h, ok := sysMap["hostname"].(string); ok && h != "" {
-			if !rfc1123HostnameRegex.MatchString(h) {
-				return fmt.Errorf("system.hostname %q is not a valid RFC 1123 hostname", h)
-			}
+		if h, ok := sysMap["hostname"].(string); ok && h != "" && !rfc1123HostnameRegex.MatchString(h) {
+			return fmt.Errorf("system.hostname %q is not a valid RFC 1123 hostname", h)
 		}
-		if dnsList, ok := sysMap["dnsServers"].([]interface{}); ok {
-			for i, item := range dnsList {
-				if s, ok := item.(string); ok && s != "" && !isValidIP(s) {
-					return fmt.Errorf("system.dnsServers[%d] %q is not a valid IP address", i, s)
-				}
-			}
+		if err := checkJSONStringSlice("system.dnsServers", sysMap["dnsServers"], "IP address", validAnyIP.matches); err != nil {
+			return err
 		}
 	}
 
-	if ifaces, ok := obj["interfaces"].([]interface{}); ok {
-		for i, item := range ifaces {
-			m, ok := item.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			if s, ok := m["ipv4Address"].(string); ok && s != "" && !isValidIPv4OrCIDR(s) {
-				return fmt.Errorf("interfaces[%d].ipv4Address %q is not a valid IPv4 address or CIDR", i, s)
-			}
-			if s, ok := m["ipv4Gateway"].(string); ok && s != "" && !isValidIPv4(s) {
-				return fmt.Errorf("interfaces[%d].ipv4Gateway %q is not a valid IPv4 address", i, s)
-			}
-			if s, ok := m["ipv6Address"].(string); ok && s != "" && !isValidIPv6OrCIDR(s) {
-				return fmt.Errorf("interfaces[%d].ipv6Address %q is not a valid IPv6 address or CIDR", i, s)
-			}
-			if s, ok := m["ipv6Gateway"].(string); ok && s != "" && !isValidIPv6(s) {
-				return fmt.Errorf("interfaces[%d].ipv6Gateway %q is not a valid IPv6 address", i, s)
-			}
-		}
+	if err := checkJSONObjectList("interfaces", obj["interfaces"],
+		jsonFieldCheck{"ipv4Address", "IPv4 address or CIDR", validIPv4OrCIDR.matches, false},
+		jsonFieldCheck{"ipv4Gateway", "IPv4 address", validIPv4.matches, false},
+		jsonFieldCheck{"ipv6Address", "IPv6 address or CIDR", validIPv6OrCIDR.matches, false},
+		jsonFieldCheck{"ipv6Gateway", "IPv6 address", validIPv6.matches, false},
+	); err != nil {
+		return err
 	}
-
-	if routes, ok := obj["routes"].([]interface{}); ok {
-		for i, item := range routes {
-			m, ok := item.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			if s, ok := m["network"].(string); ok && s != "" && !isValidCIDR(s) {
-				return fmt.Errorf("routes[%d].network %q is not a valid CIDR", i, s)
-			}
-			if s, ok := m["destination"].(string); ok && s != "" && !isValidCIDR(s) {
-				return fmt.Errorf("routes[%d].destination %q is not a valid CIDR", i, s)
-			}
-			if s, ok := m["gateway"].(string); ok && s != "" && !isValidIP(s) {
-				return fmt.Errorf("routes[%d].gateway %q is not a valid IP address", i, s)
-			}
-		}
+	if err := checkJSONObjectList("routes", obj["routes"],
+		jsonFieldCheck{"network", "CIDR", validAnyCIDR.matches, false},
+		jsonFieldCheck{"destination", "CIDR", validAnyCIDR.matches, false},
+		jsonFieldCheck{"gateway", "IP address", validAnyIP.matches, false},
+	); err != nil {
+		return err
 	}
-
-	if gateways, ok := obj["gateways"].([]interface{}); ok {
-		for i, item := range gateways {
-			m, ok := item.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			if s, ok := m["gatewayIp"].(string); ok && s != "" && !isValidIP(s) {
-				return fmt.Errorf("gateways[%d].gatewayIp %q is not a valid IP address", i, s)
-			}
-			if s, ok := m["monitorIp"].(string); ok && s != "" && !isValidIP(s) {
-				return fmt.Errorf("gateways[%d].monitorIp %q is not a valid IP address", i, s)
-			}
-		}
+	if err := checkJSONObjectList("gateways", obj["gateways"],
+		jsonFieldCheck{"gatewayIp", "IP address", validAnyIP.matches, false},
+		jsonFieldCheck{"monitorIp", "IP address", validAnyIP.matches, false},
+	); err != nil {
+		return err
 	}
-
-	if rules, ok := obj["rules"].([]interface{}); ok {
-		for i, item := range rules {
-			m, ok := item.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			if s, ok := m["source"].(string); ok && s != "" && !isValidFirewallEndpoint(s) {
-				return fmt.Errorf("rules[%d].source %q is not a valid firewall endpoint (IP, CIDR, keyword, or $alias)", i, s)
-			}
-			if s, ok := m["destination"].(string); ok && s != "" && !isValidFirewallEndpoint(s) {
-				return fmt.Errorf("rules[%d].destination %q is not a valid firewall endpoint (IP, CIDR, keyword, or $alias)", i, s)
-			}
-		}
+	if err := checkJSONObjectList("rules", obj["rules"],
+		jsonFieldCheck{"source", "firewall endpoint (IP, CIDR, keyword, or $alias)", isValidFirewallEndpoint, false},
+		jsonFieldCheck{"destination", "firewall endpoint (IP, CIDR, keyword, or $alias)", isValidFirewallEndpoint, false},
+	); err != nil {
+		return err
 	}
 
 	if wg, ok := obj["wireguard"].(map[string]interface{}); ok {
 		if addr, ok := wg["address"].(string); ok && addr != "" {
 			for _, part := range strings.Split(addr, ",") {
-				p := strings.TrimSpace(part)
-				if p == "" || !isValidIPOrCIDR(p) {
+				if p := strings.TrimSpace(part); p == "" || !validAnyIPOrCIDR.matches(p) {
 					return fmt.Errorf("wireguard.address %q contains invalid IP/CIDR %q", addr, p)
 				}
 			}
 		}
-		if peers, ok := wg["peers"].([]interface{}); ok {
-			for i, item := range peers {
-				m, ok := item.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				for _, key := range []string{"allowedIps", "allowedIPs"} {
-					if list, ok := m[key].([]interface{}); ok {
-						for j, rawCIDR := range list {
-							if s, ok := rawCIDR.(string); ok && s != "" && !isValidIPOrCIDR(s) {
-								return fmt.Errorf("wireguard.peers[%d].%s[%d] %q is not a valid IP/CIDR", i, key, j, s)
-							}
-						}
-					}
-				}
-			}
+		if err := checkJSONObjectList("wireguard.peers", wg["peers"],
+			jsonFieldCheck{"allowedIps", "IP/CIDR", validAnyIPOrCIDR.matches, true},
+			jsonFieldCheck{"allowedIPs", "IP/CIDR", validAnyIPOrCIDR.matches, true},
+		); err != nil {
+			return err
 		}
 	}
 
 	if dhcp, ok := obj["dhcp"].(map[string]interface{}); ok {
-		if subnets, ok := dhcp["subnets"].([]interface{}); ok {
-			for i, item := range subnets {
-				m, ok := item.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				if s, ok := m["subnet"].(string); ok && s != "" && !isValidIPv4CIDR(s) {
-					return fmt.Errorf("dhcp.subnets[%d].subnet %q is not a valid IPv4 CIDR", i, s)
-				}
-				for _, field := range []string{"poolStart", "poolEnd"} {
-					if s, ok := m[field].(string); ok && s != "" && !isValidIPv4(s) {
-						return fmt.Errorf("dhcp.subnets[%d].%s %q is not a valid IPv4 address", i, field, s)
-					}
-				}
-				for _, listField := range []string{"routers", "dnsServers"} {
-					if list, ok := m[listField].([]interface{}); ok {
-						for j, rawIP := range list {
-							if s, ok := rawIP.(string); ok && s != "" && !isValidIPv4(s) {
-								return fmt.Errorf("dhcp.subnets[%d].%s[%d] %q is not a valid IPv4 address", i, listField, j, s)
-							}
-						}
-					}
-				}
-			}
+		if err := checkJSONObjectList("dhcp.subnets", dhcp["subnets"],
+			jsonFieldCheck{"subnet", "IPv4 CIDR", validIPv4CIDR.matches, false},
+			jsonFieldCheck{"poolStart", "IPv4 address", validIPv4.matches, false},
+			jsonFieldCheck{"poolEnd", "IPv4 address", validIPv4.matches, false},
+			jsonFieldCheck{"routers", "IPv4 address", validIPv4.matches, true},
+			jsonFieldCheck{"dnsServers", "IPv4 address", validIPv4.matches, true},
+		); err != nil {
+			return err
 		}
-		if subnets6, ok := dhcp["subnets6"].([]interface{}); ok {
-			for i, item := range subnets6 {
-				m, ok := item.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				for _, field := range []string{"subnet", "delegatedPrefix"} {
-					if s, ok := m[field].(string); ok && s != "" && !isValidIPv6CIDR(s) {
-						return fmt.Errorf("dhcp.subnets6[%d].%s %q is not a valid IPv6 CIDR", i, field, s)
-					}
-				}
-				for _, field := range []string{"poolStart", "poolEnd"} {
-					if s, ok := m[field].(string); ok && s != "" && !isValidIPv6(s) {
-						return fmt.Errorf("dhcp.subnets6[%d].%s %q is not a valid IPv6 address", i, field, s)
-					}
-				}
-				if list, ok := m["dnsServers"].([]interface{}); ok {
-					for j, rawIP := range list {
-						if s, ok := rawIP.(string); ok && s != "" && !isValidIPv6(s) {
-							return fmt.Errorf("dhcp.subnets6[%d].dnsServers[%d] %q is not a valid IPv6 address", i, j, s)
-						}
-					}
-				}
-			}
+		if err := checkJSONObjectList("dhcp.subnets6", dhcp["subnets6"],
+			jsonFieldCheck{"subnet", "IPv6 CIDR", validIPv6CIDR.matches, false},
+			jsonFieldCheck{"delegatedPrefix", "IPv6 CIDR", validIPv6CIDR.matches, false},
+			jsonFieldCheck{"poolStart", "IPv6 address", validIPv6.matches, false},
+			jsonFieldCheck{"poolEnd", "IPv6 address", validIPv6.matches, false},
+			jsonFieldCheck{"dnsServers", "IPv6 address", validIPv6.matches, true},
+		); err != nil {
+			return err
 		}
 	}
 
@@ -616,13 +463,11 @@ func devDiskValidators() []validator.List {
 	return []validator.List{
 		listStringsValidator{
 			rejectEmpty: true,
-			elem: regexStringValidator{
-				pattern:     devDiskPathRegex,
-				maxLen:      256,
-				disallow:    []string{".."},
-				summary:     "Invalid block device path",
-				description: "disk path must be a /dev/... device path without '..' traversal",
-			},
+			elem: regexValidator(
+				devDiskPathRegex, 256, []string{".."},
+				"Invalid block device path",
+				"disk path must be a /dev/... device path without '..' traversal",
+			),
 		},
 	}
 }
@@ -643,37 +488,24 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 				MarkdownDescription: "Appliance system hostname.",
 				Optional:            true,
 				Validators: []validator.String{
-					regexStringValidator{
-						pattern:     rfc1123HostnameRegex,
-						maxLen:      63,
-						summary:     "Invalid hostname",
-						description: "hostname must follow RFC 1123 label format (1-63 alphanumeric or hyphen characters, starting and ending with alphanumeric)",
-					},
+					regexValidator(rfc1123HostnameRegex, 63, nil, "Invalid hostname",
+						"hostname must follow RFC 1123 label format (1-63 alphanumeric or hyphen characters, starting and ending with alphanumeric)"),
 				},
 			},
 			"fqdn": schema.StringAttribute{
 				MarkdownDescription: "Fully qualified domain name.",
 				Optional:            true,
 				Validators: []validator.String{
-					regexStringValidator{
-						pattern:     rfc1123FQDNRegex,
-						maxLen:      253,
-						summary:     "Invalid FQDN",
-						description: "fqdn must be a valid RFC 1123 domain name (dot-separated labels, max 253 characters)",
-					},
+					regexValidator(rfc1123FQDNRegex, 253, nil, "Invalid FQDN",
+						"fqdn must be a valid RFC 1123 domain name (dot-separated labels, max 253 characters)"),
 				},
 			},
 			"timezone": schema.StringAttribute{
 				MarkdownDescription: "Timezone identifier (e.g. UTC, America/New_York).",
 				Optional:            true,
 				Validators: []validator.String{
-					regexStringValidator{
-						pattern:     ianaTimezoneRegex,
-						maxLen:      128,
-						disallow:    []string{".."},
-						summary:     "Invalid timezone",
-						description: "timezone must be a valid IANA timezone identifier (e.g. UTC or America/New_York)",
-					},
+					regexValidator(ianaTimezoneRegex, 128, []string{".."}, "Invalid timezone",
+						"timezone must be a valid IANA timezone identifier (e.g. UTC or America/New_York)"),
 				},
 			},
 			"edition": schema.StringAttribute{
@@ -697,12 +529,8 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 				Validators: []validator.List{
 					listStringsValidator{
 						rejectEmpty: true,
-						elem: regexStringValidator{
-							pattern:     starterPackRegex,
-							maxLen:      64,
-							summary:     "Invalid starter pack identifier",
-							description: "starter pack name must match [a-z0-9][a-z0-9_-]{0,63}",
-						},
+						elem: regexValidator(starterPackRegex, 64, nil, "Invalid starter pack identifier",
+							"starter pack name must match [a-z0-9][a-z0-9_-]{0,63}"),
 					},
 				},
 			},
@@ -710,12 +538,8 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 				MarkdownDescription: "Local administrator username (defaults to 'admin').",
 				Optional:            true,
 				Validators: []validator.String{
-					regexStringValidator{
-						pattern:     linuxUsernameRegex,
-						maxLen:      32,
-						summary:     "Invalid administrator username",
-						description: "admin_username must be a valid Linux username matching ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$",
-					},
+					regexValidator(linuxUsernameRegex, 32, nil, "Invalid administrator username",
+						"admin_username must be a valid Linux username matching ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$"),
 				},
 			},
 			"admin_password": schema.StringAttribute{
@@ -723,15 +547,13 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 				DeprecationMessage:  "Prefer admin_password_hash over plaintext admin_password so cleartext passwords are not stored in Terraform state or #cloud-config user-data.",
 				Optional:            true,
 				Sensitive:           true,
-				Validators: []validator.String{
-					noControlCharsValidator{description: "admin_password must be a single-line string without control characters"},
-				},
+				Validators:          []validator.String{noControlCharsValidator("admin_password must be a single-line string without control characters", false)},
 			},
 			"admin_password_hash": schema.StringAttribute{
 				MarkdownDescription: "Pre-computed password hash (SHA-512 crypt, yescrypt, bcrypt, argon2, or Axonwall scrypt) for administrator account.",
 				Optional:            true,
 				Sensitive:           true,
-				Validators:          []validator.String{passwordHashValidator{}},
+				Validators:          []validator.String{stringFuncValidator{description: passwordHashDesc, summary: "Invalid password hash format", check: validatePasswordHash}},
 			},
 			"ssh_authorized_keys": schema.ListAttribute{
 				ElementType:         types.StringType,
@@ -740,12 +562,8 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 				Validators: []validator.List{
 					listStringsValidator{
 						rejectEmpty: true,
-						elem: regexStringValidator{
-							pattern:     openSSHPubKeyRegex,
-							maxLen:      16384,
-							summary:     "Invalid SSH public key",
-							description: "SSH authorized key must be a valid OpenSSH public key (ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256/384/521, or sk-*@openssh.com) without authorized_keys options",
-						},
+						elem: regexValidator(openSSHPubKeyRegex, 16384, nil, "Invalid SSH public key",
+							"SSH authorized key must be a valid OpenSSH public key (ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256/384/521, or sk-*@openssh.com) without authorized_keys options"),
 					},
 				},
 			},
@@ -756,18 +574,19 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 			"ztp_controller_url": schema.StringAttribute{
 				MarkdownDescription: "Central Controller API URL (e.g. https://ctrl.axonwall.corp).",
 				Optional:            true,
-				Validators:          []validator.String{httpURLValidator{}},
+				Validators: []validator.String{
+					stringFuncValidator{
+						description: "value must be a valid http:// or https:// URL with a non-empty host and no embedded credentials",
+						summary:     "Invalid controller URL",
+						check:       func(v string) error { _, err := parseHTTPURL(v); return err },
+					},
+				},
 			},
 			"ztp_enrollment_token": schema.StringAttribute{
 				MarkdownDescription: "One-time enrollment secret or pre-shared key for ZTP registration.",
 				Optional:            true,
 				Sensitive:           true,
-				Validators: []validator.String{
-					noControlCharsValidator{
-						description:          "ztp_enrollment_token must be a non-blank single-line token without control characters",
-						rejectWhitespaceOnly: true,
-					},
-				},
+				Validators:          []validator.String{noControlCharsValidator("ztp_enrollment_token must be a non-blank single-line token without control characters", true)},
 			},
 			"storage_layout_mode": schema.StringAttribute{
 				MarkdownDescription: "Partition layout mode: 'standard_ab', 'compact_ab', 'single_root', or 'custom'. Defaults to 'standard_ab'.",
@@ -793,7 +612,7 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 			"storage_root_fstype": schema.StringAttribute{
 				MarkdownDescription: "Filesystem type for root partition ('ext4', 'xfs', or 'btrfs'). Defaults to 'ext4'.",
 				Optional:            true,
-				Validators:          []validator.String{stringOneOfValidator{allowed: []string{"ext4", "xfs", "btrfs"}}},
+				Validators:          fsTypeValidators,
 			},
 			"storage_standby_enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether Slot B standby root is allocated. Defaults to true.",
@@ -816,7 +635,7 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 			"storage_data_fstype": schema.StringAttribute{
 				MarkdownDescription: "Filesystem type for data partition ('ext4', 'xfs', or 'btrfs'). Defaults to 'ext4'.",
 				Optional:            true,
-				Validators:          []validator.String{stringOneOfValidator{allowed: []string{"ext4", "xfs", "btrfs"}}},
+				Validators:          fsTypeValidators,
 			},
 			"storage_data_allocate_remaining": schema.BoolAttribute{
 				MarkdownDescription: "Allocate all remaining disk capacity to data partition. Defaults to true.",
@@ -834,7 +653,7 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 			"storage_log_fstype": schema.StringAttribute{
 				MarkdownDescription: "Filesystem type for /var/log ('xfs', 'ext4', or 'btrfs'). Defaults to 'xfs'.",
 				Optional:            true,
-				Validators:          []validator.String{stringOneOfValidator{allowed: []string{"ext4", "xfs", "btrfs"}}},
+				Validators:          fsTypeValidators,
 			},
 			"storage_encryption_enabled": schema.BoolAttribute{
 				MarkdownDescription: "Enable LUKS2 volume encryption on persistent data partition.",
@@ -844,9 +663,7 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 				MarkdownDescription: "Optional manual passphrase for LUKS2 volume unlock.",
 				Optional:            true,
 				Sensitive:           true,
-				Validators: []validator.String{
-					noControlCharsValidator{description: "storage_encryption_passphrase must be a single-line string without control characters"},
-				},
+				Validators:          []validator.String{noControlCharsValidator("storage_encryption_passphrase must be a single-line string without control characters", false)},
 			},
 			"storage_tpm2_auto_unlock": schema.BoolAttribute{
 				MarkdownDescription: "Enroll TPM2 chip (PCRs 0,2,7) via systemd-cryptenroll for hardware auto-unlock.",
@@ -899,7 +716,13 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 				MarkdownDescription: "Declarative DesiredState JSON payload containing firewall rules, interfaces, wireguard, etc.",
 				Optional:            true,
 				Sensitive:           true,
-				Validators:          []validator.String{desiredStateJSONValidator{}},
+				Validators: []validator.String{
+					stringFuncValidator{
+						description: "value must be a valid DesiredState JSON object with well-formed hostnames, IPs, and CIDRs",
+						summary:     "Invalid desired_state_json",
+						check:       validateDesiredStateJSON,
+					},
+				},
 			},
 			"rendered": schema.StringAttribute{
 				MarkdownDescription: "Rendered #cloud-config YAML document.",
@@ -910,11 +733,32 @@ func (d *CloudInitConfigDataSource) Schema(ctx context.Context, req datasource.S
 	}
 }
 
+func strValue(v types.String) string {
+	if v.IsNull() || v.IsUnknown() {
+		return ""
+	}
+	return v.ValueString()
+}
+
+func trimValue(v types.String) string { return strings.TrimSpace(strValue(v)) }
+
+func boolOr(v types.Bool, def bool) bool {
+	if v.IsNull() || v.IsUnknown() {
+		return def
+	}
+	return v.ValueBool()
+}
+
+func posInt64Or(v types.Int64, def int64) int64 {
+	if !v.IsNull() && !v.IsUnknown() && v.ValueInt64() > 0 {
+		return v.ValueInt64()
+	}
+	return def
+}
+
 func addCloudInitWarnings(data CloudInitConfigModel, diags *diag.Diagnostics) {
-	hasHash := !data.AdminPasswordHash.IsNull() && !data.AdminPasswordHash.IsUnknown() && data.AdminPasswordHash.ValueString() != ""
-	hasPlain := !data.AdminPassword.IsNull() && !data.AdminPassword.IsUnknown() && data.AdminPassword.ValueString() != ""
-	if hasPlain {
-		if hasHash {
+	if strValue(data.AdminPassword) != "" {
+		if strValue(data.AdminPasswordHash) != "" {
 			diags.AddAttributeWarning(
 				path.Root("admin_password"),
 				"Redundant plaintext admin_password ignored",
@@ -929,26 +773,21 @@ func addCloudInitWarnings(data CloudInitConfigModel, diags *diag.Diagnostics) {
 		}
 	}
 
-	if !data.StorageEncryptionPassphrase.IsNull() && !data.StorageEncryptionPassphrase.IsUnknown() && data.StorageEncryptionPassphrase.ValueString() != "" {
-		encEnabled := !data.StorageEncryptionEnabled.IsNull() && !data.StorageEncryptionEnabled.IsUnknown() && data.StorageEncryptionEnabled.ValueBool()
-		if !data.StorageEncryptionEnabled.IsUnknown() && !encEnabled {
-			diags.AddAttributeWarning(
-				path.Root("storage_encryption_passphrase"),
-				"LUKS passphrase configured without encryption enabled",
-				"storage_encryption_passphrase is ignored unless storage_encryption_enabled is true.",
-			)
-		}
+	if strValue(data.StorageEncryptionPassphrase) != "" && !data.StorageEncryptionEnabled.IsUnknown() && !boolOr(data.StorageEncryptionEnabled, false) {
+		diags.AddAttributeWarning(
+			path.Root("storage_encryption_passphrase"),
+			"LUKS passphrase configured without encryption enabled",
+			"storage_encryption_passphrase is ignored unless storage_encryption_enabled is true.",
+		)
 	}
 
-	if !data.ZTPControllerURL.IsNull() && !data.ZTPControllerURL.IsUnknown() {
-		if rawURL := strings.TrimSpace(data.ZTPControllerURL.ValueString()); rawURL != "" {
-			if u, err := url.Parse(rawURL); err == nil && strings.EqualFold(u.Scheme, "http") && !isLoopbackHost(u.Hostname()) {
-				diags.AddAttributeWarning(
-					path.Root("ztp_controller_url"),
-					"Plaintext HTTP ZTP controller URL",
-					fmt.Sprintf("ztp_controller_url %q uses unencrypted http:// on a non-loopback host; prefer https:// to protect enrollment credentials in transit.", rawURL),
-				)
-			}
+	if rawURL := trimValue(data.ZTPControllerURL); rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil && strings.EqualFold(u.Scheme, "http") && !isLoopbackHost(u.Hostname()) {
+			diags.AddAttributeWarning(
+				path.Root("ztp_controller_url"),
+				"Plaintext HTTP ZTP controller URL",
+				fmt.Sprintf("ztp_controller_url %q uses unencrypted http:// on a non-loopback host; prefer https:// to protect enrollment credentials in transit.", rawURL),
+			)
 		}
 	}
 }
@@ -970,32 +809,42 @@ func (d *CloudInitConfigDataSource) Read(ctx context.Context, req datasource.Rea
 	}
 	addCloudInitWarnings(data, &resp.Diagnostics)
 
-	cloudConfig := make(map[string]interface{})
-
-	if !data.Hostname.IsNull() && data.Hostname.ValueString() != "" {
-		cloudConfig["hostname"] = data.Hostname.ValueString()
-	}
-	if !data.FQDN.IsNull() && data.FQDN.ValueString() != "" {
-		cloudConfig["fqdn"] = data.FQDN.ValueString()
-	}
-	if !data.Timezone.IsNull() && data.Timezone.ValueString() != "" {
-		cloudConfig["timezone"] = data.Timezone.ValueString()
-	}
-
-	// SSH keys & Admin User
-	var sshKeys []string
-	if !data.SSHAuthorizedKeys.IsNull() {
-		resp.Diagnostics.Append(data.SSHAuthorizedKeys.ElementsAs(ctx, &sshKeys, false)...)
-		if resp.Diagnostics.HasError() {
-			return
+	readList := func(listVal types.List) []string {
+		if listVal.IsNull() || listVal.IsUnknown() {
+			return nil
 		}
+		var out []string
+		resp.Diagnostics.Append(listVal.ElementsAs(ctx, &out, false)...)
+		return out
 	}
 
-	adminUser := "admin"
-	if !data.AdminUsername.IsNull() && data.AdminUsername.ValueString() != "" {
-		adminUser = data.AdminUsername.ValueString()
+	sshKeys := readList(data.SSHAuthorizedKeys)
+	starterPacks := readList(data.StarterPacks)
+	targetDisks := readList(data.StorageTargetDisks)
+	zfsExtra := readList(data.ZFSExtraDisks)
+	zfsSlog := readList(data.ZFSSlogDisks)
+	zfsL2arc := readList(data.ZFSL2arcDisks)
+	zfsSpare := readList(data.ZFSSpareDisks)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if len(targetDisks) == 0 {
+		targetDisks = []string{"/dev/sda"}
 	}
 
+	cloudConfig := make(map[string]interface{})
+	if v := strValue(data.Hostname); v != "" {
+		cloudConfig["hostname"] = v
+	}
+	if v := strValue(data.FQDN); v != "" {
+		cloudConfig["fqdn"] = v
+	}
+	if v := strValue(data.Timezone); v != "" {
+		cloudConfig["timezone"] = v
+	}
+
+	adminUser := cmp.Or(strValue(data.AdminUsername), "admin")
+	pwHash := strValue(data.AdminPasswordHash)
 	userEntry := map[string]interface{}{
 		"name":  adminUser,
 		"gecos": "Axonwall Administrator",
@@ -1005,274 +854,49 @@ func (d *CloudInitConfigDataSource) Read(ctx context.Context, req datasource.Rea
 	if len(sshKeys) > 0 {
 		userEntry["ssh_authorized_keys"] = sshKeys
 	}
-	hasPasswordHash := !data.AdminPasswordHash.IsNull() && data.AdminPasswordHash.ValueString() != ""
-	if hasPasswordHash && strings.HasPrefix(data.AdminPasswordHash.ValueString(), "$") {
-		userEntry["passwd"] = data.AdminPasswordHash.ValueString()
+	if strings.HasPrefix(pwHash, "$") {
+		userEntry["passwd"] = pwHash
 		userEntry["lock_passwd"] = false
 	}
 	cloudConfig["users"] = []interface{}{userEntry}
 
-	// Axonwall namespace
 	axonwallMap := make(map[string]interface{})
-
-	// Auth (prefer admin_password_hash; omit redundant plaintext admin_password when hash is provided)
-	authMap := map[string]interface{}{
-		"admin_username": adminUser,
+	authMap := map[string]interface{}{"admin_username": adminUser}
+	if pwHash != "" {
+		authMap["admin_password_hash"] = pwHash
+	} else if plain := strValue(data.AdminPassword); plain != "" {
+		authMap["admin_password"] = plain
 	}
-	if hasPasswordHash {
-		authMap["admin_password_hash"] = data.AdminPasswordHash.ValueString()
-	} else if !data.AdminPassword.IsNull() && data.AdminPassword.ValueString() != "" {
-		authMap["admin_password"] = data.AdminPassword.ValueString()
-	}
-	if !data.ZTPEnabled.IsNull() && data.ZTPEnabled.ValueBool() {
-		ztpMap := map[string]interface{}{
-			"enabled": true,
-		}
-		if !data.ZTPControllerURL.IsNull() && strings.TrimSpace(data.ZTPControllerURL.ValueString()) != "" {
-			ztpURL := strings.TrimSpace(data.ZTPControllerURL.ValueString())
+	if boolOr(data.ZTPEnabled, false) {
+		ztpMap := map[string]interface{}{"enabled": true}
+		if ztpURL := trimValue(data.ZTPControllerURL); ztpURL != "" {
 			ztpMap["controller_url"] = ztpURL
 			axonwallMap["hub_url"] = ztpURL
 		}
-		if !data.ZTPEnrollmentToken.IsNull() && strings.TrimSpace(data.ZTPEnrollmentToken.ValueString()) != "" {
-			ztpTok := strings.TrimSpace(data.ZTPEnrollmentToken.ValueString())
+		if ztpTok := trimValue(data.ZTPEnrollmentToken); ztpTok != "" {
 			ztpMap["enrollment_token"] = ztpTok
 		}
 		authMap["ztp"] = ztpMap
 	}
 	axonwallMap["auth"] = authMap
 
-	if !data.Edition.IsNull() && strings.TrimSpace(data.Edition.ValueString()) != "" {
-		axonwallMap["edition"] = strings.TrimSpace(data.Edition.ValueString())
+	if ed := trimValue(data.Edition); ed != "" {
+		axonwallMap["edition"] = ed
 	}
-	if !data.StarterPacks.IsNull() {
-		var starterPacks []string
-		resp.Diagnostics.Append(data.StarterPacks.ElementsAs(ctx, &starterPacks, false)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		if len(starterPacks) > 0 {
-			axonwallMap["starter_packs"] = starterPacks
-		}
+	if len(starterPacks) > 0 {
+		axonwallMap["starter_packs"] = starterPacks
 	}
 
-	// Storage
-	layoutMode := "standard_ab"
-	if !data.StorageLayoutMode.IsNull() && data.StorageLayoutMode.ValueString() != "" {
-		layoutMode = data.StorageLayoutMode.ValueString()
-	}
+	axonwallMap["storage"] = buildCloudInitStorage(data, cloudConfig, targetDisks, zfsExtra, zfsSlog, zfsL2arc, zfsSpare)
 
-	var targetDisks []string
-	if !data.StorageTargetDisks.IsNull() {
-		resp.Diagnostics.Append(data.StorageTargetDisks.ElementsAs(ctx, &targetDisks, false)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-	}
-	if len(targetDisks) == 0 {
-		targetDisks = []string{"/dev/sda"}
-	}
-
-	efiSizeMB := int64(512)
-	if !data.StorageEFISizeMB.IsNull() && data.StorageEFISizeMB.ValueInt64() > 0 {
-		efiSizeMB = data.StorageEFISizeMB.ValueInt64()
-	}
-
-	rootSizeGB := int64(16)
-	if !data.StorageRootSizeGB.IsNull() && data.StorageRootSizeGB.ValueInt64() > 0 {
-		rootSizeGB = data.StorageRootSizeGB.ValueInt64()
-	}
-
-	rootFstype := "ext4"
-	if !data.StorageRootFstype.IsNull() && data.StorageRootFstype.ValueString() != "" {
-		rootFstype = data.StorageRootFstype.ValueString()
-	}
-
-	swapSizeGB := int64(2)
-	if !data.StorageSwapSizeGB.IsNull() && data.StorageSwapSizeGB.ValueInt64() >= 0 {
-		swapSizeGB = data.StorageSwapSizeGB.ValueInt64()
-	}
-
-	swapZram := false
-	if !data.StorageSwapZRAM.IsNull() {
-		swapZram = data.StorageSwapZRAM.ValueBool()
-	}
-
-	dataFstype := "ext4"
-	if !data.StorageDataFstype.IsNull() && data.StorageDataFstype.ValueString() != "" {
-		dataFstype = data.StorageDataFstype.ValueString()
-	}
-
-	dataAllocRemaining := true
-	if !data.StorageDataAllocateRemaining.IsNull() {
-		dataAllocRemaining = data.StorageDataAllocateRemaining.ValueBool()
-	}
-
-	dataMap := map[string]interface{}{
-		"allocate_remaining": dataAllocRemaining,
-		"filesystem":         dataFstype,
-	}
-	if !data.StorageDataSizeGB.IsNull() && data.StorageDataSizeGB.ValueInt64() > 0 {
-		dataMap["size_gb"] = data.StorageDataSizeGB.ValueInt64()
-	}
-
-	logsMap := map[string]interface{}{
-		"enabled":    false,
-		"size_gb":    10,
-		"filesystem": "xfs",
-		"mountpoint": "/var/log",
-	}
-	if !data.StorageSeparateLogPartition.IsNull() && data.StorageSeparateLogPartition.ValueBool() {
-		logsMap["enabled"] = true
-		if !data.StorageLogSizeGB.IsNull() && data.StorageLogSizeGB.ValueInt64() > 0 {
-			logsMap["size_gb"] = data.StorageLogSizeGB.ValueInt64()
-		}
-		if !data.StorageLogFstype.IsNull() && data.StorageLogFstype.ValueString() != "" {
-			logsMap["filesystem"] = data.StorageLogFstype.ValueString()
-		}
-	}
-
-	standbyEnabled := layoutMode != "single_root"
-	if !data.StorageStandbyEnabled.IsNull() && !data.StorageStandbyEnabled.IsUnknown() {
-		standbyEnabled = data.StorageStandbyEnabled.ValueBool()
-	}
-
-	partitionsMap := map[string]interface{}{
-		"efi_size_mb": efiSizeMB,
-		"slot_a": map[string]interface{}{
-			"size_gb":    rootSizeGB,
-			"filesystem": rootFstype,
-		},
-		"swap": map[string]interface{}{
-			"size_gb":      swapSizeGB,
-			"zram_enabled": swapZram,
-		},
-		"data": dataMap,
-		"logs": logsMap,
-	}
-	if standbyEnabled {
-		partitionsMap["slot_b"] = map[string]interface{}{
-			"size_gb":    rootSizeGB,
-			"filesystem": rootFstype,
-		}
-	}
-
-	encryptionMap := map[string]interface{}{
-		"enabled":          false,
-		"tpm2_auto_unlock": false,
-		"cipher":           "aes-xts-plain64",
-		"key_size":         512,
-	}
-	if !data.StorageEncryptionEnabled.IsNull() && data.StorageEncryptionEnabled.ValueBool() {
-		encryptionMap["enabled"] = true
-		if !data.StorageTPM2AutoUnlock.IsNull() {
-			encryptionMap["tpm2_auto_unlock"] = data.StorageTPM2AutoUnlock.ValueBool()
-		}
-		if !data.StorageEncryptionPassphrase.IsNull() && data.StorageEncryptionPassphrase.ValueString() != "" {
-			encryptionMap["passphrase"] = data.StorageEncryptionPassphrase.ValueString()
-		}
-	}
-
-	systemRaidEnabled := !data.StorageSystemRAIDEnabled.IsNull() && data.StorageSystemRAIDEnabled.ValueBool()
-	systemRaidMap := map[string]interface{}{
-		"enabled": systemRaidEnabled,
-		"level":   "raid1",
-	}
-
-	storageMap := map[string]interface{}{
-		"layout_mode":  layoutMode,
-		"target_disks": targetDisks,
-		"partitions":   partitionsMap,
-		"encryption":   encryptionMap,
-		"system_raid":  systemRaidMap,
-	}
-
-	readStringList := func(listVal types.List) []string {
-		if listVal.IsNull() || listVal.IsUnknown() {
-			return nil
-		}
-		var out []string
-		resp.Diagnostics.Append(listVal.ElementsAs(ctx, &out, false)...)
-		return out
-	}
-	zfsExtra := readStringList(data.ZFSExtraDisks)
-	zfsSlog := readStringList(data.ZFSSlogDisks)
-	zfsL2arc := readStringList(data.ZFSL2arcDisks)
-	zfsSpare := readStringList(data.ZFSSpareDisks)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// Emit flat v0.16.2 axonwall-install --unattended keys alongside axonwall.storage.*
-	installMode := ""
-	if !data.InstallMode.IsNull() && strings.TrimSpace(data.InstallMode.ValueString()) != "" {
-		installMode = strings.TrimSpace(data.InstallMode.ValueString())
-	} else if layoutMode == "single_root" || !standbyEnabled {
-		installMode = "rolling"
-	} else {
-		installMode = "ab"
-	}
-	cloudConfig["install_mode"] = installMode
-	cloudConfig["target_disk"] = targetDisks[0]
-	if systemRaidEnabled || len(targetDisks) > 1 {
-		cloudConfig["system_raid_disks"] = targetDisks
-	}
-	cloudConfig["slot_size_gb"] = rootSizeGB
-	if !data.AllowWipeExisting.IsNull() && data.AllowWipeExisting.ValueBool() {
-		cloudConfig["allow_wipe_existing"] = true
-	}
-	if encEnabled, _ := encryptionMap["enabled"].(bool); encEnabled {
-		cloudConfig["luks_enabled"] = true
-		if tpm2, _ := encryptionMap["tpm2_auto_unlock"].(bool); tpm2 {
-			cloudConfig["luks_tpm2"] = true
-		}
-		if pass, _ := encryptionMap["passphrase"].(string); pass != "" {
-			cloudConfig["luks_passphrase"] = pass
-		}
-	}
-	if !data.ZFSAllocMode.IsNull() && strings.TrimSpace(data.ZFSAllocMode.ValueString()) != "" {
-		cloudConfig["zfs_alloc_mode"] = strings.TrimSpace(data.ZFSAllocMode.ValueString())
-	}
-	if !data.ZFSSizeGB.IsNull() && data.ZFSSizeGB.ValueInt64() > 0 {
-		cloudConfig["zfs_size_gb"] = data.ZFSSizeGB.ValueInt64()
-	}
-	if !data.ZFSRaidTopology.IsNull() && strings.TrimSpace(data.ZFSRaidTopology.ValueString()) != "" {
-		cloudConfig["zfs_raid_topology"] = strings.TrimSpace(data.ZFSRaidTopology.ValueString())
-	}
-	if len(zfsExtra) > 0 {
-		cloudConfig["zfs_extra_disks"] = zfsExtra
-	}
-	if len(zfsSlog) > 0 {
-		cloudConfig["zfs_slog_disks"] = zfsSlog
-	}
-	if len(zfsL2arc) > 0 {
-		cloudConfig["zfs_l2arc_disks"] = zfsL2arc
-	}
-	if len(zfsSpare) > 0 {
-		cloudConfig["zfs_spare_disks"] = zfsSpare
-	}
-	if len(zfsExtra) > 0 || (!data.ZFSSizeGB.IsNull() && data.ZFSSizeGB.ValueInt64() > 0) || (!data.ZFSAllocMode.IsNull() && data.ZFSAllocMode.ValueString() != "" && data.ZFSAllocMode.ValueString() != "none") {
-		zfsMap := map[string]interface{}{
-			"enabled": true,
-		}
-		if !data.ZFSRaidTopology.IsNull() && strings.TrimSpace(data.ZFSRaidTopology.ValueString()) != "" {
-			zfsMap["topology"] = strings.TrimSpace(data.ZFSRaidTopology.ValueString())
-		}
-		if len(zfsExtra) > 0 {
-			zfsMap["extra_disks"] = zfsExtra
-		}
-		storageMap["zfs"] = zfsMap
-	}
-
-	axonwallMap["storage"] = storageMap
-
-	// Desired State injection
-	if !data.DesiredStateJSON.IsNull() && data.DesiredStateJSON.ValueString() != "" {
-		if err := validateDesiredStateJSON(data.DesiredStateJSON.ValueString()); err != nil {
+	// Desired State injection (use json.Unmarshal so numbers stay numeric in YAML).
+	if rawDS := strValue(data.DesiredStateJSON); rawDS != "" {
+		if err := validateDesiredStateJSON(rawDS); err != nil {
 			resp.Diagnostics.AddError("Invalid desired_state_json", err.Error())
 			return
 		}
 		var desiredStateObj map[string]interface{}
-		if err := json.Unmarshal([]byte(data.DesiredStateJSON.ValueString()), &desiredStateObj); err != nil {
+		if err := json.Unmarshal([]byte(rawDS), &desiredStateObj); err != nil {
 			resp.Diagnostics.AddError("Invalid desired_state_json", fmt.Sprintf("Failed to parse JSON: %s", err))
 			return
 		}
@@ -1286,9 +910,139 @@ func (d *CloudInitConfigDataSource) Read(ctx context.Context, req datasource.Rea
 		resp.Diagnostics.AddError("Error generating cloud-config YAML", err.Error())
 		return
 	}
-
-	rendered := fmt.Sprintf("#cloud-config\n%s", string(yamlBytes))
-	data.Rendered = types.StringValue(rendered)
-
+	data.Rendered = types.StringValue("#cloud-config\n" + string(yamlBytes))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+func buildCloudInitStorage(
+	data CloudInitConfigModel,
+	cloudConfig map[string]interface{},
+	targetDisks, zfsExtra, zfsSlog, zfsL2arc, zfsSpare []string,
+) map[string]interface{} {
+	layoutMode := cmp.Or(strValue(data.StorageLayoutMode), "standard_ab")
+	rootSizeGB := posInt64Or(data.StorageRootSizeGB, 16)
+	rootFstype := cmp.Or(strValue(data.StorageRootFstype), "ext4")
+	swapSizeGB := int64(2)
+	if !data.StorageSwapSizeGB.IsNull() && !data.StorageSwapSizeGB.IsUnknown() && data.StorageSwapSizeGB.ValueInt64() >= 0 {
+		swapSizeGB = data.StorageSwapSizeGB.ValueInt64()
+	}
+
+	dataMap := map[string]interface{}{
+		"allocate_remaining": boolOr(data.StorageDataAllocateRemaining, true),
+		"filesystem":         cmp.Or(strValue(data.StorageDataFstype), "ext4"),
+	}
+	if sz := posInt64Or(data.StorageDataSizeGB, 0); sz > 0 {
+		dataMap["size_gb"] = sz
+	}
+
+	logsMap := map[string]interface{}{
+		"enabled":    false,
+		"size_gb":    10,
+		"filesystem": "xfs",
+		"mountpoint": "/var/log",
+	}
+	if boolOr(data.StorageSeparateLogPartition, false) {
+		logsMap["enabled"] = true
+		if sz := posInt64Or(data.StorageLogSizeGB, 0); sz > 0 {
+			logsMap["size_gb"] = sz
+		}
+		if fs := strValue(data.StorageLogFstype); fs != "" {
+			logsMap["filesystem"] = fs
+		}
+	}
+
+	standbyEnabled := boolOr(data.StorageStandbyEnabled, layoutMode != "single_root")
+	partitionsMap := map[string]interface{}{
+		"efi_size_mb": posInt64Or(data.StorageEFISizeMB, 512),
+		"slot_a":      map[string]interface{}{"size_gb": rootSizeGB, "filesystem": rootFstype},
+		"swap":        map[string]interface{}{"size_gb": swapSizeGB, "zram_enabled": boolOr(data.StorageSwapZRAM, false)},
+		"data":        dataMap,
+		"logs":        logsMap,
+	}
+	if standbyEnabled {
+		partitionsMap["slot_b"] = map[string]interface{}{"size_gb": rootSizeGB, "filesystem": rootFstype}
+	}
+
+	encEnabled := boolOr(data.StorageEncryptionEnabled, false)
+	encTPM2 := encEnabled && boolOr(data.StorageTPM2AutoUnlock, false)
+	encPass := ""
+	if encEnabled {
+		encPass = strValue(data.StorageEncryptionPassphrase)
+	}
+	encryptionMap := map[string]interface{}{
+		"enabled":          encEnabled,
+		"tpm2_auto_unlock": encTPM2,
+		"cipher":           "aes-xts-plain64",
+		"key_size":         512,
+	}
+	if encPass != "" {
+		encryptionMap["passphrase"] = encPass
+	}
+
+	systemRaidEnabled := boolOr(data.StorageSystemRAIDEnabled, false)
+	storageMap := map[string]interface{}{
+		"layout_mode":  layoutMode,
+		"target_disks": targetDisks,
+		"partitions":   partitionsMap,
+		"encryption":   encryptionMap,
+		"system_raid":  map[string]interface{}{"enabled": systemRaidEnabled, "level": "raid1"},
+	}
+
+	// Emit flat v0.16.2 axonwall-install --unattended keys alongside axonwall.storage.*.
+	defaultInstallMode := "ab"
+	if layoutMode == "single_root" || !standbyEnabled {
+		defaultInstallMode = "rolling"
+	}
+	cloudConfig["install_mode"] = cmp.Or(trimValue(data.InstallMode), defaultInstallMode)
+	cloudConfig["target_disk"] = targetDisks[0]
+	if systemRaidEnabled || len(targetDisks) > 1 {
+		cloudConfig["system_raid_disks"] = targetDisks
+	}
+	cloudConfig["slot_size_gb"] = rootSizeGB
+	if boolOr(data.AllowWipeExisting, false) {
+		cloudConfig["allow_wipe_existing"] = true
+	}
+	if encEnabled {
+		cloudConfig["luks_enabled"] = true
+		if encTPM2 {
+			cloudConfig["luks_tpm2"] = true
+		}
+		if encPass != "" {
+			cloudConfig["luks_passphrase"] = encPass
+		}
+	}
+
+	zfsAlloc := trimValue(data.ZFSAllocMode)
+	zfsSize := posInt64Or(data.ZFSSizeGB, 0)
+	zfsTopo := trimValue(data.ZFSRaidTopology)
+	if zfsAlloc != "" {
+		cloudConfig["zfs_alloc_mode"] = zfsAlloc
+	}
+	if zfsSize > 0 {
+		cloudConfig["zfs_size_gb"] = zfsSize
+	}
+	if zfsTopo != "" {
+		cloudConfig["zfs_raid_topology"] = zfsTopo
+	}
+	for k, disks := range map[string][]string{
+		"zfs_extra_disks": zfsExtra,
+		"zfs_slog_disks":  zfsSlog,
+		"zfs_l2arc_disks": zfsL2arc,
+		"zfs_spare_disks": zfsSpare,
+	} {
+		if len(disks) > 0 {
+			cloudConfig[k] = disks
+		}
+	}
+	if len(zfsExtra) > 0 || zfsSize > 0 || (zfsAlloc != "" && zfsAlloc != "none") {
+		zfsMap := map[string]interface{}{"enabled": true}
+		if zfsTopo != "" {
+			zfsMap["topology"] = zfsTopo
+		}
+		if len(zfsExtra) > 0 {
+			zfsMap["extra_disks"] = zfsExtra
+		}
+		storageMap["zfs"] = zfsMap
+	}
+	return storageMap
 }
