@@ -29,7 +29,7 @@ import (
 const defaultCoreURL = "wss://axonwall.local:2966/ws/satellite"
 
 // Version is overridden at release build time via -ldflags "-X main.Version=<ver>".
-var Version = "0.31.0"
+var Version = "0.31.1"
 
 var (
 	coreURL           = flag.String("core", defaultCoreURL, "URL of the Axonwall Core Hub")

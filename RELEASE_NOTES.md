@@ -6,6 +6,12 @@ Official build artifacts, SHA-256 checksums, and detached RSA-4096 SHA-256 signa
 
 ---
 
+## `v0.31.1` (2026-12-30) — PKCS#1 v1.5 `.efi.sig` Compatibility
+
+- **Legacy Kexec Verifier Compatibility**: Switched CI `axonwall-edge-sku-vm-virtio.efi.sig` signing from RSA-PSS to PKCS#1 v1.5 SHA-256 so pre-split Edge UKI appliances (Dec 15 builds) accept `KEXEC_UPDATE` signatures alongside `v0.31.x+` (which verifies both RSA-PSS and PKCS#1 v1.5).
+
+---
+
 ## `v0.31.0` (2026-12-30) — Zero-Shell QEMU Guest Agent & Dual-Key Kexec Continuity
 
 - **Built-in Zero-Shell QEMU Guest Agent (`engine/qga_*.go`)**: Added a 100% pure-Go (`CGO_ENABLED=0`) QEMU Guest Agent daemon directly inside Edge UKI PID 1, auto-discovering `org.qemu.guest_agent.0` over virtio-serial (`/dev/vportNpM`, creating `/dev/virtio-ports/org.qemu.guest_agent.0` without `udev`). Supports `0xFF` sentinel framing, `guest-sync-delimited`, `guest-sync`, `guest-ping`, `guest-info`, `guest-get-host-name`, `guest-get-osinfo`, `guest-network-get-interfaces`, `guest-get-time`, `guest-get-timezone`, `guest-get-users`, `guest-get-fsinfo`, `guest-fsfreeze-*` (with 60s auto-thaw watchdog), and `guest-shutdown`. Explicitly disables `guest-exec*`, `guest-file-*`, and `guest-set-user-password` (`CommandDisabled`) to preserve the Zero-Shell NGFW invariant.

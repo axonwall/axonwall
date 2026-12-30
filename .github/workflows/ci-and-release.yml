@@ -143,7 +143,7 @@ jobs:
             rel_key="$(mktemp /tmp/rel-sign-key.XXXXXX.pem)"
             printf '%s\n' "$AXONWALL_RELEASE_SIGNING_KEY" > "$rel_key"
             chmod 600 "$rel_key"
-            openssl dgst -sha256 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:-1 \
+            openssl dgst -sha256 \
               -sign "$rel_key" -out axonwall-edge-sku-vm-virtio.efi.sig axonwall-edge-sku-vm-virtio.efi
             rm -f "$rel_key"
           fi
