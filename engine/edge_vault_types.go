@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
@@ -192,15 +193,9 @@ func ValidateEdgeVaultPolicy(p EdgeVaultPolicy) error {
 // NormalizeEdgeVaultPolicy fills zero defaults without clobbering explicit booleans.
 func NormalizeEdgeVaultPolicy(p EdgeVaultPolicy) EdgeVaultPolicy {
 	def := DefaultEdgeVaultPolicy()
-	if p.MaxDiskUsagePercent == 0 {
-		p.MaxDiskUsagePercent = def.MaxDiskUsagePercent
-	}
-	if p.BackupRateLimitMBps == 0 {
-		p.BackupRateLimitMBps = def.BackupRateLimitMBps
-	}
-	if p.MasterRateLimitMBps == 0 {
-		p.MasterRateLimitMBps = def.MasterRateLimitMBps
-	}
+	p.MaxDiskUsagePercent = cmp.Or(p.MaxDiskUsagePercent, def.MaxDiskUsagePercent)
+	p.BackupRateLimitMBps = cmp.Or(p.BackupRateLimitMBps, def.BackupRateLimitMBps)
+	p.MasterRateLimitMBps = cmp.Or(p.MasterRateLimitMBps, def.MasterRateLimitMBps)
 	if p.Tiers == nil {
 		p.Tiers = def.Tiers
 	} else {

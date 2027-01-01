@@ -240,6 +240,75 @@ func TestEdgeVaultChunkedTunnelRoundTripAndQuotaPrune(t *testing.T) {
 	}
 }
 
+func TestEdgeVaultAPIRoutesNilVaultDeletePruneAndWitness(t *testing.T) {
+	// 1. Nil-vault server: status/abort succeed gracefully; guarded endpoints return 503/405.
+	nilSrv := NewUkiAPIServer(UkiAPIDeps{NodeID: "no-vault", APIToken: "tok"})
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodGet, "/api/v1/vault/status", "", http.StatusOK},
+		{http.MethodPost, "/api/v1/vault/upload/abort", `{"uploadId":"upl_missing"}`, http.StatusOK},
+		{http.MethodGet, "/api/v1/vault/policy", "", http.StatusServiceUnavailable},
+		{http.MethodPost, "/api/v1/vault/prune", "", http.StatusServiceUnavailable},
+		{http.MethodGet, "/api/v1/vault/prune", "", http.StatusMethodNotAllowed},
+	} {
+		r := nilSrv.DispatchTunnelRequest(UkiTunnelRequest{Method: tc.method, Path: tc.path, Body: json.RawMessage(tc.body)})
+		if r.Status != tc.status {
+			t.Fatalf("nil-vault %s %s: got %d want %d (%s)", tc.method, tc.path, r.Status, tc.status, r.Body)
+		}
+	}
+
+	// 2. Attached vault: policy PUT, single-shot PUT/list/DELETE, witness CAS/conflict, and prune.
+	ve, _ := openTempVault(t, 64)
+	srv := NewUkiAPIServer(UkiAPIDeps{NodeID: "cosmo", APIToken: "tok", Vault: ve})
+	pol := DefaultEdgeVaultPolicy()
+	pol.BackupRateLimitMBps = 1000
+	pol.Tiers[VaultTierControlPlane] = EdgeVaultTierPolicy{Enabled: true, MaxObjects: 1, AllowAutoPrune: true}
+	polBytes, _ := json.Marshal(pol)
+	if r := srv.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodPut, Path: "/api/v1/vault/policy", Body: polBytes}); r.Status != http.StatusOK {
+		t.Fatalf("policy PUT failed: %d %s", r.Status, r.Body)
+	}
+
+	nonce := hex.EncodeToString(bytes.Repeat([]byte{0x11}, 12))
+	putObj := func(id string, data []byte) UkiTunnelResponse {
+		sum := sha256.Sum256(data)
+		b, _ := json.Marshal(map[string]any{
+			"id": id, "tier": VaultTierControlPlane, "streamKey": "s", "generation": 1,
+			"ciphertextSha256": hex.EncodeToString(sum[:]), "encryption": "aes-256-gcm",
+			"nonceHex": nonce, "dataBase64": base64.StdEncoding.EncodeToString(data),
+		})
+		return srv.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodPut, Path: "/api/v1/vault/objects", Body: b})
+	}
+	if r := putObj("obj-1", []byte("first")); r.Status != http.StatusOK {
+		t.Fatalf("PUT obj-1 failed: %d %s", r.Status, r.Body)
+	}
+	// MaxObjects=1 forces pruning obj-1 when obj-2 arrives.
+	if r := putObj("obj-2", []byte("second")); r.Status != http.StatusOK {
+		t.Fatalf("PUT obj-2 failed: %d %s", r.Status, r.Body)
+	}
+	if objs := ve.ListObjects(VaultTierControlPlane, "s"); len(objs) != 1 || objs[0].ID != "obj-2" {
+		t.Fatalf("expected MaxObjects=1 prune to keep only obj-2, got %+v", objs)
+	}
+	if r := srv.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodDelete, Path: "/api/v1/vault/objects?id=obj-2"}); r.Status != http.StatusOK {
+		t.Fatalf("DELETE obj-2 failed: %d %s", r.Status, r.Body)
+	}
+	if r := srv.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodDelete, Path: "/api/v1/vault/objects?id=obj-2"}); r.Status != http.StatusNotFound {
+		t.Fatalf("second DELETE expected 404, got %d (%s)", r.Status, r.Body)
+	}
+	if r := srv.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodPost, Path: "/api/v1/vault/prune"}); r.Status != http.StatusOK {
+		t.Fatalf("prune failed: %d %s", r.Status, r.Body)
+	}
+
+	wBody, _ := json.Marshal(map[string]any{"expectedEpoch": 0, "witness": EdgeVaultWitnessRecord{Epoch: 1, Holder: "n1"}})
+	if r := srv.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodPost, Path: "/api/v1/vault/witness", Body: wBody}); r.Status != http.StatusOK {
+		t.Fatalf("witness CAS failed: %d %s", r.Status, r.Body)
+	}
+	if r := srv.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodPost, Path: "/api/v1/vault/witness", Body: wBody}); r.Status != http.StatusConflict {
+		t.Fatalf("stale witness CAS expected 409, got %d (%s)", r.Status, r.Body)
+	}
+}
+
 func stringInt(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)

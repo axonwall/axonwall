@@ -38,10 +38,7 @@ func (e *EdgeVaultEngine) executePacedWrite(job vaultWriteJob) error {
 	off := job.offset
 	rem := job.data
 	for len(rem) > 0 {
-		chunk := rem
-		if len(chunk) > sliceSize {
-			chunk = rem[:sliceSize]
-		}
+		chunk := rem[:min(len(rem), sliceSize)]
 		rateMBps := e.activeRateLimitMBps()
 		if rateMBps > 0 && job.tier != VaultTierHAWitness {
 			// Simple deterministic pacing per slice; zero allocation.
@@ -65,16 +62,14 @@ func (e *EdgeVaultEngine) activeRateLimitMBps() int {
 	e.mu.Lock()
 	pol := e.index.Policy
 	e.mu.Unlock()
+	rate, def := pol.BackupRateLimitMBps, 32
 	if e.isVrrpMaster() {
-		if pol.MasterRateLimitMBps > 0 {
-			return pol.MasterRateLimitMBps
-		}
-		return 4
+		rate, def = pol.MasterRateLimitMBps, 4
 	}
-	if pol.BackupRateLimitMBps > 0 {
-		return pol.BackupRateLimitMBps
+	if rate > 0 {
+		return rate
 	}
-	return 32
+	return def
 }
 
 func (e *EdgeVaultEngine) isVrrpMaster() bool {
