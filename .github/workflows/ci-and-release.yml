@@ -187,7 +187,7 @@ jobs:
           (cd dist && sha256sum axonwall-linux-* axonwall-threat-harvester-* axonwall-edge-*.efi axonwall-edge-*.cpio.gz > SHA256SUMS.txt)
       - name: Upload Release Assets
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true
