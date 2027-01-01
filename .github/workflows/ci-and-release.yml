@@ -80,7 +80,7 @@ jobs:
           fi
           ./packaging/edge-uki/build-edge-uki.sh --sku sku-vm-virtio --mode full-uki "${kexec_args[@]}"
       - name: Upload Unsigned Edge UKI Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: axonwall-edge-uki
           path: |
@@ -148,7 +148,7 @@ jobs:
             rm -f "$rel_key"
           fi
       - name: Upload Signed Edge UKI Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: axonwall-edge-uki-signed
           path: |
