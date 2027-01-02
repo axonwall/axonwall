@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"hash"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -243,11 +245,19 @@ func (e *EdgeVaultEngine) Policy() EdgeVaultPolicy {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	cp := e.index.Policy
-	cp.Tiers = make(map[string]EdgeVaultTierPolicy, len(e.index.Policy.Tiers))
-	for k, v := range e.index.Policy.Tiers {
-		cp.Tiers[k] = v
-	}
+	cp.Tiers = maps.Clone(e.index.Policy.Tiers)
 	return cp
+}
+
+func (e *EdgeVaultEngine) commitIndexLocked(nextIdx EdgeVaultIndexPayload) error {
+	slot, err := commitVaultIndex(e.file, e.deviceBytes, e.superGen+1, &nextIdx)
+	if err != nil {
+		return err
+	}
+	e.index = nextIdx
+	e.superGen++
+	e.activeSlot = slot
+	return nil
 }
 
 // ApplyPolicy validates, updates, and atomically commits a new per-node EdgeVaultPolicy.
@@ -264,14 +274,7 @@ func (e *EdgeVaultEngine) ApplyPolicy(pol EdgeVaultPolicy) error {
 	pol.DevicePath = e.devicePath
 	nextIdx := e.index
 	nextIdx.Policy = pol
-	slot, err := commitVaultIndex(e.file, e.deviceBytes, e.superGen+1, &nextIdx)
-	if err != nil {
-		return err
-	}
-	e.index = nextIdx
-	e.superGen++
-	e.activeSlot = slot
-	return nil
+	return e.commitIndexLocked(nextIdx)
 }
 
 // ListObjects returns stored objects filtered optionally by tier and streamKey.
@@ -323,10 +326,8 @@ func (e *EdgeVaultEngine) InitUpload(req VaultUploadInitRequest) (string, uint64
 	if err := validateObjectEncryption(e.index.Policy, req.Tier, req.Encryption, req.NonceHex); err != nil {
 		return "", 0, err
 	}
-	for _, o := range e.index.Objects {
-		if o.ID == req.ID {
-			return "", 0, fmt.Errorf("object id %q already exists", req.ID)
-		}
+	if slices.ContainsFunc(e.index.Objects, func(o EdgeVaultObjectMeta) bool { return o.ID == req.ID }) {
+		return "", 0, fmt.Errorf("object id %q already exists", req.ID)
 	}
 	if _, _, err := pruneExpiredAndExcess(&e.index, e.deviceBytes, req.Tier, req.StreamKey, req.TotalBytes, time.Now().UTC().Unix()); err != nil {
 		return "", 0, err
@@ -410,20 +411,18 @@ func (e *EdgeVaultEngine) CompleteUpload(uploadID, sigOverride string) (*EdgeVau
 		return nil, ErrVaultUnavailable
 	}
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	u, ok := e.uploads[uploadID]
 	if !ok {
-		e.mu.Unlock()
 		return nil, fmt.Errorf("upload session %q not found", uploadID)
 	}
 	delete(e.uploads, uploadID)
 	if u.writtenBytes != u.meta.SizeBytes {
-		e.mu.Unlock()
 		return nil, fmt.Errorf("incomplete upload: wrote %d of %d bytes", u.writtenBytes, u.meta.SizeBytes)
 	}
 	sumBytes := u.hasher.Sum(nil)
 	gotSHA := hex.EncodeToString(sumBytes)
 	if u.meta.CiphertextSHA256 != "" && !strings.EqualFold(gotSHA, u.meta.CiphertextSHA256) {
-		e.mu.Unlock()
 		return nil, fmt.Errorf("ciphertext SHA-256 mismatch: got %s want %s", gotSHA, u.meta.CiphertextSHA256)
 	}
 	u.meta.CiphertextSHA256 = gotSHA
@@ -431,7 +430,6 @@ func (e *EdgeVaultEngine) CompleteUpload(uploadID, sigOverride string) (*EdgeVau
 		u.meta.SignatureHex = strings.ToLower(strings.TrimSpace(sigOverride))
 	}
 	if err := verifyOptionalEd25519(e.index.Policy.HubVerifyPubKeyHex, CanonicalVaultManifestMessage(u.meta), u.meta.SignatureHex); err != nil {
-		e.mu.Unlock()
 		return nil, err
 	}
 	extHdr := make([]byte, EdgeVaultBlockSize)
@@ -439,25 +437,17 @@ func (e *EdgeVaultEngine) CompleteUpload(uploadID, sigOverride string) (*EdgeVau
 	binary.BigEndian.PutUint64(extHdr[8:16], u.meta.SizeBytes)
 	copy(extHdr[16:48], sumBytes)
 	if _, err := e.file.WriteAt(extHdr, int64(u.extentOff)); err != nil {
-		e.mu.Unlock()
 		return nil, err
 	}
 	if err := e.file.Sync(); err != nil {
-		e.mu.Unlock()
 		return nil, err
 	}
 	nextIdx := e.index
-	nextIdx.Objects = append(append([]EdgeVaultObjectMeta(nil), e.index.Objects...), u.meta)
-	slot, err := commitVaultIndex(e.file, e.deviceBytes, e.superGen+1, &nextIdx)
-	if err != nil {
-		e.mu.Unlock()
+	nextIdx.Objects = append(slices.Clone(e.index.Objects), u.meta)
+	if err := e.commitIndexLocked(nextIdx); err != nil {
 		return nil, err
 	}
-	e.index = nextIdx
-	e.superGen++
-	e.activeSlot = slot
 	cp := u.meta
-	e.mu.Unlock()
 	return &cp, nil
 }
 
@@ -481,12 +471,9 @@ func (e *EdgeVaultEngine) ReadObjectChunk(id string, offset, length int64) (*Edg
 	}
 	e.mu.Lock()
 	var target *EdgeVaultObjectMeta
-	for i := range e.index.Objects {
-		if e.index.Objects[i].ID == id {
-			cp := e.index.Objects[i]
-			target = &cp
-			break
-		}
+	if pos := slices.IndexFunc(e.index.Objects, func(o EdgeVaultObjectMeta) bool { return o.ID == id }); pos >= 0 {
+		cp := e.index.Objects[pos]
+		target = &cp
 	}
 	f := e.file
 	e.mu.Unlock()
@@ -496,10 +483,7 @@ func (e *EdgeVaultEngine) ReadObjectChunk(id string, offset, length int64) (*Edg
 	if uint64(offset) >= target.SizeBytes {
 		return target, []byte{}, true, nil
 	}
-	rem := int64(target.SizeBytes) - offset
-	if length > rem {
-		length = rem
-	}
+	length = min(length, int64(target.SizeBytes)-offset)
 	buf := make([]byte, length)
 	readOff := int64(target.ExtentOffset) + EdgeVaultBlockSize + offset
 	if _, err := f.ReadAt(buf, readOff); err != nil {
@@ -517,28 +501,13 @@ func (e *EdgeVaultEngine) DeleteObject(id string) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	pos := -1
-	for i, o := range e.index.Objects {
-		if o.ID == id {
-			pos = i
-			break
-		}
-	}
+	pos := slices.IndexFunc(e.index.Objects, func(o EdgeVaultObjectMeta) bool { return o.ID == id })
 	if pos < 0 {
 		return ErrVaultNotFound
 	}
 	nextIdx := e.index
-	nextIdx.Objects = make([]EdgeVaultObjectMeta, 0, len(e.index.Objects)-1)
-	nextIdx.Objects = append(nextIdx.Objects, e.index.Objects[:pos]...)
-	nextIdx.Objects = append(nextIdx.Objects, e.index.Objects[pos+1:]...)
-	slot, err := commitVaultIndex(e.file, e.deviceBytes, e.superGen+1, &nextIdx)
-	if err != nil {
-		return err
-	}
-	e.index = nextIdx
-	e.superGen++
-	e.activeSlot = slot
-	return nil
+	nextIdx.Objects = slices.Delete(slices.Clone(e.index.Objects), pos, pos+1)
+	return e.commitIndexLocked(nextIdx)
 }
 
 // PruneNow runs retention and quota pruning immediately.
@@ -549,19 +518,15 @@ func (e *EdgeVaultEngine) PruneNow() (int, uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	nextIdx := e.index
-	nextIdx.Objects = append([]EdgeVaultObjectMeta(nil), e.index.Objects...)
+	nextIdx.Objects = slices.Clone(e.index.Objects)
 	pruned, freed, err := pruneExpiredAndExcess(&nextIdx, e.deviceBytes, "", "", 0, time.Now().UTC().Unix())
 	if err != nil {
 		return 0, 0, err
 	}
 	if pruned > 0 {
-		slot, cErr := commitVaultIndex(e.file, e.deviceBytes, e.superGen+1, &nextIdx)
-		if cErr != nil {
+		if cErr := e.commitIndexLocked(nextIdx); cErr != nil {
 			return 0, 0, cErr
 		}
-		e.index = nextIdx
-		e.superGen++
-		e.activeSlot = slot
 	}
 	return pruned, freed, nil
 }
@@ -586,13 +551,9 @@ func (e *EdgeVaultEngine) CompareAndSwapWitness(expectedEpoch uint64, next EdgeV
 	next.UpdatedUnix = time.Now().UTC().Unix()
 	nextIdx := e.index
 	nextIdx.Witness = next
-	slot, err := commitVaultIndex(e.file, e.deviceBytes, e.superGen+1, &nextIdx)
-	if err != nil {
+	if err := e.commitIndexLocked(nextIdx); err != nil {
 		return cur, err
 	}
-	e.index = nextIdx
-	e.superGen++
-	e.activeSlot = slot
 	return next, nil
 }
 

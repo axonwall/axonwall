@@ -64,6 +64,33 @@ func TestUkiConfigCompileAndNetlinkCompatibility(t *testing.T) {
 		t.Fatalf("compiled script must parse via CompileNftScriptToNetlinkBatch: %v\n%s", err, script)
 	}
 
+	// Verify IPv4 and IPv6 CIDR formatting across input apiAllowCidrs and forward src/dst rules.
+	cfgCIDR := UkiDesiredConfig{
+		WanInterface: "eth0",
+		LanInterface: "eth1",
+		Firewall: UkiFirewallSpec{
+			APIAllowCIDRs: []string{"10.0.0.0/24", "fd00::/64"},
+			Rules: []UkiFilterRule{
+				{Action: "accept", SrcCIDR: "192.168.1.0/24", DstCIDR: "10.0.0.5", Proto: "tcp", DstPort: 443},
+				{Action: "drop", SrcCIDR: "2001:db8::/32", DstCIDR: "fd00::1"},
+			},
+		},
+	}
+	cidrScript, err := CompileUkiFirewallNft(cfgCIDR, 8443)
+	if err != nil {
+		t.Fatalf("CompileUkiFirewallNft CIDR failed: %v", err)
+	}
+	for _, want := range []string{
+		"ip saddr 10.0.0.0/24 tcp dport 8443 accept",
+		"ip6 saddr fd00::/64 tcp dport 8443 accept",
+		"ip saddr 192.168.1.0/24 ip daddr 10.0.0.5 tcp dport 443 accept",
+		"ip6 saddr 2001:db8::/32 ip6 daddr fd00::1 drop",
+	} {
+		if !strings.Contains(cidrScript, want) {
+			t.Fatalf("compiled script missing %q:\n%s", want, cidrScript)
+		}
+	}
+
 	bad := cfg
 	bad.WanInterface = "eth0; drop table"
 	if _, err := CompileUkiFirewallNft(bad, 8443); err == nil {
@@ -133,6 +160,53 @@ func TestUkiAPIAuthCompileCompanionsAndTunnel(t *testing.T) {
 	oaResp := api.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodGet, Path: "/openapi.json"})
 	if oaResp.Status != http.StatusOK || !strings.Contains(string(oaResp.Body), `"openapi":"3.1.0"`) {
 		t.Fatalf("unexpected OpenAPI response: status=%d body=%s", oaResp.Status, string(oaResp.Body))
+	}
+
+	// 5. Method guards (405), unavailable engine guards (503), and malformed JSON (400).
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+		status int
+	}{
+		{http.MethodPost, "/api/v1/status", "", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/api/v1/config/confirm", "", http.StatusMethodNotAllowed},
+		{http.MethodDelete, "/api/v1/config", "", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/api/v1/firewall/block", "", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/api/v1/config/rollback", "", http.StatusServiceUnavailable},
+		{http.MethodPut, "/api/v1/interfaces", `{}`, http.StatusServiceUnavailable},
+		{http.MethodPut, "/api/v1/wireguard", `{}`, http.StatusServiceUnavailable},
+		{http.MethodPost, "/api/v1/ha/promote", `{}`, http.StatusServiceUnavailable},
+		{http.MethodPost, "/api/v1/kexec", `{}`, http.StatusServiceUnavailable},
+		{http.MethodGet, "/api/v1/nftables", "", http.StatusServiceUnavailable},
+		{http.MethodPut, "/api/v1/config", `{bad-json`, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/companions", `{bad-json`, http.StatusBadRequest},
+	} {
+		r := api.DispatchTunnelRequest(UkiTunnelRequest{Method: tc.method, Path: tc.path, Body: json.RawMessage(tc.body)})
+		if r.Status != tc.status {
+			t.Fatalf("%s %s: got status %d, want %d (%s)", tc.method, tc.path, r.Status, tc.status, string(r.Body))
+		}
+	}
+
+	// 6. Confirm clears an armed confirm timer (requires non-nil Nft engine).
+	confirmAPI := NewUkiAPIServer(UkiAPIDeps{NodeID: "confirm-test", APIToken: "tok", Nft: NewNftablesEngine()})
+	defer func() { _ = confirmAPI.Shutdown(t.Context()) }()
+	confirmAPI.armConfirmTimer(&UkiDesiredConfig{ConfirmTimeoutSec: 30})
+	getConfirmPending := func() bool {
+		stResp := confirmAPI.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodGet, Path: "/api/v1/status"})
+		var st map[string]any
+		_ = json.Unmarshal(stResp.Body, &st)
+		pending, _ := st["confirmPending"].(bool)
+		return pending
+	}
+	if !getConfirmPending() {
+		t.Fatal("expected confirmPending=true while confirm timer is armed")
+	}
+	if cr := confirmAPI.DispatchTunnelRequest(UkiTunnelRequest{Method: http.MethodPost, Path: "/api/v1/config/confirm"}); cr.Status != http.StatusOK {
+		t.Fatalf("config/confirm failed: %d %s", cr.Status, string(cr.Body))
+	}
+	if getConfirmPending() {
+		t.Fatal("expected confirmPending=false after confirm")
 	}
 }
 

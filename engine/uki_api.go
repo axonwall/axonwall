@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,7 +44,6 @@ type UkiAPIDeps struct {
 	Net               *EdgeNetworkEngine
 	Nft               *NftablesEngine
 	WG                *WireGuardEngine
-	WiFi              *WiFiEngine
 	HA                *EdgeHAEngine
 	Vrrp              *EdgeVrrpEngine
 	Kexec             *KexecEngine
@@ -104,34 +104,44 @@ func ValidateAPIListenAddr(addr string, allowAny bool) (string, int, error) {
 func NewUkiAPIServer(deps UkiAPIDeps) *UkiAPIServer {
 	s := &UkiAPIServer{deps: deps}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/openapi.json", s.handleOpenAPI)
-	mux.HandleFunc("/api/v1/openapi.json", s.handleOpenAPI)
-	mux.HandleFunc("/api/v1/status", s.handleStatus)
-	mux.HandleFunc("/api/v1/manifest", s.handleManifest)
+	mux.HandleFunc("/openapi.json", onlyMethod(http.MethodGet, s.handleOpenAPI))
+	mux.HandleFunc("/api/v1/openapi.json", onlyMethod(http.MethodGet, s.handleOpenAPI))
+	mux.HandleFunc("/api/v1/status", onlyMethod(http.MethodGet, s.handleStatus))
+	mux.HandleFunc("/api/v1/manifest", onlyMethod(http.MethodGet, s.handleManifest))
 	mux.HandleFunc("/api/v1/config", s.handleConfig)
-	mux.HandleFunc("/api/v1/config/compile", s.handleConfigCompile)
-	mux.HandleFunc("/api/v1/config/confirm", s.handleConfigConfirm)
-	mux.HandleFunc("/api/v1/config/rollback", s.handleConfigRollback)
+	mux.HandleFunc("/api/v1/config/compile", onlyMethod(http.MethodPost, s.handleConfigCompile))
+	mux.HandleFunc("/api/v1/config/confirm", onlyMethod(http.MethodPost, s.handleConfigConfirm))
+	mux.HandleFunc("/api/v1/config/rollback", onlyMethod(http.MethodPost, s.handleConfigRollback))
 	mux.HandleFunc("/api/v1/nftables", s.handleNftables)
-	mux.HandleFunc("/api/v1/firewall/block", s.handleFirewallBlock)
-	mux.HandleFunc("/api/v1/firewall/unblock", s.handleFirewallUnblock)
-	mux.HandleFunc("/api/v1/interfaces", s.handleInterfaces)
-	mux.HandleFunc("/api/v1/routes", s.handleRoutes)
-	mux.HandleFunc("/api/v1/wireguard", s.handleWireGuard)
-	mux.HandleFunc("/api/v1/vrrp", s.handleVrrp)
-	mux.HandleFunc("/api/v1/ha/promote", s.handleHAPromote)
-	mux.HandleFunc("/api/v1/ha/demote", s.handleHADemote)
+	mux.HandleFunc("/api/v1/firewall/block", onlyMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) { s.handleBlockMutation(w, r, true) }))
+	mux.HandleFunc("/api/v1/firewall/unblock", onlyMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) { s.handleBlockMutation(w, r, false) }))
+	mux.HandleFunc("/api/v1/interfaces", onlyMethod(http.MethodPut, s.handleInterfaces))
+	mux.HandleFunc("/api/v1/routes", onlyMethod(http.MethodPut, s.handleRoutes))
+	mux.HandleFunc("/api/v1/wireguard", onlyMethod(http.MethodPut, s.handleWireGuard))
+	mux.HandleFunc("/api/v1/vrrp", onlyMethod(http.MethodPut, s.handleVrrp))
+	mux.HandleFunc("/api/v1/ha/promote", onlyMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) { s.handleHATransition(w, r, true) }))
+	mux.HandleFunc("/api/v1/ha/demote", onlyMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) { s.handleHATransition(w, r, false) }))
 	mux.HandleFunc("/api/v1/companions", s.handleCompanions)
 	mux.HandleFunc("/api/v1/harvester", s.handleHarvester)
-	mux.HandleFunc("/api/v1/harvester/drain", s.handleHarvesterDrain)
-	mux.HandleFunc("/api/v1/diagnostics", s.handleDiagnostics)
-	mux.HandleFunc("/api/v1/repair", s.handleRepair)
-	mux.HandleFunc("/api/v1/kexec", s.handleKexec)
-	mux.HandleFunc("/api/v1/slot/commit", s.handleSlotCommit)
-	mux.HandleFunc("/api/v1/flows", s.handleFlows)
+	mux.HandleFunc("/api/v1/harvester/drain", onlyMethod(http.MethodPost, s.handleHarvesterDrain))
+	mux.HandleFunc("/api/v1/diagnostics", onlyMethod(http.MethodGet, s.handleDiagnostics))
+	mux.HandleFunc("/api/v1/repair", onlyMethod(http.MethodPost, s.handleRepair))
+	mux.HandleFunc("/api/v1/kexec", onlyMethod(http.MethodPost, s.handleKexec))
+	mux.HandleFunc("/api/v1/slot/commit", onlyMethod(http.MethodPost, s.handleSlotCommit))
+	mux.HandleFunc("/api/v1/flows", onlyMethod(http.MethodGet, s.handleFlows))
 	s.registerVaultRoutes(mux)
 	s.handler = s.authMiddleware(mux)
 	return s
+}
+
+func onlyMethod(method string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method {
+			writeMethodNotAllowed(w)
+			return
+		}
+		h(w, r)
+	}
 }
 
 // Handler returns the authenticated HTTP handler (useful for unit tests and custom listeners).
@@ -139,15 +149,11 @@ func (s *UkiAPIServer) Handler() http.Handler { return s.handler }
 
 func (s *UkiAPIServer) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Context().Value(trustedTunnelCtxKey{}) == true {
+		if r.Context().Value(trustedTunnelCtxKey{}) == true || s.isRequestAuthorized(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if s.isRequestAuthorized(r) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": ukiAuthErrMsg})
+		writeError(w, http.StatusUnauthorized, ukiAuthErrMsg)
 	})
 }
 
@@ -155,27 +161,21 @@ func (s *UkiAPIServer) isAllowedClientCert(cert *x509.Certificate) bool {
 	if cert == nil {
 		return false
 	}
+	cn := strings.TrimSpace(cert.Subject.CommonName)
 	if len(s.deps.AllowedClientCNs) == 0 {
 		// Default deny sibling satellite certs signed by the shared fleet CA unless CN matches hub identity.
-		cn := strings.ToLower(strings.TrimSpace(cert.Subject.CommonName))
-		if cn == "axonwall-hub" || cn == "eluvix-hub" || strings.HasPrefix(cn, "hub-") {
+		lowerCN := strings.ToLower(cn)
+		if lowerCN == "axonwall-hub" || lowerCN == "eluvix-hub" || strings.HasPrefix(lowerCN, "hub-") {
 			return true
 		}
-		for _, uri := range cert.URIs {
-			if strings.EqualFold(uri.String(), "urn:axonwall:hub") || strings.EqualFold(uri.String(), "urn:eluvix:hub") {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(cert.URIs, func(uri *url.URL) bool {
+			return strings.EqualFold(uri.String(), "urn:axonwall:hub") || strings.EqualFold(uri.String(), "urn:eluvix:hub")
+		})
 	}
-	cn := strings.TrimSpace(cert.Subject.CommonName)
-	for _, allowed := range s.deps.AllowedClientCNs {
+	return slices.ContainsFunc(s.deps.AllowedClientCNs, func(allowed string) bool {
 		a := strings.TrimSpace(allowed)
-		if a != "" && strings.EqualFold(cn, a) {
-			return true
-		}
-	}
-	return false
+		return a != "" && strings.EqualFold(cn, a)
+	})
 }
 
 func (s *UkiAPIServer) isRequestAuthorized(r *http.Request) bool {
@@ -252,16 +252,27 @@ func (s *UkiAPIServer) StartTLS(addr, certPath, keyPath, caPath string, allowAny
 // Shutdown gracefully stops the inbound HTTPS server and cancels any confirm timer.
 func (s *UkiAPIServer) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
-	if s.confirmTimer != nil {
-		s.confirmTimer.Stop()
-		s.confirmTimer = nil
-	}
+	s.stopConfirmTimerLocked()
 	srv := s.httpServer
 	s.mu.Unlock()
 	if srv == nil {
 		return nil
 	}
 	return srv.Shutdown(ctx)
+}
+
+func (s *UkiAPIServer) stopConfirmTimerLocked() {
+	if s.confirmTimer != nil {
+		s.confirmTimer.Stop()
+		s.confirmTimer = nil
+		s.confirmDeadline = time.Time{}
+	}
+}
+
+func (s *UkiAPIServer) clearConfirmTimer() {
+	s.mu.Lock()
+	s.stopConfirmTimerLocked()
+	s.mu.Unlock()
 }
 
 // DispatchTunnelRequest routes an already mTLS-authenticated Hub WebSocket request in-memory.
@@ -321,19 +332,11 @@ func (s *UkiAPIServer) DispatchTunnelRequest(req UkiTunnelRequest) UkiTunnelResp
 	}
 }
 
-func (s *UkiAPIServer) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
+func (s *UkiAPIServer) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, BuildUkiOpenAPISpec(s.deps.Version))
 }
 
-func (s *UkiAPIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
+func (s *UkiAPIServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	hasActive, hasConfirmed, activeBytes := false, false, 0
 	if s.deps.Nft != nil {
 		hasActive, hasConfirmed, activeBytes = s.deps.Nft.Status()
@@ -359,23 +362,23 @@ func (s *UkiAPIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		qgaStatus = s.deps.Qga.Status()
 	}
 	resp := map[string]any{
-		"nodeId":           s.deps.NodeID,
-		"version":          s.deps.Version,
-		"skuProfile":       s.deps.SkuProfile,
-		"pid1Mode":         s.deps.Pid1Mode,
-		"haRole":           haRole,
-		"vrrpState":        vState,
-		"vrrpMasterIp":     vMaster,
-		"nftActive":        hasActive,
-		"nftConfirmed":     hasConfirmed,
-		"nftBytes":         activeBytes,
-		"confirmPending":   pendingConfirm,
-		"harvester":        hStatus,
-		"qga":              qgaStatus,
-		"companions":       s.deps.Companions.StatusList(),
-		"embeddedPlugins":  s.deps.Companions.EmbeddedPlugins(),
-		"edgeVault":        s.deps.Vault.Status(),
-		"metrics":          CollectMetrics(),
+		"nodeId":          s.deps.NodeID,
+		"version":         s.deps.Version,
+		"skuProfile":      s.deps.SkuProfile,
+		"pid1Mode":        s.deps.Pid1Mode,
+		"haRole":          haRole,
+		"vrrpState":       vState,
+		"vrrpMasterIp":    vMaster,
+		"nftActive":       hasActive,
+		"nftConfirmed":    hasConfirmed,
+		"nftBytes":        activeBytes,
+		"confirmPending":  pendingConfirm,
+		"harvester":       hStatus,
+		"qga":             qgaStatus,
+		"companions":      s.deps.Companions.StatusList(),
+		"embeddedPlugins": s.deps.Companions.EmbeddedPlugins(),
+		"edgeVault":       s.deps.Vault.Status(),
+		"metrics":         CollectMetrics(),
 	}
 	if pendingConfirm && !deadline.IsZero() {
 		resp["confirmDeadline"] = deadline.UTC().Format(time.RFC3339)
@@ -383,17 +386,12 @@ func (s *UkiAPIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *UkiAPIServer) handleManifest(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
+func (s *UkiAPIServer) handleManifest(w http.ResponseWriter, _ *http.Request) {
+	if man := s.deps.Companions.Manifest(); man != nil {
+		writeJSON(w, http.StatusOK, man)
 		return
 	}
-	man := s.deps.Companions.Manifest()
-	if man == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"manifest": nil, "binaries": []any{}, "services": []any{}})
-		return
-	}
-	writeJSON(w, http.StatusOK, man)
+	writeJSON(w, http.StatusOK, map[string]any{"manifest": nil, "binaries": []any{}, "services": []any{}})
 }
 
 func (s *UkiAPIServer) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -405,17 +403,16 @@ func (s *UkiAPIServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"config": cfg})
 	case http.MethodPut:
 		var cfg UkiDesiredConfig
-		if err := readJSON(r, &cfg); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		if !decodeAPIJSON(w, r, &cfg) {
 			return
 		}
 		nftScript, err := s.resolveAndValidateConfigScript(cfg)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+			writeAPIError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := s.applyDesiredConfig(cfg, nftScript); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+			writeAPIError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -503,11 +500,7 @@ func (s *UkiAPIServer) armConfirmTimer(cfg *UkiDesiredConfig) {
 	defer s.mu.Unlock()
 	copied := *cfg
 	s.activeConfig = &copied
-	if s.confirmTimer != nil {
-		s.confirmTimer.Stop()
-		s.confirmTimer = nil
-		s.confirmDeadline = time.Time{}
-	}
+	s.stopConfirmTimerLocked()
 	if cfg.ConfirmTimeoutSec <= 0 || s.deps.Nft == nil {
 		if s.deps.Nft != nil {
 			s.deps.Nft.Confirm()
@@ -516,21 +509,23 @@ func (s *UkiAPIServer) armConfirmTimer(cfg *UkiDesiredConfig) {
 	}
 	dur := time.Duration(cfg.ConfirmTimeoutSec) * time.Second
 	s.confirmDeadline = time.Now().Add(dur)
-	s.confirmTimer = time.AfterFunc(dur, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(dur, func() {
 		slog.Warn("UKI API config confirm deadline expired; rolling back nftables")
 		s.mu.Lock()
+		if s.confirmTimer != timer {
+			s.mu.Unlock()
+			return
+		}
 		s.confirmTimer = nil
 		s.confirmDeadline = time.Time{}
 		s.mu.Unlock()
 		_ = s.deps.Nft.Rollback()
 	})
+	s.confirmTimer = timer
 }
 
 func (s *UkiAPIServer) handleConfigCompile(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
 	var cfg UkiDesiredConfig
 	if err := readJSON(r, &cfg); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "error": err.Error()})
@@ -544,42 +539,22 @@ func (s *UkiAPIServer) handleConfigCompile(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"valid": true, "nftScript": script})
 }
 
-func (s *UkiAPIServer) handleConfigConfirm(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
-	s.mu.Lock()
-	if s.confirmTimer != nil {
-		s.confirmTimer.Stop()
-		s.confirmTimer = nil
-		s.confirmDeadline = time.Time{}
-	}
-	s.mu.Unlock()
+func (s *UkiAPIServer) handleConfigConfirm(w http.ResponseWriter, _ *http.Request) {
+	s.clearConfirmTimer()
 	if s.deps.Nft != nil {
 		s.deps.Nft.Confirm()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "confirmed": true})
 }
 
-func (s *UkiAPIServer) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
-	s.mu.Lock()
-	if s.confirmTimer != nil {
-		s.confirmTimer.Stop()
-		s.confirmTimer = nil
-		s.confirmDeadline = time.Time{}
-	}
-	s.mu.Unlock()
+func (s *UkiAPIServer) handleConfigRollback(w http.ResponseWriter, _ *http.Request) {
+	s.clearConfirmTimer()
 	if s.deps.Nft == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "nftables engine unavailable"})
+		writeAPIError(w, http.StatusServiceUnavailable, "nftables engine unavailable")
 		return
 	}
 	if err := s.deps.Nft.Rollback(); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "rolledBack": true})
@@ -587,7 +562,7 @@ func (s *UkiAPIServer) handleConfigRollback(w http.ResponseWriter, r *http.Reque
 
 func (s *UkiAPIServer) handleNftables(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Nft == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "nftables engine unavailable"})
+		writeError(w, http.StatusServiceUnavailable, "nftables engine unavailable")
 		return
 	}
 	switch r.Method {
@@ -602,15 +577,15 @@ func (s *UkiAPIServer) handleNftables(w http.ResponseWriter, r *http.Request) {
 			Confirm bool   `json:"confirm,omitempty"`
 		}
 		if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Script) == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "non-empty nftables script required"})
+			writeAPIError(w, http.StatusBadRequest, "non-empty nftables script required")
 			return
 		}
 		if err := s.deps.Nft.Apply(req.Script); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+			writeAPIError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := SetForwarding("", true); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+			writeAPIError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		s.deps.Nft.RestoreFleetBlocks()
@@ -623,21 +598,9 @@ func (s *UkiAPIServer) handleNftables(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *UkiAPIServer) handleFirewallBlock(w http.ResponseWriter, r *http.Request) {
-	s.handleBlockMutation(w, r, true)
-}
-
-func (s *UkiAPIServer) handleFirewallUnblock(w http.ResponseWriter, r *http.Request) {
-	s.handleBlockMutation(w, r, false)
-}
-
 func (s *UkiAPIServer) handleBlockMutation(w http.ResponseWriter, r *http.Request, block bool) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
 	if s.deps.Nft == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "nftables engine unavailable"})
+		writeAPIError(w, http.StatusServiceUnavailable, "nftables engine unavailable")
 		return
 	}
 	var req struct {
@@ -646,7 +609,7 @@ func (s *UkiAPIServer) handleBlockMutation(w http.ResponseWriter, r *http.Reques
 		TtlSeconds int    `json:"ttlSeconds,omitempty"`
 	}
 	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Target) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "target required"})
+		writeAPIError(w, http.StatusBadRequest, "target required")
 		return
 	}
 	var err error
@@ -656,26 +619,21 @@ func (s *UkiAPIServer) handleBlockMutation(w http.ResponseWriter, r *http.Reques
 		err = s.deps.Nft.UnblockTarget(req.Target, req.IsMac)
 	}
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "target": req.Target})
 }
 
 func (s *UkiAPIServer) handleInterfaces(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPut {
-		writeMethodNotAllowed(w)
-		return
-	}
 	if s.deps.Net == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "network engine unavailable"})
+		writeAPIError(w, http.StatusServiceUnavailable, "network engine unavailable")
 		return
 	}
 	var req struct {
 		Interfaces []EdgeInterfaceSpec `json:"interfaces"`
 	}
-	if err := readJSON(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+	if !decodeAPIJSON(w, r, &req) {
 		return
 	}
 	var errs []error
@@ -685,27 +643,22 @@ func (s *UkiAPIServer) handleInterfaces(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "applied": len(req.Interfaces)})
 }
 
 func (s *UkiAPIServer) handleRoutes(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPut {
-		writeMethodNotAllowed(w)
-		return
-	}
 	if s.deps.Net == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "network engine unavailable"})
+		writeAPIError(w, http.StatusServiceUnavailable, "network engine unavailable")
 		return
 	}
 	var req struct {
 		Routes         []EdgeRouteSpec `json:"routes"`
 		RoutesToDelete []EdgeRouteSpec `json:"routesToDelete,omitempty"`
 	}
-	if err := readJSON(r, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+	if !decodeAPIJSON(w, r, &req) {
 		return
 	}
 	var errs []error
@@ -720,74 +673,51 @@ func (s *UkiAPIServer) handleRoutes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "applied": len(req.Routes), "deleted": len(req.RoutesToDelete)})
 }
 
 func (s *UkiAPIServer) handleWireGuard(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPut {
-		writeMethodNotAllowed(w)
-		return
-	}
 	if s.deps.WG == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "wireguard engine unavailable"})
+		writeAPIError(w, http.StatusServiceUnavailable, "wireguard engine unavailable")
 		return
 	}
 	var cfg WireGuardConfig
-	if err := readJSON(r, &cfg); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+	if !decodeAPIJSON(w, r, &cfg) {
 		return
 	}
 	if err := s.deps.WG.ConfigureMesh(cfg); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 func (s *UkiAPIServer) handleVrrp(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPut {
-		writeMethodNotAllowed(w)
-		return
-	}
 	if s.deps.Vrrp == nil || s.deps.Net == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "vrrp engine unavailable"})
+		writeAPIError(w, http.StatusServiceUnavailable, "vrrp engine unavailable")
 		return
 	}
 	var spec EdgeVrrpSpec
-	if err := readJSON(r, &spec); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+	if !decodeAPIJSON(w, r, &spec) {
 		return
 	}
 	if err := s.deps.Vrrp.Apply(s.deps.Net, spec); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
-func (s *UkiAPIServer) handleHAPromote(w http.ResponseWriter, r *http.Request) {
-	s.handleHATransition(w, r, true)
-}
-
-func (s *UkiAPIServer) handleHADemote(w http.ResponseWriter, r *http.Request) {
-	s.handleHATransition(w, r, false)
-}
-
 func (s *UkiAPIServer) handleHATransition(w http.ResponseWriter, r *http.Request, promote bool) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
 	if s.deps.HA == nil || s.deps.Net == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "HA engine unavailable"})
+		writeAPIError(w, http.StatusServiceUnavailable, "HA engine unavailable")
 		return
 	}
 	var payload EdgeHATransitionPayload
-	if err := readJSON(r, &payload); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+	if !decodeAPIJSON(w, r, &payload) {
 		return
 	}
 	var err error
@@ -797,7 +727,7 @@ func (s *UkiAPIServer) handleHATransition(w http.ResponseWriter, r *http.Request
 		err = s.deps.HA.Demote(s.deps.Net, payload)
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "role": s.deps.HA.Role()})
@@ -809,17 +739,14 @@ func (s *UkiAPIServer) handleCompanions(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"companions": s.deps.Companions.StatusList()})
 	case http.MethodPost:
 		var req UkiCompanionsToggle
-		if err := readJSON(r, &req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		if !decodeAPIJSON(w, r, &req) {
 			return
 		}
 		err := s.deps.Companions.ApplyDesiredEnabled(req.Enable, req.Disable)
 		status := http.StatusOK
-		if err != nil {
-			status = http.StatusBadRequest
-		}
 		resp := map[string]any{"success": err == nil, "companions": s.deps.Companions.StatusList()}
 		if err != nil {
+			status = http.StatusBadRequest
 			resp["error"] = err.Error()
 		}
 		writeJSON(w, status, resp)
@@ -838,8 +765,7 @@ func (s *UkiAPIServer) handleHarvester(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.deps.Harvester.Status())
 	case http.MethodPut:
 		var cfg HarvesterConfig
-		if err := readJSON(r, &cfg); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		if !decodeAPIJSON(w, r, &cfg) {
 			return
 		}
 		err := s.deps.Harvester.ApplyConfig(cfg)
@@ -850,10 +776,6 @@ func (s *UkiAPIServer) handleHarvester(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *UkiAPIServer) handleHarvesterDrain(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
 	if s.deps.Harvester == nil {
 		writeJSON(w, http.StatusOK, HarvesterBatch{SatelliteID: s.deps.NodeID})
 		return
@@ -866,13 +788,7 @@ func (s *UkiAPIServer) handleHarvesterDrain(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *UkiAPIServer) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
-	wan := r.URL.Query().Get("wanDevice")
-	lan := r.URL.Query().Get("lanDevice")
-	diag := CollectEdgeDiagnostics(s.deps.Nft, s.deps.HA, wan, lan)
+	diag := CollectEdgeDiagnostics(s.deps.Nft, s.deps.HA, r.URL.Query().Get("wanDevice"), r.URL.Query().Get("lanDevice"))
 	if s.deps.Harvester != nil {
 		st := s.deps.Harvester.Status()
 		diag.HarvesterSupported = st.Supported
@@ -885,13 +801,8 @@ func (s *UkiAPIServer) handleDiagnostics(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *UkiAPIServer) handleRepair(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
 	var payload EdgeRepairPayload
-	if err := readJSON(r, &payload); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+	if !decodeAPIJSON(w, r, &payload) {
 		return
 	}
 	diag, err := RepairEdgeSubordinate(s.deps.Net, s.deps.Nft, s.deps.HA, payload)
@@ -903,21 +814,16 @@ func (s *UkiAPIServer) handleRepair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *UkiAPIServer) handleKexec(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
 	if s.deps.Kexec == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "kexec engine unavailable"})
+		writeAPIError(w, http.StatusServiceUnavailable, "kexec engine unavailable")
 		return
 	}
 	var payload KexecUpdatePayload
-	if err := readJSON(r, &payload); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+	if !decodeAPIJSON(w, r, &payload) {
 		return
 	}
 	if !s.kexecBusy.CompareAndSwap(false, true) {
-		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "kexec update already in progress"})
+		writeAPIError(w, http.StatusConflict, "kexec update already in progress")
 		return
 	}
 	if payload.DryRun {
@@ -926,7 +832,7 @@ func (s *UkiAPIServer) handleKexec(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		cmdline, err := s.deps.Kexec.StageUpdate(ctx, payload)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+			writeAPIError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "dryRun": true, "cmdline": cmdline})
@@ -952,11 +858,7 @@ func (s *UkiAPIServer) handleKexec(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"success": true, "accepted": true})
 }
 
-func (s *UkiAPIServer) handleSlotCommit(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
+func (s *UkiAPIServer) handleSlotCommit(w http.ResponseWriter, _ *http.Request) {
 	res, err := CommitPendingUKISlotOnESP()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error(), "result": res})
@@ -966,10 +868,6 @@ func (s *UkiAPIServer) handleSlotCommit(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *UkiAPIServer) handleFlows(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w)
-		return
-	}
 	if s.deps.Flows == nil {
 		writeJSON(w, http.StatusOK, EdgeFlowBatchPayload{SatelliteID: s.deps.NodeID})
 		return
@@ -992,12 +890,28 @@ func readJSON(r *http.Request, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
+func decodeAPIJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := readJSON(r, dst); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func writeAPIError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"success": false, "error": msg})
+}
+
 func writeMethodNotAllowed(w http.ResponseWriter) {
-	writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+	writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 }

@@ -572,7 +572,6 @@ func main() {
 		Net:        netEngine,
 		Nft:        nftEngine,
 		WG:         wgEngine,
-		WiFi:       wifiEngine,
 		HA:         haEngine,
 		Vrrp:       vrrpEngine,
 		Kexec:      kexecEngine,

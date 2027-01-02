@@ -1,13 +1,15 @@
 package engine
 
 import (
+	"cmp"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -47,7 +49,7 @@ func parseVaultSuperblock(buf []byte) (gen, devBytes, idxLen uint64, idxHash [32
 		return 0, 0, 0, idxHash, false
 	}
 	want := sha256.Sum256(buf[0:4064])
-	if !equalVaultHash32(want, buf[4064:4096]) {
+	if subtle.ConstantTimeCompare(want[:], buf[4064:4096]) != 1 {
 		return 0, 0, 0, idxHash, false
 	}
 	gen = binary.BigEndian.Uint64(buf[12:20])
@@ -58,17 +60,6 @@ func parseVaultSuperblock(buf []byte) (gen, devBytes, idxLen uint64, idxHash [32
 		return 0, 0, 0, idxHash, false
 	}
 	return gen, devBytes, idxLen, idxHash, true
-}
-
-func equalVaultHash32(a [32]byte, b []byte) bool {
-	if len(b) != 32 {
-		return false
-	}
-	var diff byte
-	for i := 0; i < 32; i++ {
-		diff |= a[i] ^ b[i]
-	}
-	return diff == 0
 }
 
 func loadActiveVaultSlot(r io.ReaderAt) (*EdgeVaultIndexPayload, uint64, string, error) {
@@ -168,7 +159,7 @@ func allocateExtent(devBytes int64, live []EdgeVaultObjectMeta, reserved []exten
 		}
 	}
 	spans = append(spans, reserved...)
-	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	slices.SortFunc(spans, func(a, b extentSpan) int { return cmp.Compare(a.start, b.start) })
 
 	cursor := start
 	for _, sp := range spans {
@@ -208,17 +199,15 @@ func pruneExpiredAndExcess(idx *EdgeVaultIndexPayload, devBytes int64, incomingT
 	pruned := 0
 	var freed uint64
 	// 1. Time-based retention expiry across all tiers.
-	kept := make([]EdgeVaultObjectMeta, 0, len(idx.Objects))
-	for _, o := range idx.Objects {
+	idx.Objects = slices.DeleteFunc(idx.Objects, func(o EdgeVaultObjectMeta) bool {
 		tp := idx.Policy.Tiers[o.Tier]
 		if !o.Pinned && tp.AllowAutoPrune && tp.RetentionHours > 0 && nowUnix-o.CreatedUnix > int64(tp.RetentionHours)*3600 {
 			pruned++
 			freed += o.SizeBytes
-			continue
+			return true
 		}
-		kept = append(kept, o)
-	}
-	idx.Objects = kept
+		return false
+	})
 
 	// 2. Enforce MaxObjects per (tier, streamKey) for the incoming tier.
 	if incomingTier != "" {
@@ -231,7 +220,7 @@ func pruneExpiredAndExcess(idx *EdgeVaultIndexPayload, devBytes int64, incomingT
 				}
 			}
 			// Sort oldest first.
-			sort.Slice(matchIdx, func(a, b int) bool { return idx.Objects[matchIdx[a]].CreatedUnix < idx.Objects[matchIdx[b]].CreatedUnix })
+			slices.SortFunc(matchIdx, func(a, b int) int { return cmp.Compare(idx.Objects[a].CreatedUnix, idx.Objects[b].CreatedUnix) })
 			dropSet := map[int]bool{}
 			needDrop := len(matchIdx) + 1 - tp.MaxObjects
 			if incomingBytes == 0 {
@@ -250,13 +239,15 @@ func pruneExpiredAndExcess(idx *EdgeVaultIndexPayload, devBytes int64, incomingT
 				freed += idx.Objects[mi].SizeBytes
 			}
 			if len(dropSet) > 0 {
-				next := make([]EdgeVaultObjectMeta, 0, len(idx.Objects)-len(dropSet))
+				n := 0
 				for i, o := range idx.Objects {
 					if !dropSet[i] {
-						next = append(next, o)
+						idx.Objects[n] = o
+						n++
 					}
 				}
-				idx.Objects = next
+				clear(idx.Objects[n:])
+				idx.Objects = idx.Objects[:n]
 			}
 		}
 		// 3. Enforce per-tier byte quota and node total byte cap.
@@ -315,6 +306,6 @@ func evictUntilFits(idx *EdgeVaultIndexPayload, devBytes int64, tier string, inc
 		}
 		freed += idx.Objects[victim].SizeBytes
 		pruned++
-		idx.Objects = append(idx.Objects[:victim], idx.Objects[victim+1:]...)
+		idx.Objects = slices.Delete(idx.Objects, victim, victim+1)
 	}
 }

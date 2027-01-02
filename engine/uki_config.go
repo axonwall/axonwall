@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"fmt"
 	"net"
 	"regexp"
@@ -245,10 +246,7 @@ func CompileUkiFirewallNft(cfg UkiDesiredConfig, apiListenPort int) (string, err
 	wan := strings.TrimSpace(cfg.WanInterface)
 	lan := strings.TrimSpace(cfg.LanInterface)
 	mgmt := strings.TrimSpace(cfg.MgmtInterface)
-	fwdPol := strings.ToLower(strings.TrimSpace(cfg.Firewall.DefaultForwardPolicy))
-	if fwdPol == "" {
-		fwdPol = "drop"
-	}
+	fwdPol := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.Firewall.DefaultForwardPolicy)), "drop")
 	masq := wan != "" && (cfg.Firewall.Masquerade == nil || *cfg.Firewall.Masquerade)
 	allowLanWan := wan != "" && lan != "" && (cfg.Firewall.AllowLanToWan == nil || *cfg.Firewall.AllowLanToWan)
 	pfs := append(append([]UkiPortForwardRule(nil), cfg.Firewall.PortForwards...), cfg.PortForwards...)
@@ -292,15 +290,9 @@ func writeNftInputChain(b *strings.Builder, wan, lan, mgmt string, apiPort int, 
 	}
 	if apiPort > 0 {
 		for _, cidr := range apiAllowCIDRs {
-			isV6, norm, err := validateIPOrCIDR("apiAllowCidrs", cidr)
-			if err != nil || norm == "" {
-				continue
+			if match := formatNftCIDRMatch("saddr", cidr); match != "" {
+				fmt.Fprintf(b, "    %s tcp dport %d accept comment \"allow-uki-api\"\n", match, apiPort)
 			}
-			fam := "ip"
-			if isV6 {
-				fam = "ip6"
-			}
-			fmt.Fprintf(b, "    %s saddr %s tcp dport %d accept comment \"allow-uki-api\"\n", fam, norm, apiPort)
 		}
 		if wan == "" && lan == "" && mgmt == "" {
 			fmt.Fprintf(b, "    tcp dport %d accept comment \"allow-uki-api-local\"\n", apiPort)
@@ -346,6 +338,17 @@ func writeNftForwardChain(
 	b.WriteString("  }\n\n")
 }
 
+func formatNftCIDRMatch(dir, raw string) string {
+	isV6, norm, err := validateIPOrCIDR(dir, raw)
+	if err != nil || norm == "" {
+		return ""
+	}
+	if isV6 {
+		return fmt.Sprintf("ip6 %s %s", dir, norm)
+	}
+	return fmt.Sprintf("ip %s %s", dir, norm)
+}
+
 func writeFilterRuleLine(b *strings.Builder, r UkiFilterRule) {
 	var parts []string
 	if in := strings.TrimSpace(r.InInterface); in != "" {
@@ -354,23 +357,11 @@ func writeFilterRuleLine(b *strings.Builder, r UkiFilterRule) {
 	if out := strings.TrimSpace(r.OutInterface); out != "" {
 		parts = append(parts, fmt.Sprintf("oifname \"%s\"", out))
 	}
-	if src := strings.TrimSpace(r.SrcCIDR); src != "" {
-		if isV6, norm, err := validateIPOrCIDR("src", src); err == nil && norm != "" {
-			fam := "ip"
-			if isV6 {
-				fam = "ip6"
-			}
-			parts = append(parts, fmt.Sprintf("%s saddr %s", fam, norm))
-		}
+	if m := formatNftCIDRMatch("saddr", r.SrcCIDR); m != "" {
+		parts = append(parts, m)
 	}
-	if dst := strings.TrimSpace(r.DstCIDR); dst != "" {
-		if isV6, norm, err := validateIPOrCIDR("dst", dst); err == nil && norm != "" {
-			fam := "ip"
-			if isV6 {
-				fam = "ip6"
-			}
-			parts = append(parts, fmt.Sprintf("%s daddr %s", fam, norm))
-		}
+	if m := formatNftCIDRMatch("daddr", r.DstCIDR); m != "" {
+		parts = append(parts, m)
 	}
 	if proto := strings.ToLower(strings.TrimSpace(r.Proto)); proto != "" {
 		if r.DstPort > 0 && (proto == "tcp" || proto == "udp") {
